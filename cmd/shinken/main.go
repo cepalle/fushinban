@@ -10,9 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 	_ "time/tzdata" // use_timezone means the same on every machine, whatever is installed there
 )
@@ -38,7 +36,15 @@ func newUsageError(format string, args ...any) error {
 }
 
 func main() {
-	if err := run(calledAs(os.Args[0], os.Args[1:]), os.Stdout, os.Stderr); err != nil {
+	args := calledAs(os.Args[0], os.Args[1:])
+	if handled, err := runAsWindowsServiceIfNeeded(args, os.Stdout, os.Stderr); handled {
+		if err != nil {
+			slog.Default().Error("service fatal error", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if err := run(args, os.Stdout, os.Stderr); err != nil {
 		if _, ok := errors.AsType[usageError](err); ok {
 			os.Exit(2)
 		}
@@ -113,6 +119,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runPacks(subArgs, stdout, stderr)
 	case "migrate":
 		return runMigrate(subArgs, *logDefaults, stdout, stderr)
+	case "db-copy":
+		return runDBCopy(subArgs, *logDefaults, stdout, stderr)
 	case "version":
 		return runVersion(subArgs, stdout, stderr)
 	case "help":
@@ -153,6 +161,7 @@ Subcommands:
   discover           Scan network targets for open services and generate Nagios/Shinken .cfg
   packs              List or install built-in monitoring packs into a config directory
   migrate            Create or update the tables of the database
+  db-copy            Copy data between any two supported databases (e.g. SQLite -> PostgreSQL)
   version            Print version
 
 Programs of Nagios, also run through a link that has their name:
@@ -164,5 +173,5 @@ Nagios 4 CLI aliases:
 }
 
 func signalContext() (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	return serviceStopContext()
 }

@@ -14,12 +14,13 @@ Commands, API and environment variables. `shinken <command> --help` always gives
 | `shinken packs` | List, show, install or remove [monitoring packs](./extend.md#monitoring-packs) |
 | `shinken discover` | [Scan a network](./extend.md#discovery) |
 | `shinken migrate` | Create or upgrade the tables of the database |
+| `shinken db-copy` | [Copy data](./storage.md#back-up) from one supported database to another |
 | `shinken objects-cache` | Write an `objects.cache` file |
 | `shinken nagios`, `shinken nagiostats` | [Take the place](./compatibility.md#programs-of-nagios) of the programs of Nagios |
 | `shinken status-dat` | Explain how to write a `status.dat` file |
 | `shinken version` | Show the version |
 
-On Linux and macOS, `SIGHUP` makes `arbiter` and `all-in-one` read the configuration again.
+On Linux and macOS, `SIGHUP` makes `arbiter` and `all-in-one` read the configuration again. On Windows, the binary also runs natively as a Windows Service when started by the Service Control Manager (`sc.exe`).
 
 ## API
 
@@ -70,6 +71,7 @@ Except for `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` and `SHINKEN_MEMLIMIT_RATIO
 | Variable | Use | Default |
 | --- | --- | --- |
 | `SHINKEN_AUTO_MIGRATE` | Upgrade the tables at startup | `true` |
+| `SHINKEN_FROM_DATABASE_URL`, `SHINKEN_TO_DATABASE_URL` | Source and destination databases for `shinken db-copy` | |
 | `SHINKEN_DB_MAX_CONNS`, `SHINKEN_DB_MIN_CONNS` | Connections of each daemon | By role |
 | `SHINKEN_DB_PGBOUNCER_TX_POOL` | For PgBouncer in transaction mode | `false` |
 | `SHINKEN_OUTPUT_MUTUALIZATION` | Compress long outputs together | `true` |

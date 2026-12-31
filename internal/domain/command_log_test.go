@@ -23,12 +23,18 @@ func TestCommandLogLine(t *testing.T) {
 }
 
 func TestNumericRef(t *testing.T) {
+	const maxJSSafeInt = int64(1)<<53 - 1
 	if n := NumericRef("42"); n != 42 {
 		t.Errorf("a number became %d", n)
 	}
 	a, b := NumericRef("c0ffee"), NumericRef("c0ffef")
 	if a <= 0 || b <= 0 || a == b || a != NumericRef("c0ffee") {
 		t.Errorf("references: %d, %d", a, b)
+	}
+	for _, sample := range []string{"c0ffee", "c0ffef", "cmt-0001", "dt-uuid-12345678-9abc-def0"} {
+		if n := NumericRef(sample); n <= 0 || n > maxJSSafeInt {
+			t.Errorf("NumericRef(%q) = %d, want in [1, %d] (JS safe integer)", sample, n, maxJSSafeInt)
+		}
 	}
 	if n := (&Downtime{ID: "x", TriggerID: 7}).Number(); n != 7 {
 		t.Errorf("a downtime with a number has %d", n)

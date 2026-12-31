@@ -3,6 +3,8 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"html"
 	"image/png"
 	"net/http"
@@ -17,6 +19,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -357,5 +360,76 @@ func TestVisibleStateIsACopy(t *testing.T) {
 		if seesAll := strings.Contains(rec.Body.String(), "crit-b"); seesAll != (user == "admin" || user == "op_global") {
 			t.Errorf("%s sees everything: %v", user, seesAll)
 		}
+	}
+}
+
+func TestNagiosCommandErrorStatusAndCacheInvalidation(t *testing.T) {
+	srv, st, _, tokens := setupContactScopeTestServer(t)
+	addUser(t, st, "root", "admin", "")
+
+	// 1. Prime the 5s CGI cache with status.cgi, then mutate the store and send a command via
+	// cmd.cgi: the very next status.cgi must see the updated output immediately without waiting 5s.
+	before := getPage(t, srv, tokens["admin"], "status.cgi?host=all")
+	if before.Code != http.StatusOK || strings.Contains(before.Body.String(), "UPDATED-AFTER-CMD") {
+		t.Fatalf("priming status.cgi failed: %d", before.Code)
+	}
+	if err := st.UpsertHostStatus(context.Background(), domain.HostStatus{
+		Name:   "host-a",
+		State:  domain.HostUp,
+		Output: "UPDATED-AFTER-CMD",
+	}); err != nil {
+		t.Fatalf("UpsertHostStatus: %v", err)
+	}
+	form := url.Values{"cmd_mod": {"2"}, "cmd_typ": {"1"}, "host": {"host-a"}, "com_data": {"hello"}}
+	if rec := postForm(t, srv, "root", "secret-root", "cmd.cgi", form); rec.Code != http.StatusOK {
+		t.Fatalf("cmd.cgi POST failed: %d %s", rec.Code, plain(rec.Body.String()))
+	}
+	after := getPage(t, srv, tokens["admin"], "status.cgi?host=all&style=hostdetail")
+	if after.Code != http.StatusOK || !strings.Contains(after.Body.String(), "UPDATED-AFTER-CMD") {
+		t.Errorf("cgiState cache was not invalidated after cmd.cgi POST: %d %s", after.Code, plain(after.Body.String()))
+	}
+
+	// 2. Client/business errors returned by Scheduler RPC must map to 4xx (not 502 Bad Gateway).
+	for name, tc := range map[string]struct {
+		err        error
+		wantStatus int
+		wantDetail string
+	}{
+		"rpc 404 unknown comment": {
+			err:        &rpc.HTTPError{StatusCode: http.StatusNotFound, Body: `{"error":"not found: unknown comment \"999\""}`},
+			wantStatus: http.StatusNotFound,
+			wantDetail: "unknown comment",
+		},
+		"rpc 400 validation": {
+			err:        &rpc.HTTPError{StatusCode: http.StatusBadRequest, Body: `{"detail":"invalid target"}`},
+			wantStatus: http.StatusBadRequest,
+			wantDetail: "invalid target",
+		},
+		"rpc 409 conflict": {
+			err:        &rpc.HTTPError{StatusCode: http.StatusConflict, Body: `{"error":"stale epoch"}`},
+			wantStatus: http.StatusConflict,
+			wantDetail: "stale epoch",
+		},
+		"upstream 500 stays 502": {
+			err:        &rpc.HTTPError{StatusCode: http.StatusInternalServerError, Body: `{"error":"boom"}`},
+			wantStatus: http.StatusBadGateway,
+		},
+		"network error stays 502": {
+			err:        errors.New("dial tcp: connection refused"),
+			wantStatus: http.StatusBadGateway,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv.commands = errCommandBroker{err: tc.err}
+			rec := postForm(t, srv, "root", "secret-root", "cmd.cgi", url.Values{
+				"cmd_mod": {"2"}, "cmd_typ": {"2"}, "com_id": {"999"},
+			})
+			if rec.Code != tc.wantStatus {
+				t.Errorf("status = %d, want %d (body: %s)", rec.Code, tc.wantStatus, plain(rec.Body.String()))
+			}
+			if tc.wantDetail != "" && !strings.Contains(rec.Body.String(), tc.wantDetail) {
+				t.Errorf("body does not mention %q: %s", tc.wantDetail, plain(rec.Body.String()))
+			}
+		})
 	}
 }

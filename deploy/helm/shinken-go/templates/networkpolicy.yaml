@@ -545,6 +545,9 @@ spec:
               - fe80::/10
               - fd00:ec2::254/128
     {{- end }}
+    {{- with .Values.networkPolicy.brokerMetricsEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

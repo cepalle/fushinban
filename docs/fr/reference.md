@@ -14,12 +14,13 @@ Commandes, API et variables d'environnement. `shinken <command> --help` donne to
 | `shinken packs` | Lister, décrire, installer ou retirer des [packs de surveillance](./extend.md#packs-de-surveillance) |
 | `shinken discover` | [Analyser un réseau](./extend.md#découverte) |
 | `shinken migrate` | Créer ou mettre à jour les tables de la base |
+| `shinken db-copy` | [Copier les données](./storage.md#sauvegarder) d'une base prise en charge vers une autre |
 | `shinken objects-cache` | Écrire un fichier `objects.cache` |
 | `shinken nagios`, `shinken nagiostats` | [Prendre la place](./compatibility.md#programmes-de-nagios) des programmes de Nagios |
 | `shinken status-dat` | Expliquer comment écrire un fichier `status.dat` |
 | `shinken version` | Afficher la version |
 
-Sous Linux et macOS, `SIGHUP` fait relire la configuration à `arbiter` et à `all-in-one`.
+Sous Linux et macOS, `SIGHUP` fait relire la configuration à `arbiter` et à `all-in-one`. Sous Windows, le binaire fonctionne aussi nativement en tant que service Windows lorsqu'il est lancé par le gestionnaire de services (`sc.exe`).
 
 ## API
 
@@ -70,6 +71,7 @@ Sauf `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` et `SHINKEN_MEMLIMIT_RATIO`, chaq
 | Variable | Usage | Par défaut |
 | --- | --- | --- |
 | `SHINKEN_AUTO_MIGRATE` | Mettre à jour les tables au démarrage | `true` |
+| `SHINKEN_FROM_DATABASE_URL`, `SHINKEN_TO_DATABASE_URL` | Bases source et destination pour `shinken db-copy` | |
 | `SHINKEN_DB_MAX_CONNS`, `SHINKEN_DB_MIN_CONNS` | Connexions de chaque démon | Selon le rôle |
 | `SHINKEN_DB_PGBOUNCER_TX_POOL` | Pour PgBouncer en mode transaction | `false` |
 | `SHINKEN_OUTPUT_MUTUALIZATION` | Compresser les longs messages ensemble | `true` |

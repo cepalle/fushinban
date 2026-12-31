@@ -9,14 +9,15 @@ import (
 )
 
 // NumericRef returns the number that stands for an ID wherever Nagios only knows numbers: its
-// files, and the commands that designate a comment or a downtime.
+// files, and the commands that designate a comment or a downtime. Hashed references use 52 bits
+// so they stay exact in IEEE-754 doubles (JavaScript JSON.parse) as well as 64-bit integers.
 func NumericRef(id string) int64 {
 	if n, err := strconv.ParseInt(id, 10, 64); err == nil && n > 0 {
 		return n
 	}
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(id)) //nolint:errcheck // hash.Hash never fails
-	return max(int64(h.Sum64()>>1), 1)
+	return max(int64(h.Sum64()>>12), 1)
 }
 
 // Designates reports whether ref is the given ID or the number that stands for it.

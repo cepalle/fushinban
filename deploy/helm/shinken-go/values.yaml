@@ -173,6 +173,9 @@ networkPolicy:
   # When empty, defaults to private RFC1918 CIDRs (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).
   nscaAllowedCIDRs: []
   # Same for SNMP traps, when receiver.snmpTraps.enabled is true.
+  # Optional extra NetworkPolicyEgressRule entries for Broker metrics modules (Graphite / InfluxDB).
+  # Example: [{ to: [{ ipBlock: { cidr: 10.30.0.0/24 } }], ports: [{ protocol: TCP, port: 8086 }] }]
+  brokerMetricsEgress: []
   snmpTrapAllowedCIDRs: []
   # NetworkPolicyPeer list permitted to reach Broker TCP Livestatus :6557 when broker.livestatus.enabled is true.
   livestatusAllowedFrom: []
@@ -346,13 +349,17 @@ receiver:
       certFile: "tls.crt"
       keyFile: "tls.key"
       caFile: ""
-  # Reception of SNMP traps v1 and v2c, on port 162/UDP of the Service.
+  # Reception of SNMP traps v1, v2c, and v3, on port 162/UDP of the Service.
   snmpTraps:
     enabled: false
     # Port inside the container, which has no right to open one below 1024.
     port: 1162
-    # Secret whose key "community" lists the accepted communities, separated by commas.
+    # Secret whose key "community" lists accepted v1/v2c communities, separated by commas.
     secretName: ""
+    # Optional Secret containing SNMPv3 createUser lines (mounted read-only as SHINKEN_SNMP_TRAP_USERS_FILE).
+    # At least one of secretName or usersSecretName is required when snmpTraps.enabled=true.
+    usersSecretName: ""
+    usersKey: "snmptrapd.conf"
     # Comma-separated CIDRs permitted to send traps. Empty accepts them all.
     allowedCIDRs: ""
   service:
@@ -383,6 +390,24 @@ broker:
     tlsSecretName: ""
     # Optional client CA filename inside tlsSecretName (or absolute path) enabling Livestatus mTLS.
     tlsCA: ""
+  # Built-in Broker modules (e.g. graphite, influxdb, status-dat, nagios-log, audit-log).
+  modules:
+    enabled: []
+    # Module configuration map serialized as SHINKEN_BROKER_MODULE_CONFIGS JSON.
+    # Example:
+    #   graphite: { addr: "carbon.monitoring.svc:2003", prefix: "shinken" }
+    #   influxdb: { url: "https://influxdb.monitoring.svc:8086", org: "ops", bucket: "shinken", token_file: "/etc/shinken/broker-modules/influxdb-token" }
+    config: {}
+    # Optional Secret mounted read-only at /etc/shinken/broker-modules (mode 0400) for token_file / password_file keys.
+    secretName: ""
+  # Optional Nagios cgi.cfg for /nagios/ HTML and JSON CGIs.
+  cgiConfig:
+    # Inline cgi.cfg content rendered into a dedicated ConfigMap and mounted at /etc/shinken/cgi/cgi.cfg.
+    content: ""
+    # Existing ConfigMap holding cgi.cfg (takes precedence over content).
+    existingConfigMap: ""
+    # Key inside existingConfigMap (default "cgi.cfg").
+    key: "cgi.cfg"
   service:
     type: ClusterIP
   extraEnv: []

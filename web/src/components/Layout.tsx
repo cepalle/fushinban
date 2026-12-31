@@ -261,7 +261,16 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
         ))}
       </nav>
 
-      <div className="border-t border-slate-200 dark:border-slate-800 p-3 text-xs text-slate-500 dark:text-slate-400">
+      <div className="border-t border-slate-200 dark:border-slate-800 p-3 space-y-1.5 text-xs text-slate-500 dark:text-slate-400">
+        <a
+          href="/nagios/cgi-bin/tac.cgi"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100 transition-colors"
+        >
+          <span className="font-medium">Nagios Classic UI</span>
+          <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        </a>
         <StorageBackendLabel />
       </div>
     </>
@@ -440,8 +449,9 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
                 <li>Direct <code className="font-mono">.cfg</code> drop-in loading with legacy auto-converter</li>
                 <li>Nested host/service/contact groups, globs, wildcards, and timeperiods</li>
                 <li>Standard &amp; on-demand macros plus Nagios range thresholds</li>
-                <li>57 <code className="font-mono">nagios.cmd</code> external commands &amp; raw command pipe</li>
-                <li>NSCA v3 passive intake, NRPE v2 probes, and Livestatus LQL queries</li>
+                <li>172 <code className="font-mono">nagios.cmd</code> external commands &amp; raw command pipe</li>
+                <li>Nagios 4.6 HTML &amp; JSON CGIs under <code className="font-mono">/nagios/</code> with <code className="font-mono">cgi.cfg</code></li>
+                <li>NSCA v3 passive intake, NRPE v2–v4 probes, SNMP traps, and Livestatus LQL queries</li>
               </ul>
             </div>
 

@@ -735,6 +735,10 @@ describe('Layout v3 navigation links', () => {
 
     expect(screen.getByRole('link', { name: 'Monitoring Packs' })).toHaveAttribute('href', '/packs');
     expect(screen.getByRole('link', { name: 'Operations' })).toHaveAttribute('href', '/operations');
+    expect(screen.getByRole('link', { name: /Nagios Classic UI/i })).toHaveAttribute(
+      'href',
+      '/nagios/cgi-bin/tac.cgi',
+    );
   });
 });
 

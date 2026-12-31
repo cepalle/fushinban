@@ -50,7 +50,11 @@ func (s *Server) sendCommand(ctx context.Context, scope *catalog.Scope, actor st
 	if cmd.Timestamp.IsZero() {
 		cmd.Timestamp = time.Now().UTC()
 	}
-	return s.dispatchCommand(ctx, cmd)
+	if err := s.dispatchCommand(ctx, cmd); err != nil {
+		return err
+	}
+	s.cgiState.forget()
+	return nil
 }
 
 // rawCommandAction is the action of such commands in the audit log.

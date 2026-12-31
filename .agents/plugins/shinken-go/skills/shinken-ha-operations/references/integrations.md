@@ -135,7 +135,7 @@ The `cgi.cfg` beside your configuration is read, and again when it changes. `--c
 - The pages always ask who you are: `use_authentication=0` and `default_user_name` have no effect.
 - `cmd.cgi` only sends a command when its form is posted, never from a link.
 - Programs named `.cgi` in the `ssi` directory do not run, and scripts written inside a page are blocked.
-- What a page shows is five seconds old at most.
+- What a page shows is five seconds old at most, and the cache is invalidated immediately after a command.
 
 ## Nagios 4 interfaces
 
