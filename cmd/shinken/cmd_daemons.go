@@ -375,6 +375,7 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "receiver-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7773), "advertised port")
 	nscaCfg := addNSCAFlags(fs)
+	trapCfg := addSNMPTrapFlags(fs)
 	cmdFile := fs.String("command-file", envStr("SHINKEN_COMMAND_FILE", ""), "optional Nagios external command file path to watch")
 	checkResultPath := fs.String("check-result-path", envStr("SHINKEN_CHECK_RESULT_PATH", ""), "optional Nagios check_result_path spool directory to watch")
 	rpcSec := addRPCSecurityFlags(fs)
@@ -400,6 +401,10 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
+	trapOpts, err := trapCfg.prepare()
+	if err != nil {
+		return err
+	}
 	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
 		return err
 	}
@@ -418,6 +423,7 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		LegacyStaticXORIV: nscaCfg.LegacyStaticXORIV,
 		CommandFile:       *cmdFile,
 		CheckResultPath:   *checkResultPath,
+		SNMPTraps:         trapOpts,
 		Token:             rpcSec.Token,
 		TLS:               *rpcSec.TLS,
 		AuthOptions:       authOpts,

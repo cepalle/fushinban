@@ -560,6 +560,8 @@ func validateCommandsAndRules(cfg *CompiledConfig, addErr, addWarn func(obj, msg
 		}
 	}
 
+	validateSNMPTraps(cfg, addErr, addWarn)
+
 	for name, cm := range cfg.CheckMods {
 		obj := "checkmodulation:" + name
 		if cm.CheckCommand == "" {

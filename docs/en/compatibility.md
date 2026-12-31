@@ -50,6 +50,7 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 | Livestatus | 18 tables, including `statehist` and `log` |
 | NRPE | v2, v3 and v4 |
 | NSCA | v2 and v3 |
+| SNMP traps | v1, v2c and v3, described by `snmptrap` objects |
 | Nagios 4 | JSON CGIs, Query Handler, `check_result_path` |
 
 [Integrations](./integrations.md) describes how to connect each of them.

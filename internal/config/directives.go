@@ -84,6 +84,7 @@ var knownDirectives = map[string]map[string]bool{
 	"businessimpactmodulation": words(everyObject,
 		"businessimpactmodulation_name business_impact_modulation_name business_impact modulation_period"),
 	"macromodulation": words(everyObject, "macromodulation_name modulation_period"),
+	"snmptrap":        words(everyObject, "snmptrap_name trap_oid host_name service_description state output variable variable_matches"),
 	"trigger":         words(everyObject, "trigger_name condition action target value enabled"),
 	"arbiter":         words(everyObject, satellite, "arbiter_name"),
 	"scheduler":       words(everyObject, satellite, "scheduler_name"),

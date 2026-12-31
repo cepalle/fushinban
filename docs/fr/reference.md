@@ -170,6 +170,9 @@ Sauf `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` et `SHINKEN_MEMLIMIT_RATIO`, chaq
 | `SHINKEN_NSCA_ALLOWED_CIDRS` | Réseaux autorisés à l'utiliser | |
 | `SHINKEN_ALLOW_INSECURE_NSCA` | Écouter sur le réseau sans TLS | `false` |
 | `SHINKEN_NSCA_LEGACY_STATIC_XOR_IV` | Pour de très vieux émetteurs | `false` |
+| `SHINKEN_SNMP_TRAP_ADDR` | Où les [traps SNMP](./integrations.md#traps-snmp) sont reçus, en UDP | |
+| `SHINKEN_SNMP_TRAP_COMMUNITY`, `SHINKEN_SNMP_TRAP_USERS_FILE` | Communautés acceptées, et utilisateurs SNMPv3 | |
+| `SHINKEN_SNMP_TRAP_ALLOWED_CIDRS` | Réseaux autorisés à envoyer des traps | |
 | `SHINKEN_COMMAND_FILE` | Chemin de `nagios.cmd` | |
 | `SHINKEN_CHECK_RESULT_PATH` | Dossier de résultats de Nagios 4 | |
 | `SHINKEN_QUERY_SOCKET` | Query Handler de Nagios 4 | |

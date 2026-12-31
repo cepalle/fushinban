@@ -93,6 +93,8 @@ type PushConfigRequest struct {
 	SoleScheduler bool `json:"sole_scheduler,omitempty"`
 	// MaxCheckResultFileAge tells a Receiver when a check_result_path file is too old to be used.
 	MaxCheckResultFileAge *time.Duration `json:"max_check_result_file_age,omitempty"`
+	// SNMPTraps tells a Receiver what to do with the SNMP traps.
+	SNMPTraps *domain.SNMPTrapConfig `json:"snmp_traps,omitempty"`
 }
 
 // LeaseChecksRequest requests up to Max due checks from a Scheduler.

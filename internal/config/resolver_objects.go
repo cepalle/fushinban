@@ -35,6 +35,8 @@ func (b *objectBuilder) buildCoreObjects(blocks []*RawBlock) {
 			b.buildNotificationWay(blk)
 		case "trigger":
 			b.buildTrigger(blk)
+		case "snmptrap":
+			b.buildSNMPTrap(blk)
 		case "contactgroup":
 			b.buildContactGroup(blk)
 		case "hostgroup":

@@ -21,6 +21,12 @@ spec:
       targetPort: nsca
       protocol: TCP
     {{- end }}
+    {{- if .Values.receiver.snmpTraps.enabled }}
+    - name: snmp-trap
+      port: 162
+      targetPort: snmp-trap
+      protocol: UDP
+    {{- end }}
   selector:
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "receiver") | nindent 4 }}
 ---
@@ -102,6 +108,11 @@ spec:
               containerPort: {{ .Values.receiver.nsca.port }}
               protocol: TCP
             {{- end }}
+            {{- if .Values.receiver.snmpTraps.enabled }}
+            - name: snmp-trap
+              containerPort: {{ .Values.receiver.snmpTraps.port }}
+              protocol: UDP
+            {{- end }}
           env:
             - name: POD_NAME
               valueFrom:
@@ -138,6 +149,19 @@ spec:
             {{- else }}
             - name: SHINKEN_NSCA_ADDR
               value: ""
+            {{- end }}
+            {{- if .Values.receiver.snmpTraps.enabled }}
+            - name: SHINKEN_SNMP_TRAP_ADDR
+              value: {{ printf ":%v" .Values.receiver.snmpTraps.port | quote }}
+            - name: SHINKEN_SNMP_TRAP_COMMUNITY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "receiver.snmpTraps.secretName is required: a Secret whose key \"community\" is the SNMP community" .Values.receiver.snmpTraps.secretName | quote }}
+                  key: community
+            {{- if .Values.receiver.snmpTraps.allowedCIDRs }}
+            - name: SHINKEN_SNMP_TRAP_ALLOWED_CIDRS
+              value: {{ .Values.receiver.snmpTraps.allowedCIDRs | quote }}
+            {{- end }}
             {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
             {{- include "shinken-go.runtimeEnv" . | nindent 12 }}

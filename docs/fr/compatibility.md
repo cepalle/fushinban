@@ -50,6 +50,7 @@ Ce que Shinken-Go comprend de Nagios 3/4 et de Shinken 2.x. Les deux sortes de c
 | Livestatus | 18 tables, dont `statehist` et `log` |
 | NRPE | v2, v3 et v4 |
 | NSCA | v2 et v3 |
+| Traps SNMP | v1, v2c et v3, décrits par des objets `snmptrap` |
 | Nagios 4 | CGI JSON, Query Handler, `check_result_path` |
 
 [Intégrations](./integrations.md) explique comment brancher chacun d'eux.

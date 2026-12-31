@@ -375,6 +375,16 @@ spec:
         - protocol: TCP
           port: {{ .Values.receiver.nsca.port }}
     {{- end }}
+    {{- if .Values.receiver.snmpTraps.enabled }}
+    - from:
+        {{- range (default (list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16") .Values.networkPolicy.snmpTrapAllowedCIDRs) }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: UDP
+          port: {{ .Values.receiver.snmpTraps.port }}
+    {{- end }}
   egress:
     - to:
         - podSelector:

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -171,5 +172,20 @@ func TestShinkenOptionsOfObjects(t *testing.T) {
 		if cc.Commands[name].CommandLine == "" {
 			t.Errorf("the command %s is missing", name)
 		}
+	}
+}
+
+func TestSNMPTrapObjects(t *testing.T) {
+	cc, _, _ := loadShinkenCase(t, "snmp_traps.cfg")
+	got := cc.SNMPTrapConfig()
+	want := &domain.SNMPTrapConfig{
+		Senders: map[string][]string{"192.0.2.10": {"sw"}},
+		Rules: []domain.SNMPTrapRule{
+			{Name: "chassis", OID: "1.3.6.1.4.1.9.*", Variable: "1", Matches: "^3$", HostName: "sw", ServiceDesc: "Network", ExitCode: 1},
+			{Name: "link-down", OID: "1.3.6.1.6.3.1.1.5.3", ServiceDesc: "Network", ExitCode: 2, Output: "Port $1 is down"},
+		},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
 	}
 }

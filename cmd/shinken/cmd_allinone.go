@@ -27,6 +27,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	readOnlyCfg := fs.Bool("read-only-config", envBool("SHINKEN_READ_ONLY_CONFIG", false), "reject runtime config writes (GitOps / read-only ConfigMap mode)")
 	lsCfg := addLivestatusFlags(fs)
 	nscaCfg := addNSCAFlags(fs)
+	trapCfg := addSNMPTrapFlags(fs)
 	notifierCfg := addNotifierFlags(fs)
 	cmdFile := fs.String("command-file", envStr("SHINKEN_COMMAND_FILE", ""), "optional Nagios external command file path to watch")
 	checkResultPath := fs.String("check-result-path", envStr("SHINKEN_CHECK_RESULT_PATH", ""), "optional Nagios check_result_path spool directory to watch")
@@ -113,6 +114,10 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	defer st.Close()
 
 	retPolicy := retCfg.PolicyForStore(strings.TrimSpace(dbCfg.DatabaseURL) != "")
+	trapOpts, err := trapCfg.prepare()
+	if err != nil {
+		return err
+	}
 	nscaEnc := resolveNSCAEncryption(nscaCfg.Encryption, nscaCfg.Password)
 	aio, err := cluster.NewAllInOne(cluster.AllInOneOptions{
 		ConfigDir:                  *cfgDir,
@@ -132,6 +137,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		NSCATLSConfig:              nscaTLS,
 		NSCAAllowInsecure:          nscaCfg.AllowInsecureNSCA,
 		NSCALegacyStaticXORIV:      nscaCfg.LegacyStaticXORIV,
+		SNMPTraps:                  trapOpts,
 		CommandFile:                *cmdFile,
 		CheckResultPath:            *checkResultPath,
 		ArbiterURLs:                splitCSV(*arbURLsRaw),

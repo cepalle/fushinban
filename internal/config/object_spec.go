@@ -371,6 +371,16 @@ var objectSpecs = []ObjectSpec{
 		InConfigHash:     true,
 	},
 	{
+		Type:             "snmptrap",
+		Category:         ObjectCategoryCore,
+		PrimaryKeys:      []string{"snmptrap_name"},
+		CanonicalFile:    "advanced.cfg",
+		CompiledField:    "SNMPTraps",
+		CountKey:         "snmp_traps",
+		DeduplicateByKey: true,
+		InConfigHash:     true,
+	},
+	{
 		Type:             "discoveryrule",
 		Category:         ObjectCategoryCore,
 		PrimaryKeys:      []string{"discoveryrule_name"},
