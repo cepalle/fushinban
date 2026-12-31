@@ -83,7 +83,8 @@ spec:
       app.kubernetes.io/instance: {{ .Release.Name }}
       app.kubernetes.io/role: arbiter
 {{- end }}
-{{- if and .Values.scheduler.spare.enabled (gt (int .Values.scheduler.primary.replicas) 0) (gt (int .Values.scheduler.spare.replicas) 0) }}
+{{- $spares := ternary (int .Values.scheduler.spare.replicas) 0 .Values.scheduler.spare.enabled }}
+{{- if gt (add (int .Values.scheduler.primary.replicas) $spares) 1 }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -93,7 +94,13 @@ metadata:
     {{- $labels | nindent 4 }}
     app.kubernetes.io/role: scheduler
 spec:
-  minAvailable: {{ if hasKey $compOverrides "scheduler" }}{{ index $compOverrides "scheduler" }}{{ else }}{{ $minAvailable }}{{ end }}
+  {{- if hasKey $compOverrides "scheduler" }}
+  minAvailable: {{ index $compOverrides "scheduler" }}
+  {{- else if gt (int .Values.scheduler.primary.replicas) 1 }}
+  maxUnavailable: 1
+  {{- else }}
+  minAvailable: {{ $minAvailable }}
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ $name }}

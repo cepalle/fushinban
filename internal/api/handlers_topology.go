@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -497,59 +497,18 @@ func (s *Server) expandRootedSubgraphFromEdges(
 	return hosts, services, nil
 }
 
-func extractContactNames(raw any) []string {
-	seen := make(map[string]bool)
-	var names []string
-	add := func(name string) {
-		n := strings.TrimSpace(name)
-		if n != "" && !seen[n] {
-			seen[n] = true
-			names = append(names, n)
-		}
+func contactNames(c *catalog.Catalog) []string {
+	contacts := c.Contacts()
+	names := make([]string, 0, len(contacts))
+	for i := range contacts {
+		names = append(names, contacts[i].Name)
 	}
-	switch items := raw.(type) {
-	case nil:
-		return []string{}
-	case []domain.Contact:
-		for _, c := range items {
-			add(c.Name)
-		}
-	case []any:
-		for _, item := range items {
-			if m, ok := item.(map[string]any); ok {
-				if n, ok := m["contact_name"].(string); ok {
-					add(n)
-				} else if n, ok := m["name"].(string); ok {
-					add(n)
-				}
-			} else if s, ok := item.(string); ok {
-				add(s)
-			}
-		}
-	default:
-		if b, err := json.Marshal(raw); err == nil {
-			var normalized []map[string]any
-			if err := json.Unmarshal(b, &normalized); err == nil {
-				for _, m := range normalized {
-					if n, ok := m["contact_name"].(string); ok {
-						add(n)
-					} else if n, ok := m["name"].(string); ok {
-						add(n)
-					}
-				}
-			}
-		}
-	}
-	sort.Strings(names)
-	if names == nil {
-		return []string{}
-	}
+	slices.Sort(names)
 	return names
 }
 
-// configSnapshot caches a compiled Arbiter config snapshot keyed by config hash. The JSON bodies
-// are serialized on creation, so that the large raw object graph can be released immediately;
-// the redacted one is computed lazily.
+// configSnapshot caches a compiled Arbiter config snapshot keyed by config hash, as JSON. The
+// redacted body is computed lazily.
 type configSnapshot struct {
 	hash    string
 	catalog *catalog.Catalog
@@ -563,16 +522,13 @@ type configSnapshot struct {
 	contactsBody []byte
 }
 
-func newConfigSnapshot(hash string, objs map[string]any) (*configSnapshot, error) {
-	snap := &configSnapshot{hash: hash}
+func newConfigSnapshot(hash string, body []byte) (*configSnapshot, error) {
+	snap := &configSnapshot{hash: hash, adminBody: body}
 	var err error
-	if snap.adminBody, err = json.Marshal(objs); err != nil {
-		return nil, fmt.Errorf("encode configuration objects: %w", err)
-	}
-	if snap.catalog, err = catalog.Parse(snap.adminBody); err != nil {
+	if snap.catalog, err = catalog.Parse(body); err != nil {
 		return nil, err
 	}
-	if snap.contactsBody, err = json.Marshal(extractContactNames(objs["contacts"])); err != nil {
+	if snap.contactsBody, err = json.Marshal(contactNames(snap.catalog)); err != nil {
 		return nil, fmt.Errorf("encode contact names: %w", err)
 	}
 	return snap, nil
@@ -632,11 +588,11 @@ func (s *Server) getConfigSnapshot(ctx context.Context) (*configSnapshot, error)
 			}
 		}
 
-		objs, err := s.config.GetConfigObjects(sfCtx)
+		body, err := s.config.ConfigObjectsJSON(sfCtx)
 		if err != nil {
 			return nil, err
 		}
-		snap, err := newConfigSnapshot(configHash, objs)
+		snap, err := newConfigSnapshot(configHash, body)
 		if err != nil {
 			return nil, err
 		}

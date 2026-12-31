@@ -395,7 +395,7 @@ func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
 
 func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	var req rpc.PushConfigRequest
-	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeMaxRPCBodyBytes); err != nil {
+	if err := rpc.DecodeConfig(w, r, &req); err != nil {
 		satellite.WriteDecodeError(w, err)
 		return
 	}

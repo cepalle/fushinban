@@ -14,7 +14,7 @@ Syntax, examples and API requests are in [configuration.md](./references/configu
 ## Steps
 
 1. **Look at what exists.** Read the main file (`shinken.cfg` or `nagios.cfg`), what it includes, and the templates. Follow the existing layout and names.
-2. **Check `interval_length`.** Without it, `check_interval 5` means 5 seconds, not 5 minutes. Use explicit durations (`5m`) in new files.
+2. **Check `interval_length`.** Without it, `check_interval 5` means 5 seconds, or 5 minutes in files recognized as Nagios or Shinken ones; `check-config` warns about it. Use explicit durations (`5m`) in new files.
 3. **Use templates** (`register 0`) and host groups instead of repeating definitions. Use `duplicate_foreach` for one service per disk or port.
 4. **Describe causes.** Set `parents` and dependencies, so that one failure gives one alert, and `business_impact` on what matters to users.
 5. **Validate**, and read the warnings too:

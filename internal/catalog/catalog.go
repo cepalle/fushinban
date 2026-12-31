@@ -5,8 +5,11 @@
 package catalog
 
 import (
+	"bytes"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -35,12 +38,23 @@ type Objects struct {
 
 // ParseObjects decodes everything the Arbiter publishes. Prefer Parse, which keeps much less in
 // memory, unless the hosts and services themselves are needed.
-func ParseObjects(raw []byte) (*Objects, error) {
+func ParseObjects(raw []byte) (*Objects, error) { return ReadObjects(bytes.NewReader(raw)) }
+
+// ReadObjects is ParseObjects for a configuration too large to hold as text.
+func ReadObjects(r io.Reader) (*Objects, error) {
 	var o Objects
-	if err := json.Unmarshal(raw, &o); err != nil {
-		return nil, fmt.Errorf("decode configuration objects: %w", err)
+	if err := decode(r, &o); err != nil {
+		return nil, err
 	}
 	return &o, nil
+}
+
+func decode(r io.Reader, dst any) error {
+	opts := jsonv2.JoinOptions(json.DefaultOptionsV1(), json.ReportErrorsWithLegacySemantics(false))
+	if err := jsonv2.UnmarshalRead(r, dst, opts); err != nil {
+		return fmt.Errorf("decode configuration objects: %w", err)
+	}
+	return nil
 }
 
 // Audience names who looks after an object.
@@ -85,7 +99,10 @@ type target struct {
 }
 
 // Parse reads the configuration published by the Arbiter.
-func Parse(raw []byte) (*Catalog, error) {
+func Parse(raw []byte) (*Catalog, error) { return Read(bytes.NewReader(raw)) }
+
+// Read is Parse for a configuration too large to hold as text.
+func Read(r io.Reader) (*Catalog, error) {
 	var doc struct {
 		Hash           string                `json:"hash"`
 		Settings       domain.GlobalSettings `json:"settings"`
@@ -110,8 +127,8 @@ func Parse(raw []byte) (*Catalog, error) {
 			Audience
 		} `json:"service_escalations"`
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, fmt.Errorf("decode configuration objects: %w", err)
+	if err := decode(r, &doc); err != nil {
+		return nil, err
 	}
 	c := &Catalog{
 		hash:     doc.Hash,

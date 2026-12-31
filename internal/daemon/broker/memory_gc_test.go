@@ -102,7 +102,7 @@ func TestBroker_PublishCompactsLocalInitialSyncAndEmitsPeerResync(t *testing.T) 
 	}
 }
 
-func TestBroker_HandlePushConfigInvalidatesCachesAndCompactConfigBytes(t *testing.T) {
+func TestBroker_HandlePushConfigInvalidatesCachesAndCompressesConfig(t *testing.T) {
 	const tok = "cache-inv-tok"
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -115,7 +115,6 @@ func TestBroker_HandlePushConfigInvalidatesCachesAndCompactConfigBytes(t *testin
 			})
 		case "/rpc/config-objects":
 			n := cfgHits.Add(1)
-			// Return pretty-printed JSON to confirm compact caching.
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, "{\n  \"version\": %d,\n  \"hosts\": [\n    {\"name\": \"web-01\"}\n  ]\n}\n", n)
 		case "/rpc/impact-graph":
@@ -158,23 +157,23 @@ func TestBroker_HandlePushConfigInvalidatesCachesAndCompactConfigBytes(t *testin
 	ctx := context.Background()
 	push("hash-1", true)
 
-	objs1, err := d.GetConfigObjects(ctx)
+	objs1, err := configObjects(ctx, d)
 	if err != nil || objs1["version"] != float64(1) {
-		t.Fatalf("GetConfigObjects #1: %+v err=%v", objs1, err)
+		t.Fatalf("ConfigObjectsJSON #1: %+v err=%v", objs1, err)
 	}
 	if _, err := d.GetEdges(ctx); err != nil {
 		t.Fatalf("GetEdges #1: %v", err)
 	}
 
-	// Verify cached config bytes are compact (no newlines/indentation) and cached hit does not refetch.
+	// The cache holds what the Arbiter sent, compressed, and answers without asking again.
 	d.mu.RLock()
 	cachedBytes := d.cfgCache
 	cachedHash := d.cfgCacheHash
 	d.mu.RUnlock()
-	if cachedHash != "hash-1" || len(cachedBytes) == 0 || bytes.Contains(cachedBytes, []byte("\n")) {
-		t.Fatalf("expected compact raw JSON cached for hash-1, got hash=%q bytes=%q", cachedHash, string(cachedBytes))
+	if cachedHash != "hash-1" || !bytes.HasPrefix(cachedBytes, []byte{0x1f, 0x8b}) {
+		t.Fatalf("expected compressed JSON cached for hash-1, got hash=%q bytes=%q", cachedHash, cachedBytes)
 	}
-	if objs1b, err := d.GetConfigObjects(ctx); err != nil || objs1b["version"] != float64(1) || cfgHits.Load() != 1 {
+	if objs1b, err := configObjects(ctx, d); err != nil || objs1b["version"] != float64(1) || cfgHits.Load() != 1 {
 		t.Fatalf("expected cache hit on same hash, got objs=%+v err=%v hits=%d", objs1b, err, cfgHits.Load())
 	}
 
@@ -197,7 +196,7 @@ func TestBroker_HandlePushConfigInvalidatesCachesAndCompactConfigBytes(t *testin
 	}
 	d.mu.RUnlock()
 
-	objs2, err := d.GetConfigObjects(ctx)
+	objs2, err := configObjects(ctx, d)
 	if err != nil || objs2["version"] != float64(2) || cfgHits.Load() != 2 {
 		t.Fatalf("expected fresh fetch after hash change, got objs=%+v err=%v hits=%d", objs2, err, cfgHits.Load())
 	}

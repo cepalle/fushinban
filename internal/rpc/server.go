@@ -43,8 +43,8 @@ const (
 
 	// SmallMaxRPCBodyBytes caps standard RPC JSON request bodies (4 MiB).
 	SmallMaxRPCBodyBytes int64 = 4 << 20
-	// LargeMaxRPCBodyBytes caps large RPC JSON request bodies such as compiled
-	// PushConfigRequest payloads (128 MiB).
+	// LargeMaxRPCBodyBytes caps large RPC JSON request bodies (128 MiB). DecodeConfig accepts
+	// more once decompressed.
 	LargeMaxRPCBodyBytes int64 = 128 << 20
 	// DefaultMaxRPCBodyBytes aliases LargeMaxRPCBodyBytes for backward compatibility
 	// with DecodeJSONWithLimit callers passing maxBytes <= 0.
@@ -1014,8 +1014,8 @@ func WriteJSONForRequest(w http.ResponseWriter, r *http.Request, status int, v a
 }
 
 // DecodeJSON decodes a bounded JSON request body (supporting optional gzip compression)
-// up to SmallMaxRPCBodyBytes (4 MiB). Callers accepting large payloads such as
-// PushConfigRequest should use DecodeJSONWithLimit with LargeMaxRPCBodyBytes.
+// up to SmallMaxRPCBodyBytes (4 MiB). Callers accepting large payloads should use
+// DecodeJSONWithLimit with LargeMaxRPCBodyBytes, or DecodeConfig for a PushConfigRequest.
 func DecodeJSON(r *http.Request, dst any) error {
 	return DecodeJSONWithLimit(nil, r, dst, SmallMaxRPCBodyBytes)
 }
@@ -1033,7 +1033,7 @@ func DecodeJSONWithLimit(w http.ResponseWriter, r *http.Request, dst any, maxByt
 	}
 
 	var reader io.Reader = http.MaxBytesReader(w, r.Body, maxBytes)
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
+	if isGzip(r.Header) {
 		gz, err := acquireGzipReader(reader)
 		if err != nil {
 			return fmt.Errorf("invalid gzip payload: %w", err)

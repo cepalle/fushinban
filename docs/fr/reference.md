@@ -163,6 +163,7 @@ Sauf `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` et `SHINKEN_MEMLIMIT_RATIO`, chaq
 | --- | --- | --- |
 | `SHINKEN_LIVESTATUS_ADDR`, `SHINKEN_LIVESTATUS_SOCKET` | Où Livestatus écoute | `127.0.0.1:6557` |
 | `SHINKEN_LIVESTATUS_ALLOWED_CIDRS` | Réseaux autorisés à l'utiliser | |
+| `SHINKEN_LIVESTATUS_ROLE` | Droits des clients : `viewer`, `operator` ou `admin` | `viewer` |
 | `SHINKEN_ALLOW_INSECURE_LIVESTATUS` | Écouter sur le réseau sans aucune restriction | `false` |
 | `SHINKEN_NSCA_ADDR` | Où NSCA écoute | `127.0.0.1:5667` |
 | `SHINKEN_NSCA_PASSWORD`, `SHINKEN_NSCA_ENCRYPTION` | [Mot de passe et méthode](./integrations.md#nsca) | |

@@ -339,7 +339,7 @@ func (b *countingConfigBroker) GetTopology(_ context.Context) (rpc.TopologySnaps
 	return rpc.TopologySnapshot{ConfigHash: h}, nil
 }
 
-func (b *countingConfigBroker) GetConfigObjects(ctx context.Context) (map[string]any, error) {
+func (b *countingConfigBroker) ConfigObjectsJSON(ctx context.Context) ([]byte, error) {
 	b.configCalls.Add(1)
 	if b.block {
 		b.startOnce.Do(func() { close(b.started) })
@@ -349,7 +349,7 @@ func (b *countingConfigBroker) GetConfigObjects(ctx context.Context) (map[string
 			return nil, ctx.Err()
 		}
 	}
-	return b.cfgObjs, nil
+	return json.Marshal(b.cfgObjs)
 }
 
 func TestWave2_H16_M8_SingleDashFlagsConfigCacheAndSingleflight(t *testing.T) {
@@ -378,8 +378,8 @@ func TestWave2_H16_M8_SingleDashFlagsConfigCacheAndSingleflight(t *testing.T) {
 
 	cfgObjs := map[string]any{
 		"contacts": []any{
-			map[string]any{"contact_name": "bob", "email": "bob@corp.local"},
-			map[string]any{"contact_name": "alice", "email": "alice@corp.local"},
+			map[string]any{"name": "bob", "email": "bob@corp.local"},
+			map[string]any{"name": "alice", "email": "alice@corp.local"},
 		},
 		"commands": []any{
 			map[string]any{
@@ -453,7 +453,7 @@ func TestWave2_H16_M8_SingleDashFlagsConfigCacheAndSingleflight(t *testing.T) {
 		t.Fatalf("unexpected contacts response: %d %s", contactsRec.Code, contactsRec.Body.String())
 	}
 	if calls := brk.configCalls.Load(); calls != 1 {
-		t.Fatalf("expected 1 total GetConfigObjects RPC shared across viewer/operator/admin /config and /config/contacts, got %d", calls)
+		t.Fatalf("expected 1 total ConfigObjectsJSON RPC shared across viewer/operator/admin /config and /config/contacts, got %d", calls)
 	}
 	// Changing ConfigHash invalidates the shared cache and triggers exactly 1 refresh.
 	brk.mu.Lock()
@@ -463,7 +463,7 @@ func TestWave2_H16_M8_SingleDashFlagsConfigCacheAndSingleflight(t *testing.T) {
 		t.Fatalf("contacts refresh failed: %d", rec.Code)
 	}
 	if calls := brk.configCalls.Load(); calls != 2 {
-		t.Fatalf("expected 2 total GetConfigObjects RPCs after hash change, got %d", calls)
+		t.Fatalf("expected 2 total ConfigObjectsJSON RPCs after hash change, got %d", calls)
 	}
 
 	// 4. M8: GET /api/v1/config/contacts is protected by configReadLimiter (429).
@@ -479,7 +479,7 @@ func TestWave2_H16_M8_SingleDashFlagsConfigCacheAndSingleflight(t *testing.T) {
 		t.Fatalf("2nd contacts expected 429 from configReadLimiter, got %d", rec.Code)
 	}
 
-	// 5. M8: Concurrent GetConfigObjects refreshes coalesce via singleflight across /config and /config/contacts.
+	// 5. M8: Concurrent ConfigObjectsJSON refreshes coalesce via singleflight across /config and /config/contacts.
 	sfBrk := &countingConfigBroker{
 		stubBroker: &stubBroker{cfgObjs: cfgObjs},
 		hash:       "cfg-sf",
@@ -513,7 +513,7 @@ func TestWave2_H16_M8_SingleDashFlagsConfigCacheAndSingleflight(t *testing.T) {
 		}
 	}
 	if got := sfBrk.configCalls.Load(); got != 1 {
-		t.Fatalf("expected 1 coalesced GetConfigObjects RPC across 6 concurrent callers, got %d", got)
+		t.Fatalf("expected 1 coalesced ConfigObjectsJSON RPC across 6 concurrent callers, got %d", got)
 	}
 }
 

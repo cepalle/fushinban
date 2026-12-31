@@ -1215,11 +1215,11 @@ func TestBroker_DetachedSingleflightContext(t *testing.T) {
 		t.Fatalf("expected singleflight to hit Arbiter once for GetEdges, got %d", edgeCalls.Load())
 	}
 
-	// 2. Test GetConfigObjects: caller 1 cancels mid-flight; caller 2 MUST succeed!
+	// 2. Test ConfigObjectsJSON: caller 1 cancels mid-flight; caller 2 MUST succeed!
 	ctx3, cancel3 := context.WithCancel(context.Background())
 	errCh3 := make(chan error, 1)
 	go func() {
-		_, err := brk.GetConfigObjects(ctx3)
+		_, err := configObjects(ctx3, brk)
 		errCh3 <- err
 	}()
 
@@ -1230,23 +1230,23 @@ func TestBroker_DetachedSingleflightContext(t *testing.T) {
 	}
 	resCh4 := make(chan cfgRes, 1)
 	go func() {
-		objs, err := brk.GetConfigObjects(context.Background())
+		objs, err := configObjects(context.Background(), brk)
 		resCh4 <- cfgRes{objs: objs, err: err}
 	}()
 	time.Sleep(30 * time.Millisecond)
 
 	cancel3()
 	if err := <-errCh3; !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected caller 1 GetConfigObjects to receive context.Canceled, got %v", err)
+		t.Fatalf("expected caller 1 ConfigObjectsJSON to receive context.Canceled, got %v", err)
 	}
 
 	close(cfgGate)
 	r4 := <-resCh4
 	if r4.err != nil || r4.objs["hosts"] == nil {
-		t.Fatalf("expected coalesced caller 2 GetConfigObjects to succeed despite caller 1 cancel, got %+v", r4)
+		t.Fatalf("expected coalesced caller 2 ConfigObjectsJSON to succeed despite caller 1 cancel, got %+v", r4)
 	}
 	if cfgCalls.Load() != 1 {
-		t.Fatalf("expected singleflight to hit Arbiter once for GetConfigObjects, got %d", cfgCalls.Load())
+		t.Fatalf("expected singleflight to hit Arbiter once for ConfigObjectsJSON, got %d", cfgCalls.Load())
 	}
 }
 

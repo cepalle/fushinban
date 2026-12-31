@@ -253,6 +253,8 @@ scheduler:
   # none is sent twice.
   extraEnv: []
   primary:
+    # Active Schedulers. The hosts are shared between them, so each one needs less memory and CPU.
+    # Raise the memory limit below with the number of services of each: see docs/en/scaling.md.
     replicas: 1
     port: 7768
     extraEnv: []
@@ -363,6 +365,9 @@ broker:
     port: 6557
     # Comma-separated CIDRs permitted to connect to non-loopback TCP Livestatus :6557 (fail-closed if empty without mTLS CA).
     allowedCIDRs: "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    # What the clients may do: viewer reads the state without its secrets, operator also sends
+    # commands, admin also reads the secrets. Anyone in allowedCIDRs has that right.
+    role: viewer
     # Optional TLS Secret containing tls.crt, tls.key (and optional ca.crt when tlsCA is set).
     tlsSecretName: ""
     # Optional client CA filename inside tlsSecretName (or absolute path) enabling Livestatus mTLS.

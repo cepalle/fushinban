@@ -72,8 +72,8 @@ func rejectStaleEpoch(w http.ResponseWriter, curLeader, reqLeader, curSched, req
 
 func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	var req rpc.PushConfigRequest
-	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeMaxRPCBodyBytes); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if err := rpc.DecodeConfig(w, r, &req); err != nil {
+		satellite.WriteDecodeError(w, err)
 		return
 	}
 	d.mu.Lock()

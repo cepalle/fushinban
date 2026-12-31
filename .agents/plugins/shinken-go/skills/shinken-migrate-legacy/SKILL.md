@@ -19,7 +19,7 @@ description: >-
 ## Steps
 
 1. **Back up** the configuration, states, logs, measurements and plugins, with a list of SHA-256 checksums. Work on this copy only.
-2. **Count.** Run `shinken check-config -s` on the copy. Note the number of hosts, services, contacts, commands and time periods, and check the intervals: without `interval_length`, they are in seconds.
+2. **Count.** Run `shinken check-config -s` on the copy. Note the number of hosts, services, contacts, commands and time periods, and check the intervals: without `interval_length`, a warning says whether they were taken as minutes or seconds.
 3. **Convert** into a new directory, first with `--dry-run --json` to get the warnings. Then count again: the numbers must be the same. Stop if they are not.
 4. **Go through the warnings with the user**: external plugins to allow, Python triggers to rewrite, modules to replace.
 5. **Import** the past before the first start: `shinken migrate`, then `shinken import-legacy-data` with `--dry-run`, then without.

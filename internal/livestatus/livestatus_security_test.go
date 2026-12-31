@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/netip"
@@ -420,7 +421,7 @@ func TestExecute_FailClosedRedaction(t *testing.T) {
 	_ = st.UpsertHostStatus(ctx, domain.HostStatus{
 		Name: "secret-h", State: domain.HostUp,
 		CheckCommand: "check_http!-p secret", EventHandler: "restart!pw",
-		Output: "OK token=abc", LongOutput: "long secret", PerfdataRaw: "p=1",
+		Output: "OK token=abc", LongOutput: "disk full on /var", PerfdataRaw: "p=1",
 		CustomVars: map[string]string{"API_KEY": "super-secret-val"},
 	})
 	_ = st.UpsertServiceStatus(ctx, domain.ServiceStatus{
@@ -443,9 +444,10 @@ func TestExecute_FailClosedRedaction(t *testing.T) {
 		if res.Count != 1 {
 			t.Fatalf("role=%q expected 1 row, got %d", role, res.Count)
 		}
-		for colIdx := 1; colIdx <= 6; colIdx++ {
-			if res.Rows[0][colIdx] != "[REDACTED]" {
-				t.Fatalf("role=%q col %s expected [REDACTED], got %v", role, res.Columns[colIdx], res.Rows[0][colIdx])
+		// Like the REST API: commands are hidden, and only the secrets of what is meant to be read.
+		for colIdx, want := range []any{"secret-h", "[REDACTED]", "[REDACTED]", "OK token=[REDACTED]", "OK token=[REDACTED]", "disk full on /var", "p=1"} {
+			if res.Rows[0][colIdx] != want {
+				t.Fatalf("role=%q col %s: got %v, want %v", role, res.Columns[colIdx], res.Rows[0][colIdx], want)
 			}
 		}
 		if m, ok := res.Rows[0][7].(map[string]string); !ok || m["API_KEY"] != "[REDACTED]" {
@@ -473,7 +475,7 @@ func TestExecute_FailClosedRedaction(t *testing.T) {
 			"GET log\nColumns: output plugin_output message\nFilter: host_name = secret-h\n",
 			ExecuteOptions{Role: role},
 		)
-		if err != nil || logRes.Count != 1 || logRes.Rows[0][0] != "[REDACTED]" || logRes.Rows[0][1] != "[REDACTED]" || logRes.Rows[0][2] != "[REDACTED]" {
+		if err != nil || logRes.Count != 1 || logRes.Rows[0][0] != "FAIL token=[REDACTED]" || logRes.Rows[0][1] != "FAIL token=[REDACTED]" || strings.Contains(fmt.Sprint(logRes.Rows[0][2]), "logsecret") {
 			t.Fatalf("role=%q expected log output redacted, got res=%+v err=%v", role, logRes, err)
 		}
 		logOracle, err := ExecuteWithOptions(ctx, st, "GET log\nColumns: host_name\nFilter: message ~~ logsecret\n", ExecuteOptions{Role: role})

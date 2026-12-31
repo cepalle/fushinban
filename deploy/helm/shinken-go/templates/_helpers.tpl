@@ -357,6 +357,10 @@ affinity:
             app.kubernetes.io/name: {{ include "shinken-go.name" .root }}
             app.kubernetes.io/instance: {{ .root.Release.Name }}
             {{ .matchKey }}: {{ .matchValue }}
+          {{- with .exceptComponent }}
+          matchExpressions:
+            - { key: app.kubernetes.io/component, operator: NotIn, values: [{{ . }}] }
+          {{- end }}
 {{- else if eq $mode "soft" }}
 affinity:
   podAntiAffinity:
@@ -369,6 +373,10 @@ affinity:
               app.kubernetes.io/name: {{ include "shinken-go.name" .root }}
               app.kubernetes.io/instance: {{ .root.Release.Name }}
               {{ .matchKey }}: {{ .matchValue }}
+            {{- with .exceptComponent }}
+            matchExpressions:
+              - { key: app.kubernetes.io/component, operator: NotIn, values: [{{ . }}] }
+            {{- end }}
 {{- end }}
 {{- end }}
 
@@ -504,7 +512,25 @@ mkdir -p /etc/shinken/config/packs
 {{- end }}
 
 {{/*
-Enforce single-replica invariant for active/spare Arbiter and Scheduler Deployments,
+The Schedulers, as a YAML list: scheduler.primary.replicas active ones, each with its own name and
+address, then the spare. The first one keeps the names it had when there could be only one.
+*/}}
+{{- define "shinken-go.schedulers" -}}
+{{- $primary := .Values.scheduler.primary -}}
+{{- $list := list -}}
+{{- range $i := until (max 1 (int $primary.replicas) | int) -}}
+{{- $component := ternary "scheduler" (printf "scheduler-%d" (add1 $i)) (eq $i 0) -}}
+{{- $list = append $list (dict "name" (printf "scheduler-%d" (add1 $i)) "component" $component "container" "scheduler" "replicas" (min 1 (int $primary.replicas)) "spare" false "values" $primary) -}}
+{{- end -}}
+{{- if .Values.scheduler.spare.enabled -}}
+{{- $spare := .Values.scheduler.spare -}}
+{{- $list = append $list (dict "name" "scheduler-spare" "component" "scheduler-spare" "container" "scheduler-spare" "replicas" $spare.replicas "spare" true "values" $spare) -}}
+{{- end -}}
+{{- toYaml $list -}}
+{{- end }}
+
+{{/*
+Enforce single-replica invariant for active/spare Arbiter and spare Scheduler Deployments,
 and ensure primary and spare Arbiters never share the same PVC claim.
 */}}
 {{- define "shinken-go.validateReplicas" -}}
@@ -518,9 +544,6 @@ and ensure primary and spare Arbiters never share the same PVC claim.
   {{- if or (not .Values.arbiter.persistence.spareExistingClaim) (eq .Values.arbiter.persistence.spareExistingClaim .Values.arbiter.persistence.existingClaim) -}}
   {{- fail "arbiter.persistence.spareExistingClaim must be set to a distinct PVC claim from arbiter.persistence.existingClaim when arbiter.spare.enabled=true (Arbiters must not share a PVC; PostgreSQL canonical config sync handles HA replication)." -}}
   {{- end -}}
-{{- end -}}
-{{- if gt (int .Values.scheduler.primary.replicas) 1 -}}
-{{- fail (printf "scheduler.primary.replicas must be <= 1 (got %v); use scheduler.spare.enabled=true for HA failover." .Values.scheduler.primary.replicas) -}}
 {{- end -}}
 {{- if and .Values.scheduler.spare.enabled (gt (int .Values.scheduler.spare.replicas) 1) -}}
 {{- fail (printf "scheduler.spare.replicas must be <= 1 (got %v)." .Values.scheduler.spare.replicas) -}}

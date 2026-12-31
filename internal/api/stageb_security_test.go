@@ -783,9 +783,8 @@ func TestStageB_KeysetContactsConfigStatusAndPerfdata(t *testing.T) {
 	brk := &contactsBroker{stubBroker: &stubBroker{
 		cfgObjs: map[string]any{
 			"contacts": []any{
-				map[string]any{"contact_name": "zoe", "email": "zoe@secret.example"},
-				map[string]any{"contact_name": "alice", "email": "alice@secret.example"},
-				map[string]any{"contact_name": "alice"},
+				map[string]any{"name": "zoe", "email": "zoe@secret.example"},
+				map[string]any{"name": "alice", "email": "alice@secret.example"},
 			},
 		},
 	}}

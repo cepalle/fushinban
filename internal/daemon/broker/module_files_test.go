@@ -53,6 +53,17 @@ func newFakeArbiter(t *testing.T, objects map[string]any) *fakeArbiter {
 	return a
 }
 
+// configObjects decodes the configuration a Broker publishes.
+func configObjects(ctx context.Context, d *Daemon) (map[string]any, error) {
+	raw, err := d.ConfigObjectsJSON(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var objs map[string]any
+	err = json.Unmarshal(raw, &objs)
+	return objs, err
+}
+
 // publish changes the configuration and lets the Broker know.
 func (a *fakeArbiter) publish(brk *Daemon, hash string, objects map[string]any) {
 	a.objects.Store(&objects)

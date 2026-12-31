@@ -9,10 +9,14 @@ Thruk, NagVis et d'autres outils peuvent lire Shinken-Go comme si c'était Nagio
 | Accès | Réglage | Droits |
 | --- | --- | --- |
 | Socket Unix | `--livestatus-socket` | Tous, commandes comprises. Protégez le fichier |
-| TCP | `--livestatus-addr`, par défaut `127.0.0.1:6557` | Lecture seule. Les messages et les commandes apparaissent comme `[REDACTED]` |
+| TCP | `--livestatus-addr`, par défaut `127.0.0.1:6557` | Ceux de `SHINKEN_LIVESTATUS_ROLE`, par défaut `viewer` |
 | HTTP | `POST /api/v1/livestatus` | Ceux du compte |
 
-Thruk et NagVis affichent les messages des contrôles : branchez-les sur le socket Unix, sur la même machine que le Broker.
+- `viewer` lit les états et les messages, sans les secrets qu'ils peuvent contenir. Les commandes des contrôles et les variables personnalisées sont cachées. Cela suffit à NagVis.
+- `operator` envoie aussi des commandes, comme un acquittement depuis Thruk.
+- `admin` lit tout.
+
+En TCP, tous ceux qui peuvent se connecter ont ce rôle. Shinken-Go refuse `operator` et `admin` sur le réseau sans liste de réseaux autorisés ni certificats clients.
 
 ```text
 GET services

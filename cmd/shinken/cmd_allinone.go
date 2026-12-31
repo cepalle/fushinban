@@ -114,6 +114,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		TLS:                        *rpcSec.TLS,
 		AuthOptions:                authOpts,
 		LivestatusAddr:             lsCfg.Addr,
+		LivestatusRole:             lsCfg.Role,
 		LivestatusSocket:           lsCfg.SocketPath,
 		LivestatusAllowedCIDRs:     lsAllowedCIDRs,
 		LivestatusTLSConfig:        lsTLS,

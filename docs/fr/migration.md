@@ -16,13 +16,13 @@ Ne lancez jamais `all-in-one` ni `arbiter` sur le dossier d'origine : ils y écr
 
 ## Les intervalles
 
-Nagios compte `check_interval 5` en minutes. Shinken-Go le multiplie par `interval_length`, qui vaut une seconde quand vos fichiers ne le précisent pas. Si vous chargez vos fichiers sans les convertir, vérifiez que le fichier principal contient :
+Nagios compte `check_interval 5` en minutes. Shinken-Go fait de même quand il reconnaît des fichiers écrits pour Nagios ou Shinken : un fichier principal nommé `nagios.cfg`, un `define module`, ou des réglages comme `modules_dir`. Un avertissement le signale alors. Pour lever le doute, ajoutez cette ligne au fichier principal :
 
 ```cfg
 interval_length=60
 ```
 
-`check-config -s` affiche les intervalles obtenus. `migrate-config` s'en occupe pour vous, et écrit `5m`.
+Sans cette ligne, et quand rien n'indique d'où viennent les fichiers, un nombre sans unité compte en secondes, avec un avertissement aussi. `check-config -s` affiche les intervalles obtenus. `migrate-config` s'en occupe pour vous, et écrit `5m`.
 
 ## Les étapes
 

@@ -53,12 +53,12 @@ define host {
 - With `use a,b`, the first template wins.
 - `+` adds to the inherited list instead of replacing it. `null` cancels an inherited value.
 - A name that starts with `_` is a variable of yours, read in commands as `$_HOSTHTTP_PORT$` or `$_SERVICEHTTP_PORT$`.
-- Durations are written `60s` or `5m`. A plain number is multiplied by `interval_length`, which is one second when it is not set. Nagios takes 60 seconds then, so [set it](https://cepalle.github.io/shinken-go/docs/migration/#intervals) when you load Nagios files.
+- Durations are written `60s` or `5m`. Always write the unit: a plain number is multiplied by `interval_length`, whose value [depends on where the files come from](https://cepalle.github.io/shinken-go/docs/migration/#intervals) when it is not set.
 - `host_name` accepts patterns: `web-*`, `!staging-*`.
 
 ## One service for many hosts
 
-Attach a service to a group with `hostgroup_name`, or to a template: every host that uses the template gets the service. `duplicate_foreach` creates one service per entry of a variable.
+Attach a service to a group with `hostgroup_name`, or to a template: every host that uses the template gets the service. `duplicate_foreach` creates one service per entry of a variable. The form of Shinken, `/$(80)$$(90)$`, and ranges such as `port [1-24]` work too.
 
 ```cfg
 define host {

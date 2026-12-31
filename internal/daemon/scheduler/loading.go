@@ -492,6 +492,18 @@ func (d *Daemon) settleStatusesLocked(ld *loading, fx *effects) {
 	}
 }
 
+// startupDelay spreads the first checks of a configuration, and with them all those that follow:
+// 2,000 a second on a large site, which would otherwise repeat the same burst at each interval.
+// No check waits for longer than its own interval.
+func startupDelay(i, count int, interval time.Duration) time.Duration {
+	spread := max(defaultStartupSpread, time.Duration(count)*time.Second/startupChecksPerSecond)
+	delay := time.Duration(int64(spread) / int64(count) * int64(i))
+	if interval > 0 && spread > interval {
+		delay %= interval
+	}
+	return delay
+}
+
 // reconcileCheckScheduleLocked plans the checks of the configuration just loaded. Those already
 // planned or running stay as they are, unless fresh, which starts from an empty queue.
 func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fresh bool, now time.Time) {
@@ -541,7 +553,7 @@ func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fr
 	}
 	for i, key := range unplanned {
 		cfg, _ := d.configLocked(key)
-		d.scheduleLocked(key, cfg.route, now.Add(time.Duration(i)*defaultStartupSpread/time.Duration(len(unplanned))), false)
+		d.scheduleLocked(key, cfg.route, now.Add(startupDelay(i, len(unplanned), cfg.interval)), false)
 	}
 	for _, lease := range d.inflight {
 		if cfg, ok := d.configLocked(lease.key()); ok {

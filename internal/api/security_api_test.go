@@ -658,8 +658,8 @@ func (b *stubBroker) GetTopology(_ context.Context) (rpc.TopologySnapshot, error
 	return rpc.TopologySnapshot{ConfigHash: "h1"}, nil
 }
 func (b *stubBroker) GetEdges(_ context.Context) ([]graph.Edge, error) { return b.edges, nil }
-func (b *stubBroker) GetConfigObjects(_ context.Context) (map[string]any, error) {
-	return b.cfgObjs, nil
+func (b *stubBroker) ConfigObjectsJSON(_ context.Context) ([]byte, error) {
+	return json.Marshal(b.cfgObjs)
 }
 func (b *stubBroker) TriggerReload(_ context.Context) (rpc.ReloadResponse, error) {
 	if b.reloadErr != nil {

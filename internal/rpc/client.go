@@ -448,6 +448,13 @@ func (c *Client) encodeRequestBody(body any, gzipRequests bool, gzipMinBytes int
 	}
 	buf := rpcReqBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
+	if push, ok := body.(PushConfigRequest); ok && push.Slice != nil && gzipRequests {
+		if err := encodeGzip(buf, body); err != nil {
+			recycleReqBuf(buf)
+			return nil, false, err
+		}
+		return buf, true, nil
+	}
 	enc := json.NewEncoder(buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(body); err != nil {
@@ -481,8 +488,14 @@ func decodeResponseBody(resp *http.Response, url string, dst any, maxRespBytes i
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)) //nolint:errcheck // best-effort keep-alive drain
 		return nil
 	}
+	if raw, ok := dst.(*compressedBody); ok {
+		if err := raw.readFrom(resp); err != nil {
+			return fmt.Errorf("read rpc response from %s: %w", url, err)
+		}
+		return nil
+	}
 	var respReader io.Reader = resp.Body
-	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+	if isGzip(resp.Header) {
 		gz, gzErr := acquireGzipReader(io.LimitReader(resp.Body, maxRespBytes))
 		if gzErr != nil {
 			return fmt.Errorf("decode gzip rpc response from %s: %w", url, gzErr)
@@ -596,7 +609,7 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errReader := io.Reader(resp.Body)
-		if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+		if isGzip(resp.Header) {
 			if gz, gzErr := acquireGzipReader(io.LimitReader(resp.Body, maxRespBytes)); gzErr == nil {
 				defer releaseGzipReader(gz)
 				errReader = gz

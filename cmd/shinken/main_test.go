@@ -519,6 +519,7 @@ func TestFailClosed_LivestatusNonLoopback(t *testing.T) {
 	t.Setenv("SHINKEN_LIVESTATUS_TLS_KEY", "")
 	t.Setenv("SHINKEN_LIVESTATUS_TLS_CA", "")
 	t.Setenv("SHINKEN_ALLOW_INSECURE_LIVESTATUS", "false")
+	t.Setenv("SHINKEN_LIVESTATUS_ROLE", "")
 
 	// Rejected non-loopback addresses without CIDRs, mTLS CA, or explicit allow-insecure flag.
 	for _, addr := range []string{"0.0.0.0:6557", ":6557", "[::]:6557", "10.0.0.5:6557"} {
@@ -539,6 +540,24 @@ func TestFailClosed_LivestatusNonLoopback(t *testing.T) {
 	// Non-loopback allowed when AllowedCIDRs is set.
 	if cidrs, _, err := (&livestatusFlags{Addr: "0.0.0.0:6557", AllowedCIDRs: "10.0.0.0/8"}).prepare(); err != nil || len(cidrs) != 1 {
 		t.Fatalf("expected non-loopback allowed with CIDR list, got cidrs=%v err=%v", cidrs, err)
+	}
+
+	// Clients may only send commands or read secrets when something tells them apart.
+	for _, ls := range []livestatusFlags{
+		{Addr: "0.0.0.0:6557", Role: "operator", AllowInsecureLivestatus: true},
+		{Addr: "127.0.0.1:6557", Role: "root"},
+	} {
+		if _, _, err := ls.prepare(); err == nil || !strings.Contains(err.Error(), "livestatus-role") {
+			t.Fatalf("%+v: got %v", ls, err)
+		}
+	}
+	for _, ls := range []livestatusFlags{
+		{Addr: "0.0.0.0:6557", Role: " Operator", AllowedCIDRs: "10.0.0.0/8"},
+		{Addr: "127.0.0.1:6557", Role: "admin"},
+	} {
+		if _, _, err := ls.prepare(); err != nil {
+			t.Fatalf("%+v: %v", ls, err)
+		}
 	}
 
 	// Non-loopback allowed when AllowInsecureLivestatus is explicitly enabled.

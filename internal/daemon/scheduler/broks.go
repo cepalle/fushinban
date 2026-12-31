@@ -4,6 +4,7 @@ package scheduler
 
 import (
 	"encoding/json"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -15,9 +16,23 @@ import (
 )
 
 const (
-	defaultMaxBrokBytes int64 = 64 << 20 // 64 MiB byte budget for incremental brokRing
-	initialBrokRingCap        = 256
+	// What stays in the buffer once a Broker has read it, for another one or after a failure.
+	keptBroks           = 65536
+	keptBrokBytes int64 = 64 << 20
+
+	// What waits for a Broker that is late, such as when all the checks of a large site run at
+	// once. Beyond that, the oldest events are lost.
+	defaultMaxBroks           = 1 << 20
+	defaultMaxBrokBytes int64 = 512 << 20
+
+	initialBrokRingCap = 256
 )
+
+// brokBytesWithin returns how much memory late events may take under a limit on the whole
+// process, as set by GOMEMLIMIT or the container: a quarter of it.
+func brokBytesWithin(memoryLimit int64) int64 {
+	return min(defaultMaxBrokBytes, max(keptBrokBytes, memoryLimit/4))
+}
 
 // brokLog is the bounded incremental ring buffer of events Brokers read.
 //
@@ -52,6 +67,7 @@ type brokLog struct {
 	brokBytes      int64
 	maxBrokBytes   int64
 	brokNotifyCh   chan struct{}
+	brokReadSeq    uint64 // last event a Broker said it stored
 	lastFetchedSeq atomic.Uint64
 }
 
@@ -63,7 +79,7 @@ func newBrokLog(capacity int, maxBytes int64, now time.Time) brokLog {
 		capacity = defaultMaxBroks
 	}
 	if maxBytes <= 0 {
-		maxBytes = defaultMaxBrokBytes
+		maxBytes = brokBytesWithin(debug.SetMemoryLimit(-1))
 	}
 	first := uint64(max(now.UnixMicro(), 0))
 	return brokLog{
@@ -159,6 +175,31 @@ func (b *brokLog) evictOldestLocked() {
 	}
 }
 
+// makeRoomLocked drops the oldest events so that one of the given size fits. Those no Broker has
+// read yet are only dropped when the buffer cannot grow any more. The caller holds brokMu.
+func (b *brokLog) makeRoomLocked(size int64) {
+	kept, keptBytes := min(keptBroks, b.brokCap), min(keptBrokBytes, b.maxBrokBytes)
+	for b.brokCount > 0 {
+		read := b.brokRing[b.brokHead].Seq <= b.brokReadSeq
+		full := b.brokCount >= b.brokCap || b.brokBytes+size > b.maxBrokBytes
+		if !full && (!read || b.brokCount < kept && b.brokBytes+size <= keptBytes) {
+			break
+		}
+		b.evictOldestLocked()
+	}
+	if ringCap := len(b.brokRing); ringCap > keptBroks && b.brokCount <= ringCap/4 {
+		b.resizeRingLocked(ringCap / 2)
+	}
+}
+
+// resizeRingLocked moves the events to a ring of the given capacity, which must hold them all.
+func (b *brokLog) resizeRingLocked(capacity int) {
+	next := make([]domain.Brok, capacity)
+	n := copy(next, b.brokRing[b.brokHead:min(b.brokHead+b.brokCount, len(b.brokRing))])
+	copy(next[n:], b.brokRing[:b.brokCount-n])
+	b.brokRing, b.brokHead = next, 0
+}
+
 // appendBrokLocked numbers and stores an incremental event, enforcing both count and byte budgets.
 // The caller holds brokMu.
 func (b *brokLog) appendBrokLocked(brok domain.Brok) {
@@ -173,29 +214,11 @@ func (b *brokLog) appendBrokLocked(brok domain.Brok) {
 		b.brokCount = 0
 	}
 	sz := brokApproxBytes(brok)
-	if b.maxBrokBytes > 0 {
-		for b.brokCount > 0 && b.brokBytes+sz > b.maxBrokBytes {
-			b.evictOldestLocked()
-		}
+	b.makeRoomLocked(sz)
+	if b.brokCount >= len(b.brokRing) {
+		b.resizeRingLocked(min(len(b.brokRing)*2, b.brokCap))
 	}
-	ringCap := len(b.brokRing)
-	if b.brokCount >= ringCap {
-		if ringCap < b.brokCap {
-			nextCap := min(ringCap*2, b.brokCap)
-			next := make([]domain.Brok, nextCap)
-			firstPart := min(b.brokCount, ringCap-b.brokHead)
-			copy(next, b.brokRing[b.brokHead:b.brokHead+firstPart])
-			if secondPart := b.brokCount - firstPart; secondPart > 0 {
-				copy(next[firstPart:], b.brokRing[:secondPart])
-			}
-			b.brokRing = next
-			b.brokHead = 0
-			ringCap = nextCap
-		} else {
-			b.evictOldestLocked()
-		}
-	}
-	b.brokRing[(b.brokHead+b.brokCount)%ringCap] = brok
+	b.brokRing[(b.brokHead+b.brokCount)%len(b.brokRing)] = brok
 	b.brokCount++
 	b.brokBytes += sz
 	b.notifyWaitersLocked()
@@ -439,6 +462,9 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 	}
 
 	d.brokMu.Lock()
+	if after <= d.brokSeq {
+		d.brokReadSeq = max(d.brokReadSeq, after)
+	}
 	if after < d.brokBaseSeq || after > d.brokSeq {
 		// The Broker fell behind the bounded buffer, or last read another process.
 		d.brokMu.Unlock()
