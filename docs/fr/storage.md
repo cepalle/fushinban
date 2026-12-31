@@ -68,7 +68,15 @@ Sauvegardez deux choses :
 - la base, avec son outil habituel, comme `pg_dump`, `mysqldump` ou `mongodump`. Pour SQLite, utilisez `sqlite3 shinken.db ".backup copy.db"` plutôt que de copier le fichier ;
 - le dossier de configuration, avec son sous-dossier `.shinken`.
 
-Pour changer de base, partez d'une base vide : les états reviennent avec les contrôles suivants. L'historique, les mesures, les comptes et les maintenances ne sont pas copiés.
+Pour changer de base (par exemple passer de SQLite à PostgreSQL, ou de MySQL à PostgreSQL), arrêtez les démons et copiez les données avec `shinken db-copy` :
+
+```bash
+shinken db-copy \
+  --from sqlite:/var/lib/shinken/shinken.db \
+  --to postgres://shinken:password@db.example.com:5432/shinken?sslmode=require
+```
+
+La commande transfère les comptes (mots de passe hachés et liaisons OIDC compris), les fichiers de configuration et révisions, les états courants, maintenances, acquittements, commentaires, réglages modifiés, l'historique, les notifications, le journal d'audit et les mesures. Ajoutez `--skip-history` ou `--skip-perfdata` pour aller plus vite, et `--force` uniquement pour fusionner dans une base déjà remplie.
 
 ## Sous le capot
 

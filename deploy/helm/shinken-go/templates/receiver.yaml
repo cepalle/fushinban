@@ -151,13 +151,22 @@ spec:
               value: ""
             {{- end }}
             {{- if .Values.receiver.snmpTraps.enabled }}
+            {{- if and (not .Values.receiver.snmpTraps.secretName) (not .Values.receiver.snmpTraps.usersSecretName) -}}
+            {{- fail "receiver.snmpTraps requires either secretName (v1/v2c community) or usersSecretName (SNMPv3 createUser file)" -}}
+            {{- end }}
             - name: SHINKEN_SNMP_TRAP_ADDR
               value: {{ printf ":%v" .Values.receiver.snmpTraps.port | quote }}
+            {{- if .Values.receiver.snmpTraps.secretName }}
             - name: SHINKEN_SNMP_TRAP_COMMUNITY
               valueFrom:
                 secretKeyRef:
-                  name: {{ required "receiver.snmpTraps.secretName is required: a Secret whose key \"community\" is the SNMP community" .Values.receiver.snmpTraps.secretName | quote }}
+                  name: {{ .Values.receiver.snmpTraps.secretName | quote }}
                   key: community
+            {{- end }}
+            {{- if .Values.receiver.snmpTraps.usersSecretName }}
+            - name: SHINKEN_SNMP_TRAP_USERS_FILE
+              value: {{ printf "/etc/shinken/snmp-users/%s" (.Values.receiver.snmpTraps.usersKey | default "snmptrapd.conf") | quote }}
+            {{- end }}
             {{- if .Values.receiver.snmpTraps.allowedCIDRs }}
             - name: SHINKEN_SNMP_TRAP_ALLOWED_CIDRS
               value: {{ .Values.receiver.snmpTraps.allowedCIDRs | quote }}
@@ -177,6 +186,11 @@ spec:
               mountPath: {{ .Values.receiver.nsca.tls.mountPath | quote }}
               readOnly: true
             {{- end }}
+            {{- if and .Values.receiver.snmpTraps.enabled .Values.receiver.snmpTraps.usersSecretName }}
+            - name: snmp-users
+              mountPath: /etc/shinken/snmp-users
+              readOnly: true
+            {{- end }}
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
           {{- include "shinken-go.rpcProbes" . | nindent 10 }}
           resources:
@@ -188,6 +202,12 @@ spec:
         - name: nsca-tls
           secret:
             secretName: {{ .Values.receiver.nsca.tls.secretName | quote }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if and .Values.receiver.snmpTraps.enabled .Values.receiver.snmpTraps.usersSecretName }}
+        - name: snmp-users
+          secret:
+            secretName: {{ .Values.receiver.snmpTraps.usersSecretName | quote }}
             defaultMode: 0400
         {{- end }}
         {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}

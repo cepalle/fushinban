@@ -114,21 +114,24 @@ func TestWave3_SSETicketSessionExpEnforcedOnDBBackedStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Use +2s so Unix() second-boundary truncation always leaves >1s for the
+	// initial HTTP handshake before the SSE stream terminates with session_expired.
 	shortClaims := &Claims{
 		Sub:          1,
 		Username:     "admin",
 		Role:         "admin",
 		TokenVersion: ver,
-		Exp:          time.Now().UTC().Add(1 * time.Second).Unix(),
+		Exp:          time.Now().UTC().Add(2 * time.Second).Unix(),
 	}
 	ticket, _, err := srv.sseTickets.Issue(ctx, shortClaims)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-	rCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(rCtx, http.MethodGet, ts.URL+"/api/v1/stream?ticket="+url.QueryEscape(ticket), nil)
 	resp, err := ts.Client().Do(req)

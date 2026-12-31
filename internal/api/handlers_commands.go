@@ -93,17 +93,21 @@ func collectCommandErrorLeaves(err error, out *[]error) {
 	*out = append(*out, err)
 }
 
-func (s *Server) writeCommandError(w http.ResponseWriter, r *http.Request, msg string, err error) {
+// classifyCommandError maps command execution errors into an HTTP status, problem code, and
+// human-readable detail. Returns handled=false for upstream/transport errors that should be
+// reported as 502 Bad Gateway.
+func classifyCommandError(err error, fallback string) (status int, code, detail string, handled bool) {
 	switch {
 	case errors.Is(err, errOutOfScope), errors.Is(err, errAdminCommand):
-		writeProblemReq(w, r, http.StatusForbidden, "forbidden", err.Error())
-		return
+		return http.StatusForbidden, "forbidden", err.Error(), true
 	case errors.Is(err, errBrokerNotConfigured):
-		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", err.Error())
-		return
-	case errors.Is(err, errInvalidCommand), errors.Is(err, domain.ErrProcessFileSource):
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_command", err.Error())
-		return
+		return http.StatusServiceUnavailable, "broker_unavailable", err.Error(), true
+	case errors.Is(err, errInvalidCommand), errors.Is(err, domain.ErrProcessFileSource), errors.Is(err, domain.ErrValidation):
+		return http.StatusBadRequest, "invalid_command", err.Error(), true
+	case errors.Is(err, domain.ErrNotFound):
+		return http.StatusNotFound, "not_found", err.Error(), true
+	case errors.Is(err, domain.ErrConflict):
+		return http.StatusConflict, "conflict", err.Error(), true
 	}
 	var leaves []error
 	collectCommandErrorLeaves(err, &leaves)
@@ -131,16 +135,23 @@ func (s *Server) writeCommandError(w http.ResponseWriter, r *http.Request, msg s
 			}
 		}
 		if all4xx && selected != nil {
-			code := "invalid_input"
+			errCode := "invalid_input"
 			switch selected.StatusCode {
 			case http.StatusNotFound:
-				code = "not_found"
+				errCode = "not_found"
 			case http.StatusConflict:
-				code = "conflict"
+				errCode = "conflict"
 			}
-			writeProblemReq(w, r, selected.StatusCode, code, extractRPCCommandErrorDetail(selected, msg))
-			return
+			return selected.StatusCode, errCode, extractRPCCommandErrorDetail(selected, fallback), true
 		}
+	}
+	return http.StatusBadGateway, "bad_gateway", fallback, false
+}
+
+func (s *Server) writeCommandError(w http.ResponseWriter, r *http.Request, msg string, err error) {
+	if status, code, detail, handled := classifyCommandError(err, msg); handled {
+		writeProblemReq(w, r, status, code, detail)
+		return
 	}
 	s.writeBadGatewayError(w, r, msg, err)
 }

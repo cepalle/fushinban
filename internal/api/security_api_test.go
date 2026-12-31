@@ -1090,7 +1090,9 @@ func TestSecurity_SSETicketsReplayResyncPerfdataCapsAndExpiry(t *testing.T) {
 	u2()
 
 	// 6. Stream terminates cleanly with event: session_expired when JWT exp elapses.
-	shortAuth := NewAuthManager(string(srv.auth.secret), time.Second)
+	// Use 2s so Unix() second-boundary truncation always leaves >1s for the
+	// initial HTTP handshake before the SSE stream emits session_expired.
+	shortAuth := NewAuthManager(string(srv.auth.secret), 2*time.Second)
 	shortVer, err := st.GetUserTokenVersion(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
@@ -1099,7 +1101,7 @@ func TestSecurity_SSETicketsReplayResyncPerfdataCapsAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expCtx, expCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	expCtx, expCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer expCancel()
 	expReq, _ := http.NewRequestWithContext(expCtx, http.MethodGet, ts.URL+"/api/v1/stream", nil)
 	expReq.Header.Set("Authorization", "Bearer "+shortTok)

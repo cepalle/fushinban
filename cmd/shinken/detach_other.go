@@ -10,5 +10,5 @@ import (
 )
 
 func startDetached([]string, *os.File) (int, error) {
-	return 0, errors.New("--daemon is not available on this system: run the program as a service")
+	return 0, errors.New("--daemon is not available on this system: register the program as a Windows Service (e.g. sc.exe create ShinkenGo binPath= \"...\")")
 }

@@ -275,9 +275,13 @@ func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) {
 	defer ticker.Stop()
 	var made os.FileInfo
 	defer func() {
-		// Without a reader, whoever writes to the FIFO would wait forever.
+		// Remove a FIFO we created (without a reader, writers would wait forever), or an
+		// empty placeholder file on systems without FIFOs. Never remove a non-empty regular
+		// file so commands written right before shutdown are preserved for the next start.
 		if now, err := os.Lstat(filePath); err == nil && made != nil && os.SameFile(made, now) {
-			_ = os.Remove(filePath)
+			if now.Mode()&os.ModeNamedPipe != 0 || now.Size() == 0 {
+				_ = os.Remove(filePath)
+			}
 		}
 	}()
 
@@ -297,8 +301,9 @@ func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) {
 }
 
 // ensureCommandFIFO creates the command file when there is none, and returns what it created.
-// Several programs can then write commands at the same time without losing any. Where it cannot,
-// the command file is the regular file that programs write.
+// On Unix it creates a POSIX FIFO so several programs can write concurrently without losing
+// commands. On systems without FIFOs (e.g. Windows), it creates an empty regular file so scripts
+// checking that command_file exists can append to it immediately.
 func (d *Daemon) ensureCommandFIFO(filePath string) os.FileInfo {
 	if !d.isActive() {
 		return nil
@@ -307,8 +312,22 @@ func (d *Daemon) ensureCommandFIFO(filePath string) os.FileInfo {
 		return nil
 	}
 	if err := makeFIFO(filePath); err != nil {
-		d.logger.Debug("the command file is a regular file", "path", filePath, "err", err)
-		return nil
+		if !errors.Is(err, errors.ErrUnsupported) {
+			d.logger.Debug("the command file is a regular file", "path", filePath, "err", err)
+			return nil
+		}
+		if mkErr := os.MkdirAll(filepath.Dir(filePath), 0o750); mkErr != nil {
+			d.logger.Debug("create command file parent dir failed", "path", filePath, "err", mkErr)
+			return nil
+		}
+		f, openErr := os.OpenFile(filePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- administrator-configured command_file
+		if openErr != nil {
+			if !errors.Is(openErr, os.ErrExist) {
+				d.logger.Debug("create empty command file failed", "path", filePath, "err", openErr)
+			}
+			return nil
+		}
+		_ = f.Close()
 	}
 	info, err := os.Lstat(filePath)
 	if err != nil {

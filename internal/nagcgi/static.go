@@ -70,6 +70,14 @@ var drawings = map[string]string{
 	"warning.png":      "<path d='M10 2l9 16H1z' fill='" + warnInk + "'/>" + mark,
 }
 
+// logos are built-in host/service logos referenced by the demo configuration when no custom
+// physical_html_path overrides them.
+var logos = map[string]string{
+	"router.svg":     "<rect x='2' y='6' width='16' height='8' rx='2' fill='" + linkInk + "'/><circle cx='6' cy='10' r='1.3' fill='#fff'/><circle cx='10' cy='10' r='1.3' fill='#fff'/><path d='M13 10h3' stroke='#fff' stroke-width='1.5'/>",
+	"server.svg":     "<rect x='3' y='2' width='14' height='6' rx='1' fill='" + plainInk + "'/><rect x='3' y='10' width='14' height='6' rx='1' fill='" + plainInk + "'/><circle cx='6' cy='5' r='1' fill='#fff'/><circle cx='6' cy='13' r='1' fill='#fff'/>",
+	"storefront.svg": "<path d='M3 8h14v9H3z' fill='none' stroke='" + linkInk + "' stroke-width='1.8'/><path d='M2 8l2-5h12l2 5z' fill='" + linkInk + "'/><rect x='8' y='12' width='4' height='5' fill='" + linkInk + "'/>",
+}
+
 // styles are the pages whose style sheet a site can replace.
 var styles = map[string]bool{
 	"avail": true, "cmd": true, "config": true, "extinfo": true, "histogram": true, "history": true, "notifications": true,
@@ -82,6 +90,12 @@ func Static(name string) (contentType string, body []byte, known bool) {
 	switch dir {
 	case "images/":
 		drawing, known := drawings[file]
+		if !known {
+			return "", nil, false
+		}
+		return "image/svg+xml", []byte("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20'>" + drawing + "</svg>"), true
+	case "images/logos/":
+		drawing, known := logos[file]
 		if !known {
 			return "", nil, false
 		}

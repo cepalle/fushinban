@@ -70,7 +70,15 @@ Back up two things:
 - the database, with its usual tool, such as `pg_dump`, `mysqldump` or `mongodump`. For SQLite, use `sqlite3 shinken.db ".backup copy.db"` rather than copying the file;
 - the configuration directory, with its `.shinken` subdirectory.
 
-To change databases, start with an empty one: states come back with the next checks. History, measurements, accounts and maintenance windows are not copied.
+To change databases (for example from SQLite to PostgreSQL, or from MySQL to PostgreSQL), stop the daemons and copy everything with `shinken db-copy`:
+
+```bash
+shinken db-copy \
+  --from sqlite:/var/lib/shinken/shinken.db \
+  --to postgres://shinken:password@db.example.com:5432/shinken?sslmode=require
+```
+
+It transfers accounts (including password hashes and OIDC bindings), configuration files and revisions, live states, downtimes, acknowledgements, comments, overrides, history, notifications, audit entries and performance data. Pass `--skip-history` or `--skip-perfdata` to move faster, and `--force` only to merge into a non-empty destination.
 
 ## Under the hood
 

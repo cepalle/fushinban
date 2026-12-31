@@ -246,16 +246,19 @@ func kept[T any](items []T, keeps func(*T) bool) []T {
 const cgiStateTTL = 5 * time.Second
 
 // cgiStateCache keeps the state of all the hosts for the pages asked for at the same time, and
-// forgets it after that: it can be large.
+// forgets it after that: it can be large. A generation counter ensures an invalidation triggered
+// by a command cannot be overwritten by an older in-flight snapshot load.
 type cgiStateCache struct {
 	flight singleflight.Group
 	mu     sync.Mutex
+	gen    uint64
 	state  *domain.RetentionSnapshot
 }
 
 func (c *cgiStateCache) load(ctx context.Context, read func(context.Context, []string) (domain.RetentionSnapshot, error)) (*domain.RetentionSnapshot, error) {
 	c.mu.Lock()
 	state := c.state
+	startGen := c.gen
 	c.mu.Unlock()
 	if state != nil {
 		return state, nil
@@ -269,9 +272,12 @@ func (c *cgiStateCache) load(ctx context.Context, read func(context.Context, []s
 		}
 		nagcgi.Sort(&snapshot)
 		c.mu.Lock()
-		c.state = &snapshot
+		if c.gen == startGen {
+			c.state = &snapshot
+			gen := c.gen
+			time.AfterFunc(cgiStateTTL, func() { c.forgetIf(gen) })
+		}
 		c.mu.Unlock()
-		time.AfterFunc(cgiStateTTL, c.forget)
 		return &snapshot, nil
 	})
 	select {
@@ -288,7 +294,17 @@ func (c *cgiStateCache) load(ctx context.Context, read func(context.Context, []s
 
 func (c *cgiStateCache) forget() {
 	c.mu.Lock()
+	c.gen++
 	c.state = nil
+	c.mu.Unlock()
+	c.flight.Forget("state")
+}
+
+func (c *cgiStateCache) forgetIf(gen uint64) {
+	c.mu.Lock()
+	if c.gen == gen {
+		c.state = nil
+	}
 	c.mu.Unlock()
 }
 
@@ -342,8 +358,9 @@ func (s *Server) handleCommandPage(w http.ResponseWriter, r *http.Request) {
 		if err = s.runNagiosForm(r, site, o); err == nil {
 			page, err = site.CommandSent(o)
 		} else {
-			status = commandErrorStatus(err)
-			page, err = site.CommandFailed(o, err)
+			var displayErr error
+			status, displayErr = commandErrorResponse(err)
+			page, err = site.CommandFailed(o, displayErr)
 		}
 	} else if page, err = site.CommandForm(o); nagcgi.IsUsageError(err) {
 		status = http.StatusBadRequest
@@ -356,15 +373,17 @@ func (s *Server) handleCommandPage(w http.ResponseWriter, r *http.Request) {
 	writeNagiosPage(w, status, page)
 }
 
-func commandErrorStatus(err error) int {
+func commandErrorResponse(err error) (int, error) {
 	switch {
-	case errors.Is(err, errCGIReadOnly), errors.Is(err, errCGIProgram), errors.Is(err, errOutOfScope), errors.Is(err, errAdminCommand):
-		return http.StatusForbidden
-	case nagcgi.IsUsageError(err), errors.Is(err, errInvalidCommand):
-		return http.StatusBadRequest
-	default:
-		return http.StatusBadGateway
+	case errors.Is(err, errCGIReadOnly), errors.Is(err, errCGIProgram):
+		return http.StatusForbidden, err
+	case nagcgi.IsUsageError(err):
+		return http.StatusBadRequest, err
 	}
+	if status, _, detail, handled := classifyCommandError(err, err.Error()); handled {
+		return status, errors.New(detail)
+	}
+	return http.StatusBadGateway, err
 }
 
 // runNagiosForm sends the commands that a form asks for, on behalf of the caller.

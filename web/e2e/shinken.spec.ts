@@ -194,7 +194,7 @@ test.describe('Monitoring Views, Pagination & Canvas Impact Graph', () => {
     await page.getByRole('button', { name: '30d' }).click();
 
     const e2eComment = `E2E comment ${Date.now()}`;
-    await page.getByRole('button', { name: 'Comment' }).click();
+    await page.getByRole('button', { name: 'Comment', exact: true }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByPlaceholder('Reason or ticket reference...').fill(e2eComment);
     await dialog.getByRole('button', { name: 'Submit' }).click();
@@ -286,10 +286,18 @@ test.describe('Configuration Editor, Validator & Legacy Importer', () => {
     await expect(importerSection.getByTestId('migrated-cfg-output')).toContainText(
       'builtin://check_icmp',
     );
-    await importerSection.getByRole('button', { name: 'Import into Live Arbiter' }).click();
-    await expect(
-      importerSection.getByText(/Imported converted configuration into packs\/imported-legacy\.cfg/i),
-    ).toBeVisible();
+    try {
+      await importerSection.getByRole('button', { name: 'Import into Live Arbiter' }).click();
+      await expect(
+        importerSection.getByText(/Imported converted configuration into packs\/imported-legacy\.cfg/i),
+      ).toBeVisible();
+    } finally {
+      // Remove the imported file so the demo stack stays idempotent across repeated E2E runs.
+      const origin = new URL(page.url()).origin;
+      await page.request.delete('/api/v1/config/file?path=packs%2Fimported-legacy.cfg', {
+        headers: { Origin: origin },
+      });
+    }
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
@@ -385,6 +393,81 @@ test.describe('Operations, Packs, Discovery, Livestatus, Users & Audit', () => {
     await page.getByRole('link', { name: 'History & Audit' }).click();
     await page.getByRole('tab', { name: 'Audit Log' }).click();
     await expect(page.getByText('RAW_EXTERNAL_COMMAND').first()).toBeVisible();
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+});
+
+test.describe('Nagios Classic Web UI & JSON CGIs', () => {
+  test('reuses Web Console session cookie across /nagios/ pages, cmd.cgi, and statusjson.cgi with JS-safe IDs', async ({
+    page,
+  }) => {
+    const { consoleErrors, pageErrors } = attachErrorCollector(page);
+    await loginAs(page, 'admin', 'shinken-admin');
+
+    await expect(page.getByRole('link', { name: /Nagios Classic UI/i })).toHaveAttribute(
+      'href',
+      '/nagios/cgi-bin/tac.cgi',
+    );
+
+    // Classic Tactical Overview & Service Status reuse the HttpOnly session cookie directly.
+    await page.goto('/nagios/cgi-bin/tac.cgi');
+    await expect(page.locator('body')).toContainText(/Tactical Status Overview/i);
+    await expect(page.locator('body')).toContainText(/Logged in as admin/i);
+
+    await page.goto('/nagios/cgi-bin/status.cgi?host=all');
+    await expect(page.locator('body')).toContainText('web-01');
+
+    // Submit a host comment via the classic cmd.cgi HTML form.
+    const marker = `E2E-NagiosCGI-${Date.now()}`;
+    await page.goto('/nagios/cgi-bin/cmd.cgi?cmd_typ=1&host=web-01');
+    await page.locator('input[name="com_data"]').fill(marker);
+    await page.locator('input[type="submit"]').click();
+    await expect(page.locator('body')).toContainText(/successfully submitted/i);
+
+    // Query statusjson.cgi and verify the comment appears with a JS-safe numeric comment_id.
+    let commentId: number | null = null;
+    await expect
+      .poll(
+        async () => {
+          const res = await page.request.get(
+            '/nagios/cgi-bin/statusjson.cgi?query=commentlist&details=true',
+          );
+          if (!res.ok()) return null;
+          const body = (await res.json()) as {
+            result: { type_code: number };
+            data?: { commentlist?: Record<string, { comment_id: number; comment_data: string }> };
+          };
+          if (body.result.type_code !== 0) return null;
+          for (const [key, item] of Object.entries(body.data?.commentlist ?? {})) {
+            if (item.comment_data === marker) {
+              expect(Number.isSafeInteger(item.comment_id)).toBe(true);
+              expect(String(item.comment_id)).toBe(key);
+              commentId = item.comment_id;
+              return item.comment_id;
+            }
+          }
+          return null;
+        },
+        { timeout: 10_000 },
+      )
+      .not.toBeNull();
+
+    // Delete the comment using the parsed JS number comment_id via POST cmd.cgi (HTTP 200).
+    const origin = new URL(page.url()).origin;
+    const delRes = await page.request.post('/nagios/cgi-bin/cmd.cgi', {
+      headers: { Origin: origin },
+      form: { cmd_typ: '2', cmd_mod: '2', com_id: String(commentId) },
+    });
+    expect(delRes.status()).toBe(200);
+
+    // Deleting the same comment a second time must return 404 (not 502 Bad Gateway).
+    const delAgain = await page.request.post('/nagios/cgi-bin/cmd.cgi', {
+      headers: { Origin: origin },
+      form: { cmd_typ: '2', cmd_mod: '2', com_id: String(commentId) },
+    });
+    expect(delAgain.status()).toBe(404);
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);

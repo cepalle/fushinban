@@ -4,6 +4,9 @@
 {{- $secretChecksum := include "shinken-go.secretChecksum" . -}}
 {{- $migrateJobEnabled := include "shinken-go.migrateJobEnabled" . -}}
 {{- $needWaitMigrate := and .Values.postgresql.enabled $migrateJobEnabled -}}
+{{- $hasInlineCGI := and (not .Values.broker.cgiConfig.existingConfigMap) (ne (trim (.Values.broker.cgiConfig.content | default "")) "") -}}
+{{- $hasCGI := or (ne (.Values.broker.cgiConfig.existingConfigMap | default "") "") $hasInlineCGI -}}
+{{- $cgiKey := .Values.broker.cgiConfig.key | default "cgi.cfg" -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -76,9 +79,14 @@ spec:
       {{- include "shinken-go.selectorLabels" (dict "root" . "component" "broker") | nindent 6 }}
   template:
     metadata:
-      {{- if $secretChecksum }}
+      {{- if or $secretChecksum $hasInlineCGI }}
       annotations:
+        {{- if $secretChecksum }}
         checksum/secret: {{ $secretChecksum }}
+        {{- end }}
+        {{- if $hasInlineCGI }}
+        checksum/cgi-config: {{ .Values.broker.cgiConfig.content | sha256sum }}
+        {{- end }}
       {{- end }}
       labels:
         {{- $labels | nindent 8 }}
@@ -257,6 +265,18 @@ spec:
             - name: SHINKEN_OIDC_DISPLAY_NAME
               value: {{ .Values.oidc.displayName | quote }}
             {{- end }}
+            {{- if .Values.broker.modules.enabled }}
+            - name: SHINKEN_BROKER_MODULES
+              value: {{ join "," .Values.broker.modules.enabled | quote }}
+            {{- end }}
+            {{- if .Values.broker.modules.config }}
+            - name: SHINKEN_BROKER_MODULE_CONFIGS
+              value: {{ toJson .Values.broker.modules.config | quote }}
+            {{- end }}
+            {{- if $hasCGI }}
+            - name: SHINKEN_CGI_CONFIG_FILE
+              value: {{ printf "/etc/shinken/cgi/%s" (ternary $cgiKey "cgi.cfg" (ne (.Values.broker.cgiConfig.existingConfigMap | default "") "")) | quote }}
+            {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
             {{- include "shinken-go.runtimeEnv" . | nindent 12 }}
             {{- with .Values.broker.extraEnv }}
@@ -269,6 +289,16 @@ spec:
             {{- if and .Values.broker.livestatus.enabled .Values.broker.livestatus.tlsSecretName }}
             - name: livestatus-tls
               mountPath: /etc/shinken/livestatus-tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.broker.modules.secretName }}
+            - name: broker-modules-secret
+              mountPath: /etc/shinken/broker-modules
+              readOnly: true
+            {{- end }}
+            {{- if $hasCGI }}
+            - name: cgi-config
+              mountPath: /etc/shinken/cgi
               readOnly: true
             {{- end }}
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
@@ -300,5 +330,16 @@ spec:
           secret:
             secretName: {{ .Values.broker.livestatus.tlsSecretName | quote }}
             defaultMode: 0400
+        {{- end }}
+        {{- if .Values.broker.modules.secretName }}
+        - name: broker-modules-secret
+          secret:
+            secretName: {{ .Values.broker.modules.secretName | quote }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if $hasCGI }}
+        - name: cgi-config
+          configMap:
+            name: {{ ternary .Values.broker.cgiConfig.existingConfigMap (printf "%s-cgi-config" $fullname) (ne (.Values.broker.cgiConfig.existingConfigMap | default "") "") | quote }}
         {{- end }}
         {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}

@@ -133,7 +133,7 @@ Le `cgi.cfg` placé à côté de votre configuration est lu, puis relu quand il 
 - Les pages demandent toujours qui vous êtes : `use_authentication=0` et `default_user_name` n'ont pas d'effet.
 - `cmd.cgi` n'envoie une commande que si son formulaire est posté, jamais depuis un lien.
 - Les programmes en `.cgi` du dossier `ssi` ne tournent pas, et les scripts écrits dans une page sont bloqués.
-- Ce qu'une page montre a cinq secondes au plus.
+- Ce qu'une page montre a cinq secondes au plus, et le cache est invalidé immédiatement après une commande.
 
 ## Interfaces de Nagios 4
 
