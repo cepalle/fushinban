@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+
+	"github.com/cepalle/shinken-go/internal/collectors"
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/shinken-go/internal/store"
+)
+
+func (s *Server) collectorRunStore() store.CollectorRunStore {
+	if cs, ok := any(s.store).(store.CollectorRunStore); ok {
+		return cs
+	}
+	return nil
+}
+
+func (s *Server) collectorsRegistry() *collectors.Registry {
+	if s.collectorReg != nil {
+		return s.collectorReg
+	}
+	pol := netguard.DefaultStrictPolicy()
+	if s.discoveryScanner != nil {
+		pol = s.discoveryPolicy
+	}
+	return collectors.NewDefaultRegistry(pol)
+}
+
+func (s *Server) loadCompiledSourcesAndRules(ctx context.Context) ([]domain.CollectorSource, []domain.DiscoveryRule, error) {
+	if s.config == nil {
+		return nil, nil, nil
+	}
+	snap, err := s.getConfigSnapshot(ctx)
+	if err != nil || snap == nil {
+		return nil, nil, err
+	}
+	var parsed struct {
+		Sources []domain.CollectorSource `json:"collector_sources"`
+		Rules   []domain.DiscoveryRule   `json:"discovery_rules"`
+	}
+	if err := json.Unmarshal(snap.adminBody, &parsed); err != nil {
+		return nil, nil, err
+	}
+	return parsed.Sources, parsed.Rules, nil
+}
+
+// handleListSources lists compiled `define source` collectors paired with their last run status.
+func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
+	sources, _, err := s.loadCompiledSourcesAndRules(r.Context())
+	if err != nil {
+		s.writeInternalError(w, r, "load collector sources failed", err)
+		return
+	}
+	cs := s.collectorRunStore()
+	type sourceView struct {
+		Source  domain.CollectorSource `json:"source"`
+		LastRun *store.CollectorRun    `json:"last_run,omitempty"`
+	}
+	out := make([]sourceView, 0, len(sources))
+	for _, src := range sources {
+		sv := sourceView{Source: src}
+		if cs != nil {
+			if runs, rErr := cs.ListCollectorRuns(r.Context(), src.Name, 1); rErr == nil && len(runs) > 0 {
+				cp := runs[0]
+				sv.LastRun = &cp
+			}
+		}
+		out = append(out, sv)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleListCollectorRuns returns historical executions of scheduled collectors.
+func (s *Server) handleListCollectorRuns(w http.ResponseWriter, r *http.Request) {
+	cs := s.collectorRunStore()
+	if cs == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "collector run store is not available")
+		return
+	}
+	sourceName := strings.TrimSpace(r.URL.Query().Get("source"))
+	limit, err := parseLimitParamMax(r, 50, 200)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
+		return
+	}
+	runs, err := cs.ListCollectorRuns(r.Context(), sourceName, limit)
+	if err != nil {
+		s.writeInternalError(w, r, "list collector runs failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, nonNilSlice(runs))
+}
+
+// handleRunSource triggers an immediate sync for one named `define source`,
+// persists its CollectorRun, and stages a Lot 4 ConfigDraft when additions/changes exist.
+func (s *Server) handleRunSource(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "source name is required")
+		return
+	}
+	sources, rules, err := s.loadCompiledSourcesAndRules(r.Context())
+	if err != nil {
+		s.writeInternalError(w, r, "load collector sources failed", err)
+		return
+	}
+	var target *domain.CollectorSource
+	for i := range sources {
+		if strings.EqualFold(sources[i].Name, name) {
+			target = &sources[i]
+			break
+		}
+	}
+	if target == nil {
+		writeProblemReq(w, r, http.StatusNotFound, "not_found", "collector source not found")
+		return
+	}
+
+	reg := s.collectorsRegistry()
+	col, err := reg.For(target.SourceType)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "unsupported_source_type", err.Error())
+		return
+	}
+
+	files := make(map[string]string)
+	if cf := s.configFileClient(); cf != nil {
+		if loaded, _, lErr := s.loadAllConfigFileContents(r.Context(), cf); lErr == nil {
+			files = loaded
+		}
+	}
+
+	actor := currentActor(r)
+	outcome, syncErr := collectors.SyncSource(r.Context(), *target, col, files, rules, actor)
+	if cs := s.collectorRunStore(); cs != nil {
+		_ = cs.SaveCollectorRun(r.Context(), outcome.Run)
+	}
+	if outcome.Draft != nil {
+		if ds := s.configDraftStore(); ds != nil {
+			if savedDraft, dErr := ds.SaveConfigDraft(r.Context(), *outcome.Draft); dErr == nil {
+				outcome.Draft = savedDraft
+			}
+		}
+	}
+	s.audit(r.Context(), actor, "RUN_COLLECTOR_SOURCE", target.Name, mustJSON(map[string]any{
+		"status": outcome.Run.Status, "added": outcome.Run.AddedCount,
+		"changed": outcome.Run.ChangedCount, "missing": outcome.Run.MissingCount,
+		"draft_id": outcome.Run.DraftID,
+	}))
+	if syncErr != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error": syncErr.Error(),
+			"run":   outcome.Run,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, outcome)
+}
+
+// handleHostAnalyze runs the single-host SNMP/WinRM analyzer to propose disks,
+// services, interfaces, recommended monitoring packs, and ready-to-stage .cfg.
+func (s *Server) handleHostAnalyze(w http.ResponseWriter, r *http.Request) {
+	var req collectors.HostAnalyzeRequest
+	if err := decodeJSONWithWriter(w, r, &req); err != nil {
+		writeDecodeError(w, r, err)
+		return
+	}
+	pol := netguard.DefaultStrictPolicy()
+	if s.discoveryPolicy.AllowLoopback || s.discoveryPolicy.AllowPrivate || len(s.discoveryPolicy.AllowedCIDRs) > 0 {
+		pol = s.discoveryPolicy
+	}
+	var httpClient *http.Client
+	if s.collectorReg != nil {
+		httpClient = s.collectorReg.HTTPClient
+	}
+	res, err := collectors.AnalyzeHost(r.Context(), req, httpClient, pol)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadGateway, "host_analyze_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}

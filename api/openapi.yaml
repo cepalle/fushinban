@@ -3180,6 +3180,87 @@ paths:
               schema:
                 $ref: "#/components/schemas/DiscoveryRun"
 
+  /api/v1/discovery/host-analyze:
+    post:
+      tags:
+        - Discovery
+      summary: Inspect a single host over SNMPv2c or WinRM to propose disks, services, and monitoring packs (admin)
+      operationId: analyzeSingleHost
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Discovered host resources, recommended packs, and generated .cfg
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/sources:
+    get:
+      tags:
+        - Discovery
+      summary: List compiled scheduled collector sources (define source) with latest run status (admin)
+      operationId: listCollectorSources
+      responses:
+        "200":
+          description: List of configured sources and latest runs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+
+  /api/v1/sources/runs:
+    get:
+      tags:
+        - Discovery
+      summary: List scheduled collector execution history (admin)
+      operationId: listCollectorRuns
+      parameters:
+        - name: source
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Collector execution runs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+
+  /api/v1/sources/{name}/run:
+    post:
+      tags:
+        - Discovery
+      summary: Run a configured collector source now and stage any additions or changes into a ConfigDraft (admin)
+      operationId: runCollectorSource
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Sync outcome including added, changed, missing counts and staged draft
+          content:
+            application/json:
+              schema:
+                type: object
+
 components:
   securitySchemes:
     bearerAuth:

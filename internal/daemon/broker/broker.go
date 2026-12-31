@@ -443,6 +443,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		wg.Go(func() {
 			d.runSLAEvaluator(ctx)
 		})
+		wg.Go(func() {
+			d.runCollectorScheduler(ctx)
+		})
 	}
 
 	if d.store != nil && d.opts.RetentionInterval > 0 {

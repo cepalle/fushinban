@@ -45,6 +45,7 @@ type CompiledConfig struct {
 	Triggers               map[string]domain.Trigger
 	SNMPTraps              map[string]domain.SNMPTrapRule
 	DiscoveryRules         []domain.DiscoveryRule
+	CollectorSources       []domain.CollectorSource
 	HostTemplates          map[string]bool
 	HostInheritedTemplates map[string]map[string]bool
 	businessRules          map[domain.ServiceKey]BusinessRule // see BusinessRules
@@ -75,6 +76,7 @@ func (c *CompiledConfig) Counts() map[string]int {
 		"triggers":                    len(c.Triggers),
 		"snmp_traps":                  len(c.SNMPTraps),
 		"discovery_rules":             len(c.DiscoveryRules),
+		"collector_sources":           len(c.CollectorSources),
 	}
 }
 
@@ -623,6 +625,19 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		return slices.Compare(a.AddServices, b.AddServices)
 	}); err != nil {
 		return "", err
+	}
+	if len(c.CollectorSources) > 0 {
+		if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.CollectorSources, func(a, b domain.CollectorSource) int {
+			if x := cmp.Compare(a.Name, b.Name); x != 0 {
+				return x
+			}
+			if x := cmp.Compare(a.SourceType, b.SourceType); x != 0 {
+				return x
+			}
+			return cmp.Compare(a.Address, b.Address)
+		}); err != nil {
+			return "", err
+		}
 	}
 	if err := encodeVal(c.UserMacros); err != nil {
 		return "", err

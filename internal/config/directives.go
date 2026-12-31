@@ -86,6 +86,7 @@ var knownDirectives = map[string]map[string]bool{
 	"macromodulation": words(everyObject, "macromodulation_name modulation_period"),
 	"snmptrap":        words(everyObject, "snmptrap_name trap_oid host_name service_description state output variable variable_matches"),
 	"trigger":         words(everyObject, "trigger_name condition action target value enabled"),
+	"source":          words(everyObject, "source_name source_type address credentials_env credentials_file interval rules output_file realm enabled folder base_dn filter namespace community ports region project subscription insecure"),
 	"arbiter":         words(everyObject, satellite, "arbiter_name"),
 	"scheduler":       words(everyObject, satellite, "scheduler_name"),
 	"poller":          words(everyObject, satellite, "poller_name"),

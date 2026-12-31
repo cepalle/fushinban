@@ -23,6 +23,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/cepalle/shinken-go/internal/collectors"
 	"github.com/cepalle/shinken-go/internal/discovery"
 	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/netguard"
@@ -120,6 +121,8 @@ type Server struct {
 	sseHeartbeatInterval time.Duration
 	discoverySem         chan struct{}
 	discoveryScanner     *discovery.Scanner
+	discoveryPolicy      netguard.Policy
+	collectorReg         *collectors.Registry
 	cors                 []string
 	trustedProxies       []netip.Prefix
 	metricsToken         string
@@ -562,6 +565,10 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/discovery/runs", s.requireRole(adminOnly, s.handleListDiscoveryRuns))
 	m.HandleFunc("GET /api/v1/discovery/rules", s.requireRole(adminOnly, s.handleListDiscoveryRules))
 	m.HandleFunc("POST /api/v1/discovery/analyze", s.discoveryLimiter.Middleware(s.requireRole(adminOnly, s.handleDiscoveryAnalyze)))
+	m.HandleFunc("POST /api/v1/discovery/host-analyze", s.discoveryLimiter.Middleware(s.requireRole(adminOnly, s.handleHostAnalyze)))
+	m.HandleFunc("GET /api/v1/sources", s.requireRole(adminOnly, s.handleListSources))
+	m.HandleFunc("GET /api/v1/sources/runs", s.requireRole(adminOnly, s.handleListCollectorRuns))
+	m.HandleFunc("POST /api/v1/sources/{name}/run", s.discoveryLimiter.Middleware(s.requireRole(adminOnly, s.handleRunSource)))
 }
 
 func (s *Server) Handler() http.Handler {

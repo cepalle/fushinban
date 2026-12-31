@@ -302,6 +302,75 @@ export interface DraftValidationResponse {
   diffs: Array<{ path: string; action: string; diff: string }>;
 }
 
+export interface CollectorSource {
+  name: string;
+  source_type: string;
+  address: string;
+  interval: number;
+  output_file?: string;
+  realm?: string;
+  enabled: boolean;
+  rules?: string[];
+  options?: Record<string, string>;
+}
+
+export interface CollectorRun {
+  id: string;
+  source_name: string;
+  source_type: string;
+  status: 'ok' | 'error';
+  assets_seen: number;
+  added_count: number;
+  changed_count: number;
+  missing_count: number;
+  draft_id?: string;
+  error_message?: string;
+  started_at: string;
+  completed_at: string;
+}
+
+export interface SourceListItem {
+  source: CollectorSource;
+  last_run?: CollectorRun;
+}
+
+export interface SourceSyncOutcome {
+  run: CollectorRun;
+  added_assets: string[];
+  changed_assets: string[];
+  missing_assets: string[];
+  proposed_path?: string;
+  proposed_cfg?: string;
+  diff?: string;
+  draft?: ConfigDraft;
+}
+
+export interface HostAnalyzeRequest {
+  host_name?: string;
+  address: string;
+  protocol: 'snmp' | 'winrm';
+  port?: number;
+  community?: string;
+  username?: string;
+  password?: string;
+  use_https?: boolean;
+  insecure?: boolean;
+}
+
+export interface HostAnalysisResult {
+  host_name: string;
+  address: string;
+  protocol: string;
+  detected_os: string;
+  system_description?: string;
+  discovered_disks: string[];
+  discovered_services: string[];
+  interfaces: string[];
+  suggested_templates: string[];
+  suggested_packs: string[];
+  generated_cfg: string;
+}
+
 export const enterpriseApi = {
   slaCompliance: (params: {
     from?: string;
@@ -507,4 +576,19 @@ export const enterpriseApi = {
         body: JSON.stringify(reviewNote ? { review_note: reviewNote } : {}),
       },
     ),
+  listSources: (): Promise<SourceListItem[]> =>
+    apiFetch<SourceListItem[]>('/api/v1/sources'),
+  listSourceRuns: (source?: string): Promise<CollectorRun[]> =>
+    apiFetch<CollectorRun[]>(
+      `/api/v1/sources/runs${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+    ),
+  runSource: (name: string): Promise<SourceSyncOutcome> =>
+    apiFetch<SourceSyncOutcome>(`/api/v1/sources/${encodeURIComponent(name)}/run`, {
+      method: 'POST',
+    }),
+  analyzeSingleHost: (payload: HostAnalyzeRequest): Promise<HostAnalysisResult> =>
+    apiFetch<HostAnalysisResult>('/api/v1/discovery/host-analyze', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

@@ -21,6 +21,7 @@ import { enterpriseApi, type InventoryAsset } from '../api/enterprise';
 import { invalidateAfterConfigChange } from '../api/queryKeys';
 import type { AuthUser, DiscoveryRun, ValidationResult } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { SourcesAndAnalyzerPanel } from '../components/discovery/SourcesAndAnalyzerPanel';
 
 const DEFAULT_PORTS = '80,443,5432,6379,8090';
 
@@ -788,6 +789,8 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </aside>
       </div>
       </QueryStateGuard>
+
+      {isAdmin && <SourcesAndAnalyzerPanel />}
     </div>
   );
 };
