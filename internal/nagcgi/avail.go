@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/csv"
 	"fmt"
 	"slices"
 	"strings"
@@ -70,6 +69,7 @@ type availPage struct {
 type availUpdate struct {
 	Hidden                      []hidden
 	Hosts, Services, Period     []choice
+	Options                     []input
 	AskHosts, AskServices, Show bool
 }
 
@@ -184,7 +184,7 @@ func (s *Site) Avail(ctx context.Context, o Options) (*Page, error) {
 		return s.Refused(o, "avail", availTitle, "information for the object you requested")
 	}
 	if o.Has("csvoutput") {
-		return r.csv(target, hostGroup, serviceGroup, service)
+		return r.csv(target, hostGroup, serviceGroup, service), nil
 	}
 	if target.Host != "" {
 		d.ShowLog = o.Has("show_log_entries") || o.Has("full_log_entries")
@@ -200,7 +200,25 @@ func (s *Site) Avail(ctx context.Context, o Options) (*Page, error) {
 	}
 	d.Update = s.availUpdate(o, p, target)
 	d.Seconds = time.Since(started).Seconds()
-	return s.page("avail", o, frame{Class: "avail", Title: availTitle, Links: s.reportLinks(target, p), Data: d})
+	links := s.reportLinks("avail.cgi", target, p)
+	title := "Host "
+	switch {
+	case hostGroup != "":
+		title = "Hostgroup "
+	case serviceGroup != "":
+		title = "Servicegroup "
+	case service != "":
+		title = "Service "
+	}
+	if target.Host != "" {
+		all := []string{"host", "all"}
+		if target.Service != "" {
+			all = []string{"service", "all"}
+		}
+		all = append(all, "t1", unixText(p.From), "t2", unixText(p.To))
+		links = append([]link{{to("avail.cgi", all...), "View " + availTitle + " For All " + title[:len(title)-1] + "s"}}, links...)
+	}
+	return s.page("avail", o, frame{Class: "avail", Title: title + availTitle, Links: links, Data: d})
 }
 
 func unixText(t time.Time) string { return fmt.Sprint(t.Unix()) }
@@ -219,8 +237,9 @@ func (t Target) params() []string {
 	return []string{"host", t.Host}
 }
 
-// reportLinks leads from a report about an object to the others about it.
-func (s *Site) reportLinks(target Target, p sla.Period) []link {
+// reportLinks leads from a report about an object to the others about it, and from that about a
+// service to the same about its host.
+func (s *Site) reportLinks(cgi string, target Target, p sla.Period) []link {
 	if target.Host == "" {
 		return nil
 	}
@@ -229,12 +248,22 @@ func (s *Site) reportLinks(target Target, p sla.Period) []link {
 	var out []link
 	if target.Service != "" {
 		what = "Service"
-		out = append(out, link{to("avail.cgi", append([]string{"host", target.Host}, period...)...), "View Availability Report For This Host"})
+	}
+	for _, report := range [][2]string{{"avail.cgi", availTitle}, {"trends.cgi", trendsTitle}, {"histogram.cgi", histogramTitle}} {
+		of, own := what, target
+		if report[0] == cgi {
+			if target.Service == "" {
+				continue
+			}
+			of, own = "Host", Target{Host: target.Host}
+		}
+		pairs := append(own.params(), period...)
+		if report[0] == "avail.cgi" {
+			pairs = append(pairs, "show_log_entries", "")
+		}
+		out = append(out, link{to(report[0], pairs...), "View " + report[1] + " For This " + of})
 	}
 	return append(out,
-		link{to("avail.cgi", append(target.params(), append(period, "show_log_entries", "")...)...), "View Availability Report For This " + what},
-		link{to("trends.cgi", append(target.params(), period...)...), "View Trends For This " + what},
-		link{to("histogram.cgi", append(target.params(), period...)...), "View Alert Histogram For This " + what},
 		link{to("status.cgi", "host", target.Host), "View Status Detail For This Host"},
 		link{to("history.cgi", target.params()...), "View Alert History For This " + what},
 		link{to("notifications.cgi", target.params()...), "View Notifications For This " + what})
@@ -252,7 +281,11 @@ func (s *Site) availUpdate(o Options, p sla.Period, target Target) availUpdate {
 		delete(shown, "e"+part)
 	}
 	shown["t1"], shown["t2"] = []string{unixText(p.From)}, []string{unixText(p.To)}
-	u.Hidden = remember(shown, "timeperiod", "initialassumedhoststate", "initialassumedservicestate")
+	u.Options = []input{
+		yesNo("Assume initial states:", "assumeinitialstates", o.Yes("assumeinitialstates", true)),
+		yesNo("Include soft states:", "includesoftstates", o.Yes("includesoftstates", false)),
+	}
+	u.Hidden = remember(shown, "timeperiod", "initialassumedhoststate", "initialassumedservicestate", "assumeinitialstates", "includesoftstates")
 	return u
 }
 
@@ -408,7 +441,7 @@ func (s *Site) availLog(ctx context.Context, target Target, p sla.Period, includ
 }
 
 // csv answers with a file for spreadsheets, whose columns are those of Nagios.
-func (r *availReport) csv(target Target, hostGroup, serviceGroup, service string) (*Page, error) {
+func (r *availReport) csv(target Target, hostGroup, serviceGroup, service string) *Page {
 	ofServices := target.Service != "" || service == "all" || serviceGroup != ""
 	states, header := reportedHostStates, []string{"HOST_NAME"}
 	if ofServices {
@@ -424,8 +457,7 @@ func (r *availReport) csv(target Target, hostGroup, serviceGroup, service string
 		"PERCENT_TIME_UNDETERMINED_NO_DATA", "TOTAL_TIME_UNDETERMINED", "PERCENT_TOTAL_TIME_UNDETERMINED")
 	var body bytes.Buffer
 	body.WriteString(strings.Join(header, ", ") + "\n")
-	w := csv.NewWriter(&body)
-	write := func(a *sla.Availability) error {
+	write := func(a *sla.Availability) {
 		record := []string{spreadsheet(a.HostName)}
 		if ofServices {
 			record = append(record, spreadsheet(a.ServiceDesc))
@@ -438,7 +470,8 @@ func (r *availReport) csv(target Target, hostGroup, serviceGroup, service string
 			}
 		}
 		none := share(a.IndeterminateSecs, a.TotalSeconds)
-		return w.Write(append(record, "0", share(0, 1), fmt.Sprintf("%.0f", a.IndeterminateSecs), none, fmt.Sprintf("%.0f", a.IndeterminateSecs), none))
+		record = append(record, "0", share(0, 1), fmt.Sprintf("%.0f", a.IndeterminateSecs), none, fmt.Sprintf("%.0f", a.IndeterminateSecs), none)
+		body.WriteString(strings.Join(record, ", ") + "\n")
 	}
 	var chosen []*sla.Availability
 	switch {
@@ -471,20 +504,17 @@ func (r *availReport) csv(target Target, hostGroup, serviceGroup, service string
 		if a == nil || target.Service != "" && a.ServiceDesc != target.Service {
 			continue
 		}
-		if err := write(a); err != nil {
-			return nil, err
-		}
+		write(a)
 	}
-	w.Flush()
-	return &Page{ContentType: "text/csv; charset=utf-8", FileName: "avail.csv", Body: body.Bytes()}, w.Error()
+	return &Page{ContentType: "text/csv; charset=utf-8", FileName: "avail.csv", Body: body.Bytes()}
 }
 
-// spreadsheet keeps a name from being taken for a formula.
+// spreadsheet quotes a name, and keeps it from being taken for a formula.
 func spreadsheet(name string) string {
 	if name != "" && strings.ContainsRune("=+-@\t\r", rune(name[0])) {
-		return "'" + name
+		name = "'" + name
 	}
-	return name
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 // reportForm asks what a report is about.

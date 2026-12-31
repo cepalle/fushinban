@@ -469,6 +469,12 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/reports/histogram", s.configReadLimiter.Middleware(s.scoped(s.handleReportHistogram)))
 
 	// Nagios Core 4 compatible JSON CGIs (authenticated, contact-scoped, role-redacted).
+	m.HandleFunc("GET /cgi-bin/statusjson.cgi", s.nagiosJSON(statusJSON))
+	m.HandleFunc("GET /cgi-bin/objectjson.cgi", s.nagiosJSON(objectJSON))
+	m.HandleFunc("GET /cgi-bin/archivejson.cgi", s.nagiosJSON(archiveJSON))
+	m.HandleFunc("GET /nagios/cgi-bin/statusjson.cgi", s.nagiosJSON(statusJSON))
+	m.HandleFunc("GET /nagios/cgi-bin/objectjson.cgi", s.nagiosJSON(objectJSON))
+	m.HandleFunc("GET /nagios/cgi-bin/archivejson.cgi", s.nagiosJSON(archiveJSON))
 	// And its HTML ones.
 	s.nagiosRoutes(m)
 	m.HandleFunc("POST /api/v1/livestatus", s.livestatusLimiter.Middleware(s.scoped(s.handleLivestatus)))

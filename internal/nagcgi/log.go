@@ -176,6 +176,18 @@ func (s *Site) target(o Options) (t Target, hidden bool) {
 	return t, s.hosts[host] == nil && len(s.services[host]) == 0
 }
 
+// kind returns what a title begins with.
+func (t Target) kind() string {
+	switch {
+	case t.Service != "":
+		return "Service "
+	case t.Host != "":
+		return "Host "
+	default:
+		return ""
+	}
+}
+
 func (t Target) name(everything string) string {
 	switch {
 	case t.Service != "":
@@ -239,7 +251,7 @@ func (s *Site) AlertHistory(ctx context.Context, o Options) (*Page, error) {
 		box("Hide Flapping Alerts", "noflapping", o.Has("noflapping")), box("Hide Downtime Alerts", "nodowntime", o.Has("nodowntime")),
 		box("Hide Process Messages", "nosystem", o.Has("nosystem")), box("Older Entries First", "oldestfirst", o.Has("oldestfirst")),
 	}
-	return s.page("log", o, frame{Class: class, Title: title, Links: s.logLinks(target, "history.cgi"), Data: d})
+	return s.page("log", o, frame{Class: class, Title: target.kind() + title, Links: s.logLinks(target, "history.cgi"), Data: d})
 }
 
 // chosen makes a list out of numbers and their names, after what stands for 0.
@@ -264,6 +276,9 @@ func (s *Site) logLinks(target Target, except string) []link {
 		}
 	}
 	var out []link
+	if target.Service != "" { // the same page about its host
+		out = append(out, link{to(except, "host", target.Host), "View " + map[string]string{"history.cgi": "History", "notifications.cgi": "Notifications"}[except] + " For This Host"})
+	}
 	for _, page := range [][2]string{
 		{"status.cgi", "Status Detail"}, {"history.cgi", "History"}, {"notifications.cgi", "Notifications"}, {"trends.cgi", "Trends"},
 	} {
@@ -357,11 +372,12 @@ func (s *Site) Notifications(ctx context.Context, o Options) (*Page, error) {
 	}
 	d, p := s.logPage(o, "notifications.cgi", "host", "service", "contact")
 	contact, everything := o.Get("contact"), "All Hosts and Services"
+	heading := cmp.Or(target.kind(), "Alert ") + "Notifications"
 	switch {
 	case contact == "all":
-		contact, everything = "", "All Contacts"
+		contact, everything, heading = "", "All Contacts", "Contact Notifications"
 	case contact != "":
-		everything = "Contact '" + contact + "'"
+		everything, heading = "Contact '"+contact+"'", "Contact Notifications"
 	}
 	d.Subject = target.name(everything)
 	kind := o.Int("type", 0)
@@ -399,7 +415,7 @@ func (s *Site) Notifications(ctx context.Context, o Options) (*Page, error) {
 		notifiedHostAck, "Host acknowledgements", notifiedDown, "Host down", notifiedUnreachable, "Host unreachable",
 		notifiedHostRecovery, "Host recovery", notifiedHostFlap, "Host flapping", notifiedHostDowntime, "Host downtime")
 	d.Boxes = []input{box("Older Entries First", "oldestfirst", o.Has("oldestfirst"))}
-	return s.page("notifications", o, frame{Class: class, Title: title, Links: s.logLinks(target, "notifications.cgi"), Data: d})
+	return s.page("notifications", o, frame{Class: class, Title: heading, Links: s.logLinks(target, "notifications.cgi"), Data: d})
 }
 
 // ShowLog renders showlog.cgi: all that the log of Nagios would hold.

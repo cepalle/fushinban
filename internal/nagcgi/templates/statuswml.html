@@ -31,7 +31,24 @@
 
 {{define "wmlindex"}}{{template "wmlhead" .}}<b>Nagios</b><br/><b>WAP Interface</b><br/>
 {{range .Links}}<b>{{template "wmllink" .}}</b><br/>
-{{end}}{{template "wmlend"}}{{end}}
+{{end}}<b><anchor title='View Host'>View Host<go href='#card2'/></anchor></b><br/>
+<b><anchor title='View Hostgroup'>View Hostgroup<go href='#card3'/></anchor></b><br/>
+</p>
+</card>
+{{template "wmlask" (dict "Card" "card2" "Kind" "Host" "Input" "hname" "Name" "host")}}{{template "wmlask" (dict "Card" "card3" "Kind" "Hostgroup" "Input" "gname" "Name" "hostgroup")}}</wml>
+{{end}}
+
+{{define "wmlask"}}<card id='{{.Card}}' title='View {{.Kind}}'>
+<p align='center' mode='nowrap'>
+<b>View {{.Kind}}</b><br/>
+<b>{{.Kind}} Name:</b><br/>
+<input name='{{.Input}}'/>
+<do type='accept'>
+<go href='statuswml.cgi' method='post'><postfield name='{{.Name}}' value='$({{.Input}})'/></go>
+</do>
+</p>
+</card>
+{{end}}
 
 {{define "wmlstats"}}{{template "wmlhead" .}}<b>Quick Stats</b><br/>
 </p>

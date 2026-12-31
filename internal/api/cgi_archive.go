@@ -326,7 +326,7 @@ func (s *Server) cgiAvailability(r *cgiRequest) (nagjson.Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	all, err := s.measureAvailability(r.Context(), r.scope, target, period, stateType != "hard", nil)
+	all, err := s.measureAvailability(r.Context(), r.scope, target, period, measuring{includeSoft: stateType != "hard"})
 	if err != nil {
 		return nil, err
 	}

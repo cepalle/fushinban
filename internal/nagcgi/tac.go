@@ -4,7 +4,6 @@ package nagcgi
 
 import (
 	"cmp"
-	"fmt"
 	"slices"
 	"strconv"
 
@@ -129,7 +128,7 @@ func (s *Site) Tac(o Options) (*Page, error) {
 	}
 	d.Features = s.features(hosts, services)
 	d.Figures = s.tacFigures()
-	return s.page("tac", o, frame{Class: "tac", Title: "Tactical Monitoring Overview", Refresh: true, Data: d})
+	return s.page("tac", o, frame{Class: "tac", Title: "Tactical Status Overview", Refresh: true, Data: d})
 }
 
 func (s *Site) tacState(kind, name string, isProblem bool, items []*domain.ServiceStatus, link func(care) string) tacState {
@@ -176,14 +175,17 @@ func (s *Site) tacFigures() []variable {
 			active[1]++
 		}
 	}
+	checks := func(counts [2]int, props int) []link {
+		return []link{{propsURL("Host", props), strconv.Itoa(counts[0])}, {propsURL("Service", props), strconv.Itoa(counts[1])}}
+	}
 	const services, hosts = 0, 2
 	return []variable{
 		{Name: "Service Check Execution Time:", Value: three(figures[services].Metrics, 0)},
 		{Name: "Service Check Latency:", Value: three(figures[services].Metrics, 1)},
 		{Name: "Host Check Execution Time:", Value: three(figures[hosts].Metrics, 0)},
 		{Name: "Host Check Latency:", Value: three(figures[hosts].Metrics, 1)},
-		{Name: "# Active Host / Service Checks:", Value: fmt.Sprintf("%d / %d", active[0], active[1])},
-		{Name: "# Passive Host / Service Checks:", Value: fmt.Sprintf("%d / %d", passive[0], passive[1])},
+		{Name: "# Active Host / Service Checks:", Links: checks(active, propActiveCheck)},
+		{Name: "# Passive Host / Service Checks:", Links: checks(passive, propPassiveCheck)},
 	}
 }
 

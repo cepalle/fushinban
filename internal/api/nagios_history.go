@@ -91,5 +91,6 @@ func (h cgiHistory) Downtimes(ctx context.Context, t nagcgi.Target) ([]domain.Do
 }
 
 func (h cgiHistory) Availability(ctx context.Context, t nagcgi.Target, p sla.Period, includeSoft bool, prepare func(*sla.Meter)) ([]sla.Availability, error) {
-	return h.server.measureAvailability(ctx, h.scope, reportTarget{host: t.Host, service: t.Service}, p, includeSoft, prepare)
+	return h.server.measureAvailability(ctx, h.scope, reportTarget{host: t.Host, service: t.Service}, p,
+		measuring{includeSoft: includeSoft, ofHosts: true, prepare: prepare})
 }

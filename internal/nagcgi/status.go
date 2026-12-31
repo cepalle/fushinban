@@ -200,7 +200,7 @@ func (s *Site) search(q *statusQuery) {
 
 // chosenHosts returns the hosts that the page is about, whatever their state.
 func (s *Site) chosenHosts(q *statusQuery) []*domain.HostStatus {
-	if q.svcGrp != "" {
+	if q.svcGrp != "" && q.svcGrp != "all" {
 		return s.hostsOf(s.chosenServices(q))
 	}
 	if q.hostGroup != "" && q.hostGroup != "all" {
@@ -215,7 +215,7 @@ func (s *Site) chosenHosts(q *statusQuery) []*domain.HostStatus {
 	for i := range s.State.Hosts {
 		h := &s.State.Hosts[i]
 		switch {
-		case q.hostGroup != "", q.host == "all":
+		case q.hostGroup != "", q.svcGrp != "", q.host == "all":
 		case q.found != nil:
 			if !q.found[h.Name] {
 				continue
@@ -249,23 +249,13 @@ func (s *Site) hostsOf(services []*domain.ServiceStatus) []*domain.HostStatus {
 func (s *Site) chosenServices(q *statusQuery) []*domain.ServiceStatus {
 	var out []*domain.ServiceStatus
 	switch {
-	case q.svcGrp == "all":
-		seen := make(map[domain.ServiceKey]bool)
-		for _, g := range s.serviceGroups() {
-			for _, svc := range s.serviceMembers(&g) {
-				if !seen[svc.Key()] {
-					seen[svc.Key()] = true
-					out = append(out, svc)
-				}
-			}
-		}
-	case q.svcGrp != "":
+	case q.svcGrp != "" && q.svcGrp != "all":
 		for _, g := range s.serviceGroups() {
 			if g.Name == q.svcGrp {
 				out = s.serviceMembers(&g)
 			}
 		}
-	case q.host == "all", q.hostGroup == "all": // even the services whose host is out of reach
+	case q.host == "all", q.hostGroup == "all", q.svcGrp == "all": // even the services whose host is out of reach
 		for i := range s.State.Services {
 			out = append(out, &s.State.Services[i])
 		}
@@ -336,8 +326,11 @@ func (s *Site) totals(q *statusQuery) statusTotals {
 			target.Set(name, value)
 		}
 	}
-	if q.hostGroup != "" || q.svcGrp != "" {
+	if q.style == "hostdetail" {
 		target.Set("style", q.style)
+	}
+	if q.svcTypes != allServiceTypes {
+		target.Set("servicestatustypes", strconv.Itoa(q.svcTypes))
 	}
 	to := func(pairs ...any) string {
 		v := url.Values{}
@@ -368,8 +361,10 @@ func (s *Site) totals(q *statusQuery) statusTotals {
 	t.HostProblems = total{"", class("hostTotals", "PROBLEMS", problems), to("hoststatustypes", hostProblems), problems}
 	t.AllHosts = total{"", "hostTotals", to(), all}
 	problems, all = 0, 0
-	if q.style == "hostdetail" {
-		target.Del("style")
+	target.Del("style")
+	target.Del("servicestatustypes")
+	if q.hostGroup != "" || q.svcGrp != "" {
+		target.Set("style", "detail")
 	}
 	for _, kind := range serviceTypeNames {
 		n := services[kind.bit]
@@ -425,30 +420,15 @@ func (s *Site) icons(st *domain.ServiceStatus, isHost bool) []statusIcon {
 	add(st.DowntimeDepth > 0, "downtime.gif", "This "+kind+" is currently in a period of scheduled downtime", "")
 	name := strings.ToUpper(kind[:1]) + kind[1:]
 	if st.NotesURL != "" {
-		out = append(out, statusIcon{"notes.gif", "View Extra " + name + " Notes", s.expand(st.NotesURL, st), s.Config.NotesURLTarget})
+		out = append(out, statusIcon{"notes.gif", "View Extra " + name + " Notes", External(s.macros(st).text(notesMacro(isHost, "NOTESURL"))), s.Config.NotesURLTarget})
 	}
 	if st.ActionURL != "" {
-		out = append(out, statusIcon{"action.gif", "Perform Extra " + name + " Actions", s.expand(st.ActionURL, st), s.Config.ActionURLTarget})
+		out = append(out, statusIcon{"action.gif", "Perform Extra " + name + " Actions", External(s.macros(st).text(notesMacro(isHost, "ACTIONURL"))), s.Config.ActionURLTarget})
 	}
 	if st.IconImage != "" {
 		out = append(out, statusIcon{"logos/" + st.IconImage, st.IconImageAlt, about, ""})
 	}
 	return out
-}
-
-// expand replaces the macros that the addresses of notes and actions hold.
-func (s *Site) expand(address string, st *domain.ServiceStatus) template.URL {
-	if !strings.Contains(address, "$") {
-		return External(address)
-	}
-	alias, ip := st.HostName, ""
-	if h := s.hosts[st.HostName]; h != nil {
-		alias, ip = cmp.Or(h.Alias, h.Name), h.Address
-	}
-	return External(strings.NewReplacer(
-		"$HOSTNAME$", url.QueryEscape(st.HostName), "$HOSTALIAS$", url.QueryEscape(alias), "$HOSTADDRESS$", url.QueryEscape(ip),
-		"$SERVICEDESC$", url.QueryEscape(st.Description), "$HOSTDISPLAYNAME$", url.QueryEscape(st.DisplayName),
-	).Replace(address))
 }
 
 // to returns the address of a page.
@@ -527,9 +507,9 @@ func (s *Site) hostRow(h *domain.HostStatus, i int) statusRow {
 func (s *Site) serviceRow(svc *domain.ServiceStatus, i int) statusRow {
 	r := statusRow{
 		HostName: svc.HostName, HostURL: to("extinfo.cgi", "type", "1", "host", svc.HostName),
-		Description: cmp.Or(svc.DisplayName, svc.Description),
+		Description: svc.Description,
 		ServiceURL:  to("extinfo.cgi", "type", "2", "host", svc.HostName, "service", svc.Description),
-		Icons:       s.icons(svc, false), Status: svc.State.String(), Class: "status" + svc.State.String(),
+		Icons:       s.icons(svc, false), Status: svc.State.String(), Class: "status" + svc.State.String() + handledSuffix(svc),
 		LastCheck: s.time(svc.LastCheck), Duration: s.lasting(svc), Output: s.saying(svc),
 		Attempt: strconv.Itoa(max(svc.Attempt, 1)) + "/" + strconv.Itoa(max(svc.MaxAttempts, 1)),
 	}
@@ -793,14 +773,17 @@ func (q *statusQuery) subject() string {
 func (q *statusQuery) links() []link {
 	switch {
 	case q.host != "":
-		who := "For This Host"
 		if q.host == "all" {
-			who = "For All Hosts"
+			return []link{
+				{to("history.cgi", "host", "all"), "View History For All Hosts"},
+				{to("notifications.cgi", "host", "all"), "View Notifications For All Hosts"},
+				{to("status.cgi", "hostgroup", "all", "style", "hostdetail"), "View Host Status Detail For All Hosts"},
+			}
 		}
 		return []link{
-			{to("history.cgi", "host", q.host), "View History " + who},
-			{to("notifications.cgi", "host", q.host), "View Notifications " + who},
-			{to("status.cgi", "hostgroup", "all", "style", "hostdetail"), "View Host Status Detail For All Hosts"},
+			{to("history.cgi", "host", q.host), "View History For This Host"},
+			{to("notifications.cgi", "host", q.host), "View Notifications For This Host"},
+			{to("status.cgi", "host", "all"), "View Service Status Detail For All Hosts"},
 		}
 	default:
 		kind, name, what := "hostgroup", q.hostGroup, "Host Group"

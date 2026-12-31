@@ -12,6 +12,8 @@
 <tr><td class='optBoxItem'>{{if .AskHosts}}<select name='initialassumedhoststate'>
 {{template "options" .Hosts}}</select>{{end}}</td><td class='optBoxItem'><select name='initialassumedservicestate'>
 {{template "options" .Services}}</select></td></tr>
+<tr>{{range .Options}}<td class='optBoxItem'>{{.Label}}</td>{{end}}</tr>
+<tr>{{range .Options}}<td class='optBoxItem'>{{template "field" .}}</td>{{end}}</tr>
 <tr><td class='optBoxItem'>Report period:</td><td></td></tr>
 <tr><td class='optBoxItem'><select name='timeperiod'>
 {{template "options" .Period}}</select></td><td class='optBoxItem'><input type='submit' value='Update'></td></tr>

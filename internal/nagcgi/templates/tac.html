@@ -29,7 +29,7 @@
 {{if .SystemInformation}}<td valign='top' align='right'>
 <table><tr><td class='perfTitle'>&nbsp;<a href='extinfo.cgi?type=4' class='perfTitle'>Monitoring Performance</a></td></tr>
 <tr><td class='perfBox'><table>
-{{range .Figures}}<tr><td class='perfItem'>{{.Name}}</td><td class='perfValue'>{{.Value}}</td></tr>
+{{range .Figures}}<tr><td class='perfItem'>{{.Name}}</td><td class='perfValue'>{{.Value}}{{range $i, $l := .Links}}{{if $i}} / {{end}}<a href='{{.URL}}'>{{.Text}}</a>{{end}}</td></tr>
 {{end}}</table></td></tr></table>
 </td>
 {{end}}</tr></table>

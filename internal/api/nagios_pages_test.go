@@ -56,7 +56,7 @@ func addUser(t *testing.T, st store.AuthStore, name, role, contact string) {
 func TestNagiosPages(t *testing.T) {
 	srv, tokens := cgiServer(t)
 	for request, wants := range map[string][]string{
-		"tac.cgi":    {"Tactical Monitoring Overview", "Network Health"},
+		"tac.cgi":    {"Tactical Status Overview", "Network Health"},
 		"status.cgi": {"Service Status Details For All Hosts", "crit-a", "statusCRITICAL"},
 		"status.cgi?hostgroup=all&style=hostdetail":                     {"Host Status Details For All Host Groups", "down-a"},
 		"status.cgi?hostgroup=all&style=overview":                       {"Web Tier"},

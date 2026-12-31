@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -117,9 +118,18 @@ func (t reportTarget) history(scope *catalog.Scope, p sla.Period) store.HistoryF
 	}
 }
 
+// measuring tells how to compute an availability.
+type measuring struct {
+	includeSoft bool
+	// ofHosts has the downtimes of a host count for its services too, as Nagios does.
+	ofHosts bool
+	prepare func(*sla.Meter) // sets the meter up, unless it is nil
+}
+
 // measureAvailability computes the availability of the objects within reach that are monitored at
-// present. prepare sets the meter up, unless it is nil.
-func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, target reportTarget, p sla.Period, includeSoft bool, prepare func(*sla.Meter)) ([]sla.Availability, error) {
+// present.
+func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, target reportTarget, p sla.Period, how measuring) ([]sla.Availability, error) {
+	includeSoft := how.includeSoft
 	filter := target.history(scope, p)
 	if !includeSoft {
 		filter.StateType = "hard"
@@ -150,7 +160,11 @@ func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, 
 		})
 	}
 	g.Go(func() (err error) {
-		downtimes, err = s.opStore.ListDowntimes(gCtx, target.host, target.service, false)
+		service := target.service
+		if how.ofHosts {
+			service = ""
+		}
+		downtimes, err = s.opStore.ListDowntimes(gCtx, target.host, service, false)
 		return err
 	})
 	g.Go(func() (err error) {
@@ -167,8 +181,8 @@ func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, 
 		planned[o] = append(planned[o], d)
 	}
 	meter := sla.NewMeter(p, includeSoft)
-	if prepare != nil {
-		prepare(meter)
+	if how.prepare != nil {
+		how.prepare(meter)
 	}
 	for i := range hosts {
 		h := &hosts[i]
@@ -185,10 +199,14 @@ func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, 
 			continue
 		}
 		o := sla.Object{Type: domain.ObjectService, HostName: svc.HostName, ServiceDesc: svc.Description}
+		inDowntime := planned[o]
+		if how.ofHosts {
+			inDowntime = slices.Concat(inDowntime, planned[sla.Object{Type: domain.ObjectHost, HostName: svc.HostName}])
+		}
 		if includeSoft {
-			meter.Track(o, svc.State.String(), svc.LastStateChange, planned[o])
+			meter.Track(o, svc.State.String(), svc.LastStateChange, inDowntime)
 		} else {
-			meter.Track(o, svc.LastHardState.String(), svc.LastHardStateChange, planned[o])
+			meter.Track(o, svc.LastHardState.String(), svc.LastHardStateChange, inDowntime)
 		}
 	}
 	for i := range initial {
@@ -228,7 +246,7 @@ func (s *Server) handleReportAvailability(w http.ResponseWriter, r *http.Request
 		return
 	}
 	includeSoft := queryFlag(r, "include_soft")
-	items, err := s.measureAvailability(r.Context(), scope, target, period, includeSoft, nil)
+	items, err := s.measureAvailability(r.Context(), scope, target, period, measuring{includeSoft: includeSoft})
 	if err != nil {
 		s.writeInternalError(w, r, "availability report failed", err)
 		return

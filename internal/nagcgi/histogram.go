@@ -129,7 +129,7 @@ func (s *Site) Histogram(ctx context.Context, o Options) (*Page, error) {
 		}
 		d.Lists = append([]input{{Label: "Report period:", Name: "timeperiod", Choices: append([]choice{{Text: "[ Current time range ]"}}, standardPeriods...)}},
 			histogramInputs(o, target.Service != "")...)
-		return s.page("graph", o, frame{Class: class, Title: histogramTitle, Links: s.reportLinks(target, p), Data: d})
+		return s.page("graph", o, frame{Class: class, Title: target.kind() + histogramTitle, Links: s.reportLinks("histogram.cgi", target, p), Data: d})
 	}
 
 	by := breakdownOf(o)

@@ -5,6 +5,7 @@ package nagcgi
 import (
 	"cmp"
 	"fmt"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,9 +29,17 @@ var objectKinds = []choice{
 // objectTable is a kind of object of the configuration, one a row.
 type objectTable struct {
 	Title, Kind, Expand string
+	Ask                 string // what the form asks the name of
 	Columns             []string
-	Rows                [][]objectCell
+	Rows                []objectRow
 	Kinds               []choice
+}
+
+// objectRow is a line of the table. Links to its object end with "#" and the ID.
+type objectRow struct {
+	ID    string
+	More  bool // the rest of the object above
+	Cells []objectCell
 }
 
 type objectCell []link
@@ -54,6 +63,31 @@ func commandCell(command string) objectCell {
 		return nil
 	}
 	return about("command", command)
+}
+
+// ofService links a service to its definition, among those of its host.
+func ofService(host, description string) link {
+	return link{to("config.cgi", "type", "services", "expand", host) + "#" + url.PathEscape(host+";"+description), description}
+}
+
+func mailbox(address string) objectCell {
+	if address == "" {
+		return nil
+	}
+	return objectCell{{"mailto:" + url.PathEscape(address), address}}
+}
+
+// coordinates writes numbers separated by commas with two decimals.
+func coordinates(raw string) objectCell {
+	parts := strings.Split(raw, ",")
+	for i, part := range parts {
+		n, err := strconv.ParseFloat(strings.TrimSpace(part), 64)
+		if err != nil {
+			return plain(raw)
+		}
+		parts[i] = strconv.FormatFloat(n, 'f', 2, 64)
+	}
+	return plain(strings.Join(parts, ","))
 }
 
 func people(contacts, groups []string) objectCell {
@@ -141,6 +175,14 @@ func (s *Site) Configuration(o Options, objects *catalog.Objects) (*Page, error)
 		return s.Refused(o, "config", title, "the configuration information you requested")
 	}
 	d := objectTable{Kind: o.Get("type"), Expand: o.Get("expand")}
+	d.Ask = map[string]string{
+		"services": "Show Only Services Named or on Host:", "hostdependencies": "Show Only Dependencies on/of Host:",
+		"servicedependencies": "Show Only Dependencies with Host:", "hostescalations": "Show Only Escalations for Host:",
+		"serviceescalations": "Show Only Escalations on Host:", "command": "", "": "",
+	}[d.Kind]
+	if d.Ask == "" && d.Kind != "" && d.Kind != "command" {
+		d.Ask = "Show Only:"
+	}
 	for _, kind := range objectKinds {
 		kind.Selected = kind.Value == d.Kind
 		if kind.Selected {
@@ -164,7 +206,9 @@ func (s *Site) Configuration(o Options, objects *catalog.Objects) (*Page, error)
 // wanted reports whether an object is the one asked for, or any when none is.
 func (t *objectTable) wanted(name string) bool { return t.Expand == "" || t.Expand == name }
 
-func (t *objectTable) add(cells ...objectCell) { t.Rows = append(t.Rows, cells) }
+func (t *objectTable) add(id string, cells ...objectCell) {
+	t.Rows = append(t.Rows, objectRow{ID: id, Cells: cells})
+}
 
 func (t *objectTable) fill(objects *catalog.Objects) {
 	switch t.Kind {
@@ -182,7 +226,7 @@ func (t *objectTable) fill(objects *catalog.Objects) {
 		t.Columns = []string{"Group Name", "Description", "Contact Members"}
 		for i := range objects.ContactGroups {
 			if g := &objects.ContactGroups[i]; t.wanted(g.Name) {
-				t.add(plain(g.Name), plain(g.Alias), about("contacts", g.Members...))
+				t.add(g.Name, plain(g.Name), plain(g.Alias), about("contacts", g.Members...))
 			}
 		}
 	case "timeperiods":
@@ -191,7 +235,7 @@ func (t *objectTable) fill(objects *catalog.Objects) {
 		t.Columns = []string{"Command Name", "Command Line"}
 		for i := range objects.Commands {
 			if c := &objects.Commands[i]; t.wanted(c.Name) {
-				t.add(plain(c.Name), plain(c.CommandLine))
+				t.add(c.Name, plain(c.Name), plain(c.CommandLine))
 			}
 		}
 	case "command":
@@ -220,7 +264,7 @@ func (t *objectTable) hosts(objects *catalog.Objects) {
 		if !t.wanted(h.Name) {
 			continue
 		}
-		t.add(about("services", h.Name), plain(h.Alias), plain(h.Address), plain(strconv.Itoa(h.Importance)),
+		t.add(h.Name, about("services", h.Name), plain(h.Alias), plain(h.Address), plain(strconv.Itoa(h.Importance)),
 			plain(strconv.Itoa(h.Importance+importance[h.Name])), about("hosts", h.Parents...), plain(strconv.Itoa(h.MaxCheckAttempts)),
 			interval(h.CheckInterval), interval(h.RetryInterval), commandCell(h.CheckCommand), about("timeperiods", h.CheckPeriod),
 			boolean(h.ObsessOver), boolean(h.ActiveChecksEnabled), boolean(h.PassiveChecksEnabled), boolean(h.CheckFreshness),
@@ -229,7 +273,7 @@ func (t *objectTable) hosts(objects *catalog.Objects) {
 			commandCell(h.EventHandler), about("timeperiods", h.EventHandlerPeriod), boolean(h.EventHandlerEnabled),
 			hostStateNames.cell(h.StalkingOptions, false), boolean(h.FlapDetectionEnabled), threshold(h.LowFlapThreshold),
 			threshold(h.HighFlapThreshold), hostStateNames.cell(h.FlapDetectionOptions, true), unlessNo(h.ProcessPerformanceData),
-			plain(h.Notes), plain(h.NotesURL), plain(h.ActionURL), plain(h.Coords2D), plain(h.Coords3D), plain(h.StatusMapImage),
+			plain(h.Notes), plain(h.NotesURL), plain(h.ActionURL), plain(h.Coords2D), coordinates(h.Coords3D), plain(h.StatusMapImage),
 			plain(h.VRMLImage), plain(h.IconImage), plain(h.IconImageAlt), retention(h.RetainStatusInformation, h.RetainNonStatusInformation))
 	}
 }
@@ -243,10 +287,10 @@ func (t *objectTable) services(objects *catalog.Objects) {
 		"Logo Image|Image Alt|Retention Options", "|")
 	for i := range objects.Services {
 		v := &objects.Services[i]
-		if !t.wanted(v.HostName) {
+		if !t.wanted(v.HostName) && !t.wanted(v.Description) {
 			continue
 		}
-		t.add(about("hosts", v.HostName), plain(v.Description), plain(strconv.Itoa(v.Importance)), plain(strconv.Itoa(v.MaxCheckAttempts)),
+		t.add(v.HostName+";"+v.Description, about("hosts", v.HostName), plain(v.Description), plain(strconv.Itoa(v.Importance)), plain(strconv.Itoa(v.MaxCheckAttempts)),
 			interval(v.CheckInterval), interval(v.RetryInterval), commandCell(v.CheckCommand), about("timeperiods", v.CheckPeriod),
 			boolean(true), boolean(v.IsVolatile), boolean(v.ObsessOver), boolean(v.ActiveChecksEnabled), boolean(v.PassiveChecksEnabled),
 			boolean(v.CheckFreshness), freshness(v.FreshnessThreshold), people(v.Contacts, v.ContactGroups), boolean(v.NotificationsEnabled),
@@ -263,7 +307,7 @@ func (t *objectTable) hostGroups(objects *catalog.Objects) {
 	t.Columns = []string{"Group Name", "Description", "Host Members", "Contacts/Groups", "Notes", "Notes URL", "Action URL"}
 	for i := range objects.HostGroups {
 		if g := &objects.HostGroups[i]; t.wanted(g.Name) {
-			t.add(plain(g.Name), plain(g.Alias), about("hosts", g.Members...), people(g.Contacts, g.ContactGroups),
+			t.add(g.Name, plain(g.Name), plain(g.Alias), about("hosts", g.Members...), people(g.Contacts, g.ContactGroups),
 				plain(g.Notes), plain(g.NotesURL), plain(g.ActionURL))
 		}
 	}
@@ -278,9 +322,11 @@ func (t *objectTable) serviceGroups(objects *catalog.Objects) {
 		}
 		members := make(objectCell, 0, len(g.Members))
 		for _, key := range g.Members {
-			members = append(members, link{to("config.cgi", "type", "services", "expand", key.HostName), key.HostName + " / " + key.Description})
+			member := ofService(key.HostName, key.Description)
+			member.Text = key.HostName + " / " + key.Description
+			members = append(members, member)
 		}
-		t.add(plain(g.Name), plain(g.Alias), members, people(g.Contacts, g.ContactGroups), plain(g.Notes), plain(g.NotesURL), plain(g.ActionURL))
+		t.add(g.Name, plain(g.Name), plain(g.Alias), members, people(g.Contacts, g.ContactGroups), plain(g.Notes), plain(g.NotesURL), plain(g.ActionURL))
 	}
 }
 
@@ -293,7 +339,7 @@ func (t *objectTable) contacts(objects *catalog.Objects) {
 		if !t.wanted(c.Name) {
 			continue
 		}
-		t.add(plain(c.Name), plain(c.Alias), plain(c.Email), plain(c.Pager), plain(strconv.Itoa(c.MinimumImportance)),
+		t.add(c.Name, plain(c.Name), plain(c.Alias), mailbox(c.Email), plain(c.Pager), plain(strconv.Itoa(c.MinimumImportance)),
 			serviceNotified.cell(c.ServiceNotificationOptions, true), hostNotified.cell(c.HostNotificationOptions, true),
 			about("timeperiods", c.ServiceNotificationPeriod), about("timeperiods", c.HostNotificationPeriod),
 			about("command", c.ServiceNotificationCommands...), about("command", c.HostNotificationCommands...),
@@ -308,14 +354,15 @@ func (t *objectTable) timePeriods(objects *catalog.Objects) {
 		if !t.wanted(p.Name) {
 			continue
 		}
-		first := []objectCell{plain(p.Name), plain(p.Alias), about("timeperiods", p.Exclude...)}
+		row := objectRow{ID: p.Name, Cells: []objectCell{plain(p.Name), plain(p.Alias), about("timeperiods", p.Exclude...)}}
 		line := func(days, times string) {
-			t.add(append(first, plain(days), plain(times))...)
-			first = []objectCell{nil, nil, nil}
+			row.Cells = append(row.Cells, plain(days), plain(times))
+			t.Rows = append(t.Rows, row)
+			row = objectRow{More: true, Cells: make([]objectCell, 3, 5)}
 		}
 		for j := range p.Exceptions {
 			days, times := nagfmt.SplitException(p.Exceptions[j].Raw)
-			line(days, strings.ReplaceAll(strings.ReplaceAll(times, "-", " - "), ",", ", "))
+			line(days, withSeconds(times))
 		}
 		for day := time.Sunday; day <= time.Saturday; day++ {
 			var times []string
@@ -326,7 +373,21 @@ func (t *objectTable) timePeriods(objects *catalog.Objects) {
 				line(strings.ToLower(day.String()), strings.Join(times, ", "))
 			}
 		}
+		if !row.More {
+			line("", "")
+		}
 	}
+}
+
+// withSeconds writes time ranges, "09:00-17:00,20:00-24:00", as the table does.
+func withSeconds(ranges string) string {
+	list := strings.Split(ranges, ",")
+	for i, r := range list {
+		if from, until, ok := strings.Cut(strings.TrimSpace(r), "-"); ok {
+			list[i] = strings.TrimSpace(from) + ":00 - " + strings.TrimSpace(until) + ":00"
+		}
+	}
+	return strings.Join(list, ", ")
 }
 
 // expansion shows what a check command runs, once its arguments are in place.
@@ -338,21 +399,21 @@ func (t *objectTable) expansion(objects *catalog.Objects) {
 	case t.Expand == "":
 		return
 	case i < 0:
-		t.add(plain(parts[0]), plain("This command is not defined."))
+		t.add("", plain(parts[0]), plain("This command is not defined."))
 		return
 	}
 	line := objects.Commands[i].CommandLine
-	t.add(plain(parts[0]), plain(line))
+	t.add("", plain(parts[0]), plain(line))
 	for n, value := range parts[1:] {
 		macro := "$ARG" + strconv.Itoa(n+1) + "$"
 		if !strings.Contains(line, macro) {
-			t.add(plain(macro), plain(value+" (not used by the command)"))
+			t.add("", plain(macro), plain(value+" (not used by the command)"))
 			continue
 		}
-		t.add(plain(macro), plain(value))
+		t.add("", plain(macro), plain(value))
 		line = strings.ReplaceAll(line, macro, value)
 	}
-	t.add(plain("->"), plain(line))
+	t.add("", plain("->"), plain(line))
 }
 
 // splitCommand separates a command from its arguments: "\!" is not a separator.
@@ -378,8 +439,8 @@ func (t *objectTable) dependencies(objects *catalog.Objects) {
 				continue
 			}
 			for _, f := range []failure{{"Notification", d.NotificationFailureCriteria}, {"Check Execution", d.ExecutionFailureCriteria}} {
-				if len(f.criteria) > 0 {
-					t.add(about("hosts", d.DependentHostName), about("hosts", d.HostName), plain(f.kind),
+				if len(f.criteria) > 0 && !slices.Contains(f.criteria, "n") {
+					t.add("", about("hosts", d.DependentHostName), about("hosts", d.HostName), plain(f.kind),
 						about("timeperiods", d.DependencyPeriod), hostStateNames.cell(f.criteria, false))
 				}
 			}
@@ -393,15 +454,26 @@ func (t *objectTable) dependencies(objects *catalog.Objects) {
 			continue
 		}
 		for _, f := range []failure{{"Notification", d.NotificationFailureCriteria}, {"Check Execution", d.ExecutionFailureCriteria}} {
-			if len(f.criteria) > 0 {
-				t.add(about("hosts", d.DependentHostName), plain(d.DependentServiceDescription), about("hosts", d.HostName),
-					plain(d.ServiceDescription), plain(f.kind), about("timeperiods", d.DependencyPeriod), serviceStateNames.cell(f.criteria, false))
+			if len(f.criteria) > 0 && !slices.Contains(f.criteria, "n") {
+				t.add("", about("hosts", d.DependentHostName), objectCell{ofService(d.DependentHostName, d.DependentServiceDescription)}, about("hosts", d.HostName),
+					objectCell{ofService(d.HostName, d.ServiceDescription)}, plain(f.kind), about("timeperiods", d.DependencyPeriod), serviceStateNames.cell(f.criteria, false))
 			}
 		}
 	}
 }
 
 func (t *objectTable) escalations(objects *catalog.Objects) {
+	// An escalation without a period has that of the notifications of its object.
+	periods := make(map[domain.ServiceKey]string)
+	for i := range objects.Hosts {
+		periods[domain.ServiceKey{HostName: objects.Hosts[i].Name}] = objects.Hosts[i].NotificationPeriod
+	}
+	for i := range objects.Services {
+		periods[objects.Services[i].Key()] = objects.Services[i].NotificationPeriod
+	}
+	period := func(own, host, description string) objectCell {
+		return about("timeperiods", cmp.Or(own, periods[domain.ServiceKey{HostName: host, Description: description}]))
+	}
 	last := func(n int) objectCell {
 		if n == 0 {
 			return plain("Infinity")
@@ -412,8 +484,8 @@ func (t *objectTable) escalations(objects *catalog.Objects) {
 	if t.Kind == "hostescalations" {
 		for i := range objects.HostEscalations {
 			if e := &objects.HostEscalations[i]; t.wanted(e.HostName) {
-				t.add(about("hosts", e.HostName), people(e.Contacts, e.ContactGroups), plain(strconv.Itoa(e.FirstNotification)), last(e.LastNotification),
-					renotification(e.NotificationInterval), about("timeperiods", e.EscalationPeriod), hostEscalatedNames.cell(e.EscalationOptions, true))
+				t.add("", about("hosts", e.HostName), people(e.Contacts, e.ContactGroups), plain(strconv.Itoa(e.FirstNotification)), last(e.LastNotification),
+					renotification(e.NotificationInterval), period(e.EscalationPeriod, e.HostName, ""), hostEscalatedNames.cell(e.EscalationOptions, true))
 			}
 		}
 		return
@@ -421,8 +493,8 @@ func (t *objectTable) escalations(objects *catalog.Objects) {
 	t.Columns = slices.Insert(t.Columns, 1, "Description")
 	for i := range objects.ServiceEscalations {
 		if e := &objects.ServiceEscalations[i]; t.wanted(e.HostName) {
-			t.add(about("hosts", e.HostName), plain(e.ServiceDescription), people(e.Contacts, e.ContactGroups), plain(strconv.Itoa(e.FirstNotification)),
-				last(e.LastNotification), renotification(e.NotificationInterval), about("timeperiods", e.EscalationPeriod),
+			t.add("", about("hosts", e.HostName), objectCell{ofService(e.HostName, e.ServiceDescription)}, people(e.Contacts, e.ContactGroups), plain(strconv.Itoa(e.FirstNotification)),
+				last(e.LastNotification), renotification(e.NotificationInterval), period(e.EscalationPeriod, e.HostName, e.ServiceDescription),
 				serviceEscalated.cell(e.EscalationOptions, true))
 		}
 	}

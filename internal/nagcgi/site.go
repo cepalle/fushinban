@@ -40,6 +40,7 @@ type Site struct {
 	hosts    map[string]*domain.HostStatus
 	services map[string][]*domain.ServiceStatus
 	comments map[domain.ServiceKey][]nagfmt.Comment
+	settings domain.GlobalSettings
 }
 
 // Page is what a CGI answers.
@@ -114,6 +115,7 @@ func (o Options) without(names ...string) Options {
 // Prepare sorts what the state holds and indexes it. It comes before any page.
 func (s *Site) Prepare() {
 	Sort(&s.State.RetentionSnapshot)
+	s.settings = s.State.Catalog.Settings()
 	s.hosts = make(map[string]*domain.HostStatus, len(s.State.Hosts))
 	for i := range s.State.Hosts {
 		s.hosts[s.State.Hosts[i].Name] = &s.State.Hosts[i]

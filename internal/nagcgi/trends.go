@@ -82,7 +82,7 @@ func (s *Site) Trends(ctx context.Context, o Options) (*Page, error) {
 	shown := o.without("timeperiod").changed("t1", unixText(p.From), "t2", unixText(p.To))
 	d := graphPage{
 		Subject: target.name(""), Range: s.rangeText(p), Image: with(shown, "trends.cgi", "createimage", ""), CGI: "trends.cgi",
-		Hidden: remember(shown, "initialassumedhoststate", "initialassumedservicestate", "timeperiod", "zoom"),
+		Hidden: remember(shown, "initialassumedhoststate", "initialassumedservicestate", "timeperiod", "zoom", "assumeinitialstates", "includesoftstates"),
 	}
 	if !o.Has("nomap") {
 		d.Areas = s.trendsAreas(shown, p, states, segments, !o.Has("nopopups"), max(o.Int("zoom", 4), 1))
@@ -93,11 +93,13 @@ func (s *Site) Trends(ctx context.Context, o Options) (*Page, error) {
 	}
 	periods := append([]choice{{Text: "[ Current time range ]"}}, standardPeriods...)
 	d.Lists = []input{
-		{Label: "First assumed state:", Name: option, Choices: assumedChoices(o, target.Service == "")},
+		{Label: "First assumed " + strings.ToLower(target.kind()) + "state:", Name: option, Choices: assumedChoices(o, target.Service == "")},
 		{Label: "Report period:", Name: "timeperiod", Choices: append(periods, choice{Value: "nextproblem", Text: next})},
 		{Label: "Zoom factor:", Name: "zoom", Choices: zooms(o)},
+		yesNo("Assume initial states:", "assumeinitialstates", o.Yes("assumeinitialstates", true)),
+		yesNo("Include soft states:", "includesoftstates", o.Yes("includesoftstates", false)),
 	}
-	return s.page("graph", o, frame{Class: class, Title: trendsTitle, Links: s.reportLinks(target, p), Data: d})
+	return s.page("graph", o, frame{Class: class, Title: target.kind() + "State " + trendsTitle, Links: s.reportLinks("trends.cgi", target, p), Data: d})
 }
 
 func zooms(o Options) []choice {

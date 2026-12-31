@@ -70,7 +70,7 @@ func (s *Server) nagiosRoutes(m *http.ServeMux) {
 			m.HandleFunc("POST "+dir+name, h)
 		}
 		for _, cgi := range []*nagiosCGI{statusJSON, objectJSON, archiveJSON} {
-			both(cgi.name, s.cgiLimiter.Middleware(s.cgiAuth(s.handleNagiosCGI(cgi))))
+			m.HandleFunc("POST "+dir+cgi.name, s.nagiosJSON(cgi))
 		}
 		for name, render := range s.nagiosPages() {
 			both(name, s.cgiLimiter.Middleware(s.cgiAuth(s.handleNagiosPage(name, render))))
@@ -81,6 +81,10 @@ func (s *Server) nagiosRoutes(m *http.ServeMux) {
 	m.Handle("GET /nagios", index)
 	m.Handle("GET /nagios/{$}", index)
 	m.HandleFunc("GET /nagios/{path...}", s.handleNagiosFile)
+}
+
+func (s *Server) nagiosJSON(cgi *nagiosCGI) http.HandlerFunc {
+	return s.cgiLimiter.Middleware(s.cgiAuth(s.handleNagiosCGI(cgi)))
 }
 
 const maxNagiosForm = 1 << 20

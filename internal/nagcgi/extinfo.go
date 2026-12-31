@@ -61,6 +61,7 @@ type variable struct {
 	Name  string
 	Value any
 	Class string
+	Links []link // instead of a value
 }
 
 // action is a command that a page proposes.
@@ -184,7 +185,7 @@ func (s *Site) objectInfo(o Options) (*Page, error) {
 	if st == nil {
 		return s.Refused(o, "extinfo", title, "information for this "+strings.ToLower(kind))
 	}
-	d := objectPage{Kind: kind, HostID: host, Notes: st.Notes, Commands: !s.Rights.ReadOnly}
+	d := objectPage{Kind: kind, HostID: host, Notes: s.macros(st).text(notesMacro(kind == "Host", "NOTES")), Commands: !s.Rights.ReadOnly}
 	if kind == "Service" {
 		d.Title, d.OnHost = cmp.Or(st.DisplayName, description), host
 		if h != nil {
@@ -526,18 +527,20 @@ func (s *Site) groupInfo(o Options) (*Page, error) {
 	name := o.Get(param)
 	d := groupPage{Kind: kind, Name: name, Commands: !s.Rights.ReadOnly && (s.Scope.Unrestricted() || s.Rights.HostCommands && s.Rights.ServiceCommands)}
 	var notesURL, actionURL string
-	found := false
+	macros, found := s.macros(nil), false
 	if kind == "Hostgroup" {
 		for _, g := range s.hostGroups() {
 			if found = g.Name == name; found {
-				d.Alias, d.Notes, notesURL, actionURL = g.Alias, g.Notes, g.NotesURL, g.ActionURL
+				macros.HostGroup = &g
+				d.Alias, notesURL, actionURL = g.Alias, g.NotesURL, g.ActionURL
 				break
 			}
 		}
 	} else {
 		for _, g := range s.serviceGroups() {
 			if found = g.Name == name; found {
-				d.Alias, d.Notes, notesURL, actionURL = g.Alias, g.Notes, g.NotesURL, g.ActionURL
+				macros.ServiceGroup = &g
+				d.Alias, notesURL, actionURL = g.Alias, g.NotesURL, g.ActionURL
 				break
 			}
 		}
@@ -546,12 +549,12 @@ func (s *Site) groupInfo(o Options) (*Page, error) {
 	if !found {
 		return s.Refused(o, "extinfo", title, "information for this "+param)
 	}
-	macros := strings.NewReplacer("$"+upper+"NAME$", url.QueryEscape(name), "$"+upper+"ALIAS$", url.QueryEscape(d.Alias))
+	d.Notes = macros.text(upper + "NOTES")
 	if actionURL != "" {
-		d.Links = append(d.Links, statusIcon{"action.gif", "Perform Additional Actions On This " + kind, External(macros.Replace(actionURL)), s.Config.ActionURLTarget})
+		d.Links = append(d.Links, statusIcon{"action.gif", "Perform Additional Actions On This " + kind, External(macros.text(upper + "ACTIONURL")), s.Config.ActionURLTarget})
 	}
 	if notesURL != "" {
-		d.Links = append(d.Links, statusIcon{"notes.gif", "View Additional Notes For This " + kind, External(macros.Replace(notesURL)), s.Config.NotesURLTarget})
+		d.Links = append(d.Links, statusIcon{"notes.gif", "View Additional Notes For This " + kind, External(macros.text(upper + "NOTESURL")), s.Config.NotesURLTarget})
 	}
 	for _, c := range [][3]string{
 		{"downtime.gif", "Schedule downtime for all hosts in this ", "SCHEDULE_%s_HOST_DOWNTIME"},
