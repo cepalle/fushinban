@@ -17,7 +17,6 @@ import (
 var legacyNoopDirectives = map[string]bool{
 	"failure_prediction_enabled":     true,
 	"parallelize_check":              true,
-	"can_submit_commands":            true,
 	"is_admin":                       true,
 	"password":                       true,
 	"icon_set":                       true,
@@ -263,7 +262,7 @@ func renderNormalizedBlock(
 		}
 
 		if b.Type != "timeperiod" && legacyNoopDirectives[lk] {
-			if lk == "can_submit_commands" || lk == "is_admin" || lk == "password" {
+			if lk == "is_admin" || lk == "password" {
 				report.Warnings = append(report.Warnings, MigrationItem{
 					Severity: "warning",
 					Category: "directive",

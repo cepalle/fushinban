@@ -58,6 +58,11 @@ type Options struct {
 	// SingleInstance promises that no other installation uses the same database. An only
 	// Scheduler then keeps sending alerts while the database is unreachable.
 	SingleInstance bool
+	// NagiosFiles has the Broker and the Receiver use the files that nagios.cfg names: status.dat,
+	// objects.cache, the log, the command file...
+	NagiosFiles bool
+	// Stop ends the whole program for SHUTDOWN_PROGRAM, nil when the daemons are separate programs.
+	Stop func()
 }
 
 // compiledSnapshot holds an immutable, pre-sorted view of the compiled configuration
@@ -376,9 +381,7 @@ func New(opts Options) (*Daemon, error) {
 	}
 	opts.SatellitesFile = strings.TrimSpace(opts.SatellitesFile)
 	excludedCanonical := buildCanonicalExclusions(opts.SatellitesFile, opts.ExcludeCanonicalFiles)
-	loadFn := func(dir string) (*config.CompiledConfig, config.ValidationResult, error) {
-		return loadDirectoryWithSatellites(dir, opts.SatellitesFile)
-	}
+	loadFn := opts.load().directory
 
 	var peerSchemes map[string]string
 	if len(opts.PeerSchemes) > 0 {
@@ -507,7 +510,7 @@ func (d *Daemon) loadDir(dir string) (*config.CompiledConfig, config.ValidationR
 	if d.loadDirFn != nil {
 		return d.loadDirFn(dir)
 	}
-	return loadDirectoryWithSatellites(dir, d.opts.SatellitesFile)
+	return d.opts.load().directory(dir)
 }
 
 // Active reports whether this Arbiter is currently the active dispatcher.

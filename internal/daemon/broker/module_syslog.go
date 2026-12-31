@@ -42,6 +42,27 @@ type syslogModule struct {
 	timeout  time.Duration
 	pid      int
 	conn     net.Conn
+	// bestEffort leaves out what cannot be sent, as the syslog function of the system does.
+	bestEffort bool
+}
+
+// newLocalSyslog returns the module that use_syslog asks for: it writes to the syslog of this
+// computer what Nagios would.
+func newLocalSyslog(socket string) BrokerModule {
+	return &syslogModule{
+		network: "unixgram", addr: socket, format: "local", facility: 1, // user
+		appName: "nagios", timeout: defaultSyslogTimeout, pid: os.Getpid(), bestEffort: true,
+	}
+}
+
+// localSyslogSocket is where the syslog of this computer listens, "" when there is none.
+func localSyslogSocket() string {
+	for _, path := range []string{"/dev/log", "/var/run/syslog", "/var/run/log"} {
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	}
+	return ""
 }
 
 func (m *syslogModule) setBroker(d *Daemon) { m.broker = d }
@@ -49,6 +70,9 @@ func (m *syslogModule) setBroker(d *Daemon) { m.broker = d }
 func (m *syslogModule) Name() string { return "syslog" }
 
 func (m *syslogModule) Init(_ context.Context, cfg map[string]any) error {
+	if m.format == "local" {
+		return nil
+	}
 	addr := cfgString(cfg, "addr", "address")
 	if addr == "" {
 		host := cfgString(cfg, "host")
@@ -154,6 +178,9 @@ func syslogSeverity(e *nagfmt.Entry) int {
 // message formats an entry; id is the kind of the event the entry comes from.
 func (m *syslogModule) message(e *nagfmt.Entry, id domain.BrokType) []byte {
 	priority, at := m.facility*8+syslogSeverity(e), e.At.UTC()
+	if m.format == "local" {
+		return fmt.Appendf(nil, "<%d>%s %s[%d]: %s", m.facility*8+syslogInfo, e.At.Local().Format(time.Stamp), m.appName, m.pid, e.Text)
+	}
 	if m.format == "rfc3164" {
 		return fmt.Appendf(nil, "<%d>%s %s %s[%d]: %s\n", priority, at.Format(time.Stamp), m.hostname, m.appName, m.pid, e.Text)
 	}
@@ -172,7 +199,11 @@ func (m *syslogModule) HandleBroks(ctx context.Context, broks []domain.Brok) err
 				continue
 			}
 			// When the server does not answer, waiting for it once is enough.
-			if err := m.send(ctx, m.message(&e, b.Type)); err != nil {
+			err := m.send(ctx, m.message(&e, b.Type))
+			if err != nil && m.bestEffort {
+				return nil
+			}
+			if err != nil {
 				return fmt.Errorf("syslog %s: %w", m.addr, err)
 			}
 		}

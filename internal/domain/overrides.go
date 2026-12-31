@@ -19,6 +19,7 @@ const (
 	AttrCheckCommand         Attribute = "check_command"
 	AttrCheckPeriod          Attribute = "check_period"
 	AttrEventHandler         Attribute = "event_handler"
+	AttrEventHandlerPeriod   Attribute = "event_handler_period"
 	AttrNotificationPeriod   Attribute = "notification_period"
 	AttrNotificationOptions  Attribute = "notification_options"
 	AttrNotificationsDelayed Attribute = "notifications_delayed_until" // RFC 3339

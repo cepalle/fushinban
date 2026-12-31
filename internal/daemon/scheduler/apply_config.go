@@ -465,6 +465,7 @@ func (d *Daemon) swapCompiledCatalogLocked(c *precompiledSlice) {
 	d.contacts = c.contacts
 	d.contactGrps = c.contactGrps
 	d.contactGrpPtrs = c.contactGrpPtrs
+	d.contactSums = contactSummaries{}
 	d.hostGroups = c.hostGroups
 	d.svcGroups = c.svcGroups
 	d.notificationWays = c.notificationWays
@@ -614,3 +615,6 @@ func (d *Daemon) buildFSMEvalContextLocked(now time.Time, resultMods []domain.Re
 
 // isOn is for the settings that are off unless said otherwise.
 func isOn(p *bool) bool { return p != nil && *p }
+
+// isOff is for the settings that are on unless said otherwise.
+func isOff(p *bool) bool { return p != nil && !*p }

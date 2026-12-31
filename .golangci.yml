@@ -28,6 +28,9 @@ linters:
   settings:
     exhaustive:
       default-signifies-exhaustive: true
+    misspell:
+      ignore-rules:
+        - agressive # a directive that Nagios accepts under this name too
     errcheck:
       check-blank: true
       exclude-functions:

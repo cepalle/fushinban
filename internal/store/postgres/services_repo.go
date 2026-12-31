@@ -46,7 +46,8 @@ INSERT INTO service_states (
 	has_bp_rule, bp_explanation, active_modulations, scheduler_name, updated_at,
 	scheduler_epoch, brok_seq,
 	last_state, event_id, last_event_id, problem_id, last_problem_id,
-	check_type, ack_type, ack_author, ack_comment, modified_attributes
+	check_type, ack_type, ack_author, ack_comment, modified_attributes,
+	state_times, check_source, notification_id
 ) VALUES (
 	$1,$2,$3,
 	$4,$5,$6,$7,
@@ -62,7 +63,8 @@ INSERT INTO service_states (
 	$40,$41,$42,$43,$44,
 	$45,$46,
 	$48,$49,$50,$51,$52,
-	$53,$54,$55,$56,$57
+	$53,$54,$55,$56,$57,
+	$58,$59,$60
 )
 ON CONFLICT (host_name, description) DO UPDATE SET
 	realm=EXCLUDED.realm,
@@ -95,6 +97,8 @@ ON CONFLICT (host_name, description) DO UPDATE SET
 	check_type=EXCLUDED.check_type, ack_type=EXCLUDED.ack_type,
 	ack_author=EXCLUDED.ack_author, ack_comment=EXCLUDED.ack_comment,
 	modified_attributes=EXCLUDED.modified_attributes,
+	state_times=EXCLUDED.state_times, check_source=EXCLUDED.check_source,
+	notification_id=EXCLUDED.notification_id,
 	is_problem=EXCLUDED.is_problem, is_impact=EXCLUDED.is_impact,
 	source_problems=CASE WHEN service_states.source_problems IS DISTINCT FROM EXCLUDED.source_problems THEN EXCLUDED.source_problems ELSE service_states.source_problems END,
 	impacts=CASE WHEN service_states.impacts IS DISTINCT FROM EXCLUDED.impacts THEN EXCLUDED.impacts ELSE service_states.impacts END,
@@ -156,7 +160,7 @@ WHERE service_metadata.display_name IS DISTINCT FROM EXCLUDED.display_name
    OR service_metadata.custom_vars IS DISTINCT FROM EXCLUDED.custom_vars
 `
 
-// serviceHotArgs builds the 57-column parameter slice for serviceHotUpsertSQL (pre-encoding outside tx).
+// serviceHotArgs builds the 60-column parameter slice for serviceHotUpsertSQL (pre-encoding outside tx).
 func serviceHotArgs(ctx context.Context, codecStore *Store, svc domain.ServiceStatus, epoch, brokSeq int64, pre *preEncodedLongOutput) ([]any, error) {
 	updated := svc.UpdatedAt
 	if updated.IsZero() {
@@ -184,6 +188,7 @@ func serviceHotArgs(ctx context.Context, codecStore *Store, svc domain.ServiceSt
 		epoch, brokSeq, isUnchanged,
 		int(svc.LastState), int64(svc.EventID), int64(svc.LastEventID), int64(svc.ProblemID), int64(svc.LastProblemID),
 		svc.CheckType, svc.AckType, pg(svc.AckAuthor), pg(svc.AckComment), int64(svc.ModifiedAttributes),
+		svc.StateTimes[:], pg(svc.CheckSource), int64(svc.NotificationID),
 	}, nil
 }
 
@@ -222,7 +227,8 @@ const serviceSelectCols = `
 	COALESCE(sm.icon_image, ''), COALESCE(sm.icon_image_alt, ''), COALESCE(sm.coords_2d, ''),
 	ss.scheduler_name, COALESCE(sm.custom_vars, '{}'::jsonb), ss.updated_at,
 	ss.last_state, ss.event_id, ss.last_event_id, ss.problem_id, ss.last_problem_id,
-	ss.check_type, ss.ack_type, ss.ack_author, ss.ack_comment, ss.modified_attributes
+	ss.check_type, ss.ack_type, ss.ack_author, ss.ack_comment, ss.modified_attributes,
+	ss.state_times, ss.check_source, ss.notification_id
 `
 
 const serviceListSelectCols = `
@@ -245,7 +251,8 @@ const serviceListSelectCols = `
 	COALESCE(sm.icon_image, ''), COALESCE(sm.icon_image_alt, ''), COALESCE(sm.coords_2d, ''),
 	ss.scheduler_name, COALESCE(sm.custom_vars, '{}'::jsonb), ss.updated_at,
 	ss.last_state, ss.event_id, ss.last_event_id, ss.problem_id, ss.last_problem_id,
-	ss.check_type, ss.ack_type, ss.ack_author, ss.ack_comment, ss.modified_attributes
+	ss.check_type, ss.ack_type, ss.ack_author, ss.ack_comment, ss.modified_attributes,
+	ss.state_times, ss.check_source, ss.notification_id
 `
 
 func serviceCols(omitLongOutput bool) string {
@@ -268,6 +275,7 @@ func scanServiceRaw(row pgx.Row) (rawServiceRow, error) {
 	var rs rawServiceRow
 	var sgroups, perf, hist, sources, impacts, activeMods, cv []byte
 	var state, stType, lastHard, lastState, bi, effBI int
+	var stateTimes []int64
 	err := row.Scan(
 		&rs.svc.HostName, &rs.svc.Description, &rs.svc.DisplayName, &rs.svc.Realm, &sgroups,
 		&state, &stType, &rs.svc.Attempt, &rs.svc.MaxAttempts,
@@ -285,12 +293,14 @@ func scanServiceRaw(row pgx.Row) (rawServiceRow, error) {
 		&rs.svc.SchedulerName, &cv, &rs.svc.UpdatedAt,
 		&lastState, &rs.svc.EventID, &rs.svc.LastEventID, &rs.svc.ProblemID, &rs.svc.LastProblemID,
 		&rs.svc.CheckType, &rs.svc.AckType, &rs.svc.AckAuthor, &rs.svc.AckComment, &rs.svc.ModifiedAttributes,
+		&stateTimes, &rs.svc.CheckSource, &rs.svc.NotificationID,
 	)
 	if err != nil {
 		return rs, err
 	}
 	rs.svc.State = domain.ServiceState(state)
 	rs.svc.StateType = domain.StateType(stType)
+	copy(rs.svc.StateTimes[:], stateTimes)
 	rs.svc.LastHardState = domain.ServiceState(lastHard)
 	rs.svc.LastState = domain.ServiceState(lastState)
 	rs.svc.BusinessImpact = domain.BusinessImpact(bi)

@@ -102,7 +102,7 @@ define snmptrap {
 
 ## External commands
 
-165 external commands are supported: acknowledge, plan a maintenance, force a check, send a result, and so on. Send them to the command file, through Livestatus, or with the API:
+172 external commands are supported: acknowledge, plan a maintenance, force a check, send a result, and so on. Send them to the command file, through Livestatus, or with the API:
 
 ```bash
 curl -X POST https://monitoring.example.com/api/v1/commands/raw \
@@ -115,7 +115,11 @@ curl -X POST https://monitoring.example.com/api/v1/commands/raw \
 | Interface | Address |
 | --- | --- |
 | JSON CGIs | `/cgi-bin/statusjson.cgi`, `/cgi-bin/objectjson.cgi`, `/cgi-bin/archivejson.cgi`, also under `/nagios`. `?query=help` lists the queries |
-| Query Handler | `--query-socket`, with `@echo`, `@core`, `@wproc` and `@nerd` |
+| Query Handler | `--query-socket`, with `@echo`, `@help`, `@core`, `@wproc` and `@nerd` |
+
+On the Query Handler, `@nerd subscribe servicechecks` gives each check as it ends; `hostchecks` and `opathchecks` exist too. A worker of Nagios can register with `@wproc register`: it then runs checks that start a program, for the Poller of the same process. With separate daemons, give the Poller its own `--query-socket`. A worker that names its `plugin` only gets those.
+
+The files that `nagios.cfg` names can also be [used as Nagios does](https://cepalle.github.io/shinken-go/docs/compatibility/#files-of-nagioscfg).
 
 ## Files for other tools
 

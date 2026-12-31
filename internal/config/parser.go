@@ -43,6 +43,9 @@ type RawBlock struct {
 	attached bool
 	// index is the rank of the block in the configuration.
 	index int
+	// addsContacts and addsContactGroups tell that these lists still begin with "+" once the
+	// templates are merged, and refusesContacts that one of them is "null".
+	addsContacts, addsContactGroups, refusesContacts bool
 }
 
 // RawConfig stores parsed blocks and top-level macros/settings.
@@ -53,6 +56,11 @@ type RawConfig struct {
 	IntervalLength int // what the files set, or 0
 	Source         string
 	Files          []string
+
+	// MainFile is where the main file is, "" without any.
+	MainFile string
+	// UseMainFiles has the files that the main file names read and written, as Nagios does.
+	UseMainFiles bool
 
 	assumed assumedInterval
 }
@@ -277,6 +285,30 @@ var knownNagiosGlobalDirectives = map[string]bool{
 	"state_retention_file":                        true,
 	"log_file":                                    true,
 	"command_file":                                true,
+	"use_agressive_host_checking":                 true,
+	"query_socket":                                true,
+	"host_perfdata_command":                       true,
+	"host_perfdata_file":                          true,
+	"host_perfdata_file_mode":                     true,
+	"host_perfdata_file_template":                 true,
+	"host_perfdata_file_processing_command":       true,
+	"host_perfdata_file_processing_interval":      true,
+	"host_perfdata_process_empty_results":         true,
+	"service_perfdata_command":                    true,
+	"service_perfdata_file":                       true,
+	"service_perfdata_file_mode":                  true,
+	"service_perfdata_file_template":              true,
+	"service_perfdata_file_processing_command":    true,
+	"service_perfdata_file_processing_interval":   true,
+	"service_perfdata_process_empty_results":      true,
+	"perfdata_timeout":                            true,
+	"ocsp_timeout":                                true,
+	"ochp_timeout":                                true,
+	"use_large_installation_tweaks":               true,
+	"website_url":                                 true,
+	"log_current_states":                          true,
+	"time_change_threshold":                       true,
+	"retention_scheduling_horizon":                true,
 }
 
 // IsKnownNagiosGlobalDirective reports whether key is a recognized standard
@@ -531,6 +563,7 @@ func loadMainFile(root *os.Root, rootCanonical, mainCanonical string, rc *RawCon
 		return fmt.Errorf("read %s: %w", mainCanonical, err)
 	}
 	rc.Files = append(rc.Files, mainCanonical)
+	rc.MainFile = mainCanonical
 
 	baseDir := filepath.Dir(mainCanonical)
 	var includes []includeDirective

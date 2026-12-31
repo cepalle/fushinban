@@ -75,10 +75,8 @@ type Journal struct {
 
 // memory is what the last event told about a host, or a service.
 type memory struct {
-	checked   int64 // when it was last checked
-	stateType domain.StateType
-	attempt   int32
-	flapping  bool
+	checked  int64 // when it was last checked
+	flapping bool
 }
 
 // rememberedCommands is far more than the commands that can cross on their way here.
@@ -113,7 +111,7 @@ func (j *Journal) Entries(b *domain.Brok) []Entry {
 			return j.status(b, domain.ObjectService, s, s.State.String())
 		}
 	case domain.BrokStateHistory:
-		if e, ok := decode[domain.StateHistoryEntry](b); ok {
+		if e, ok := decode[domain.StateHistoryEntry](b); ok && !e.First {
 			topic := TopicAlert
 			if e.StateType == domain.StateSoft {
 				topic = TopicRetry
@@ -123,7 +121,7 @@ func (j *Journal) Entries(b *domain.Brok) []Entry {
 	case domain.BrokNotification:
 		if n, ok := decode[domain.NotificationLogEntry](b); ok {
 			if n.NotificationType == domain.NotificationEventHandler {
-				return entry(b, n.OccurredAt, TopicEventHandler, n.ObjectType, n.ServiceDesc, n.State, j.eventHandler(n))
+				return entry(b, n.OccurredAt, TopicEventHandler, n.ObjectType, n.ServiceDesc, n.State, EventHandler(n))
 			}
 			return entry(b, n.OccurredAt, TopicNotification, n.ObjectType, n.ServiceDesc, n.State, Notification(n))
 		}
@@ -171,7 +169,7 @@ func (j *Journal) remember(st *domain.ServiceStatus) (was memory, known bool) {
 	}
 	key := st.Key()
 	was, known = j.objects[key]
-	now := memory{stateType: st.StateType, attempt: int32(min(max(st.Attempt, 0), 1<<20)), flapping: st.Flapping}
+	now := memory{flapping: st.Flapping}
 	if st.LastCheck != nil {
 		now.checked = st.LastCheck.UnixNano()
 	}
@@ -203,11 +201,6 @@ func (j *Journal) status(b *domain.Brok, objType domain.ObjectType, st *domain.S
 		out = append(out, entry(b, b.Timestamp, TopicFlapping, objType, st.Description, state, text)...)
 	}
 	return out
-}
-
-func (j *Journal) eventHandler(n *domain.NotificationLogEntry) string {
-	st := j.objects[domain.ServiceKey{HostName: n.HostName, Description: n.ServiceDesc}]
-	return EventHandler(n, st.stateType, int(st.attempt))
 }
 
 // alreadyReported reports whether another Scheduler told about the same command.

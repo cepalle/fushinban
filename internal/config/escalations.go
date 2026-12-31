@@ -21,6 +21,8 @@ type escalationTerms struct {
 	contacts      []string
 	contactGroups []string
 	time          domain.EscalationTime
+	// addsContacts and addsGroups keep the contacts of the object besides those of the escalation.
+	addsContacts, addsGroups bool
 }
 
 // readEscalation reads the terms of an escalation. ownInterval is the interval of the definitions
@@ -41,6 +43,8 @@ func (b *objectBuilder) readEscalation(blk *RawBlock, ownInterval time.Duration,
 			FirstNotificationTime: units("first_notification_time"),
 			LastNotificationTime:  units("last_notification_time"),
 		},
+		addsContacts: blk.addsContacts,
+		addsGroups:   blk.addsContactGroups,
 	}
 	switch getStr(blk, "notification_interval") {
 	case "":
@@ -64,8 +68,6 @@ func (t *escalationTerms) forHost(name string) domain.HostEscalation {
 		NotificationInterval: t.interval,
 		EscalationPeriod:     t.period,
 		EscalationOptions:    cloneStringSlice(t.options),
-		Contacts:             cloneStringSlice(t.contacts),
-		ContactGroups:        cloneStringSlice(t.contactGroups),
 		EscalationTime:       t.time,
 	}
 }
@@ -79,8 +81,6 @@ func (t *escalationTerms) forService(key domain.ServiceKey) domain.ServiceEscala
 		NotificationInterval: t.interval,
 		EscalationPeriod:     t.period,
 		EscalationOptions:    cloneStringSlice(t.options),
-		Contacts:             cloneStringSlice(t.contacts),
-		ContactGroups:        cloneStringSlice(t.contactGroups),
 		EscalationTime:       t.time,
 	}
 }
@@ -130,7 +130,7 @@ func (b *objectBuilder) buildNamedEscalations() {
 		for _, name := range b.hostEscalations[host] {
 			if t, ok := lookup("host:"+host, name); ok {
 				if t, ok = t.restrictTo(validHostEscOpts); ok {
-					b.cfg.HostEscs = append(b.cfg.HostEscs, t.forHost(host))
+					b.cfg.HostEscs = append(b.cfg.HostEscs, b.hostEscalation(&t, host))
 				}
 			}
 		}
@@ -139,7 +139,7 @@ func (b *objectBuilder) buildNamedEscalations() {
 		for _, name := range b.serviceEscalations[key] {
 			if t, ok := lookup("service:"+key.String(), name); ok {
 				if t, ok = t.restrictTo(validServiceEscOpts); ok {
-					b.cfg.ServiceEscs = append(b.cfg.ServiceEscs, t.forService(key))
+					b.cfg.ServiceEscs = append(b.cfg.ServiceEscs, b.serviceEscalation(&t, key))
 				}
 			}
 		}

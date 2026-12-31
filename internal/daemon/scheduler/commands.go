@@ -75,6 +75,10 @@ func (d *Daemon) runCommandLocked(cmd *domain.ExternalCommand, pre *precomputedR
 	case domain.CmdSaveStateInformation:
 		fx.fullSync = !d.needsHydration
 		return nil
+	case domain.CmdReadStateInformation, domain.CmdRestartProgram, domain.CmdShutdownProgram:
+		// The state is saved as it changes: reading it again would change nothing. The Arbiter
+		// does the rest.
+		return nil
 	default:
 	}
 	if cmd.Kind == domain.CmdChangeAttribute {

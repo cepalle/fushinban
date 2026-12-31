@@ -465,6 +465,14 @@ func (r *HybridRunner) builtinLocked(cmdName string) (fn BuiltinEnvFunc, mayRepl
 	return r.builtins[lookup], false
 }
 
+// HasBuiltin reports whether a command names one of the built-in checks.
+func (r *HybridRunner) HasBuiltin(cmdName string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	fn, _ := r.builtinLocked(cmdName)
+	return fn != nil
+}
+
 // IsExternal reports whether a check starts a program, instead of running in this process. It only
 // serves to count them: Execute verifies the program before it starts it.
 func (r *HybridRunner) IsExternal(req domain.CheckRequest) bool {

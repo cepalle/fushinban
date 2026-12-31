@@ -10,6 +10,9 @@ import (
 	"github.com/cepalle/shinken-go/internal/fsm"
 )
 
+// defaultSchedulingHorizon is the retention_scheduling_horizon of Nagios.
+const defaultSchedulingHorizon = 900 * time.Second
+
 // savedStatus is the status of an object as another process knew it.
 type savedStatus struct {
 	liveStatus
@@ -30,6 +33,8 @@ type loading struct {
 	// degraded is set when the Brokers could not be reached.
 	degraded bool
 	newHosts map[string]bool
+	// lastSaved is when the last status known to the Brokers was saved.
+	lastSaved time.Time
 
 	previousHosts map[string]domain.Host
 	previousSvcs  map[domain.ServiceKey]domain.Service
@@ -51,10 +56,12 @@ func (d *Daemon) newLoading(hydrated *domain.RetentionSnapshot, taken *takeover)
 		for i := range hydrated.Hosts {
 			h := &hydrated.Hosts[i]
 			ld.retained[hostCheckKey(h.Name)] = savedHost(h, retHosts)
+			ld.lastSaved = laterOf(ld.lastSaved, h.UpdatedAt)
 		}
 		for i := range hydrated.Services {
 			s := &hydrated.Services[i]
 			ld.retained[serviceCheckKey(s.Key())] = savedService(s, retSvcs)
+			ld.lastSaved = laterOf(ld.lastSaved, s.UpdatedAt)
 		}
 	}
 	for name, h := range taken.hosts {
@@ -68,6 +75,13 @@ func (d *Daemon) newLoading(hydrated *domain.RetentionSnapshot, taken *takeover)
 		}
 	}
 	return ld
+}
+
+func laterOf(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 func savedHost(h *domain.HostStatus, outputs map[string]precomputedResult) savedStatus {
@@ -212,7 +226,7 @@ func (d *Daemon) restoreLocked(key checkKey, live *liveStatus, known bool, since
 		if keepsStatus && !checkedSince {
 			past, since = &saved, saved.updatedAt
 		}
-		if d.keepsScheduleLocked() {
+		if d.keepsScheduleLocked() && d.clk.Now().Sub(ld.lastSaved) < cmp.Or(d.globalSettings.RetentionSchedulingHorizon, defaultSchedulingHorizon) {
 			*live.nextCheck = domain.CloneTimePtr(*saved.nextCheck)
 		}
 		savedFlags := saved.flags()
@@ -345,9 +359,10 @@ func copyHostState(dst, src *domain.HostStatus) {
 	dst.LastHardState = src.LastHardState
 	dst.LastHardStateChange = domain.CloneTimePtr(src.LastHardStateChange)
 	dst.EventID, dst.LastEventID = src.EventID, src.LastEventID
+	dst.StateTimes, dst.CheckSource = src.StateTimes, src.CheckSource
 	dst.ProblemID, dst.LastProblemID = src.ProblemID, src.LastProblemID
 	dst.LastNotification = domain.CloneTimePtr(src.LastNotification)
-	dst.NotificationNumber = src.NotificationNumber
+	dst.NotificationNumber, dst.NotificationID = src.NotificationNumber, src.NotificationID
 	dst.ProblemStartedAt = domain.CloneTimePtr(src.ProblemStartedAt)
 	dst.Flapping = src.Flapping
 	dst.PercentStateChange = src.PercentStateChange
@@ -373,9 +388,10 @@ func copyServiceState(dst, src *domain.ServiceStatus) {
 	dst.LastHardState = src.LastHardState
 	dst.LastHardStateChange = domain.CloneTimePtr(src.LastHardStateChange)
 	dst.EventID, dst.LastEventID = src.EventID, src.LastEventID
+	dst.StateTimes, dst.CheckSource = src.StateTimes, src.CheckSource
 	dst.ProblemID, dst.LastProblemID = src.ProblemID, src.LastProblemID
 	dst.LastNotification = domain.CloneTimePtr(src.LastNotification)
-	dst.NotificationNumber = src.NotificationNumber
+	dst.NotificationNumber, dst.NotificationID = src.NotificationNumber, src.NotificationID
 	dst.ProblemStartedAt = domain.CloneTimePtr(src.ProblemStartedAt)
 	dst.Flapping = src.Flapping
 	dst.PercentStateChange = src.PercentStateChange

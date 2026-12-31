@@ -306,6 +306,7 @@ func (c *Config) Contacts() *Table {
 				"service_notification_period":   ct.ServiceNotificationPeriod,
 				"host_notifications_enabled":    ct.HostNotificationsEnabled,
 				"service_notifications_enabled": ct.ServiceNotificationsEnabled,
+				"can_submit_commands":           orTrue(ct.CanSubmitCommands),
 				"retain_status_information":     orTrue(ct.RetainStatusInformation),
 				"retain_nonstatus_information":  orTrue(ct.RetainNonStatusInformation),
 				"minimum_value":                 ct.MinimumImportance,

@@ -95,6 +95,8 @@ type PushConfigRequest struct {
 	MaxCheckResultFileAge *time.Duration `json:"max_check_result_file_age,omitempty"`
 	// SNMPTraps tells a Receiver what to do with the SNMP traps.
 	SNMPTraps *domain.SNMPTrapConfig `json:"snmp_traps,omitempty"`
+	// Files tells a Broker and a Receiver which files of nagios.cfg to use, nil for none.
+	Files *domain.FilesInUse `json:"files,omitempty"`
 }
 
 // LeaseChecksRequest requests up to Max due checks from a Scheduler.

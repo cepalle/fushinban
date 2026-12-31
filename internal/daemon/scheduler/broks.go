@@ -544,7 +544,7 @@ func (d *Daemon) appendOnlyLocked(after, last uint64, limit int) []domain.Brok {
 			break
 		}
 		switch b.Type {
-		case domain.BrokNotification, domain.BrokStateHistory, domain.BrokPerfdata, domain.BrokExternalCommand:
+		case domain.BrokNotification, domain.BrokStateHistory, domain.BrokPerfdata, domain.BrokExternalCommand, domain.BrokPerfdataLine:
 			out = append(out, *b)
 		default:
 		}

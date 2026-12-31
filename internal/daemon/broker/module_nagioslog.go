@@ -85,7 +85,7 @@ func (m *nagiosLogModule) Init(_ context.Context, cfg map[string]any) error {
 		}
 		m.rotation = &r
 	}
-	m.out, err = openRotatingAppendFile(cfgString(cfg, "path"), m.name, maxBytes)
+	m.out, err = openRotatingAppendFile(cfg, m.name, maxBytes)
 	if err != nil {
 		return err
 	}
@@ -152,7 +152,10 @@ func (m *nagiosLogModule) rotateIfDue(ctx context.Context, settings *domain.Glob
 		return fmt.Errorf("rotate the log: %w", err)
 	}
 	m.fileSince = now
-	lines, err := m.states(ctx, "CURRENT", now)
+	var lines []string
+	if on := settings.LogCurrentStates; on == nil || *on {
+		lines, err = m.states(ctx, "CURRENT", now)
+	}
 	return errors.Join(err, m.out.writeLines(append([]string{
 		nagfmt.Stamped(now, "LOG ROTATION: "+rotation.label),
 		nagfmt.Stamped(now, "LOG VERSION: 2.0"),

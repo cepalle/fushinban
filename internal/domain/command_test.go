@@ -61,6 +61,7 @@ func TestEverywhereTellsWhoMustSeeACommand(t *testing.T) {
 		{Kind: CmdCancelDowntimes, Comment: "x"},
 		{Kind: CmdDeleteComment, TargetID: "x"},
 		{Kind: CmdSaveStateInformation},
+		{Kind: CmdRestartProgram},
 	}
 	for _, c := range everywhere {
 		if !c.Everywhere() {

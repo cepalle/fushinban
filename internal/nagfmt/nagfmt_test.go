@@ -135,6 +135,41 @@ func TestStatusTellsTheLiveState(t *testing.T) {
 	expect(t, block(t, out, "hostcomment", 0), map[string]string{"comment_data": "see ticket", "author": "bob", "persistent": "1", "entry_time": "1800000000"})
 }
 
+func TestStatusTellsTheSettingsAndTheActivity(t *testing.T) {
+	s := sampleState(t)
+	checked := now.Add(-time.Minute)
+	s.Hosts[1].StateTimes = [4]int64{5, 6, 7}
+	s.Services[0].LastCheck, s.Services[0].CheckType = &checked, 1
+	s.Services[0].LastNotification, s.Services[0].NotificationNumber, s.Services[0].NotificationID = &checked, 2, 33
+	s.Settings = SettingsOf(&catalog.Objects{
+		Hosts:    []domain.Host{{Name: "web", CheckPeriod: "24x7", CheckInterval: 5 * time.Minute, Importance: 4, CustomVars: map[string]string{"_RACK": "R1", "_ROOM": "B"}}},
+		Services: []domain.Service{{HostName: "web", Description: "HTTP", NotificationInterval: 10 * time.Minute, NotificationPeriod: "work", ObsessOver: true}},
+	})
+	s.Overrides = append(s.Overrides,
+		domain.RuntimeOverride{Scope: domain.ScopeObject, HostName: "web", Attribute: "_RACK", Value: "R9"},
+		domain.RuntimeOverride{Scope: domain.ScopeObject, HostName: "web", Attribute: domain.AttrCheckPeriod, Value: "nights"},
+	)
+	s.Activity = new(Activity)
+	s.Activity.Note(brok(t, domain.BrokNotification, domain.NotificationLogEntry{HostName: "web", ServiceDesc: "HTTP", ContactName: "alice"}))
+	s.Activity.Note(brok(t, domain.BrokExternalCommand, domain.ExternalCommandLog{Line: "X"}))
+	s.Activity.Observe(s)
+	s.Activity.Observe(s) // counts nothing twice
+	out := Status(s)
+	expect(t, block(t, out, "programstatus", 0), map[string]string{
+		"active_scheduled_host_check_stats": "1,1,1", "passive_service_check_stats": "1,1,1", "active_scheduled_service_check_stats": "0,0,0",
+		"external_command_stats": "1,1,1",
+	})
+	expect(t, block(t, out, "hoststatus", 1), map[string]string{
+		"check_period": "nights", "check_interval": "300.000000", "importance": "4", "_RACK": "1;R9", "_ROOM": "0;B",
+		"last_time_up": "5", "last_time_down": "6", "last_time_unreachable": "7", "next_notification": "0", "no_more_notifications": "0",
+	})
+	expect(t, block(t, out, "servicestatus", 0), map[string]string{
+		"notification_period": "work", "next_notification": "1800000540", "current_notification_id": "33", "obsess": "1", "process_performance_data": "1",
+	})
+	expect(t, block(t, out, "contactstatus", 0), map[string]string{"last_host_notification": "0", "last_service_notification": "1800000000"})
+	expect(t, block(t, out, "servicecomment", 0), map[string]string{"entry_type": "4", "comment_data": "on it", "author": "alice"})
+}
+
 func TestDowntimesInForceAndToCome(t *testing.T) {
 	for name, out := range map[string][]byte{"status": Status(sampleState(t)), "retention": Retention(sampleState(t))} {
 		t.Run(name, func(t *testing.T) {
@@ -198,13 +233,14 @@ func TestObjects(t *testing.T) {
 	out := Objects(objects, "test", now)
 	period := block(t, out, "define timeperiod", 0)
 	expect(t, period, map[string]string{"monday": "09:00-12:00,13:00-24:00", "exclude": "holidays"})
-	if !strings.Contains(string(out), "\tdecember 25 00:00-00:00\n") {
+	if !strings.Contains(string(out), "\tdecember 25\t00:00-00:00\n") {
 		t.Errorf("the exception is missing:\n%s", out)
 	}
 	expect(t, block(t, out, "define contact", 0), map[string]string{"address2": "+33", "minimum_importance": "2", "retain_status_information": "1"})
 	host := block(t, out, "define host", 0)
 	expect(t, host, map[string]string{
-		"check_interval": "5", "retry_interval": "0.5", "freshness_threshold": "3600", "low_flap_threshold": "12.5",
+		"check_interval": "5.000000", "retry_interval": "0.500000", "freshness_threshold": "3600", "low_flap_threshold": "12.500000",
+		"initial_state": "o", "stalking_options": "n", "flap_detection_options": "a", "notification_options": "r,d,u,f,s", "process_perf_data": "1",
 		"importance": "3", "_ENV": "prod", "_AREA": "b c",
 	})
 	if _, ok := host["alias"]; ok {
@@ -213,10 +249,10 @@ func TestObjects(t *testing.T) {
 	expect(t, block(t, out, "define service", 0), map[string]string{"parents": "web,DNS,db,SQL"})
 	expect(t, block(t, out, "define servicegroup", 0), map[string]string{"members": "web,HTTP"})
 	expect(t, block(t, out, "define hostdependency", 0), map[string]string{"execution_failure_options": "d,u", "inherits_parent": "1"})
-	expect(t, block(t, out, "define serviceescalation", 0), map[string]string{"notification_interval": "10", "first_notification": "2", "contact_groups": "admins"})
+	expect(t, block(t, out, "define serviceescalation", 0), map[string]string{"notification_interval": "10.000000", "escalation_options": "a", "first_notification": "2", "contact_groups": "admins"})
 
 	objects.IntervalLength = 1
-	expect(t, block(t, Objects(objects, "test", now), "define host", 0), map[string]string{"check_interval": "300", "retry_interval": "30"})
+	expect(t, block(t, Objects(objects, "test", now), "define host", 0), map[string]string{"check_interval": "300.000000", "retry_interval": "30.000000"})
 }
 
 func brok(t *testing.T, typ domain.BrokType, payload any) *domain.Brok {
@@ -254,7 +290,14 @@ func TestJournalWritesTheLinesOfNagios(t *testing.T) {
 		{domain.BrokNotification, domain.NotificationLogEntry{HostName: "db", NotificationType: domain.NotificationDowntimeStart, State: "UP", ContactName: "bob", CommandName: "mail", Output: "x"},
 			"HOST NOTIFICATION: bob;db;DOWNTIMESTART (UP);mail;x"},
 		{domain.BrokNotification, domain.NotificationLogEntry{HostName: "db", NotificationType: domain.NotificationEventHandler, State: "DOWN", CommandName: "restart"},
-			"HOST EVENT HANDLER: db;DOWN;SOFT;1;restart"},
+			"HOST EVENT HANDLER: db;DOWN;HARD;1;restart"}, // recorded by an older version
+		{domain.BrokNotification, domain.NotificationLogEntry{HostName: "db", NotificationType: domain.NotificationEventHandler, State: "DOWN", CommandName: "restart",
+			AlertDetails: domain.AlertDetails{Command: "restart!now", StateType: domain.StateSoft, Attempt: 2, Global: true}},
+			"GLOBAL HOST EVENT HANDLER: db;DOWN;SOFT;2;restart!now"},
+		{domain.BrokNotification, domain.NotificationLogEntry{HostName: "db", NotificationType: domain.NotificationCustom, State: "DOWN", ContactName: "bob", CommandName: "mail", Output: "sent",
+			AlertDetails: domain.AlertDetails{Command: "mail!x", PluginOutput: "no answer", Author: "alice", Comment: "look; now", Attempt: 1}},
+			"HOST NOTIFICATION: bob;db;CUSTOM (DOWN);mail;no answer;alice;look; now"},
+		{domain.BrokStateHistory, domain.StateHistoryEntry{HostName: "db", State: "UP", StateType: domain.StateHard, Attempt: 1, First: true}, ""},
 		{domain.BrokDowntime, domain.Downtime{HostName: "db", ServiceDesc: "SQL", Active: true, StartedAt: &started},
 			"SERVICE DOWNTIME ALERT: db;SQL;STARTED; Service has entered a period of scheduled downtime"},
 		{domain.BrokDowntime, domain.Downtime{HostName: "db", StartedAt: &started},
@@ -296,10 +339,6 @@ func TestJournalNoticesChanges(t *testing.T) {
 	if got := texts(j.Entries(brok(t, domain.BrokServiceStatus, status))); !slices.Equal(got, want) {
 		t.Fatalf("got %q\nwant %q", got, want)
 	}
-	handler := domain.NotificationLogEntry{HostName: "db", ServiceDesc: "SQL", NotificationType: domain.NotificationEventHandler, State: "WARNING", CommandName: "restart"}
-	if got := texts(j.Entries(brok(t, domain.BrokNotification, handler))); got[0] != "[1800000000] SERVICE EVENT HANDLER: db;SQL;WARNING;HARD;3;restart" {
-		t.Fatalf("event handler: %q", got)
-	}
 }
 
 func TestJournalReportsABroadcastCommandOnce(t *testing.T) {
@@ -333,5 +372,16 @@ func TestWantedFollowsTheDirectives(t *testing.T) {
 		if got := tc.entry.Wanted(&gs); got != tc.want {
 			t.Errorf("%+v wanted: %v, want %v", tc.entry, got, tc.want)
 		}
+	}
+}
+
+func TestStatesOfObjectsNeverChecked(t *testing.T) {
+	host := domain.HostStatus{Name: "db", State: domain.HostPending, Output: "waiting"}
+	if got, want := HostState("INITIAL", &host), "INITIAL HOST STATE: db;UP;HARD;1;"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	service := domain.ServiceStatus{HostName: "db", Description: "SQL", State: domain.ServicePending, Output: "waiting"}
+	if got, want := ServiceState("CURRENT", &service), "CURRENT SERVICE STATE: db;SQL;OK;HARD;1;"; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }

@@ -55,6 +55,7 @@ func buildUnconfirmedBrok(req *domain.NotificationRequest, reason string, now ti
 			CommandName:      req.CommandName,
 			Output:           "unconfirmed: " + reason,
 			OccurredAt:       now,
+			AlertDetails:     req.Details(),
 		},
 	}
 }
@@ -268,6 +269,7 @@ func planActionResults(in *actionResultsInput) actionResultsPlan {
 			Output:           r.Output,
 			Success:          r.Success,
 			OccurredAt:       r.SentAt,
+			AlertDetails:     f.entry.Request.Details(),
 		}
 		if entry.OccurredAt.IsZero() {
 			entry.OccurredAt = in.now

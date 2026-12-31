@@ -31,7 +31,7 @@ const (
 		active_checks_enabled passive_checks_enabled initial_state parents realm
 		notifications_enabled notification_interval notification_period notification_options first_notification_delay
 		contacts contact_groups contactgroups escalations
-		event_handler event_handler_enabled low_flap_threshold high_flap_threshold flap_detection_enabled
+		event_handler event_handler_enabled event_handler_period low_flap_threshold high_flap_threshold flap_detection_enabled
 		flap_detection_options stalking_options stalk_on obsess_over process_perf_data process_performance_data
 		retain_status_information retain_nonstatus_information
 		business_impact criticity importance hourly_value poller_tag reactionner_tag triggers labels
@@ -68,8 +68,8 @@ var knownDirectives = map[string]map[string]bool{
 		contact_groups notificationways minimum_importance minimum_value`),
 	"notificationway":   words(everyObject, notifying, "notificationway_name"),
 	"contactgroup":      words(everyObject, groupTexts, "contactgroup_name contactgroup_members"),
-	"hostgroup":         words(everyObject, groupTexts, "hostgroup_name hostgroup_members realm"),
-	"servicegroup":      words(everyObject, groupTexts, "servicegroup_name servicegroup_members"),
+	"hostgroup":         words(everyObject, groupTexts, "hostgroup_name hostgroup_members realm contacts contact_groups contactgroups"),
+	"servicegroup":      words(everyObject, groupTexts, "servicegroup_name servicegroup_members contacts contact_groups contactgroups"),
 	"command":           words(everyObject, "command_name command_line poller_tag timeout"),
 	"realm":             words(everyObject, "realm_name realm_members default"),
 	"hostdependency":    words(everyObject, dependency),
@@ -106,6 +106,7 @@ const (
 // inertDirectives are the directives of Nagios and Shinken that change nothing here, and why.
 var inertDirectives = map[string]string{
 	"failure_prediction_enabled":           "Nagios itself never used it",
+	"failure_prediction_options":           "Nagios itself never used it",
 	"parallelize_check":                    "checks always run in parallel",
 	"icon_set":                             readForDisplay,
 	"vrml_image":                           ownMap,
@@ -122,7 +123,6 @@ var inertDirectives = map[string]string{
 	"initial_output":                       "an object has no output before its first check",
 	"priority":                             "checks run at their time, without any order",
 	"explode_hostgroup":                    "each host of the group depends on the services of the same host",
-	"can_submit_commands":                  consoleUsers,
 	"is_admin":                             consoleUsers,
 	"expert":                               consoleUsers,
 	"password":                             consoleUsers,
@@ -240,7 +240,16 @@ var usedGlobals = words(`accept_passive_host_checks accept_passive_service_check
 	service_skip_check_parent_status soft_state_dependencies timeout_exit_status translate_passive_host_checks
 	use_regexp_matching use_retained_program_state use_retained_scheduling_info use_timezone
 	use_true_regexp_matching auto_reschedule_checks enable_predictive_host_dependency_checks
-	enable_predictive_service_dependency_checks`)
+	enable_predictive_service_dependency_checks host_perfdata_command host_perfdata_file
+	host_perfdata_file_mode host_perfdata_file_processing_command host_perfdata_file_processing_interval
+	host_perfdata_file_template host_perfdata_process_empty_results service_perfdata_command
+	service_perfdata_file service_perfdata_file_mode service_perfdata_file_processing_command
+	service_perfdata_file_processing_interval service_perfdata_file_template
+	service_perfdata_process_empty_results perfdata_timeout ocsp_timeout ochp_timeout
+	use_large_installation_tweaks website_url freshness_check_interval log_current_states
+	time_change_threshold retention_scheduling_horizon auto_rescheduling_interval auto_rescheduling_window
+	cached_service_check_horizon retained_process_host_attribute_mask retained_process_service_attribute_mask
+	retained_contact_host_attribute_mask retained_contact_service_attribute_mask use_syslog`)
 
 // quietGlobals tell where Nagios and Shinken keep their files, how their processes work, or ask for
 // what is always done here. No one misses them.
@@ -251,43 +260,25 @@ var quietGlobals = words(`log_file object_cache_file precached_object_file resou
 	debug_file debug_level debug_verbosity max_debug_file_size p1_file enable_embedded_perl
 	use_embedded_perl_implicitly daemon_dumps_core nagios_user nagios_group shinken_user shinken_group
 	sleep_time service_inter_check_delay_method host_inter_check_delay_method service_interleave_factor
-	max_service_check_spread max_host_check_spread auto_rescheduling_interval auto_rescheduling_window
-	use_large_installation_tweaks free_child_process_memory child_processes_fork_twice
+	max_service_check_spread max_host_check_spread
+	free_child_process_memory child_processes_fork_twice
 	check_for_updates bare_update_checks check_for_orphaned_services check_for_orphaned_hosts
-	event_broker_options retained_process_host_attribute_mask retained_process_service_attribute_mask
-	retained_contact_host_attribute_mask retained_contact_service_attribute_mask use_syslog
-	use_aggressive_host_checking cached_service_check_horizon prefix workdir config_base_dir modules_dir
+	event_broker_options
+	use_aggressive_host_checking use_agressive_host_checking service_reaper_frequency bare_update_check
+	auth_file enable_failure_prediction prefix workdir config_base_dir modules_dir
 	triggers_dir packs_dir share_dir use_local_log log_level local_log idontcareaboutsecurity daemon_enabled
 	graceful_enabled aggressive_memory_management daemon_thread_pool_size cleaning_queues_interval
 	disable_old_nagios_parameters_whining resource_macros_names http_backend use_ssl ca_cert server_cert
 	server_key hard_ssl_name_check human_timestamp_log runners_timeout pack_distribution_file webui_lock_file
 	webui_port webui_host use_multiprocesses_serializer query_socket
-	check_workers loadctl_options website_url cfg_file cfg_dir modified_attributes`)
+	check_workers loadctl_options cfg_file cfg_dir modified_attributes`)
 
-const (
-	metricsOut  = "the Broker keeps the metrics in the database"
-	problemInfo = "the impacts of a problem are always computed"
-)
+const problemInfo = "the impacts of a problem are always computed"
 
 // inertGlobals are the directives of the main file that ask for something not done here, and why.
 var inertGlobals = map[string]string{ //nolint:gosec // names of settings, not credentials
 	"conflict_policy":                            "two definitions of the same object are an error",
 	"broker_module":                              "modules of Nagios and Shinken cannot run here",
-	"host_perfdata_command":                      metricsOut,
-	"service_perfdata_command":                   metricsOut,
-	"host_perfdata_file":                         metricsOut,
-	"service_perfdata_file":                      metricsOut,
-	"host_perfdata_file_template":                metricsOut,
-	"service_perfdata_file_template":             metricsOut,
-	"host_perfdata_file_mode":                    metricsOut,
-	"service_perfdata_file_mode":                 metricsOut,
-	"host_perfdata_file_processing_interval":     metricsOut,
-	"service_perfdata_file_processing_interval":  metricsOut,
-	"host_perfdata_file_processing_command":      metricsOut,
-	"service_perfdata_file_processing_command":   metricsOut,
-	"perfdata_timeout":                           metricsOut,
-	"ocsp_timeout":                               "event_handler_timeout applies",
-	"ochp_timeout":                               "event_handler_timeout applies",
 	"flap_history":                               "flapping is judged on the last 21 checks",
 	"max_plugins_output_length":                  "the Pollers have their own limit",
 	"enable_problem_impacts_states_change":       problemInfo,

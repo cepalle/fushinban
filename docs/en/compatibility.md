@@ -33,7 +33,7 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 
 | Area | Supported |
 | --- | --- |
-| Dependencies | `parents` of hosts and services, `hostdependency`, `servicedependency`, `soft_state_dependencies` |
+| Dependencies | `parents` of hosts and services, `hostdependency`, `servicedependency`, `soft_state_dependencies`. When a host changes state, its parents and children are checked at once; the objects that one depends on are checked before its contacts are notified |
 | Results | Passive checks, `check_freshness`, `is_volatile`, `stalking_options`, flapping |
 | Alerts | Escalations, `notification_options`, `first_notification_delay`, normal and sticky acknowledgements, maintenance windows |
 | Shinken | `bp_rule`, `business_impact`, realms and `manage_sub_realms`, `poller_tag` and `reactionner_tag`, the four modulations |
@@ -46,14 +46,48 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 | Area | Supported |
 | --- | --- |
 | Plugins | Exit codes, performance data and [thresholds](./checks.md#thresholds) of Nagios. Your own scripts run unchanged |
-| External commands | 165 external commands, through `nagios.cmd`, the API or Livestatus |
+| External commands | 172 external commands, through `nagios.cmd`, the API or Livestatus |
 | Livestatus | 18 tables, including `statehist` and `log` |
 | NRPE | v2, v3 and v4 |
 | NSCA | v2 and v3 |
 | SNMP traps | v1, v2c and v3, described by `snmptrap` objects |
-| Nagios 4 | JSON CGIs, Query Handler, `check_result_path` |
+| Nagios 4 | JSON CGIs, Query Handler, workers, `check_result_path` |
 
 [Integrations](./integrations.md) describes how to connect each of them.
+
+## Files of nagios.cfg
+
+By default, Shinken-Go does not touch the files that `nagios.cfg` names: a Nagios still running may use them. With `--nagios-files`, or `SHINKEN_NAGIOS_FILES=true` on the Arbiter, it reads and writes them as Nagios does:
+
+| Directive | Effect |
+| --- | --- |
+| `status_file`, `status_update_interval` | Present state of everything |
+| `state_retention_file`, `retention_update_interval` | Saved state |
+| `object_cache_file` | Configuration once compiled |
+| `log_file`, `log_archive_path`, `log_rotation_method`, `use_syslog` | Log |
+| `host_perfdata_file`, `service_perfdata_file` and their `_template`, `_mode`, `_processing_command`, `_processing_interval` | Performance data |
+| `command_file` | External commands |
+| `check_result_path` | Check results |
+| `query_socket` | Query Handler |
+| `lock_file` | Process number |
+
+A relative path starts from the directory of `nagios.cfg`. The Broker writes, the Receiver reads: with separate daemons, each needs access to the directories. A `_processing_command` other than `mv` needs [`--allow-external-plugins`](./checks.md#your-own-plugins) on the Broker.
+
+## Programs of Nagios
+
+`shinken nagios` and `shinken nagiostats` take the arguments of the two programs of Nagios. A link with their name is enough for your scripts to keep working:
+
+```bash
+ln -s /usr/local/bin/shinken /usr/local/nagios/bin/nagios
+ln -s /usr/local/bin/shinken /usr/local/nagios/bin/nagiostats
+
+nagios -v /usr/local/nagios/etc/nagios.cfg    # check the configuration
+nagios -d /usr/local/nagios/etc/nagios.cfg    # run in the background, with the files of nagios.cfg
+nagiostats -c /usr/local/nagios/etc/nagios.cfg
+nagiostats -m -d NUMSVCOK,NUMSVCPROB,AVGACTSVCLAT    # for MRTG
+```
+
+The other settings come from the `SHINKEN_*` [variables](./reference.md#variables). With `-d`, what the program prints goes to `shinken-go.log`, next to `log_file`.
 
 ## What is not supported
 
@@ -63,6 +97,8 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 | Python modules of Shinken | Use the [built-in replacement](./migration.md#what-replaces-the-shinken-modules) |
 | LDAP and Active Directory | Use [single sign-on](./security.md#single-sign-on), or an `htpasswd` file |
 | `satellitelinks` over several hops, `passive` satellites | The Arbiter must reach every daemon directly |
+| Modules of Nagios (`broker_module`) | They are C libraries tied to the memory of Nagios. Use [Livestatus](./integrations.md#livestatus), the [files](#files-of-nagioscfg) or the [Query Handler](./integrations.md#nagios-4-interfaces) |
+| `nagios -W` (a worker on its own) | Add a [Poller](./scaling.md) |
 | Binary RRD files | Export them with `rrdtool dump` |
 | NRPE without a certificate (ADH) | Use a certificate, or `-n` without encryption |
 
@@ -70,7 +106,6 @@ These directives are accepted so that your files load, but have no effect:
 
 - `min_workers`, `max_workers`, `processes_by_worker` and `max_concurrent_checks`: a Poller [has no workers](./scaling.md#checks-run-at-the-same-time);
 - `passive`, `manage_arbiters` and `max_check_age` of the daemons;
-- `auto_reschedule_checks`, `enable_predictive_host_dependency_checks` and `enable_predictive_service_dependency_checks`;
 - `log_long_plugin_output` and `escape_html_tags=0`;
 - the directives of Shinken for what works in another way here, such as `time_to_orphanage` or `custom_views`.
 
@@ -82,3 +117,7 @@ These directives are accepted so that your files load, but have no effect:
 - Hours are in UTC unless `use_timezone` is set.
 - Your plugins do not run until you [allow them](./checks.md#your-own-plugins).
 - An alert whose outcome is unknown is reported as unconfirmed, not sent again.
+- `RESTART_PROGRAM` reads the configuration again, without a restart. `SHUTDOWN_PROGRAM` stops `all-in-one`; separate daemons are stopped with the service manager. Both are for administrators.
+- A volatile service is in a HARD state from the first problem, as in Shinken.
+- In `status.dat` and `nagios.log`, comments, maintenance windows, events and problems have large numbers, unique across Schedulers.
+- `PROCESS_FILE` only reads files of the directory of the command file.

@@ -13,8 +13,8 @@ const (
 	// defaultSkippedCheckDelay is when a check that could not be run is tried again, for an
 	// object without check_interval.
 	defaultSkippedCheckDelay = time.Minute
-	// onDemandCheckMinGap keeps the services of one host from having it checked in a loop when
-	// no cached_host_check_horizon is set.
+	// onDemandCheckMinGap keeps an object from being checked in a loop when no
+	// cached_host_check_horizon or cached_service_check_horizon is set.
 	onDemandCheckMinGap = 5 * time.Second
 	// unservedAfter is how late a tagged check must be before saying that nobody takes it.
 	unservedAfter = 5 * time.Minute
@@ -66,17 +66,66 @@ func (d *Daemon) postponeLocked(key checkKey, cfg *objectConfig, now time.Time) 
 	d.scheduleLocked(key, cfg.route, now.Add(cmp.Or(max(cfg.interval, 0), defaultSkippedCheckDelay)), false)
 }
 
-// scheduleOnDemandHostCheckLocked has a host checked when one of its services reports a problem,
-// unless its state is known since less than cached_host_check_horizon.
-func (d *Daemon) scheduleOnDemandHostCheckLocked(hostName string, now time.Time) {
-	key := hostCheckKey(hostName)
-	cfg, okC := d.configLocked(key)
-	st, okS := d.statusLocked(key)
-	if !okC || !okS || !*st.activeChecks || cfg.command == "" || !d.program.ExecuteHostChecks {
+// checkRelatedLocked has the objects checked whose state explains the result just taken for key,
+// or follows from it. wasProblem is what its state was before.
+func (d *Daemon) checkRelatedLocked(key checkKey, cfg *objectConfig, st *liveStatus, wasProblem bool, now time.Time) {
+	if !key.isHost() {
+		if st.problem && !cfg.businessRule {
+			d.scheduleOnDemandLocked(hostCheckKey(key.hostName), now)
+		}
+	} else if st.problem != wasProblem {
+		d.checkNeighboursLocked(key.hostName, st.problem, now)
+	}
+	// Notifications come with the next attempt: the dependencies must be known by then.
+	if !st.problem || !st.soft || st.attempt != cfg.maxAttempts-1 {
 		return
 	}
-	horizon := cmp.Or(d.globalSettings.CachedHostCheckHorizon, onDemandCheckMinGap)
-	if st.lastCheck != nil && now.Sub(*st.lastCheck) < horizon {
+	if key.isHost() {
+		if isOff(d.globalSettings.PredictiveHostDependencyChecks) {
+			return
+		}
+		for i := range d.hostDepsByDep[key.hostName] {
+			d.scheduleOnDemandLocked(hostCheckKey(d.hostDepsByDep[key.hostName][i].HostName), now)
+		}
+		return
+	}
+	if isOff(d.globalSettings.PredictiveServiceDependencyChecks) {
+		return
+	}
+	for _, dep := range d.svcDepsByDep[key.service()] {
+		d.scheduleOnDemandLocked(checkKey{domain.ObjectService, dep.HostName, dep.ServiceDescription}, now)
+	}
+}
+
+// checkNeighboursLocked has the parents and the children of a host checked when it goes down or
+// comes back, to tell the hosts that are down from those that cannot be reached.
+func (d *Daemon) checkNeighboursLocked(hostName string, down bool, now time.Time) {
+	for _, parent := range d.hostCfg[hostName].Parents {
+		if st, ok := d.hosts[parent]; ok && st.State.IsProblem() != down {
+			d.scheduleOnDemandLocked(hostCheckKey(parent), now)
+		}
+	}
+	for _, child := range d.hostChildren[hostName] {
+		st, ok := d.hosts[child]
+		if ok && ((down && st.State != domain.HostUnreachable) || (!down && st.State.IsProblem())) {
+			d.scheduleOnDemandLocked(hostCheckKey(child), now)
+		}
+	}
+}
+
+// scheduleOnDemandLocked has an object checked now, unless its state is known since less than
+// cached_host_check_horizon, or cached_service_check_horizon.
+func (d *Daemon) scheduleOnDemandLocked(key checkKey, now time.Time) {
+	cfg, okC := d.configLocked(key)
+	st, okS := d.statusLocked(key)
+	if !okC || !okS || !*st.activeChecks || cfg.command == "" || !d.executesChecksLocked(key.objectType) {
+		return
+	}
+	horizon := d.globalSettings.CachedHostCheckHorizon
+	if !key.isHost() {
+		horizon = d.globalSettings.CachedServiceCheckHorizon
+	}
+	if horizon = cmp.Or(horizon, onDemandCheckMinGap); st.lastCheck != nil && now.Sub(*st.lastCheck) < horizon {
 		return
 	}
 	if q := d.queuedKeys[key]; (q != nil && !q.dueAt.After(now)) || d.leased[key] > 0 {

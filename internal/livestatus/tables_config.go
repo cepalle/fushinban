@@ -40,7 +40,7 @@ func queryContactsTable(col *recordCollector) ([]string, error) {
 			"service_notification_period":   c.ServiceNotificationPeriod,
 			"host_notification_options":     c.HostNotificationOptions,
 			"service_notification_options":  c.ServiceNotificationOptions,
-			"can_submit_commands":           1,
+			"can_submit_commands":           boolInt(c.CanSubmitCommands == nil || *c.CanSubmitCommands),
 		})
 	}
 	return defaultCols, col.collectAll(records, false)

@@ -15,7 +15,6 @@ import (
 )
 
 const (
-	notificationCustom = "CUSTOM"
 	// fallbackNotificationCommand is what contacts without any command get.
 	fallbackNotificationCommand = "notify-log"
 	builtinNotifyLog            = "builtin://notify_log"
@@ -43,6 +42,7 @@ func (d *Daemon) notifyOutcomeLocked(key checkKey, outcome fsm.CheckOutcome, fx 
 		events = fsm.EvaluateServiceNotifications(st.svc, d.svcCfg[key.service()], outcome, d.svcEscs[key.service()], ctx)
 	}
 	for _, ev := range events {
+		ev.Logged = outcome.HistoryEntry != nil
 		d.notifyLocked(key, ev, "", "", fx)
 	}
 	return len(events) > 0
@@ -94,7 +94,6 @@ func (d *Daemon) remindLocked(key checkKey, fx *effects) {
 type announcement struct {
 	typ             domain.NotificationType
 	option          string // the notification option that contacts and objects filter it with
-	output          string
 	author, comment string
 }
 
@@ -106,18 +105,18 @@ func (d *Daemon) announceLocked(key checkKey, a announcement, fx *effects) {
 		!d.periods.IsActive(cfg.notificationPeriod, fx.now) {
 		return
 	}
-	d.notifyLocked(key, fsm.NotificationEvent{Type: a.typ, State: st.state, Output: a.output}, a.author, a.comment, fx)
+	d.notifyLocked(key, fsm.NotificationEvent{Type: a.typ, State: st.state, Output: d.outputLocked(key), Logged: true}, a.author, a.comment, fx)
 }
 
 // stopFlappingLocked declares an object stable. It reports whether it was flapping.
-func (d *Daemon) stopFlappingLocked(key checkKey, typ domain.NotificationType, output string, fx *effects) bool {
+func (d *Daemon) stopFlappingLocked(key checkKey, typ domain.NotificationType, reason string, fx *effects) bool {
 	st, ok := d.statusLocked(key)
 	if !ok || !*st.flapping {
 		return false
 	}
 	*st.flapping = false
 	if !*st.inDowntime {
-		d.announceLocked(key, announcement{typ: typ, option: "f", output: output}, fx)
+		d.announceLocked(key, announcement{typ: typ, option: "f", comment: reason}, fx)
 	}
 	return true
 }
@@ -152,7 +151,7 @@ func (d *Daemon) notifyLocked(key checkKey, ev fsm.NotificationEvent, author, co
 		names = d.expandContactsLocked(cfg.contacts, cfg.contactGroups)
 	}
 	to := d.recipientsLocked(key, &cfg, &st, names, notificationOptionCode(key, &ev, &st), false, fx.now)
-	d.sendNotificationsLocked(key, &cfg, &st, to, ev, message{typ: ev.Type, author: author, comment: comment}, fx)
+	d.sendNotificationsLocked(key, &cfg, &st, to, ev, message{typ: ev.Type, author: author, comment: comment, escalated: ev.UseEsc}, fx)
 }
 
 // enqueueCustomNotificationLocked sends the message of an operator. A forced one goes out
@@ -179,7 +178,7 @@ func (d *Daemon) enqueueCustomNotificationLocked(key checkKey, cmd *domain.Exter
 		sort.Strings(names)
 	}
 	to := d.recipientsLocked(key, &cfg, &st, names, "", cmd.Forced, fx.now)
-	ev := fsm.NotificationEvent{Type: notificationCustom, State: st.state, Output: d.outputLocked(key)}
+	ev := fsm.NotificationEvent{Type: domain.NotificationCustom, State: st.state, Output: d.outputLocked(key), Logged: true}
 	d.sendNotificationsLocked(key, &cfg, &st, to, ev, message{typ: ev.Type, author: cmd.Author, comment: cmd.Comment}, fx)
 }
 
@@ -271,20 +270,26 @@ func (d *Daemon) sendNotificationsLocked(key checkKey, cfg *objectConfig, st *li
 	if len(to) == 0 {
 		return
 	}
+	names := make([]string, len(to))
+	for i := range to {
+		names[i] = to[i].contact.Name
+	}
+	msg.recipients = strings.Join(names, ",")
+	*st.notificationID = d.ids.next(fx.now)
 	subject := d.commandSubjectLocked(key, fx.now)
 	d.expandOutputsLocked(&subject, to)
+	subject.setNotificationNumber(ev.Number)
 	for i := range to {
 		contact := &to[i].contact
 		for _, spec := range to[i].commands {
-			name, _ := macro.SplitCommandCall(spec)
-			line, args, found, err := d.resolveCommandStrictLocked(spec, subject.host, subject.hostStatus, subject.service, subject.serviceStatus, contact.Name, msg.typ, msg.comment, msg.author, fx.now)
+			cmd, found, err := d.resolveCommandLocked(spec, &subject, contact, &msg, fx.now)
 			if err != nil {
-				fx.warn("cannot resolve the arguments of a notification command, not running it", "object", key.String(), "contact", contact.Name, "command", name, "err", err)
+				fx.warn("cannot resolve the arguments of a notification command, not running it", "object", key.String(), "contact", contact.Name, "command", cmd.name, "err", err)
 				continue
 			}
-			if !found || line == "" {
+			if !found || cmd.line == "" {
 				fx.warn("missing notification command, writing to the log instead", "object", key.String(), "contact", contact.Name, "command", spec)
-				line, args = builtinNotifyLog, []string{builtinNotifyLog}
+				cmd.line, cmd.args = builtinNotifyLog, []string{builtinNotifyLog}
 			}
 			d.raiseAlertLocked(domain.NotificationRequest{
 				ID:               uuid.New().String(),
@@ -297,10 +302,13 @@ func (d *Daemon) sendNotificationsLocked(key checkKey, cfg *objectConfig, st *li
 				Output:           ev.Output,
 				ContactName:      contact.Name,
 				ContactEmail:     contact.Email,
-				CommandName:      name,
-				CommandLine:      line,
-				CommandArgs:      args,
-				Env:              d.envMacrosLocked(&subject, contact, msg, fx.now),
+				CommandName:      cmd.name,
+				Command:          spec,
+				CommandLine:      cmd.line,
+				CommandArgs:      cmd.args,
+				Env:              cmd.env,
+				StateType:        st.stateType(),
+				CheckAttempt:     st.attempt,
 				Author:           msg.author,
 				Comment:          msg.comment,
 				Timeout:          cmp.Or(max(d.globalSettings.NotificationTimeout, 0), defaultActionTimeout),
@@ -310,21 +318,33 @@ func (d *Daemon) sendNotificationsLocked(key checkKey, cfg *objectConfig, st *li
 			}, ev.Number, st.lastHardStateChange, fx)
 		}
 	}
-	if domain.StalkingOptionAllowed(cfg.stalkingOptions, "N") {
-		stateType := domain.StateHard
-		if st.soft {
-			stateType = domain.StateSoft
-		}
+	if !ev.Logged && domain.StalkingOptionAllowed(cfg.stalkingOptions, "N") {
 		fx.publish(domain.BrokStateHistory, domain.StateHistoryEntry{
 			ObjectType:  key.objectType,
 			HostName:    key.hostName,
 			ServiceDesc: key.svcDesc,
 			State:       ev.State,
-			StateType:   stateType,
+			StateType:   st.stateType(),
 			Attempt:     st.attempt,
 			Output:      ev.Output,
 			OccurredAt:  fx.now,
 		})
+	}
+}
+
+// setNotificationNumber makes macros tell number: the status already counts from zero again when
+// an object recovers.
+func (s *commandSubject) setNotificationNumber(number int) {
+	switch {
+	case number <= 0:
+	case s.serviceStatus != nil && s.serviceStatus.NotificationNumber != number:
+		status := *s.serviceStatus
+		status.NotificationNumber = number
+		s.serviceStatus = &status
+	case s.serviceStatus == nil && s.hostStatus != nil && s.hostStatus.NotificationNumber != number:
+		status := *s.hostStatus
+		status.NotificationNumber = number
+		s.hostStatus = &status
 	}
 }
 

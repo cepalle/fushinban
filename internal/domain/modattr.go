@@ -21,6 +21,7 @@ const (
 	ModCheckTimeperiod     uint64 = 1 << 14
 	ModCustomVariable      uint64 = 1 << 15
 	ModNotifTimeperiod     uint64 = 1 << 16
+	ModHandlerTimeperiod   uint64 = 1 << 17
 )
 
 // ModifiedBit returns the bit of an attribute, 0 when Nagios has none for it.
@@ -54,6 +55,8 @@ func (a Attribute) ModifiedBit() uint64 {
 		return ModFreshnessChecks
 	case AttrCheckPeriod:
 		return ModCheckTimeperiod
+	case AttrEventHandlerPeriod:
+		return ModHandlerTimeperiod
 	case AttrNotificationPeriod, AttrHostNotificationPeriod, AttrServiceNotificationPeriod:
 		return ModNotifTimeperiod
 	default:

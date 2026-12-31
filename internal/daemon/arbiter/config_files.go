@@ -87,9 +87,22 @@ func (d *Daemon) isExcludedCanonicalPath(relPath string) bool {
 	return isExcludedCanonicalPath(relPath, d.excludedCanonical)
 }
 
-func loadDirectoryWithSatellites(dir, satFile string) (*config.CompiledConfig, config.ValidationResult, error) {
-	satFile = strings.TrimSpace(satFile)
-	if satFile == "" {
+// mainFileNames are the names of the main file, the first one found being used.
+var mainFileNames = []string{"shinken.cfg", "nagios.cfg"}
+
+// loadOptions tell what to add to the files of the configuration.
+type loadOptions struct {
+	satellitesFile string
+	useMainFiles   bool // see config.RawConfig
+}
+
+func (o *Options) load() loadOptions {
+	return loadOptions{satellitesFile: strings.TrimSpace(o.SatellitesFile), useMainFiles: o.NagiosFiles}
+}
+
+func (o loadOptions) directory(dir string) (*config.CompiledConfig, config.ValidationResult, error) {
+	satFile := o.satellitesFile
+	if satFile == "" && !o.useMainFiles {
 		return config.LoadDirectory(dir)
 	}
 	raw, err := config.LoadRawDirectory(dir)
@@ -105,6 +118,7 @@ func loadDirectoryWithSatellites(dir, satFile string) (*config.CompiledConfig, c
 			Errors: []config.ValidationIssue{{Severity: "error", Object: "satellites", File: satFile, Message: err.Error()}},
 		}, err
 	}
+	raw.UseMainFiles = o.useMainFiles
 	return config.Compile(raw)
 }
 
@@ -458,7 +472,7 @@ func (d *Daemon) saveConfigFileWithoutReconcile(ctx context.Context, absBase, cl
 	}
 
 	// Validate and compile in memory via config.ParseFiles OUTSIDE fileMu and d.mu.
-	compiled, val, compileErr := compileVirtualConfig(absBase, d.opts.SatellitesFile, virtualFiles)
+	compiled, val, compileErr := d.opts.load().virtual(absBase, virtualFiles)
 	if compileErr != nil || !val.Valid {
 		vErr := newValidationError(compileErr, val)
 		return rpc.SaveConfigFileResponse{
@@ -677,7 +691,7 @@ func (d *Daemon) deleteConfigFileWithoutReconcile(ctx context.Context, absBase, 
 		return rpc.ReloadResponse{OK: false, Message: readErr.Error()}, readErr
 	}
 
-	compiled, val, compileErr := compileVirtualConfig(absBase, d.opts.SatellitesFile, virtualFiles)
+	compiled, val, compileErr := d.opts.load().virtual(absBase, virtualFiles)
 	if compileErr != nil || !val.Valid {
 		vErr := newValidationError(compileErr, val)
 		return rpc.ReloadResponse{OK: false, Message: vErr.Message}, vErr
@@ -1354,7 +1368,7 @@ func collectVirtualConfigFromMap(absBase string, all map[string]string) (map[str
 		return nil
 	}
 
-	for _, mainFile := range []string{"shinken.cfg", "nagios.cfg"} {
+	for _, mainFile := range mainFileNames {
 		if _, ok := all[mainFile]; ok {
 			if err := visitFile(mainFile); err != nil {
 				return nil, err
@@ -1368,9 +1382,9 @@ func collectVirtualConfigFromMap(absBase string, all map[string]string) (map[str
 	return selected, nil
 }
 
-// compileVirtualConfig parses an in-memory map of config files via config.ParseFiles,
+// virtual parses an in-memory map of config files via config.ParseFiles,
 // appends any configured external SatellitesFile, and compiles into a validated CompiledConfig.
-func compileVirtualConfig(absBase, satFile string, files map[string]string) (*config.CompiledConfig, config.ValidationResult, error) {
+func (o loadOptions) virtual(absBase string, files map[string]string) (*config.CompiledConfig, config.ValidationResult, error) {
 	raw, parseErr := config.ParseFiles(files)
 	if parseErr != nil {
 		return nil, config.ValidationResult{
@@ -1378,7 +1392,14 @@ func compileVirtualConfig(absBase, satFile string, files map[string]string) (*co
 			Errors: []config.ValidationIssue{{Severity: "error", Object: "config", Message: parseErr.Error()}},
 		}, parseErr
 	}
-	raw.Source = absBase
+	raw.Source, raw.UseMainFiles = absBase, o.useMainFiles
+	for _, name := range mainFileNames {
+		if _, ok := files[name]; ok {
+			raw.MainFile = filepath.Join(absBase, name)
+			break
+		}
+	}
+	satFile := o.satellitesFile
 	if err := appendExternalSatellitesFile(absBase, satFile, raw); err != nil {
 		return nil, config.ValidationResult{
 			Valid:  false,

@@ -288,11 +288,16 @@ func (d *Daemon) leaseActions(ctx context.Context, req rpc.LeaseActionsRequest) 
 		d.alerts.instances[req.InstanceID] = now
 	}
 	out := d.offerAgainLocked(req.InstanceID, limit, now)
-	if !d.mayAlertLocked(now) {
+	mayAlert := d.mayAlertLocked(now)
+	var batch []*queuedAlert
+	if mayAlert {
+		batch = d.alerts.popWithTags(req.Realm, req.Tags, limit-len(out), now)
+	}
+	out = append(out, d.leaseFollowUpsLocked(&req, limit-len(out)-len(batch), now)...)
+	if !mayAlert {
 		d.mu.Unlock()
 		return out
 	}
-	batch := d.alerts.popWithTags(req.Realm, req.Tags, limit-len(out), now)
 	for _, a := range batch {
 		a.entry.Attempts++
 	}

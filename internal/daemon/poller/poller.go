@@ -14,8 +14,10 @@ import (
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/daemon/satellite"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/macro"
 	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/plugins"
+	"github.com/cepalle/shinken-go/internal/queryhandler"
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
@@ -51,6 +53,7 @@ type Options struct {
 	PollInterval time.Duration
 	DrainTimeout time.Duration
 	Runner       plugins.Runner
+	Workers      *queryhandler.Workers // other programs that run checks, or nil
 	Clock        clock.Clock
 	Logger       *slog.Logger
 }
@@ -273,7 +276,26 @@ func (d *Daemon) executeJob(execCtx context.Context, j job, flusher *schedulerRe
 	flusher.enqueue(j.schedURL, res)
 }
 
+// giveToWorker has a registered worker run a check, when one wants it.
+func (d *Daemon) giveToWorker(ctx context.Context, req domain.CheckRequest) (domain.CheckResult, bool) {
+	if d.opts.Workers.Empty() {
+		return domain.CheckResult{}, false
+	}
+	args := req.CommandArgs
+	if len(args) == 0 {
+		args, _ = macro.SplitCommandLine(req.CommandLine) //nolint:errcheck // the runner reports it
+	}
+	if len(args) == 0 {
+		return domain.CheckResult{}, false
+	}
+	r, ok := d.runner.(interface{ HasBuiltin(name string) bool })
+	return d.opts.Workers.Run(ctx, req, args, !ok || !r.HasBuiltin(args[0]))
+}
+
 func (d *Daemon) runCheck(execCtx context.Context, req domain.CheckRequest) domain.CheckResult {
+	if res, ok := d.giveToWorker(execCtx, req); ok {
+		return res
+	}
 	if len(req.CommandArgs) > 0 && len(req.Env) == 0 {
 		if ar, ok := d.runner.(argsRunner); ok {
 			start := d.clk.Now()

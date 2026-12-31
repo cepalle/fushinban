@@ -3,6 +3,7 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"math"
@@ -164,6 +165,7 @@ func newObjectBuilder(raw *RawConfig, hostTemplates map[string]bool) *objectBuil
 		})
 	}
 	cfg.GlobalSettings = parseGlobalSettings(raw.GlobalSettings, globalErr)
+	cfg.GlobalSettings.Files.MainConfig, cfg.GlobalSettings.Files.InUse = raw.MainFile, raw.UseMainFiles
 	b.flap = commonFlapThresholds{
 		hostLow:     parseGlobalFloat(raw.GlobalSettings, "low_host_flap_threshold", 5, globalErr),
 		hostHigh:    parseGlobalFloat(raw.GlobalSettings, "high_host_flap_threshold", 20, globalErr),
@@ -320,15 +322,6 @@ func globalSettingsWithoutEffect(settings map[string]string, onErr func(msg stri
 		v := parseGlobalBool(settings, key, onErr)
 		return v != nil && *v == value
 	}
-	const (
-		autoReschedule    = "auto_reschedule_checks"
-		predictiveHost    = "enable_predictive_host_dependency_checks"
-		predictiveService = "enable_predictive_service_dependency_checks"
-		lastKnown         = "dependencies are judged on the last known states"
-	)
-	report(is(true, autoReschedule), autoReschedule, "checks are only spread when they are first scheduled")
-	report(is(true, predictiveHost), predictiveHost, lastKnown)
-	report(is(true, predictiveService), predictiveService, lastKnown)
 	report(parseGlobalIntVal(settings, "max_concurrent_checks", onErr) > 0, "max_concurrent_checks", workersOption)
 	report(is(true, "log_long_plugin_output"), "log_long_plugin_output", "only the first line of an output is logged")
 	report(is(false, "escape_html_tags"), "escape_html_tags", "the web console always escapes them")
@@ -340,17 +333,18 @@ func parseGlobalSettings(settings map[string]string, onErr func(msg string)) dom
 		return domain.GlobalSettings{}
 	}
 	return domain.GlobalSettings{
-		EnableNotifications:              parseGlobalBool(settings, "enable_notifications", onErr),
-		EnableEventHandlers:              parseGlobalBool(settings, "enable_event_handlers", onErr),
-		EnableFlapDetection:              parseGlobalBool(settings, "enable_flap_detection", onErr),
-		ExecuteHostChecks:                parseGlobalBool(settings, "execute_host_checks", onErr),
-		ExecuteServiceChecks:             parseGlobalBool(settings, "execute_service_checks", onErr),
-		AcceptPassiveHostChecks:          parseGlobalBool(settings, "accept_passive_host_checks", onErr),
-		AcceptPassiveServiceChecks:       parseGlobalBool(settings, "accept_passive_service_checks", onErr),
-		CheckHostFreshness:               parseGlobalBool(settings, "check_host_freshness", onErr),
-		CheckServiceFreshness:            parseGlobalBool(settings, "check_service_freshness", onErr),
-		HostFreshnessCheckInterval:       parseGlobalTimeout(settings, "host_freshness_check_interval", onErr),
-		ServiceFreshnessCheckInterval:    parseGlobalTimeout(settings, "service_freshness_check_interval", onErr),
+		EnableNotifications:        parseGlobalBool(settings, "enable_notifications", onErr),
+		EnableEventHandlers:        parseGlobalBool(settings, "enable_event_handlers", onErr),
+		EnableFlapDetection:        parseGlobalBool(settings, "enable_flap_detection", onErr),
+		ExecuteHostChecks:          parseGlobalBool(settings, "execute_host_checks", onErr),
+		ExecuteServiceChecks:       parseGlobalBool(settings, "execute_service_checks", onErr),
+		AcceptPassiveHostChecks:    parseGlobalBool(settings, "accept_passive_host_checks", onErr),
+		AcceptPassiveServiceChecks: parseGlobalBool(settings, "accept_passive_service_checks", onErr),
+		CheckHostFreshness:         parseGlobalBool(settings, "check_host_freshness", onErr),
+		CheckServiceFreshness:      parseGlobalBool(settings, "check_service_freshness", onErr),
+		HostFreshnessCheckInterval: parseGlobalTimeout(settings, "host_freshness_check_interval", onErr),
+		ServiceFreshnessCheckInterval: cmp.Or(parseGlobalTimeout(settings, "service_freshness_check_interval", onErr),
+			parseGlobalTimeout(settings, "freshness_check_interval", onErr)),
 		AdditionalFreshnessLatency:       parseGlobalTimeout(settings, "additional_freshness_latency", onErr),
 		ProcessPerformanceData:           parseGlobalBool(settings, "process_performance_data", onErr),
 		ObsessOverHosts:                  parseGlobalBool(settings, "obsess_over_hosts", onErr),
@@ -360,6 +354,7 @@ func parseGlobalSettings(settings map[string]string, onErr func(msg string)) dom
 		ServiceCheckTimeoutState:         parseGlobalServiceState(settings, "service_check_timeout_state", onErr),
 		NotificationTimeout:              parseGlobalTimeout(settings, "notification_timeout", onErr),
 		EventHandlerTimeout:              parseGlobalTimeout(settings, "event_handler_timeout", onErr),
+		CachedServiceCheckHorizon:        parseGlobalTimeout(settings, "cached_service_check_horizon", onErr),
 		CachedHostCheckHorizon:           parseGlobalTimeout(settings, "cached_host_check_horizon", onErr),
 		HostDownDisableServiceChecks:     parseGlobalBool(settings, "host_down_disable_service_checks", onErr),
 		ServiceSkipCheckDependencyStatus: parseGlobalInt(settings, "service_skip_check_dependency_status", onErr),
@@ -372,34 +367,66 @@ func parseGlobalSettings(settings map[string]string, onErr func(msg string)) dom
 		UseRetainedProgramState:          parseGlobalBool(settings, "use_retained_program_state", onErr),
 		UseRetainedSchedulingInfo:        parseGlobalBool(settings, "use_retained_scheduling_info", onErr),
 		RetainedHostAttributeMask:        parseGlobalIntVal(settings, "retained_host_attribute_mask", onErr),
-		RetainedServiceAttributeMask:     parseGlobalIntVal(settings, "retained_service_attribute_mask", onErr),
-		IllegalObjectNameChars:           settings["illegal_object_name_chars"],
-		IllegalMacroOutputChars:          settings["illegal_macro_output_chars"],
-		UseRegexpMatching:                parseGlobalBool(settings, "use_regexp_matching", onErr),
-		UseTrueRegexpMatching:            parseGlobalBool(settings, "use_true_regexp_matching", onErr),
-		EnableEnvironmentMacros:          parseGlobalBool(settings, "enable_environment_macros", onErr),
-		KeepUnknownMacros:                parseGlobalBool(settings, "keep_unknown_macros", onErr),
-		UseTimezone:                      parseGlobalTimezone(settings, "use_timezone", onErr),
-		DateFormat:                       strings.ToLower(strings.TrimSpace(settings["date_format"])),
-		AdminEmail:                       strings.TrimSpace(settings["admin_email"]),
-		AdminPager:                       strings.TrimSpace(settings["admin_pager"]),
-		PassiveHostChecksAreSoft:         parseGlobalBool(settings, "passive_host_checks_are_soft", onErr),
-		TranslatePassiveHostChecks:       parseGlobalBool(settings, "translate_passive_host_checks", onErr),
-		GlobalHostEventHandler:           strings.TrimSpace(settings["global_host_event_handler"]),
-		GlobalServiceEventHandler:        strings.TrimSpace(settings["global_service_event_handler"]),
-		OCSPCommand:                      strings.TrimSpace(settings["ocsp_command"]),
-		OCHPCommand:                      strings.TrimSpace(settings["ochp_command"]),
-		LogRotationMethod:                strings.ToLower(strings.TrimSpace(settings["log_rotation_method"])),
-		LogNotifications:                 parseGlobalBool(settings, "log_notifications", onErr),
-		LogServiceRetries:                parseGlobalBool(settings, "log_service_retries", onErr),
-		LogHostRetries:                   parseGlobalBool(settings, "log_host_retries", onErr),
-		LogEventHandlers:                 parseGlobalBool(settings, "log_event_handlers", onErr),
-		LogInitialStates:                 parseGlobalBool(settings, "log_initial_states", onErr),
-		LogExternalCommands:              parseGlobalBool(settings, "log_external_commands", onErr),
-		LogPassiveChecks:                 parseGlobalBool(settings, "log_passive_checks", onErr),
-		NoEventHandlersDuringDowntimes:   parseGlobalBool(settings, "no_event_handlers_during_downtimes", onErr),
-		TimeoutExitStatus:                parseGlobalInt(settings, "timeout_exit_status", onErr),
+		RetainedProcessMasks: domain.AttributeMasks{
+			Host:    parseGlobalIntVal(settings, "retained_process_host_attribute_mask", onErr),
+			Service: parseGlobalIntVal(settings, "retained_process_service_attribute_mask", onErr),
+		},
+		RetainedContactMasks: domain.AttributeMasks{
+			Host:    parseGlobalIntVal(settings, "retained_contact_host_attribute_mask", onErr),
+			Service: parseGlobalIntVal(settings, "retained_contact_service_attribute_mask", onErr),
+		},
+		RetainedServiceAttributeMask:      parseGlobalIntVal(settings, "retained_service_attribute_mask", onErr),
+		IllegalObjectNameChars:            settings["illegal_object_name_chars"],
+		IllegalMacroOutputChars:           settings["illegal_macro_output_chars"],
+		UseRegexpMatching:                 parseGlobalBool(settings, "use_regexp_matching", onErr),
+		UseTrueRegexpMatching:             parseGlobalBool(settings, "use_true_regexp_matching", onErr),
+		EnableEnvironmentMacros:           parseGlobalBool(settings, "enable_environment_macros", onErr),
+		KeepUnknownMacros:                 parseGlobalBool(settings, "keep_unknown_macros", onErr),
+		UseTimezone:                       parseGlobalTimezone(settings, "use_timezone", onErr),
+		DateFormat:                        strings.ToLower(strings.TrimSpace(settings["date_format"])),
+		AdminEmail:                        strings.TrimSpace(settings["admin_email"]),
+		AdminPager:                        strings.TrimSpace(settings["admin_pager"]),
+		PassiveHostChecksAreSoft:          parseGlobalBool(settings, "passive_host_checks_are_soft", onErr),
+		TranslatePassiveHostChecks:        parseGlobalBool(settings, "translate_passive_host_checks", onErr),
+		GlobalHostEventHandler:            strings.TrimSpace(settings["global_host_event_handler"]),
+		GlobalServiceEventHandler:         strings.TrimSpace(settings["global_service_event_handler"]),
+		OCSPCommand:                       strings.TrimSpace(settings["ocsp_command"]),
+		OCHPCommand:                       strings.TrimSpace(settings["ochp_command"]),
+		OCSPTimeout:                       parseGlobalTimeout(settings, "ocsp_timeout", onErr),
+		OCHPTimeout:                       parseGlobalTimeout(settings, "ochp_timeout", onErr),
+		PerfdataTimeout:                   parseGlobalTimeout(settings, "perfdata_timeout", onErr),
+		HostPerfdata:                      parsePerfdataExport(settings, "host", onErr),
+		ServicePerfdata:                   parsePerfdataExport(settings, "service", onErr),
+		UseLargeInstallationTweaks:        parseGlobalBool(settings, "use_large_installation_tweaks", onErr),
+		WebsiteURL:                        strings.TrimRight(strings.TrimSpace(settings["website_url"]), "/"),
+		Files:                             mainFiles(settings, onErr),
+		LogRotationMethod:                 strings.ToLower(strings.TrimSpace(settings["log_rotation_method"])),
+		LogNotifications:                  parseGlobalBool(settings, "log_notifications", onErr),
+		LogServiceRetries:                 parseGlobalBool(settings, "log_service_retries", onErr),
+		LogHostRetries:                    parseGlobalBool(settings, "log_host_retries", onErr),
+		LogEventHandlers:                  parseGlobalBool(settings, "log_event_handlers", onErr),
+		LogInitialStates:                  parseGlobalBool(settings, "log_initial_states", onErr),
+		LogCurrentStates:                  parseGlobalBool(settings, "log_current_states", onErr),
+		TimeChangeThreshold:               parseGlobalTimeout(settings, "time_change_threshold", onErr),
+		RetentionSchedulingHorizon:        parseGlobalTimeout(settings, "retention_scheduling_horizon", onErr),
+		PredictiveHostDependencyChecks:    parseGlobalBool(settings, "enable_predictive_host_dependency_checks", onErr),
+		PredictiveServiceDependencyChecks: parseGlobalBool(settings, "enable_predictive_service_dependency_checks", onErr),
+		AutoRescheduleInterval:            autoReschedule(settings, "auto_rescheduling_interval", 30*time.Second, onErr),
+		AutoRescheduleWindow:              autoReschedule(settings, "auto_rescheduling_window", 180*time.Second, onErr),
+		LogExternalCommands:               parseGlobalBool(settings, "log_external_commands", onErr),
+		LogPassiveChecks:                  parseGlobalBool(settings, "log_passive_checks", onErr),
+		NoEventHandlersDuringDowntimes:    parseGlobalBool(settings, "no_event_handlers_during_downtimes", onErr),
+		TimeoutExitStatus:                 parseGlobalInt(settings, "timeout_exit_status", onErr),
 	}
+}
+
+// autoReschedule returns a duration that goes with auto_reschedule_checks, 0 when it is off.
+func autoReschedule(settings map[string]string, key string, byDefault time.Duration, onErr func(msg string)) time.Duration {
+	given := parseGlobalTimeout(settings, key, onErr)
+	if on := parseGlobalBool(settings, "auto_reschedule_checks", nil); on == nil || !*on {
+		return 0
+	}
+	return cmp.Or(given, byDefault)
 }
 
 func getBoolPtr(b *RawBlock, key string, onErr func(msg string)) *bool {

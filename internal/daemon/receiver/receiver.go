@@ -5,6 +5,7 @@ package receiver
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -42,6 +44,7 @@ const (
 	defaultMaxConcurrentForwards       = 64
 	fifoIdleRetryDelay                 = 50 * time.Millisecond
 	fifoSpillRetryInterval             = 500 * time.Millisecond
+	fifoReplacedInterval               = time.Second
 	maxRawCommandBytes           int64 = 4 << 20
 	maxRawCommandLines                 = 500
 	maxSpoolLineBytes                  = 1 << 20
@@ -96,7 +99,10 @@ type Daemon struct {
 	schedulerEpoch atomic.Int64
 	schedulers     []rpc.PeerEndpoint
 	hostRoutes     map[string]string
+	arbiters       []string      // the active one first
 	maxResultAge   time.Duration // zero keeps files whatever their age
+	files          watchedFiles
+	filesChanged   chan struct{}
 	nscaBoundAddr  string
 	routes         atomic.Pointer[routingSnapshot]
 	nscaSrv        atomic.Pointer[nsca.Server]
@@ -154,6 +160,8 @@ func New(opts Options) (*Daemon, error) {
 		maxDeadLetterBytes: defaultMaxDeadLetterBytes,
 		hostRoutes:         make(map[string]string),
 		maxResultAge:       defaultMaxCheckResultFileAge,
+		files:              watchedFiles{command: opts.CommandFile, checkResults: opts.CheckResultPath},
+		filesChanged:       make(chan struct{}, 1),
 	}
 	d.active.Store(true) // default active at boot until explicitly placed on standby via PushConfig
 	return d, nil
@@ -203,11 +211,6 @@ func (d *Daemon) NSCAStats() (nsca.Stats, bool) {
 // Nagios command-file polling/FIFO watcher) until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
 	defer d.client.CloseIdleConnections()
-
-	if d.opts.NSCAAddr == "" && d.opts.CommandFile == "" && d.opts.CheckResultPath == "" && d.opts.SNMPTraps.Addr == "" {
-		<-ctx.Done()
-		return nil
-	}
 
 	g, gCtx := errgroup.WithContext(ctx)
 	if d.opts.NSCAAddr != "" {
@@ -259,37 +262,59 @@ func (d *Daemon) Run(ctx context.Context) error {
 		g.Go(func() error { return serve(gCtx) })
 	}
 
-	if d.opts.CommandFile != "" {
-		g.Go(func() error {
-			return d.watchCommandFile(gCtx, d.opts.CommandFile)
-		})
-	}
-
-	if d.opts.CheckResultPath != "" {
-		g.Go(func() error {
-			return d.watchCheckResultPath(gCtx, d.opts.CheckResultPath)
-		})
-	}
-
+	g.Go(func() error {
+		d.watchFiles(gCtx)
+		return nil
+	})
 	return g.Wait()
 }
 
-func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) error {
+func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) {
 	d.logger.Info("receiver command file watcher started", "path", filePath)
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
+	var made os.FileInfo
+	defer func() {
+		// Without a reader, whoever writes to the FIFO would wait forever.
+		if now, err := os.Lstat(filePath); err == nil && made != nil && os.SameFile(made, now) {
+			_ = os.Remove(filePath)
+		}
+	}()
 
 	// Process immediately on startup (handles existing FIFO or leftover .processing files).
+	made = cmp.Or(d.ensureCommandFIFO(filePath), made)
 	d.pollCommandFile(ctx, filePath)
 
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-ticker.C:
+			made = cmp.Or(d.ensureCommandFIFO(filePath), made)
 			d.pollCommandFile(ctx, filePath)
 		}
 	}
+}
+
+// ensureCommandFIFO creates the command file when there is none, and returns what it created.
+// Several programs can then write commands at the same time without losing any. Where it cannot,
+// the command file is the regular file that programs write.
+func (d *Daemon) ensureCommandFIFO(filePath string) os.FileInfo {
+	if !d.isActive() {
+		return nil
+	}
+	if _, err := os.Lstat(filePath); !errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err := makeFIFO(filePath); err != nil {
+		d.logger.Debug("the command file is a regular file", "path", filePath, "err", err)
+		return nil
+	}
+	info, err := os.Lstat(filePath)
+	if err != nil {
+		return nil
+	}
+	return info
 }
 
 func (d *Daemon) retryProcessingFiles(ctx context.Context, filePath string) {
@@ -410,10 +435,22 @@ func (d *Daemon) streamCommandFIFO(ctx context.Context, filePath string) {
 		bridgeDone := make(chan struct{})
 		go func() {
 			defer close(bridgeDone)
-			select {
-			case <-ctx.Done():
-				closeFile()
-			case <-readDone:
+			ticker := time.NewTicker(fifoReplacedInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					closeFile()
+					return
+				case <-readDone:
+					return
+				case <-ticker.C:
+					// A program may put its own file in place of the FIFO.
+					if now, err := os.Stat(filePath); err != nil || !os.SameFile(info, now) {
+						closeFile()
+						return
+					}
+				}
 			}
 		}()
 
@@ -425,7 +462,7 @@ func (d *Daemon) streamCommandFIFO(ctx context.Context, filePath string) {
 		if ctx.Err() != nil {
 			return
 		}
-		if scanErr != nil {
+		if scanErr != nil && !errors.Is(scanErr, os.ErrClosed) && !errors.Is(scanErr, os.ErrDeadlineExceeded) {
 			d.logger.Warn("command FIFO read error", "path", filePath, "err", scanErr)
 		}
 		if !readAny || scanErr != nil {
@@ -439,7 +476,7 @@ func (d *Daemon) streamCommandFIFO(ctx context.Context, filePath string) {
 }
 
 func (d *Daemon) spillFIFOCommand(line string) {
-	cmdFile := strings.TrimSpace(d.opts.CommandFile)
+	cmdFile := strings.TrimSpace(d.commandFile())
 	if cmdFile == "" {
 		return
 	}
@@ -460,7 +497,7 @@ func (d *Daemon) deadLetterLimit() int64 {
 }
 
 func (d *Daemon) deadLetterPipeLine(line, reason string) {
-	if cmdFile := strings.TrimSpace(d.opts.CommandFile); cmdFile != "" {
+	if cmdFile := strings.TrimSpace(d.commandFile()); cmdFile != "" {
 		if dlErr := appendDeadLetterFileWithLimit(cmdFile+deadLetterSuffix, []string{line}, d.deadLetterLimit()); dlErr != nil {
 			d.logger.Warn("failed to dead-letter "+reason+" command pipe line", "err", dlErr)
 		}
@@ -899,6 +936,33 @@ func (d *Daemon) sendCommandWithEpochs(ctx context.Context, targetURL string, cm
 	return d.client.SendCommandRequest(ctx, strings.TrimRight(targetURL, "/"), req)
 }
 
+func arbiterURLs(peers *rpc.PeerDirectory) []string {
+	var out []string
+	if peers.ArbiterURL != "" {
+		out = append(out, strings.TrimRight(peers.ArbiterURL, "/"))
+	}
+	for _, a := range peers.Arbiters {
+		if url := a.BaseURL(); url != "" && !slices.Contains(out, url) {
+			out = append(out, url)
+		}
+	}
+	return out
+}
+
+// sendToArbiter tries the next Arbiter when one is not the active one, or does not answer.
+func (d *Daemon) sendToArbiter(ctx context.Context, cmd domain.ExternalCommand) error {
+	d.mu.RLock()
+	urls := d.arbiters
+	d.mu.RUnlock()
+	err := errors.New("no arbiter is known")
+	for _, url := range urls {
+		if err = d.client.SendCommand(ctx, url, cmd); err == nil || !isRetryableRouteErr(err) {
+			return err
+		}
+	}
+	return err
+}
+
 // ForwardCommand routes an ExternalCommand to the Scheduler owning cmd.HostName,
 // or to all active Schedulers when its targets are not tied to one host.
 // On HTTP 421, 503, or 409, alternate active Schedulers are probed (evicting the
@@ -911,6 +975,17 @@ func (d *Daemon) forwardCommand(ctx context.Context, cmd domain.ExternalCommand,
 	if cmd.Kind == domain.CmdProcessFile {
 		d.errors.Add(1)
 		return domain.ErrProcessFileSource
+	}
+	if cmd.ForArbiter() {
+		err := satellite.SendProgramCommand(d.logger, func() error {
+			return satellite.BroadcastCommand(ctx, d.activeSchedulerURLs(), cmd, func(ctx context.Context, url string, cmd domain.ExternalCommand) error {
+				return d.sendCommandWithEpochs(ctx, url, cmd, leaderEpoch, schedEpoch)
+			})
+		}, func() error { return d.sendToArbiter(ctx, cmd) })
+		if err != nil {
+			d.errors.Add(1)
+		}
+		return err
 	}
 	if cmd.Everywhere() {
 		err := satellite.BroadcastCommand(ctx, d.activeSchedulerURLs(), cmd, func(ctx context.Context, url string, cmd domain.ExternalCommand) error {
@@ -1101,6 +1176,8 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	} else {
 		d.maxResultAge = defaultMaxCheckResultFileAge
 	}
+	d.setFilesLocked(req.Files)
+	d.arbiters = arbiterURLs(&req.Peers)
 	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
 	if req.Peers.HostRoutes != nil {
 		d.hostRoutes = req.Peers.HostRoutes

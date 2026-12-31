@@ -46,7 +46,7 @@ func (m *perfdataFileModule) Init(_ context.Context, cfg map[string]any) error {
 	if maxBytes < 0 {
 		return fmt.Errorf("%s module max_bytes must be >= 0", m.Name())
 	}
-	out, err := openRotatingAppendFile(cfgString(cfg, "path"), m.Name(), maxBytes)
+	out, err := openRotatingAppendFile(cfg, m.Name(), maxBytes)
 	if err != nil {
 		return err
 	}

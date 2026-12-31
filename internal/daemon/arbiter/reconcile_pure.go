@@ -49,6 +49,8 @@ type satState struct {
 	leaderEpoch   int64
 	schedEpoch    int64
 	needsConfig   bool
+	// working is what the satellite last said of itself, where active is what it is meant to be.
+	working bool
 	// epoch numbers the last time this Scheduler was given its hosts, or lost them. It is 0
 	// until the current leader decides. The other Schedulers keep theirs, so one failover does
 	// not make every daemon load its configuration again.
@@ -322,6 +324,7 @@ func applySatellitePingOutcome(prev satState, oc pingOutcome, maxMissed int, now
 	next.leaderEpoch = oc.resp.LeaderEpoch
 	next.schedEpoch = oc.resp.SchedulerEpoch
 	next.needsConfig = oc.resp.NeedsConfig
+	next.working = oc.resp.Info.Active
 	info := oc.resp.Info
 	info.Name = next.cfg.Name
 	info.Role = next.cfg.Role
@@ -1054,6 +1057,7 @@ func planPhase2Jobs(in phase2PlanInput) phase2Plan {
 		hostRoutes: in.peers.hostRoutes,
 		lostTo:     diff.lostTo,
 	}
+	holders := unknownHolders(in.satellites, in.prevHostOwners)
 	for _, name := range satNames {
 		sat := in.satellites[name]
 		var (
@@ -1101,6 +1105,9 @@ func planPhase2Jobs(in phase2PlanInput) phase2Plan {
 			req.MaxCheckResultFileAge = in.cfg.GlobalSettings.MaxCheckResultFileAge
 			req.SNMPTraps = in.cfg.SNMPTrapConfig()
 		}
+		if sat.cfg.Role == domain.RoleReceiver || sat.cfg.Role == domain.RoleBroker {
+			req.Files = in.cfg.FilesInUse()
+		}
 		if sat.cfg.Role == domain.RoleScheduler && sat.active {
 			if slice, ok := slicesOf()[sat.cfg.Name]; ok {
 				sl := slice
@@ -1119,7 +1126,7 @@ func planPhase2Jobs(in phase2PlanInput) phase2Plan {
 		case domain.RoleBroker:
 			out.brokerPushes = append(out.brokerPushes, job)
 		case domain.RoleScheduler:
-			if sat.active && diff.gainedScheds[sat.cfg.Name] && !diff.lostScheds[sat.cfg.Name] {
+			if sat.active && diff.gainedScheds[name] && !diff.lostScheds[name] && !holders[name] {
 				out.phase2a = append(out.phase2a, job)
 			} else {
 				out.phase2b = append(out.phase2b, job)
@@ -1128,7 +1135,36 @@ func planPhase2Jobs(in phase2PlanInput) phase2Plan {
 			out.phase2b = append(out.phase2b, job)
 		}
 	}
+	for name := range holders {
+		for i := range out.phase2a {
+			if out.lostTo == nil {
+				out.lostTo = make(map[string]map[string]bool)
+			}
+			if out.lostTo[name] == nil {
+				out.lostTo[name] = make(map[string]bool)
+			}
+			out.lostTo[name][out.phase2a[i].name] = true
+		}
+	}
 	return out
+}
+
+// unknownHolders returns the Schedulers at work with hosts that a previous leader gave them. They
+// may lose some to the Schedulers that have none yet, which must read their state first: once a
+// Scheduler gives a host up, the Brokers forget it.
+func unknownHolders(sats map[string]satState, hostOwners map[string]string) map[string]bool {
+	holders := make(map[string]bool)
+	for name, sat := range sats {
+		if sat.cfg.Role == domain.RoleScheduler && sat.healthy && sat.pushed == nil && sat.working {
+			holders[name] = true
+		}
+	}
+	if len(holders) > 0 {
+		for _, owner := range hostOwners {
+			delete(holders, owner)
+		}
+	}
+	return holders
 }
 
 type deferredPush struct {

@@ -90,7 +90,7 @@ func (d *Daemon) buildMaintenanceCheckLocked(item *scheduledItem, fx *effects) (
 		return domain.CheckRequest{}, false
 	}
 	subject := d.commandSubjectLocked(key, fx.now)
-	line, args, found, err := d.resolveCommandStrictLocked(mc.Command, subject.host, subject.hostStatus, subject.service, subject.serviceStatus, "", "", "", "", fx.now)
+	resolved, found, err := d.resolveCommandLocked(mc.Command, &subject, nil, &message{}, fx.now)
 	if !found || err != nil {
 		fx.warn("cannot prepare a maintenance check, trying again later", "object", key.String(), "command", mc.Command, "err", err)
 		d.planMaintenanceCheckLocked(key, &cfg, fx.now)
@@ -105,9 +105,9 @@ func (d *Daemon) buildMaintenanceCheckLocked(item *scheduledItem, fx *effects) (
 		ObjectType:  key.objectType,
 		HostName:    key.hostName,
 		ServiceDesc: key.svcDesc,
-		CommandLine: line,
-		CommandArgs: args,
-		Env:         d.envMacrosLocked(&subject, nil, message{}, fx.now),
+		CommandLine: resolved.line,
+		CommandArgs: resolved.args,
+		Env:         resolved.env,
 		Timeout:     cmp.Or(max(cfg.checkTimeout, 0), max(timeout, 0)),
 		ScheduledAt: item.dueAt,
 		Realm:       cfg.realm,

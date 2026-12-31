@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/livestatus"
+	"github.com/cepalle/shinken-go/internal/queryhandler"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/database"
 	"github.com/cepalle/shinken-go/internal/store/memory"
@@ -329,18 +329,17 @@ func setupLivestatusUnixAuxListener(
 	}
 }
 
-func setupQueryHandlerAuxListener(sockPath string, brk *broker.Daemon, logger *slog.Logger) *managedAuxListener {
+func setupQueryHandlerAuxListener(sockPath string, qh *queryhandler.Server, logger *slog.Logger) *managedAuxListener {
 	sockPath = strings.TrimSpace(sockPath)
-	if sockPath == "" || brk == nil {
+	if sockPath == "" {
 		return nil
 	}
-	qh := broker.NewQueryHandler(brk)
 	return &managedAuxListener{
 		run: func(auxCtx context.Context) error {
 			if logger != nil {
 				logger.Info("query handler Unix socket listening", "socket", sockPath)
 			}
-			return qh.ListenAndServeUnix(auxCtx, sockPath)
+			return qh.ListenAndServe(auxCtx, sockPath)
 		},
 	}
 }

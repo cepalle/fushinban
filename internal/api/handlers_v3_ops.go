@@ -28,6 +28,7 @@ import (
 var (
 	errBrokerNotConfigured = errors.New("broker is not configured")
 	errInvalidCommand      = errors.New("invalid command")
+	errAdminCommand        = errors.New("this command requires the admin role")
 )
 
 func (s *Server) configFileClient() ConfigFileBroker {
@@ -41,6 +42,9 @@ func (s *Server) sendCommand(ctx context.Context, scope *catalog.Scope, actor st
 	}
 	if err := s.authorize(ctx, scope, &cmd); err != nil {
 		return err
+	}
+	if claims, _ := ctx.Value(claimsKey).(*Claims); cmd.ForArbiter() && (claims == nil || !isAdminRole(claims.Role)) {
+		return errAdminCommand
 	}
 	cmd.Author = actor // always the authenticated user, whatever the command says
 	if cmd.Timestamp.IsZero() {

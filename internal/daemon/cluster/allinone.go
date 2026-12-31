@@ -28,6 +28,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/plugins"
+	"github.com/cepalle/shinken-go/internal/queryhandler"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
@@ -60,6 +61,10 @@ type AllInOneOptions struct {
 	SNMPTraps                  receiver.SNMPTrapOptions
 	CommandFile                string
 	CheckResultPath            string
+	NagiosFiles                bool                  // see arbiter.Options
+	Stop                       func()                // see arbiter.Options
+	QuerySocketServed          bool                  // see broker.Options
+	Workers                    *queryhandler.Workers // see poller.Options
 	ArbiterURLs                []string
 	RetentionPolicy            store.RetentionPolicy
 	RetentionInterval          time.Duration
@@ -329,6 +334,8 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		MaxMissed:         3,
 		Satellites:        sats,
 		ReadOnlyConfig:    opts.ReadOnlyConfig,
+		NagiosFiles:       opts.NagiosFiles,
+		Stop:              opts.Stop,
 		SingleInstance:    true,
 		Store:             opts.Store,
 		Logger:            opts.Logger,
@@ -392,6 +399,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	}
 
 	poll, err := poller.New(poller.Options{
+		Workers:     opts.Workers,
 		Name:        "poller-1",
 		Realm:       "All",
 		Address:     "127.0.0.1",
@@ -430,22 +438,26 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	}
 
 	brk, err := broker.New(broker.Options{
-		Name:              "broker-1",
-		Realm:             "All",
-		Address:           "127.0.0.1",
-		Port:              ports[4],
-		Token:             rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RoleBroker), opts.Token),
-		TLS:               opts.TLS,
-		AuthOptions:       opts.AuthOptions,
-		Version:           opts.Version,
-		ArbiterURL:        rpc.FormatBaseURLWithScheme(scheme, "127.0.0.1", ports[0]),
-		ArbiterURLs:       opts.ArbiterURLs,
-		RetentionPolicy:   opts.RetentionPolicy,
-		RetentionInterval: opts.RetentionInterval,
-		EnabledModules:    opts.EnabledModules,
-		ModuleConfigs:     opts.ModuleConfigs,
-		Store:             opts.Store,
-		Logger:            opts.Logger,
+		Name:                 "broker-1",
+		Realm:                "All",
+		Address:              "127.0.0.1",
+		Port:                 ports[4],
+		Token:                rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RoleBroker), opts.Token),
+		TLS:                  opts.TLS,
+		AuthOptions:          opts.AuthOptions,
+		Version:              opts.Version,
+		ArbiterURL:           rpc.FormatBaseURLWithScheme(scheme, "127.0.0.1", ports[0]),
+		ArbiterURLs:          opts.ArbiterURLs,
+		RetentionPolicy:      opts.RetentionPolicy,
+		RetentionInterval:    opts.RetentionInterval,
+		EnabledModules:       opts.EnabledModules,
+		ModuleConfigs:        opts.ModuleConfigs,
+		AllowExternalPlugins: opts.AllowExternalPlugins,
+		AllowedPluginDir:     opts.AllowedPluginDir,
+		QuerySocketServed:    opts.QuerySocketServed,
+		Workers:              opts.Workers,
+		Store:                opts.Store,
+		Logger:               opts.Logger,
 	})
 	if err != nil {
 		cleanup()

@@ -287,16 +287,9 @@ func (d *Daemon) ruleTextLocked(key checkKey, text string, state domain.ServiceS
 	}
 	text = strings.NewReplacer("$STATUS$", status, "$SHORTSTATUS$", status[:1], "$FULLNAME$", fullName).Replace(text)
 	subject := d.commandSubjectLocked(key, now)
-	return macro.Resolve(text, macro.Context{
-		Host:          subject.host,
-		HostStatus:    d.materializedHostCopyLocked(subject.hostStatus, true, true),
-		Service:       subject.service,
-		ServiceStatus: d.materializedSvcCopyLocked(subject.serviceStatus, true, true),
-		OnDemand:      lockedOnDemandLookup{d: d},
-		UserMacros:    d.userMacros,
-		Location:      d.location,
-		Now:           now,
-	})
+	subject.hostStatus = d.materializedHostCopyLocked(subject.hostStatus, true, true)
+	subject.serviceStatus = d.materializedSvcCopyLocked(subject.serviceStatus, true, true)
+	return macro.Resolve(text, d.macroContextLocked(&subject, nil, &message{}, now))
 }
 
 // evaluateDirtyBPRulesLocked evaluates the marked business rules, then those that depend on the

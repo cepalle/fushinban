@@ -24,6 +24,8 @@ func (d *Daemon) Handler() http.Handler {
 	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("GET /rpc/topology", roleAuth(http.HandlerFunc(d.handleTopology)))
 	mux.Handle("POST /rpc/reload", roleAuth(http.HandlerFunc(d.handleReload)))
+	mux.Handle("POST /rpc/command", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions,
+		append(arbiterOrBroker, string(domain.RoleReceiver))...)(http.HandlerFunc(d.handleCommand)))
 	mux.Handle("GET /rpc/impact-graph", roleAuth(http.HandlerFunc(d.handleImpactGraph)))
 	mux.Handle("GET /rpc/config-objects", roleAuth(http.HandlerFunc(d.handleConfigObjects)))
 	mux.Handle("GET /rpc/discovery-rules", roleAuth(http.HandlerFunc(d.handleDiscoveryRules)))

@@ -104,7 +104,7 @@ func TestSmartNotificationsOfBusinessRules(t *testing.T) {
 		shop.BusinessRuleOptions = options
 		shop.NotificationInterval = time.Minute
 	}), nil)
-	mustExecute(t, d, result(hostH, 0, "UP"), result(svcS, 0, "OK"), result(svcS, 2, "refused"))
+	mustExecute(t, d, result(hostH, 0, "UP"), result(svcS, 0, "OK"), result(svcS, 2, "refused"), result(svcS, 2, "refused"))
 	wantTypes(t, "nobody handles the cause", alertsFor(leaseAlerts(d), svcShop), domain.NotificationProblem)
 
 	mustExecute(t, d, domain.ExternalCommand{Kind: domain.CmdAcknowledge, HostName: "h", ServiceDesc: "s", Author: "alice", Comment: "on it", Sticky: true})
@@ -125,7 +125,7 @@ func TestDowntimeCountsAsAcknowledged(t *testing.T) {
 		end := fc.Now().Add(time.Hour)
 		mustExecute(t, d, result(hostH, 0, "UP"), result(svcS, 0, "OK"),
 			domain.ExternalCommand{Kind: domain.CmdScheduleDowntime, HostName: "h", ServiceDesc: "s", Author: "alice", EndTime: &end},
-			result(svcS, 2, "refused"))
+			result(svcS, 2, "refused"), result(svcS, 2, "refused"))
 		got := alertsFor(leaseAlerts(d), hostApp)
 		if asAck {
 			wantTypes(t, "downtime as ack", got)
@@ -147,7 +147,7 @@ func TestOutputTemplateOfBusinessRules(t *testing.T) {
 	if got, want := d.svcs[svcShop.service()].Output, "OK [ all checks were successful.] on h"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
-	mustExecute(t, d, result(svcS, 2, "refused"))
+	mustExecute(t, d, result(svcS, 2, "refused"), result(svcS, 2, "refused"))
 	if got, want := d.svcs[svcShop.service()].Output, "CRITICAL [ C: h/s says refused ] on h"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -169,7 +169,7 @@ func TestMacrosOfBusinessRulesFollowModulations(t *testing.T) {
 	slice.MacroModulations = []domain.MacroModulation{{Name: "lunch", ModulationPeriod: "lunch", Macros: map[string]string{"_needed": "1"}}}
 	d, fc := newLoadedScheduler(t, testNow, slice, nil)
 	svcS2 := serviceCheckKey(domain.ServiceKey{HostName: "h", Description: "s2"})
-	mustExecute(t, d, result(hostH, 0, "UP"), result(svcS, 0, "OK"), result(svcS2, 2, "refused"))
+	mustExecute(t, d, result(hostH, 0, "UP"), result(svcS, 0, "OK"), result(svcS2, 2, "refused"), result(svcS2, 2, "refused"))
 	if got := d.svcs[svcShop.service()].State; got != domain.ServiceCritical {
 		t.Fatalf("2 are needed, got %v", got)
 	}
@@ -181,7 +181,7 @@ func TestMacrosOfBusinessRulesFollowModulations(t *testing.T) {
 
 func TestReloadAppliesAChangedBusinessRule(t *testing.T) {
 	d, _ := newLoadedScheduler(t, testNow, businessSlice(nil), nil)
-	mustExecute(t, d, result(hostH, 0, "UP"), result(svcS, 2, "refused"))
+	mustExecute(t, d, result(hostH, 0, "UP"), result(svcS, 2, "refused"), result(svcS, 2, "refused"))
 	mustReload(t, d, "other-rule", businessSlice(func(_ *domain.Host, shop *domain.Service) { shop.BPRule = "h" }))
 	if got := d.svcs[svcShop.service()].State; got != domain.ServiceOK {
 		t.Fatalf("the new rule is about a host that is up, got %v", got)

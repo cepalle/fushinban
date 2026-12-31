@@ -20,6 +20,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/graph"
 	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
+	"github.com/cepalle/shinken-go/internal/queryhandler"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 )
@@ -55,9 +56,17 @@ type Options struct {
 	Modules            []BrokerModule
 	EnabledModules     []string
 	ModuleConfigs      map[string]map[string]any
-	Store              store.Store
-	Clock              clock.Clock
-	Logger             *slog.Logger
+	// AllowExternalPlugins and AllowedPluginDir apply to host_perfdata_file_processing_command and
+	// to its counterpart for services.
+	AllowExternalPlugins bool
+	AllowedPluginDir     string
+	// Workers may run the checks of the Poller of the same program, nil when there is none.
+	Workers *queryhandler.Workers
+	// QuerySocketServed tells that a query handler already has its own socket.
+	QuerySocketServed bool
+	Store             store.Store
+	Clock             clock.Clock
+	Logger            *slog.Logger
 }
 
 type schedPollerHandle struct {
@@ -148,6 +157,8 @@ type Daemon struct {
 
 	modMu           sync.RWMutex
 	modCtx          context.Context
+	nagiosFiles     nagiosFiles
+	nerd            nerd
 	modCancel       context.CancelFunc
 	modClosed       bool
 	moduleFactories map[string]func() BrokerModule
@@ -398,6 +409,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer d.client.CloseIdleConnections()
 	defer d.closeAllSubscribers()
 	defer d.CloseModules()
+	defer d.closeNagiosFiles()
 	defer d.releaseAllHeldLeases(context.WithoutCancel(ctx))
 
 	var wg sync.WaitGroup
@@ -422,6 +434,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 				return
 			case <-topoTicker.C:
 				d.pollTopology(ctx)
+				d.retryNagiosFiles() //nolint:contextcheck // modules live as long as the Broker
 			}
 		}
 	})

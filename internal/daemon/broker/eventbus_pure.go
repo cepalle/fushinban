@@ -28,13 +28,16 @@ type busIncomingEnvelope struct {
 // preparePublishEvent filters and transforms an outgoing StreamEvent for local SSE
 // fanout and cross-Broker EventBus publishing:
 //   - BrokPerfdata is omitted from both local SSE and EventBus (ok == false), and so is
-//     BrokExternalCommand: it is for the logs, and pages need nothing from it.
+//     BrokExternalCommand and BrokPerfdataLine: they are for files, and pages need nothing
+//     from them.
 //   - BrokInitialSync replaces Data with a compact marker for local SSE (keeping
 //     Type == BrokInitialSync) and emits a compact resync_object marker on EventBus.
 //   - All other events pass through identically to both local SSE and EventBus.
 func preparePublishEvent(ev StreamEvent, origin string) (localEv StreamEvent, busEv StreamEvent, ok bool) {
-	if ev.Type == string(domain.BrokPerfdata) || ev.Type == string(domain.BrokExternalCommand) {
+	switch domain.BrokType(ev.Type) {
+	case domain.BrokPerfdata, domain.BrokExternalCommand, domain.BrokPerfdataLine:
 		return StreamEvent{}, StreamEvent{}, false
+	default:
 	}
 	if ev.Type == string(domain.BrokInitialSync) {
 		resyncData, marshalErr := json.Marshal(map[string]any{

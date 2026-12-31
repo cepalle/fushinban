@@ -15,6 +15,7 @@ Commandes, API et variables d'environnement. `shinken <command> --help` donne to
 | `shinken discover` | [Analyser un réseau](./extend.md#découverte) |
 | `shinken migrate` | Créer ou mettre à jour les tables de la base |
 | `shinken objects-cache` | Écrire un fichier `objects.cache` |
+| `shinken nagios`, `shinken nagiostats` | [Prendre la place](./compatibility.md#programmes-de-nagios) des programmes de Nagios |
 | `shinken status-dat` | Expliquer comment écrire un fichier `status.dat` |
 | `shinken version` | Afficher la version |
 
@@ -176,6 +177,7 @@ Sauf `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` et `SHINKEN_MEMLIMIT_RATIO`, chaq
 | `SHINKEN_COMMAND_FILE` | Chemin de `nagios.cmd` | |
 | `SHINKEN_CHECK_RESULT_PATH` | Dossier de résultats de Nagios 4 | |
 | `SHINKEN_QUERY_SOCKET` | Query Handler de Nagios 4 | |
+| `SHINKEN_NAGIOS_FILES` | [Lire et écrire les fichiers que nomme `nagios.cfg`](./compatibility.md#fichiers-de-nagioscfg) | `false` |
 | `SHINKEN_ALLOW_EXTERNAL_PLUGINS`, `SHINKEN_PLUGIN_DIR` | [Vos propres plugins](./checks.md#vos-propres-plugins) | `false` |
 | `SHINKEN_CREDENTIALS_DIR` | Dossier des fichiers de clé cloud | |
 

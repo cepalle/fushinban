@@ -970,7 +970,13 @@ func TestHAChaos_StageB_TwoSchedulerRebalancePreservesState(t *testing.T) {
 	defer s1Srv.Close()
 	s2Srv := httptest.NewServer(sched2.Handler())
 	defer s2Srv.Close()
-	bSrv := httptest.NewServer(brk.Handler())
+	// The state is read long after the Schedulers are told what they own: nothing may forget it.
+	bSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "retention") {
+			time.Sleep(500 * time.Millisecond)
+		}
+		brk.Handler().ServeHTTP(w, r)
+	}))
 	defer bSrv.Close()
 
 	s1h, s1p := hostPortFromURL(t, s1Srv.URL)

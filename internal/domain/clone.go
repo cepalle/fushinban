@@ -317,6 +317,7 @@ func (c Contact) Clone() Contact {
 	cp.Addresses = CloneStrings(c.Addresses)
 	cp.RetainStatusInformation = CloneBoolPtr(c.RetainStatusInformation)
 	cp.RetainNonStatusInformation = CloneBoolPtr(c.RetainNonStatusInformation)
+	cp.CanSubmitCommands = CloneBoolPtr(c.CanSubmitCommands)
 	cp.HostNotificationOptions = CloneStrings(c.HostNotificationOptions)
 	cp.ServiceNotificationOptions = CloneStrings(c.ServiceNotificationOptions)
 	cp.HostNotificationCommands = CloneStrings(c.HostNotificationCommands)
@@ -350,6 +351,8 @@ func (g HostGroup) Clone() HostGroup {
 	cp := g
 	cp.Members = CloneStrings(g.Members)
 	cp.HostGroupMembers = CloneStrings(g.HostGroupMembers)
+	cp.Contacts = CloneStrings(g.Contacts)
+	cp.ContactGroups = CloneStrings(g.ContactGroups)
 	return cp
 }
 
@@ -358,6 +361,8 @@ func (g ServiceGroup) Clone() ServiceGroup {
 	cp := g
 	cp.Members = cloneSlice(g.Members)
 	cp.ServiceGroupMembers = CloneStrings(g.ServiceGroupMembers)
+	cp.Contacts = CloneStrings(g.Contacts)
+	cp.ContactGroups = CloneStrings(g.ContactGroups)
 	return cp
 }
 

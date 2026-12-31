@@ -466,7 +466,7 @@ func (b *objectBuilder) buildHostEscalations() {
 				b.addErr("hostescalation", blk, fmt.Sprintf("hostescalation expansion exceeds limit of %d entries", maxRelationEdges()))
 				return
 			}
-			b.cfg.HostEscs = append(b.cfg.HostEscs, terms.forHost(h))
+			b.cfg.HostEscs = append(b.cfg.HostEscs, b.hostEscalation(&terms, h))
 		}
 	}
 }
@@ -522,7 +522,7 @@ func (b *objectBuilder) buildServiceEscalations() {
 				b.addErr("serviceescalation:"+rawSD, blk, fmt.Sprintf("serviceescalation expansion exceeds limit of %d entries", maxRelationEdges()))
 				return
 			}
-			b.cfg.ServiceEscs = append(b.cfg.ServiceEscs, terms.forService(k))
+			b.cfg.ServiceEscs = append(b.cfg.ServiceEscs, b.serviceEscalation(&terms, k))
 		}
 	}
 }

@@ -896,10 +896,21 @@ type pluginExecutionFlags struct {
 	AllowLoopbackProbes bool
 }
 
-func addPluginExecutionFlags(fs *flag.FlagSet) *pluginExecutionFlags {
+func addNagiosFilesFlag(fs *flag.FlagSet) *bool {
+	return fs.Bool("nagios-files", envBool("SHINKEN_NAGIOS_FILES", false),
+		"read and write the files that nagios.cfg names, as Nagios does: status_file, object_cache_file, log_file, state_retention_file, *_perfdata_file, command_file, check_result_path, query_socket, lock_file")
+}
+
+// addExternalProgramFlags is for the daemons that run programs but no checks.
+func addExternalProgramFlags(fs *flag.FlagSet) *pluginExecutionFlags {
 	cfg := &pluginExecutionFlags{}
 	fs.BoolVar(&cfg.AllowExternal, "allow-external-plugins", envBool("SHINKEN_ALLOW_EXTERNAL_PLUGINS", false), "allow external plugin binaries")
 	fs.StringVar(&cfg.PluginDir, "plugin-dir", envStr("SHINKEN_PLUGIN_DIR", ""), "allowed external plugin directory")
+	return cfg
+}
+
+func addPluginExecutionFlags(fs *flag.FlagSet) *pluginExecutionFlags {
+	cfg := addExternalProgramFlags(fs)
 	fs.StringVar(&cfg.CredentialsDir, "credentials-dir", envStr("SHINKEN_CREDENTIALS_DIR", ""), "confined directory for file-based cloud plugin credentials (e.g. GCP service account JSON; disabled when empty)")
 	fs.BoolVar(&cfg.AllowLoopbackProbes, "allow-loopback-probes", envBool("SHINKEN_ALLOW_LOOPBACK_PROBES", false), "allow built-in checks to probe loopback addresses (auto-enabled with --dev-mode)")
 	return cfg

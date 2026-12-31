@@ -1061,6 +1061,11 @@ func TestAPI_RawExternalCommand(t *testing.T) {
 
 	// Invalid raw commands return 400.
 	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/commands/raw", opTok, map[string]string{
+		"command": "SHUTDOWN_PROGRAM",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("an operator stopped the program: %d %s", rec.Code, rec.Body)
+	}
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/commands/raw", opTok, map[string]string{
 		"command": "",
 	}); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for empty raw command, got %d", rec.Code)

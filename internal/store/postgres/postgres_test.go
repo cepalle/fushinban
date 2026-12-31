@@ -105,15 +105,15 @@ func TestPostgresStore_SQLSchemaConsistency(t *testing.T) {
 		}
 	}
 
-	checkSplit("host", hostHotUpsertSQL, hostMetadataUpsertSQL, hostSelectCols, 66, 54, 17,
+	checkSplit("host", hostHotUpsertSQL, hostMetadataUpsertSQL, hostSelectCols, 69, 57, 17,
 		[]string{"display_name", "alias", "address", "host_groups", "parents", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
-	checkSplit("service", serviceHotUpsertSQL, serviceMetadataUpsertSQL, serviceSelectCols, 66, 57, 16,
+	checkSplit("service", serviceHotUpsertSQL, serviceMetadataUpsertSQL, serviceSelectCols, 69, 60, 16,
 		[]string{"display_name", "service_groups", "bp_rule", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
-	if got := len(splitTopLevelCols(hostListSelectCols)); got != 66 {
-		t.Fatalf("hostListSelectCols has %d columns, want 66", got)
+	if got := len(splitTopLevelCols(hostListSelectCols)); got != 69 {
+		t.Fatalf("hostListSelectCols has %d columns, want 69", got)
 	}
-	if got := len(splitTopLevelCols(serviceListSelectCols)); got != 66 {
-		t.Fatalf("serviceListSelectCols has %d columns, want 66", got)
+	if got := len(splitTopLevelCols(serviceListSelectCols)); got != 69 {
+		t.Fatalf("serviceListSelectCols has %d columns, want 69", got)
 	}
 	for _, col := range []string{"long_output_dict_id", "long_output_blob", "long_output_sha256"} {
 		colRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(col) + `\b`)

@@ -3,6 +3,7 @@
 package nagfmt
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 	"time"
@@ -44,20 +45,37 @@ func StateAlert(e *domain.StateHistoryEntry) string {
 // Notification describes a notification sent to a contact.
 func Notification(n *domain.NotificationLogEntry) string {
 	state := strings.ToUpper(n.State)
+	output := []string{cmp.Or(n.PluginOutput, n.Output)}
 	switch n.NotificationType {
 	case domain.NotificationProblem, domain.NotificationRecovery, "":
+	case domain.NotificationAcknowledgement, domain.NotificationCustom:
+		output = append(output, n.Author, n.Comment)
+		fallthrough
 	default:
 		state = strings.ReplaceAll(strings.ToUpper(n.NotificationType), "_", "") + " (" + state + ")"
 	}
-	fields := append([]string{n.ContactName}, about(n.HostName, n.ServiceDesc, state, n.CommandName, n.Output)...)
+	fields := append([]string{n.ContactName}, about(n.HostName, n.ServiceDesc, append([]string{state, n.CommandName}, output...)...)...)
 	return line(n.ObjectType, n.ServiceDesc, "NOTIFICATION", fields...)
 }
 
-// EventHandler describes the run of an event handler, on a host or service that is in a given
-// state type and attempt.
-func EventHandler(n *domain.NotificationLogEntry, stateType domain.StateType, attempt int) string {
-	return line(n.ObjectType, n.ServiceDesc, "EVENT HANDLER", about(n.HostName, n.ServiceDesc,
-		strings.ToUpper(n.State), stateType.String(), fmt.Sprint(max(attempt, 1)), n.CommandName)...)
+// EventHandler describes the run of an event handler.
+func EventHandler(n *domain.NotificationLogEntry) string {
+	stateType, attempt := AlertState(n)
+	text := line(n.ObjectType, n.ServiceDesc, "EVENT HANDLER", about(n.HostName, n.ServiceDesc,
+		strings.ToUpper(n.State), stateType.String(), fmt.Sprint(attempt), cmp.Or(n.Command, n.CommandName))...)
+	if n.Global {
+		return "GLOBAL " + text
+	}
+	return text
+}
+
+// AlertState returns the state type and the attempt an alert was about. Those recorded before
+// they were kept count as the usual case.
+func AlertState(n *domain.NotificationLogEntry) (domain.StateType, int) {
+	if n.Attempt == 0 {
+		return domain.StateHard, 1
+	}
+	return n.StateType, n.Attempt
 }
 
 // DowntimeAlert describes the last thing that happened to a downtime, and tells when it did if
@@ -87,13 +105,29 @@ func DowntimeAlert(d *domain.Downtime) (text string, at time.Time) {
 }
 
 // HostState and ServiceState describe a current state; when is "INITIAL" or "CURRENT".
+// Nagios takes an object never checked for a healthy one that says nothing.
 func HostState(when string, h *domain.HostStatus) string {
+	if h.State == domain.HostPending {
+		return when + " " + line(domain.ObjectHost, "", "STATE", h.Name, domain.HostUp.String(), "HARD", "1", "")
+	}
+	output := h.Output
+	if h.LastCheck == nil {
+		output = "" // the state is the initial_state
+	}
 	return when + " " + line(domain.ObjectHost, "", "STATE",
-		h.Name, h.State.String(), h.StateType.String(), fmt.Sprint(h.Attempt), h.Output)
+		h.Name, h.State.String(), h.StateType.String(), fmt.Sprint(h.Attempt), output)
 }
 
 // ServiceState is HostState for a service.
 func ServiceState(when string, s *domain.ServiceStatus) string {
+	if s.State == domain.ServicePending {
+		return when + " " + line(domain.ObjectService, s.Description, "STATE",
+			s.HostName, s.Description, domain.ServiceOK.String(), "HARD", "1", "")
+	}
+	output := s.Output
+	if s.LastCheck == nil {
+		output = ""
+	}
 	return when + " " + line(domain.ObjectService, s.Description, "STATE",
-		s.HostName, s.Description, s.State.String(), s.StateType.String(), fmt.Sprint(s.Attempt), s.Output)
+		s.HostName, s.Description, s.State.String(), s.StateType.String(), fmt.Sprint(s.Attempt), output)
 }

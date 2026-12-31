@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -91,4 +92,13 @@ func withDowntimeID(cmd domain.ExternalCommand) domain.ExternalCommand {
 	id[8] = id[8]&0x3f | 0x80 // variant of RFC 9562
 	cmd.TargetID = id.String()
 	return cmd
+}
+
+// SendProgramCommand has the Arbiter carry out a command about the program. The Schedulers record
+// it before: it may be the last thing they do.
+func SendProgramCommand(logger *slog.Logger, toSchedulers, toArbiter func() error) error {
+	if err := toSchedulers(); err != nil {
+		logger.Warn("the schedulers did not record a command about the program", "err", err)
+	}
+	return toArbiter()
 }

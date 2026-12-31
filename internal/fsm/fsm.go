@@ -34,6 +34,7 @@ type EvalContext struct {
 	EnableEventHandlers        *bool                                     // optional global override
 	EnableNotifications        *bool                                     // optional global override
 	PassiveHostChecksAreSoft   bool                                      // when true, passive host checks follow SOFT/HARD retry transitions
+	Certain                    bool                                      // when true, a problem is HARD at once: there is nothing to try again
 	TranslatePassiveHostChecks bool                                      // when true, passive host DOWN translates to UNREACHABLE if all parents are down
 	SoftStateDependencies      *bool                                     // when explicitly false, evaluate dependencies on LastHardState only
 	ServiceParents             map[domain.ServiceKey][]domain.ServiceKey // Nagios 4.0 service parent links
@@ -47,6 +48,7 @@ type NotificationEvent struct {
 	State       string
 	Output      string
 	Number      int
+	Logged      bool     // the change of state it tells about is in the log already
 	Targets     []string // resolved contact names if escalations matched
 	UseEsc      bool
 	EscInterval time.Duration
@@ -82,6 +84,17 @@ type CheckOutcome struct {
 	// the one of the object itself, if it has any.
 	EventHandlerDue bool
 	EventHandler    *EventHandlerEvent
+	// SoftRecovery is the attempt that found an object healthy again before its problem was
+	// certain, 0 without one. The log and the event handlers are told of a SOFT state.
+	SoftRecovery int
+}
+
+// softRecovery returns SoftRecovery for an object that was at an attempt of a problem.
+func softRecovery(wasProblem bool, wasType domain.StateType, attempt int, isProblem bool) int {
+	if !wasProblem || isProblem || wasType != domain.StateSoft {
+		return 0
+	}
+	return attempt + 1
 }
 
 // TransitionResult summarizes what changed during a check evaluation.
@@ -191,6 +204,22 @@ func ApplyInitialServiceState(status *domain.ServiceStatus, cfg domain.Service) 
 	return true
 }
 
+// stateTimeIndex returns the place of a state in StateTimes. An object never checked counts as
+// healthy, as it does for Nagios.
+func stateTimeIndex(state, pending int) int {
+	if state < 0 || state > 3 || state == pending {
+		return 0
+	}
+	return state
+}
+
+// hostHasProblem reports whether a host is DOWN or UNREACHABLE. Retrying the checks of its
+// services would tell nothing: their problems are HARD at once.
+func (ctx *EvalContext) hostHasProblem(name string) bool {
+	hs := ctx.HostStates[name]
+	return hs != nil && hs.State.IsProblem()
+}
+
 type transitionFields struct {
 	state               *int
 	stateType           *domain.StateType
@@ -204,11 +233,12 @@ type transitionFields struct {
 
 // applyStateTransition executes the shared Nagios/Shinken SOFT/HARD state machine
 // for both hosts (isVolatile=false) and services without mutating NotificationNumber
-// or LastNotification (which are handled in Phase 2 notification evaluation).
+// or LastNotification (which are handled in Phase 2 notification evaluation). atOnce makes a
+// problem HARD without waiting for max_check_attempts.
 func applyStateTransition(
 	f transitionFields,
 	newState, pendingState, healthyState int,
-	newIsProblem, isVolatile, passive, ackSticky bool,
+	newIsProblem, isVolatile, atOnce, ackSticky bool,
 	maxAttempts int,
 	now time.Time,
 ) (stateChanged, hardChange, clearAck, clearNonStickyAck bool) {
@@ -218,7 +248,7 @@ func applyStateTransition(
 	if prevState == pendingState {
 		*f.state = newState
 		*f.lastStateChange = &now
-		if newState == healthyState || maxAttempts == 1 || passive || isVolatile {
+		if newState == healthyState || maxAttempts == 1 || atOnce || isVolatile {
 			*f.stateType = domain.StateHard
 			*f.attempt = 1
 			*f.lastHardState = newState
@@ -261,9 +291,11 @@ func applyStateTransition(
 	if isVolatile {
 		*f.stateType = domain.StateHard
 		*f.attempt = maxAttempts
-		*f.lastStateChange = &now
-		*f.lastHardState = newState
-		*f.lastHardStateChange = &now
+		if prevState != newState || *f.lastHardState != newState {
+			*f.lastStateChange = &now
+			*f.lastHardState = newState
+			*f.lastHardStateChange = &now
+		}
 		if *f.problemStartedAt == nil {
 			*f.problemStartedAt = &now
 		}
@@ -280,15 +312,14 @@ func applyStateTransition(
 		stateChanged = true
 		*f.lastStateChange = &now
 		*f.problemStartedAt = &now
-		if passive || maxAttempts == 1 {
+		*f.attempt = 1
+		if atOnce || maxAttempts == 1 {
 			*f.stateType = domain.StateHard
-			*f.attempt = maxAttempts
 			*f.lastHardState = newState
 			*f.lastHardStateChange = &now
 			hardChange = true
 		} else {
 			*f.stateType = domain.StateSoft
-			*f.attempt = 1
 		}
 	} else if prevStateType == domain.StateSoft {
 		if prevState != newState {
@@ -300,7 +331,7 @@ func applyStateTransition(
 				*f.acknowledged = false
 			}
 		}
-		if passive || *f.attempt+1 >= maxAttempts {
+		if atOnce || *f.attempt+1 >= maxAttempts {
 			*f.stateType = domain.StateHard
 			*f.attempt = maxAttempts
 			*f.lastHardState = newState
@@ -310,8 +341,10 @@ func applyStateTransition(
 			*f.attempt++
 		}
 	} else {
-		// Already HARD problem.
-		*f.attempt = maxAttempts
+		// Already HARD problem. One that did not wait for its attempts stays at the first.
+		if *f.attempt > 1 {
+			*f.attempt = maxAttempts
+		}
 		if prevState != newState {
 			stateChanged = true
 			hardChange = true
@@ -381,12 +414,9 @@ func ApplyHostCheck(
 	status.LatencyMs = res.LatencyMs
 	status.LastCheck = &now
 	status.UpdatedAt = now
+	status.StateTimes[stateTimeIndex(int(status.State), int(domain.HostPending))] = now.Unix()
 
-	effectivePassive := res.Passive
-	if res.Passive && ctx.PassiveHostChecksAreSoft {
-		effectivePassive = false
-	}
-
+	wasProblem, wasType, wasAttempt := status.State.IsProblem(), status.StateType, status.Attempt
 	stateInt := int(status.State)
 	lastHardInt := int(status.LastHardState)
 	outcome.StateChanged, outcome.HardChange, outcome.ClearAck, outcome.ClearNonStickyAck = applyStateTransition(
@@ -405,13 +435,14 @@ func ApplyHostCheck(
 		int(domain.HostUp),
 		newState.IsProblem(),
 		false,
-		effectivePassive,
+		ctx.Certain || (res.Passive && !ctx.PassiveHostChecksAreSoft),
 		ctx.AckSticky,
 		maxAttempts,
 		now,
 	)
 	status.State = domain.HostState(stateInt)
 	status.LastHardState = domain.HostState(lastHardInt)
+	outcome.SoftRecovery = softRecovery(wasProblem, wasType, wasAttempt, status.State.IsProblem())
 
 	// Exclude non-recovery SOFT checks from flap history and honor FlapDetectionOptions.
 	flapEnabled := cfg.FlapDetectionEnabled && (ctx.EnableFlapDetection == nil || *ctx.EnableFlapDetection)
@@ -429,6 +460,7 @@ func ApplyHostCheck(
 			Attempt:    status.Attempt,
 			Output:     status.Output,
 			OccurredAt: now,
+			First:      outcome.PrevState == int(domain.HostPending) && !status.State.IsProblem(),
 		}
 	} else if len(cfg.StalkingOptions) > 0 && status.Output != prevOutput &&
 		domain.StalkingOptionAllowed(cfg.StalkingOptions, hostStateOptionCode(status.State)) {
@@ -441,6 +473,10 @@ func ApplyHostCheck(
 			Output:     status.Output,
 			OccurredAt: now,
 		}
+	}
+
+	if outcome.SoftRecovery > 0 && outcome.HistoryEntry != nil {
+		outcome.HistoryEntry.StateType, outcome.HistoryEntry.Attempt = domain.StateSoft, outcome.SoftRecovery
 	}
 
 	ehEnabled := status.EventHandlerEnabled && (ctx.EnableEventHandlers == nil || *ctx.EnableEventHandlers)
@@ -521,7 +557,9 @@ func ApplyServiceCheck(
 	status.LatencyMs = res.LatencyMs
 	status.LastCheck = &now
 	status.UpdatedAt = now
+	status.StateTimes[stateTimeIndex(int(status.State), int(domain.ServicePending))] = now.Unix()
 
+	wasProblem, wasType, wasAttempt := status.State.IsProblem(), status.StateType, status.Attempt
 	stateInt := int(status.State)
 	lastHardInt := int(status.LastHardState)
 	outcome.StateChanged, outcome.HardChange, outcome.ClearAck, outcome.ClearNonStickyAck = applyStateTransition(
@@ -540,13 +578,14 @@ func ApplyServiceCheck(
 		int(domain.ServiceOK),
 		newState.IsProblem(),
 		cfg.IsVolatile,
-		res.Passive,
+		ctx.Certain || (!cfg.IgnoresHost && ctx.hostHasProblem(cfg.HostName)),
 		ctx.AckSticky,
 		maxAttempts,
 		now,
 	)
 	status.State = domain.ServiceState(stateInt)
 	status.LastHardState = domain.ServiceState(lastHardInt)
+	outcome.SoftRecovery = softRecovery(wasProblem, wasType, wasAttempt, status.State.IsProblem())
 
 	// Exclude non-recovery SOFT checks from flap history and honor FlapDetectionOptions.
 	flapEnabled := cfg.FlapDetectionEnabled && (ctx.EnableFlapDetection == nil || *ctx.EnableFlapDetection)
@@ -565,6 +604,7 @@ func ApplyServiceCheck(
 			Attempt:     status.Attempt,
 			Output:      status.Output,
 			OccurredAt:  now,
+			First:       outcome.PrevState == int(domain.ServicePending) && !status.State.IsProblem(),
 		}
 	} else if len(cfg.StalkingOptions) > 0 && status.Output != prevOutput &&
 		domain.StalkingOptionAllowed(cfg.StalkingOptions, serviceStateOptionCode(status.State)) {
@@ -578,6 +618,10 @@ func ApplyServiceCheck(
 			Output:      status.Output,
 			OccurredAt:  now,
 		}
+	}
+
+	if outcome.SoftRecovery > 0 && outcome.HistoryEntry != nil {
+		outcome.HistoryEntry.StateType, outcome.HistoryEntry.Attempt = domain.StateSoft, outcome.SoftRecovery
 	}
 
 	ehEnabled := status.EventHandlerEnabled && (ctx.EnableEventHandlers == nil || *ctx.EnableEventHandlers)

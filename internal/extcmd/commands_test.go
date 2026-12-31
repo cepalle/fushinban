@@ -104,6 +104,9 @@ func TestCommandsBecomeVerbScopeAndArguments(t *testing.T) {
 		"SET_SVC_NOTIFICATION_NUMBER;web;HTTP;2":  {Kind: domain.CmdSetNotificationNumber, ObjectType: service, HostName: "web", ServiceDesc: "HTTP", NotifNumber: 2},
 		"CLEAR_SVC_FLAPPING_STATE;web;HTTP":       {Kind: domain.CmdClearFlapping, ObjectType: service, HostName: "web", ServiceDesc: "HTTP"},
 		"PROCESS_FILE;/var/lib/nagios/batch;1":    {Kind: domain.CmdProcessFile, FilePath: "/var/lib/nagios/batch", Forced: true},
+		"READ_STATE_INFORMATION":                  {Kind: domain.CmdReadStateInformation, Scope: domain.ScopeProgram},
+		"RESTART_PROCESS":                         {Kind: domain.CmdRestartProgram, Scope: domain.ScopeProgram},
+		"SHUTDOWN_PROGRAM;100":                    {Kind: domain.CmdShutdownProgram, Scope: domain.ScopeProgram, StartTime: at(100)},
 		"SAVE_STATE_INFORMATION":                  {Kind: domain.CmdSaveStateInformation, Scope: domain.ScopeProgram},
 		"SCHEDULE_CONTACT_DOWNTIME;bob;100;200":   {Kind: domain.CmdScheduleContactDowntime, ContactName: "bob", StartTime: at(100), EndTime: at(200)},
 		"SCHEDULE_CONTACT_DOWNTIME;b;1;2;1;0;5;;": {Kind: domain.CmdScheduleContactDowntime, ContactName: "b", StartTime: at(1), EndTime: at(2)},
@@ -133,7 +136,6 @@ func TestInvalidCommandsExplainWhy(t *testing.T) {
 		"DEL_DOWNTIME_BY_START_TIME_COMMENT":         `DEL_DOWNTIME_BY_START_TIME_COMMENT: requires start_time or comment`,
 		"DEL_DOWNTIME_BY_HOST_NAME":                  `DEL_DOWNTIME_BY_HOST_NAME requires <host_name>[;<service_description>;<start_time>;<comment>]`,
 		"SCHEDULE_HOST_DOWNTIME;w;100;200;0;0;0;a;c": `SCHEDULE_HOST_DOWNTIME: flexible downtime (fixed=0) requires duration > 0`,
-		"RESTART_PROGRAM":                            `unsupported external command "RESTART_PROGRAM": restart the daemons with the service manager`,
 		"LOG_ROTATION":                               `unsupported external command "LOG_ROTATION"`,
 	}
 	for line, want := range cases {
@@ -150,7 +152,7 @@ func TestEveryCommandNameParses(t *testing.T) {
 		"start_time": "1700000100", "end_time": "1700003700", "check_time": "1700000100", "timestamp": "1700003700",
 		"notification_time": "1700003700", "fixed": "0", "trigger_id": "3", "duration": "60", "sticky": "2", "notify": "1",
 		"persistent": "1", "delete": "0", "check_interval": "5", "check_attempts": "4", "notification_number": "1", "value": "1",
-		"status_code": "1", "return_code": "2", "options": "1",
+		"status_code": "1", "return_code": "2", "options": "1", "when": "1700000100",
 	}
 	for _, name := range Names() {
 		line := name
@@ -167,11 +169,6 @@ func TestEveryCommandNameParses(t *testing.T) {
 		}
 		if n := cmd.Normalize(); !reflect.DeepEqual(n, n.Normalize()) {
 			t.Errorf("%s: Normalize is not stable", line)
-		}
-	}
-	for name := range refused {
-		if _, ok := commands[name]; ok {
-			t.Errorf("%s is both supported and refused", name)
 		}
 	}
 }

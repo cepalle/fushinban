@@ -38,7 +38,7 @@ func newUsageError(format string, args ...any) error {
 }
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+	if err := run(calledAs(os.Args[0], os.Args[1:]), os.Stdout, os.Stderr); err != nil {
 		if _, ok := errors.AsType[usageError](err); ok {
 			os.Exit(2)
 		}
@@ -99,6 +99,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runObjectsCache(subArgs, stdout, stderr)
 	case "status-dat":
 		return runStatusDat(subArgs, stdout, stderr)
+	case "nagios":
+		return runNagios(subArgs, *logDefaults, stdout, stderr)
+	case "nagiostats":
+		return runNagiostats(subArgs, stdout, stderr)
 	case "migrate-config":
 		return runMigrateConfig(subArgs, stdout, stderr)
 	case "import-legacy-data":
@@ -150,6 +154,10 @@ Subcommands:
   packs              List or install built-in monitoring packs into a config directory
   migrate            Create or update the tables of the database
   version            Print version
+
+Programs of Nagios, also run through a link that has their name:
+  nagios             Same arguments: [-v] [-s] [-p] [-d] <nagios.cfg>
+  nagiostats         Same arguments: [-c <nagios.cfg>] [-s <status.dat>] [-m -d <variables>]
 
 Nagios 4 CLI aliases:
   -v, --verify-config [flags]  Alias for check-config`)

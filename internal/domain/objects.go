@@ -65,6 +65,7 @@ type Contact struct {
 	Pager                       string            `json:"pager,omitempty"`
 	Addresses                   []string          `json:"addresses,omitempty"`
 	MinimumImportance           int               `json:"minimum_importance,omitempty"`
+	CanSubmitCommands           *bool             `json:"can_submit_commands,omitempty"` // nil is yes
 	RetainStatusInformation     *bool             `json:"retain_status_information,omitempty"`
 	RetainNonStatusInformation  *bool             `json:"retain_nonstatus_information,omitempty"`
 	HostNotificationPeriod      string            `json:"host_notification_period"`
@@ -112,6 +113,9 @@ type HostGroup struct {
 	Notes            string   `json:"notes,omitempty"`
 	NotesURL         string   `json:"notes_url,omitempty"`
 	ActionURL        string   `json:"action_url,omitempty"`
+	// Contacts and ContactGroups are told of the problems of all the hosts of the group.
+	Contacts      []string `json:"contacts,omitempty"`
+	ContactGroups []string `json:"contact_groups,omitempty"`
 }
 
 // ServiceGroup groups services together.
@@ -123,6 +127,9 @@ type ServiceGroup struct {
 	Notes               string       `json:"notes,omitempty"`
 	NotesURL            string       `json:"notes_url,omitempty"`
 	ActionURL           string       `json:"action_url,omitempty"`
+	// Contacts and ContactGroups are told of the problems of all the services of the group.
+	Contacts      []string `json:"contacts,omitempty"`
+	ContactGroups []string `json:"contact_groups,omitempty"`
 }
 
 // Host defines the immutable compiled configuration of a monitored host.
@@ -254,7 +261,9 @@ type Service struct {
 // ObjectOptions are settings of hosts and services that few of them use.
 type ObjectOptions struct {
 	// MaintenancePeriod is when the object is in downtime.
-	MaintenancePeriod   string               `json:"maintenance_period,omitempty"`
+	MaintenancePeriod string `json:"maintenance_period,omitempty"`
+	// EventHandlerPeriod is when the event handler of the object may run.
+	EventHandlerPeriod  string               `json:"event_handler_period,omitempty"`
 	MaintenanceCheck    *MaintenanceCheck    `json:"maintenance_check,omitempty"`
 	BusinessRuleOptions *BusinessRuleOptions `json:"business_rule_options,omitempty"`
 	Snapshot            *Snapshot            `json:"snapshot,omitempty"`

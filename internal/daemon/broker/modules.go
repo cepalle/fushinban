@@ -25,6 +25,7 @@ const (
 	moduleQueueCap          = 256
 	moduleMaxQueuedBytes    = int64(32 << 20)
 	moduleShutdownWaitLimit = 2 * time.Second
+	moduleFinishLimit       = time.Second
 )
 
 // BrokerModule is the pluggable extension interface for Broker event consumers
@@ -91,6 +92,7 @@ type moduleRunner struct {
 	queuedBytes    atomic.Int64
 	maxQueuedBytes int64
 	dropped        atomic.Int64
+	stop           context.CancelFunc
 	done           chan struct{}
 }
 
@@ -112,6 +114,7 @@ func (r *moduleRunner) run(ctx context.Context, logger *slog.Logger, errCounter 
 	for {
 		select {
 		case <-ctx.Done():
+			r.finish(logger, errCounter) //nolint:contextcheck // what is left is written after the end
 			return
 		case item := <-r.queue:
 			r.queuedBytes.Add(-item.bytes)
@@ -119,6 +122,23 @@ func (r *moduleRunner) run(ctx context.Context, logger *slog.Logger, errCounter 
 				continue
 			}
 			r.safeHandle(ctx, item.broks, logger, errCounter)
+		}
+	}
+}
+
+// finish gives the module what still waits: the last lines of a log tell why the program stopped.
+func (r *moduleRunner) finish(logger *slog.Logger, errCounter *atomic.Int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), moduleFinishLimit)
+	defer cancel()
+	for ctx.Err() == nil {
+		select {
+		case item := <-r.queue:
+			r.queuedBytes.Add(-item.bytes)
+			if len(item.broks) > 0 {
+				r.safeHandle(ctx, item.broks, logger, errCounter)
+			}
+		default:
+			return
 		}
 	}
 }
@@ -173,7 +193,28 @@ func (d *Daemon) RegisterModuleFactory(name string, factory func() BrokerModule)
 }
 
 // RegisterModule initializes and starts a BrokerModule on its own isolated bounded worker queue.
-func (d *Daemon) RegisterModule(mod BrokerModule) error {
+func (d *Daemon) RegisterModule(mod BrokerModule) error { return d.registerModule(mod, nil) }
+
+// removeModule stops a module, and waits until it has closed what it uses.
+func (d *Daemon) removeModule(name string) {
+	d.modMu.Lock()
+	runner := d.modules[name]
+	delete(d.modules, name)
+	d.modMu.Unlock()
+	if runner == nil {
+		return
+	}
+	runner.stop()
+	select {
+	case <-runner.done:
+	case <-time.After(moduleShutdownWaitLimit):
+		d.logger.Warn("timed out waiting for a broker module to stop", "module", name)
+	}
+}
+
+// registerModule starts a module with cfg or, when it is nil, with the configuration that the
+// options hold for its name.
+func (d *Daemon) registerModule(mod BrokerModule, cfg map[string]any) error {
 	if mod == nil {
 		return errors.New("broker module is nil")
 	}
@@ -192,7 +233,9 @@ func (d *Daemon) RegisterModule(mod BrokerModule) error {
 		return fmt.Errorf("broker module %q already registered", name)
 	}
 	modCtx := d.modCtx
-	cfg := d.moduleConfigLocked(name)
+	if cfg == nil {
+		cfg = d.moduleConfigLocked(name)
+	}
 	d.modMu.Unlock()
 
 	if aware, ok := mod.(brokerAwareModule); ok {
@@ -222,15 +265,17 @@ func (d *Daemon) RegisterModule(mod BrokerModule) error {
 		return fmt.Errorf("broker module %q already registered", name)
 	}
 
+	runCtx, stop := context.WithCancel(d.modCtx)
 	runner := &moduleRunner{
 		name:           name,
 		mod:            mod,
+		stop:           stop,
 		queue:          make(chan queuedModuleBatch, memlimit.Scale(moduleQueueCap)),
 		maxQueuedBytes: memlimit.Scale(moduleMaxQueuedBytes),
 		done:           make(chan struct{}),
 	}
 	d.modules[name] = runner
-	go runner.run(d.modCtx, d.logger, &d.errors)
+	go runner.run(runCtx, d.logger, &d.errors)
 	return nil
 }
 

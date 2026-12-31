@@ -205,18 +205,23 @@ func appendNotificationExec(ctx context.Context, execFn execFunc, entry store.No
 		occ = time.Now().UTC()
 	}
 	pg := textenc.SanitizeUTF8
+	values := []any{
+		string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.NotificationType), pg(entry.State),
+		pg(entry.ContactName), pg(entry.CommandName), pg(entry.Output), entry.Success, occ,
+		pg(entry.Command), pg(entry.PluginOutput), pg(entry.Author), pg(entry.Comment), int(entry.StateType), entry.Attempt, entry.Global,
+	}
 	if brokSource != nil {
 		_, err := execFn(ctx, `
-			INSERT INTO notifications (object_type, host_name, service_desc, notification_type, state, contact_name, command_name, output, success, occurred_at, brok_source, scheduler_epoch, brok_seq, brok_item_idx)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+			INSERT INTO notifications (object_type, host_name, service_desc, notification_type, state, contact_name, command_name, output, success, occurred_at, command, plugin_output, author, comment, state_type, attempt, global, brok_source, scheduler_epoch, brok_seq, brok_item_idx)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
 			ON CONFLICT (brok_source, scheduler_epoch, brok_seq, brok_item_idx) WHERE brok_source IS NOT NULL DO NOTHING
-		`, string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.NotificationType), pg(entry.State), pg(entry.ContactName), pg(entry.CommandName), pg(entry.Output), entry.Success, occ, pg(*brokSource), epoch, brokSeq, itemIdx)
+		`, append(values, pg(*brokSource), epoch, brokSeq, itemIdx)...)
 		return err
 	}
 	_, err := execFn(ctx, `
-		INSERT INTO notifications (object_type, host_name, service_desc, notification_type, state, contact_name, command_name, output, success, occurred_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-	`, string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.NotificationType), pg(entry.State), pg(entry.ContactName), pg(entry.CommandName), pg(entry.Output), entry.Success, occ)
+		INSERT INTO notifications (object_type, host_name, service_desc, notification_type, state, contact_name, command_name, output, success, occurred_at, command, plugin_output, author, comment, state_type, attempt, global)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+	`, values...)
 	return mapPGError(err)
 }
 
@@ -254,11 +259,12 @@ func buildNotificationWhere(f store.HistoryFilter) ([]string, []any) {
 }
 
 var notificationTable = historyTable[store.NotificationLogEntry]{
-	selectSQL: "SELECT id, object_type, host_name, service_desc, notification_type, state, contact_name, command_name, output, success, occurred_at FROM notifications",
+	selectSQL: "SELECT id, object_type, host_name, service_desc, notification_type, state, contact_name, command_name, output, success, occurred_at, command, plugin_output, author, comment, state_type, attempt, global FROM notifications",
 	where:     buildNotificationWhere,
 	scan: func(row pgx.Row) (e store.NotificationLogEntry, err error) {
 		var obj string
-		err = row.Scan(&e.ID, &obj, &e.HostName, &e.ServiceDesc, &e.NotificationType, &e.State, &e.ContactName, &e.CommandName, &e.Output, &e.Success, &e.OccurredAt)
+		err = row.Scan(&e.ID, &obj, &e.HostName, &e.ServiceDesc, &e.NotificationType, &e.State, &e.ContactName, &e.CommandName, &e.Output, &e.Success, &e.OccurredAt,
+			&e.Command, &e.PluginOutput, &e.Author, &e.Comment, &e.StateType, &e.Attempt, &e.Global)
 		e.ObjectType = domain.ObjectType(obj)
 		return e, err
 	},
