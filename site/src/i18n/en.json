@@ -31,7 +31,7 @@
   "cap_service": "Current state, thresholds and up to 90 days of measurements, with the actions within reach.",
 
   "scale_title": "Made for large estates",
-  "scale_sub": "The documentation of Shinken in Python [advises 60,000 services at most](https://shinken.readthedocs.io/en/latest/07_advanced/scaling-shinken.html). Shinken-Go targets four times that in one cluster.",
+  "scale_sub": "Shinken-Go targets 250,000 services in one cluster. Beyond that, add Schedulers.",
   "scale_1_n": "250,000",
   "scale_1_t": "services checked every 5 minutes",
   "scale_2_n": "100,000",

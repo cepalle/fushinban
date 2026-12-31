@@ -2,8 +2,6 @@
 
 Shinken-Go vise **250 000 services dans un cluster, vérifiés toutes les 5 minutes, ou 100 000 vérifiés chaque minute**. Au-delà, ajoutez des Schedulers.
 
-La documentation de Shinken en Python [conseille 60 000 services au plus](https://shinken.readthedocs.io/en/latest/07_advanced/scaling-shinken.html) sur des serveurs rapides. L'objectif est quatre fois plus haut.
-
 ## Ce qui a été mesuré
 
 Version de développement après la 1.5, sur un ordinateur portable : Intel Core i7-12700H, 32 Go de mémoire, base de données comprise. 4 Schedulers, 1 Poller, 1 Broker, 1 Arbiter.

@@ -31,7 +31,7 @@
   "cap_service": "État actuel, seuils et jusqu’à 90 jours de mesures, avec les actions à portée de main.",
 
   "scale_title": "Pensé pour les grands parcs",
-  "scale_sub": "La documentation de Shinken en Python [conseille 60 000 services au plus](https://shinken.readthedocs.io/en/latest/07_advanced/scaling-shinken.html). Shinken-Go en vise quatre fois plus dans un seul cluster.",
+  "scale_sub": "Shinken-Go vise 250 000 services dans un seul cluster. Au-delà, ajoutez des Schedulers.",
   "scale_1_n": "250 000",
   "scale_1_t": "services contrôlés toutes les 5 minutes",
   "scale_2_n": "100 000",
