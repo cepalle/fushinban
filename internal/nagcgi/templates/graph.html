@@ -1,0 +1,15 @@
+{{define "areas"}}{{range .}}<area shape='rect' coords='{{.X0}},{{.Y0}},{{.X1}},{{.Y1}}' href='{{.URL}}'{{with .Title}} title='{{.}}' alt='{{.}}'{{end}}>
+{{end}}{{end}}
+
+{{define "graph"}}{{template "head" .}}{{if not .NoHeader}}{{with .Data}}<div align='center' class='dataTitle'>{{.Subject}}</div>
+{{template "range" .Range}}{{end}}{{end}}{{template "headright" .}}{{if not .NoHeader}}{{with .Data}}<form method='get' action='{{.CGI}}'>
+{{range .Hidden}}<input type='hidden' name='{{.Name}}' value='{{.Value}}'>
+{{end}}<table class='optBox'>
+{{range .Lists}}<tr><td class='optBoxItem'>{{.Label}}</td><td class='optBoxItem'>{{template "field" .}}</td></tr>
+{{end}}<tr><td></td><td class='optBoxItem'><input type='submit' value='Update'></td></tr>
+</table>
+</form>
+{{end}}{{end}}{{template "headend" .}}{{with .Data}}{{if .Areas}}<map name='graph'>
+{{template "areas" .Areas}}</map>
+{{end}}<div align='center'><img src='{{.Image}}' border='0' name='graph' usemap='#graph' alt='{{.Subject}}'></div>
+{{end}}{{end}}

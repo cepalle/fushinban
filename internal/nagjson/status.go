@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/nagfmt"
 )
 
 // The statuses of statusjson.cgi, in the order of the states of the domain.
@@ -30,16 +31,24 @@ func statusOf(state int, of names) (name string, code int) {
 	return of[state].name, of[state].value
 }
 
-// HostStatus returns the status of a host.
-func (f Format) HostStatus(s domain.HostState) any {
+// HostStatusCode returns the number of the status of a host.
+func HostStatusCode(s domain.HostState) int {
 	_, code := statusOf(int(s), hostStatuses)
-	return f.enum(code, hostStatuses)
+	return code
 }
+
+// ServiceStatusCode returns the number of the status of a service.
+func ServiceStatusCode(s domain.ServiceState) int {
+	_, code := statusOf(int(s), serviceStatuses)
+	return code
+}
+
+// HostStatus returns the status of a host.
+func (f Format) HostStatus(s domain.HostState) any { return f.enum(HostStatusCode(s), hostStatuses) }
 
 // ServiceStatus returns the status of a service.
 func (f Format) ServiceStatus(s domain.ServiceState) any {
-	_, code := statusOf(int(s), serviceStatuses)
-	return f.enum(code, serviceStatuses)
+	return f.enum(ServiceStatusCode(s), serviceStatuses)
 }
 
 // CountHosts returns the number of hosts in each status.
@@ -68,17 +77,19 @@ func CountServices(services []domain.ServiceStatus) map[string]int {
 	return counts
 }
 
-// Host returns the state of a host.
-func (f Format) Host(h *domain.HostStatus) Object {
-	o := f.checked(h.AsService(), hostStates)
+// Host returns the state of a host. settings adds what the configuration says of it, unless it is
+// nil.
+func (f Format) Host(h *domain.HostStatus, settings *nagfmt.State) Object {
+	o := f.checked(h.AsService(), domain.ServiceKey{HostName: h.Name}, settings, hostStates)
 	o["name"] = h.Name
 	o["status"] = f.HostStatus(h.State)
 	return o
 }
 
-// Service returns the state of a service.
-func (f Format) Service(s *domain.ServiceStatus) Object {
-	o := f.checked(s, serviceStates)
+// Service returns the state of a service. settings adds what the configuration says of it, unless
+// it is nil.
+func (f Format) Service(s *domain.ServiceStatus, settings *nagfmt.State) Object {
+	o := f.checked(s, s.Key(), settings, serviceStates)
 	o["host_name"] = s.HostName
 	o["description"] = s.Description
 	o["status"] = f.ServiceStatus(s.State)
@@ -86,7 +97,7 @@ func (f Format) Service(s *domain.ServiceStatus) Object {
 }
 
 // checked returns the fields that hosts and services share.
-func (f Format) checked(s *domain.ServiceStatus, states names) Object {
+func (f Format) checked(s *domain.ServiceStatus, key domain.ServiceKey, settings *nagfmt.State, states names) Object {
 	lastHardState := int(s.LastHardState)
 	if s.LastHardState == domain.ServicePending {
 		lastHardState = 0
@@ -95,7 +106,8 @@ func (f Format) checked(s *domain.ServiceStatus, states names) Object {
 	if ack == 0 && s.Acknowledged {
 		ack = 1
 	}
-	return Object{
+	o := Object{
+		"check_options":                 f.mask(0, nil), // those of a check that is forced are not kept
 		"plugin_output":                 s.Output,
 		"long_plugin_output":            s.LongOutput,
 		"perf_data":                     s.PerfdataRaw,
@@ -125,23 +137,35 @@ func (f Format) checked(s *domain.ServiceStatus, states names) Object {
 		"execution_time":                s.ExecutionTimeMs / 1000,
 		"scheduled_downtime_depth":      s.DowntimeDepth,
 	}
+	const milliseconds = 1000
+	for _, state := range states {
+		o["last_time_"+state.name] = s.StateTimes[state.value] * milliseconds
+	}
+	if settings == nil {
+		return o
+	}
+	if d, known := settings.Of(key); known {
+		next, never := d.NextNotification(s)
+		o["next_notification"], o["no_more_notifications"] = Time(next), never
+		o["flap_detection_enabled"], o["process_performance_data"], o["obsess"] = d.FlapDetection, d.PerfData, d.Obsess
+	}
+	return o
 }
 
-// Comment returns a comment. Those of this program all come from users.
-func (f Format) Comment(c *domain.Comment) Object {
-	const fromUser, external = 1, 1
+// Comment returns a comment.
+func (f Format) Comment(c *nagfmt.Comment) Object {
 	o := Object{
-		"comment_id":   c.Number(),
+		"comment_id":   c.Number,
 		"comment_type": f.enum(1, commentTypes),
-		"entry_type":   f.enum(fromUser, entryTypes),
-		"source":       external,
+		"entry_type":   f.enum(int(c.Entry), entryTypes),
+		"source":       c.Source(),
 		"persistent":   c.Persistent,
-		"entry_time":   Time(&c.CreatedAt),
-		"expires":      false,
-		"expire_time":  0,
+		"entry_time":   Time(&c.At),
+		"expires":      c.ExpiresAt != nil,
+		"expire_time":  Time(c.ExpiresAt),
 		"host_name":    c.HostName,
 		"author":       c.Author,
-		"comment_data": c.Content,
+		"comment_data": c.Text,
 	}
 	if isService(c.ObjectType, c.ServiceDesc) {
 		o["comment_type"] = f.enum(2, commentTypes)

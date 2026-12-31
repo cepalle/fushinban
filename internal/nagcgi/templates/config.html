@@ -1,0 +1,34 @@
+{{define "configform"}}<form method='get' action='config.cgi'>
+<table border='0'>
+<tr><td align='left' class='reportSelectSubTitle'>Object Type:</td></tr>
+<tr><td align='left' class='reportSelectItem'><select name='type'>
+{{template "options" .Kinds}}</select></td></tr>
+{{with .Ask}}<tr><td align='left' class='reportSelectSubTitle'>{{.}}</td></tr>
+<tr><td align='left' class='reportSelectItem'><input type='text' name='expand' value='{{$.Expand}}'></td></tr>
+{{end}}<tr><td class='reportSelectItem'><input type='submit' value='{{if .Kind}}Update{{else}}Continue{{end}}'></td></tr>
+</table>
+</form>
+{{end}}
+
+{{define "configtable"}}<div align='center' class='dataTitle'>{{.Title}}</div>
+<div align='center'>
+<table border='0' class='data'>
+<tr>{{range .Columns}}<th class='data'>{{.}}</th>{{end}}</tr>
+{{$i := -1}}{{range .Rows}}{{if not .More}}{{$i = add $i 1}}{{end}}{{$row := row "data" $i}}<tr class='{{$row}}'{{with .ID}} id='{{.}}'{{end}}>
+{{range .Cells}}<td class='{{$row}}'>{{range $j, $l := .}}{{if $j}}, {{end}}{{if .URL}}<a href='{{.URL}}'>{{.Text}}</a>{{else}}{{.Text}}{{end}}{{end}}&nbsp;</td>
+{{end}}</tr>
+{{end}}{{if eq .Kind "command"}}<tr class='dataEven'><td class='dataEven'>To expand:</td><td class='dataEven'><form method='get' action='config.cgi'>
+<input type='hidden' name='type' value='command'><input type='text' name='expand' size='80' value='{{.Expand}}'> <input type='submit' value='Go'>
+</form></td></tr>
+<tr class='dataEven'><td class='dataEven'></td><td class='dataEven'>Give a command as in the check_command of a host or of a service, with its arguments: check_ping!100!500</td></tr>
+{{end}}</table>
+</div>
+{{end}}
+
+{{define "config"}}{{template "head" .}}{{template "headright" .}}{{if and .Data.Title (not .NoHeader)}}{{template "configform" .Data}}{{end}}{{template "headend" .}}{{with .Data}}
+{{if .Title}}{{template "configtable" .}}{{else}}<div align='center'>
+<div class='reportSelectTitle'>Select Type of Config Data You Wish To View</div>
+{{template "configform" .}}</div>
+{{end}}{{end}}{{end}}
+
+{{define "configall"}}{{template "nohead" .}}{{range .Data}}{{template "configtable" .}}{{end}}{{end}}

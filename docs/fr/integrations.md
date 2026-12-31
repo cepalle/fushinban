@@ -108,11 +108,38 @@ curl -X POST https://monitoring.example.com/api/v1/commands/raw \
   -d '{"command": "[1700000000] ACKNOWLEDGE_HOST_PROBLEM;web-01;1;1;0;admin;Looking into it"}'
 ```
 
+## Pages de Nagios
+
+Les pages web de Nagios répondent sous `/nagios/`, aux adresses que vos liens, vos tableaux de bord et vos scripts utilisent déjà : `status.cgi`, `extinfo.cgi`, `cmd.cgi`, `tac.cgi`, `avail.cgi`, `trends.cgi`, `histogram.cgi`, `history.cgi`, `summary.cgi`, `notifications.cgi`, `showlog.cgi`, `outages.cgi`, `config.cgi`, `statusmap.cgi`, `statuswml.cgi` et `statuswrl.cgi`. Elles prennent les mêmes paramètres, avec les exports CSV, XML et JSON, et donnent les mêmes classes à leur HTML.
+
+```bash
+curl -u alice "https://monitoring.example.com/nagios/cgi-bin/avail.cgi?host=all&timeperiod=lastmonth&csvoutput"
+```
+
+Un navigateur utilise la session de l'interface web, ou demande le nom d'utilisateur et le mot de passe. Un outil les envoie avec chaque requête.
+
+Le `cgi.cfg` placé à côté de votre configuration est lu, puis relu quand il change. `--cgi-config-file` sur le Broker, ou `SHINKEN_CGI_CONFIG_FILE`, en désigne un autre :
+
+| Directive | Effet |
+| --- | --- |
+| `authorized_for_*`, `authorized_contactgroup_for_*` | Droits en plus de ceux du [rôle](./security.md#comptes-et-rôles), pour ces pages seulement. `*` désigne toute personne connectée |
+| `authorized_for_read_only` | Retire les commandes |
+| `refresh_rate`, `result_limit`, `tac_cgi_hard_only`, `navbar_search_*` | Comme dans Nagios |
+| `default_statusmap_layout`, `default_statuswrl_layout`, `statusmap_background_image`, `statuswrl_include` | Les cartes |
+| `ack_no_sticky`, `ack_no_send`, `action_url_target`, `notes_url_target`, `*_sound`, `escape_html_tags` | Les formulaires, les liens et les sons |
+| `enable_splunk_integration`, `splunk_url` | Liens vers Splunk |
+| `physical_html_path` | Vos logos, feuilles de style et fichiers `ssi`. Une image au format GD2 est remplacée par le PNG du même nom |
+
+- Les pages demandent toujours qui vous êtes : `use_authentication=0` et `default_user_name` n'ont pas d'effet.
+- `cmd.cgi` n'envoie une commande que si son formulaire est posté, jamais depuis un lien.
+- Les programmes en `.cgi` du dossier `ssi` ne tournent pas, et les scripts écrits dans une page sont bloqués.
+- Ce qu'une page montre a cinq secondes au plus.
+
 ## Interfaces de Nagios 4
 
 | Interface | Adresse |
 | --- | --- |
-| CGI JSON | `/cgi-bin/statusjson.cgi`, `/cgi-bin/objectjson.cgi`, `/cgi-bin/archivejson.cgi`, aussi sous `/nagios`. `?query=help` liste les requêtes |
+| CGI JSON | `/cgi-bin/statusjson.cgi`, `/cgi-bin/objectjson.cgi`, `/cgi-bin/archivejson.cgi`, aussi sous `/nagios`. `?query=help` décrit les requêtes et leurs options |
 | Query Handler | `--query-socket`, avec `@echo`, `@help`, `@core`, `@wproc` et `@nerd` |
 
 Sur le Query Handler, `@nerd subscribe servicechecks` donne chaque contrôle dès qu'il finit ; `hostchecks` et `opathchecks` existent aussi. Un worker de Nagios peut s'inscrire avec `@wproc register` : il exécute alors des contrôles qui lancent un programme, pour le Poller du même processus. Avec des démons séparés, donnez au Poller son propre `--query-socket`. Un worker qui nomme ses `plugin` ne reçoit que ceux-là.

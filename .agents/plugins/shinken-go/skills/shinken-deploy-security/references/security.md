@@ -23,6 +23,8 @@ What to set before opening Shinken-Go to others, and how accounts, encryption an
 
 An account linked to a contact (`contact_name`) only sees the hosts and services of this contact.
 
+For the [pages of Nagios](https://cepalle.github.io/shinken-go/docs/integrations/#pages-of-nagios), `cgi.cfg` can give more. `authorized_for_system_commands` even lets an account stop the program: check these lists before you reuse a file.
+
 Repeated sign-in failures from one address are slowed down.
 
 ## Single sign-on

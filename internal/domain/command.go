@@ -220,6 +220,19 @@ func (c ExternalCommand) Everywhere() bool {
 	return false
 }
 
+// AboutProgram reports whether the command is about the whole installation, not about some objects.
+func (c ExternalCommand) AboutProgram() bool {
+	c = c.Normalize()
+	switch c.Kind {
+	case CmdSaveStateInformation, CmdReadStateInformation, CmdRestartProgram, CmdShutdownProgram, CmdProcessFile:
+		return true
+	case CmdCancelDowntime, CmdDeleteComment, CmdScheduleContactDowntime, CmdCancelContactDowntime:
+		return false
+	default:
+		return c.Scope == ScopeProgram
+	}
+}
+
 // ForArbiter reports whether the Arbiter carries out the command, about the program itself. The
 // Schedulers only record it. It takes an administrator to send one.
 func (c ExternalCommand) ForArbiter() bool {

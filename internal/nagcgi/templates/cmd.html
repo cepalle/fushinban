@@ -1,0 +1,33 @@
+{{define "field"}}{{if .Choices}}<select name='{{.Name}}'>
+{{template "options" .Choices}}</select>{{else if .Box}}<input type='checkbox' name='{{.Name}}'{{if .Checked}} checked{{end}}>{{else}}<input type='text' name='{{.Name}}' value='{{.Value}}'{{with .Size}} size='{{.}}'{{end}}{{if .ReadOnly}} readonly{{end}}>{{end}}{{with .Unit}} {{.}} {{end}}{{with .With}}{{template "field" .}}{{end}}{{end}}
+
+{{define "cmd"}}{{template "head" .}}{{template "headright" .}}{{template "headend" .}}{{with .Data}}
+<div align='center' class='cmdType'>You are requesting to {{.Sentence}}</div>
+<div align='center'>
+<form method='post' action='cmd.cgi'>
+<input type='hidden' name='cmd_typ' value='{{.Number}}'>
+<input type='hidden' name='cmd_mod' value='2'>
+<table border='0' width='90%'>
+<tr>
+<td align='center' valign='top'>
+<div class='optBoxTitle'>Command Options</div>
+<table class='optBox'>
+{{range .Inputs}}<tr><td class='{{if .Required}}optBoxRequiredItem{{else}}optBoxItem{{end}}'>{{.Label}}</td><td><b>{{template "field" .}}</b></td></tr>
+{{end}}<tr><td class='optBoxItem' colspan='2'></td></tr>
+<tr><td class='optBoxItem'></td><td class='optBoxItem'><input type='submit' name='btnSubmit' value='Commit'> <input type='reset' value='Reset'></td></tr>
+</table>
+</td>
+<td align='center' valign='top' width='50%'>
+<div class='descriptionTitle'>Command Description</div>
+<table class='commandDescription'><tr><td class='commandDescription'>Sends the external command <b>{{.Name}}</b>, in your name.</td></tr></table>
+</td>
+</tr>
+</table>
+</form>
+<div align='center' class='infoMessage'>Please enter all required information before committing the command.<br>Required fields are marked in red.</div>
+</div>
+{{end}}{{end}}
+
+{{define "cmdresult"}}{{template "head" .}}{{template "headright" .}}{{template "headend" .}}
+<div align='center' class='infoMessage'>{{.Data.Text}}<br><br>{{.Data.More}}<br><br><a href='status.cgi?host=all'>Done</a></div>
+{{end}}

@@ -60,6 +60,19 @@ func (s *Store) ListProgramOverrides(ctx context.Context) ([]domain.RuntimeOverr
 	return s.overridesLocked(func(o *domain.RuntimeOverride) bool { return o.Scope == domain.ScopeProgram }), nil
 }
 
+func (s *Store) ListObjectOverrides(ctx context.Context, hostNames []string) ([]domain.RuntimeOverride, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	on := make(map[string]bool, len(hostNames))
+	for _, name := range hostNames {
+		on[name] = true
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
+	return s.overridesLocked(func(o *domain.RuntimeOverride) bool { return o.Scope == domain.ScopeObject && on[o.HostName] }), nil
+}
+
 // overridesLocked returns the overrides in force that keep selects.
 func (s *Store) overridesLocked(keep func(*domain.RuntimeOverride) bool) []domain.RuntimeOverride {
 	var out []domain.RuntimeOverride

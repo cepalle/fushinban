@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/timeperiod"
 )
 
 // Period is the time a report covers.
@@ -64,6 +65,53 @@ type Meter struct {
 	period      Period
 	includeSoft bool
 	objects     map[Object]*timeline
+	assumed     map[domain.ObjectType]string
+	within      []interval // nil for the whole period, else sorted and disjoint
+}
+
+// AssumeCurrent is for Assume: the state that each object reports now.
+const AssumeCurrent = "CURRENT"
+
+// Assume gives the state that objects are taken to be in for as long as nothing is known of them.
+// It comes before Track.
+func (m *Meter) Assume(t domain.ObjectType, state string) {
+	if m.assumed == nil {
+		m.assumed = make(map[domain.ObjectType]string)
+	}
+	m.assumed[t] = normalizeState(state)
+}
+
+// Within only counts some parts of the period, those of a time period for instance.
+func (m *Meter) Within(parts []Period) {
+	m.within = []interval{}
+	for _, p := range parts {
+		if iv, ok := (interval{p.From, p.To}).clip(m.period); ok {
+			m.within = append(m.within, iv)
+		}
+	}
+	m.within = append([]interval{}, mergeIntervals(m.within)...) // never nil, which stands for everything
+}
+
+// Parts returns the parts of a period that a time period covers.
+func Parts(e *timeperiod.Evaluator, timePeriod string, p Period) []Period {
+	var out []Period
+	for at := p.From; at.Before(p.To); {
+		if !e.IsActive(timePeriod, at) {
+			next, found := e.NextValidTime(timePeriod, at)
+			if !found || !next.After(at) {
+				break
+			}
+			at = next
+			continue
+		}
+		end := e.ActiveUntil(timePeriod, at, p.To.Sub(at))
+		if !end.After(at) {
+			break
+		}
+		out = append(out, Period{From: at, To: end})
+		at = end
+	}
+	return out
 }
 
 // NewMeter returns a Meter for a period. Without soft states, an object remains in its last hard
@@ -74,6 +122,8 @@ func NewMeter(period Period, includeSoft bool) *Meter {
 
 type timeline struct {
 	state       string // "" while unknown
+	assumed     string // what counts for it then
+	within      []interval
 	since       time.Time
 	observed    bool
 	present     string // what the object reports now, for when its history is empty
@@ -89,12 +139,15 @@ type timeline struct {
 // Track adds an object to the report, with its downtimes. state is the one it reports at present
 // and since when it does: it is all there is to say about an object whose history is empty.
 func (m *Meter) Track(o Object, state string, since *time.Time, downtimes []domain.Downtime) {
-	t := &timeline{since: m.period.From, seconds: make(map[string]float64), planned: make(map[string]float64)}
+	t := &timeline{since: m.period.From, within: m.within, assumed: m.assumed[o.Type], seconds: make(map[string]float64), planned: make(map[string]float64)}
 	for _, name := range stateNames(o.Type) {
 		t.seconds[name], t.planned[name] = 0, 0
 	}
 	if since != nil {
 		t.present, t.presentFrom = normalizeState(state), *since
+	}
+	if t.assumed == AssumeCurrent {
+		t.assumed = normalizeState(state)
 	}
 	for i := range downtimes {
 		if iv, ok := inEffect(&downtimes[i]).clip(m.period); ok {
@@ -152,18 +205,38 @@ func (t *timeline) advance(at time.Time) {
 	}
 	segment := interval{t.since, at}
 	t.since = at
+	if t.within == nil {
+		t.count(segment)
+		return
+	}
+	first, _ := slices.BinarySearchFunc(t.within, segment.start, func(iv interval, start time.Time) int { return iv.end.Compare(start) })
+	for _, part := range t.within[first:] {
+		if !part.start.Before(segment.end) {
+			break
+		}
+		if common, ok := part.clip(Period{segment.start, segment.end}); ok {
+			t.count(common)
+		}
+	}
+}
+
+func (t *timeline) count(segment interval) {
 	duration := segment.end.Sub(segment.start).Seconds()
-	if t.state == "" {
+	state := cmp.Or(t.state, t.assumed)
+	if state == "" {
 		t.unknown += duration
 		return
 	}
 	covered := segment.overlap(t.downtimes)
-	t.planned[t.state] += covered
-	t.seconds[t.state] += duration - covered
+	t.planned[state] += covered
+	t.seconds[state] += duration - covered
 }
 
 func (t *timeline) availability(o Object, p Period) Availability {
 	total := p.To.Sub(p.From).Seconds()
+	if t.within != nil {
+		total = interval{p.From, p.To}.overlap(t.within)
+	}
 	var inDowntime float64
 	for _, seconds := range t.planned {
 		inDowntime += seconds
@@ -229,6 +302,12 @@ func inEffect(d *domain.Downtime) interval {
 	default:
 		return interval{d.StartTime, d.ExpiresAt()}
 	}
+}
+
+// InEffect returns when a downtime applies during a period, ok being false when it does not.
+func InEffect(d *domain.Downtime, p Period) (from, to time.Time, ok bool) {
+	iv, ok := inEffect(d).clip(p)
+	return iv.start, iv.end, ok
 }
 
 func (iv interval) clip(p Period) (interval, bool) {

@@ -1197,8 +1197,8 @@ paths:
       summary: The present state of hosts, services, comments, downtimes and program status, as statusjson.cgi of Nagios Core 4
       description: |
         Beside the parameters below, each query takes selectors such as `hostname` or
-        `servicestatus`. `query=help` lists them. A selector that a query does not take is
-        refused rather than ignored.
+        `hostgroup`. `query=help` describes them. A selector that a query does not take, or the
+        name of an object that does not exist, is refused rather than ignored.
       operationId: nagiosStatusJsonCgi
       parameters:
         - $ref: "#/components/parameters/NagiosQuery"
@@ -1227,8 +1227,8 @@ paths:
       summary: The configuration objects, as objectjson.cgi of Nagios Core 4
       description: |
         Beside the parameters below, each query takes selectors such as `hostname` or
-        `servicestatus`. `query=help` lists them. A selector that a query does not take is
-        refused rather than ignored.
+        `hostgroup`. `query=help` describes them. A selector that a query does not take, or the
+        name of an object that does not exist, is refused rather than ignored.
       operationId: nagiosObjectJsonCgi
       parameters:
         - $ref: "#/components/parameters/NagiosQuery"
@@ -1257,8 +1257,8 @@ paths:
       summary: The history of alerts, notifications, state changes and availability, as archivejson.cgi of Nagios Core 4
       description: |
         Beside the parameters below, each query takes selectors such as `hostname` or
-        `servicestatus`. `query=help` lists them. A selector that a query does not take is
-        refused rather than ignored.
+        `hostgroup`. `query=help` describes them. A selector that a query does not take, or the
+        name of an object that does not exist, is refused rather than ignored.
       operationId: nagiosArchiveJsonCgi
       parameters:
         - $ref: "#/components/parameters/NagiosQuery"
@@ -1287,8 +1287,8 @@ paths:
       summary: The present state of hosts, services, comments, downtimes and program status, as statusjson.cgi of Nagios Core 4 (alias)
       description: |
         Beside the parameters below, each query takes selectors such as `hostname` or
-        `servicestatus`. `query=help` lists them. A selector that a query does not take is
-        refused rather than ignored.
+        `hostgroup`. `query=help` describes them. A selector that a query does not take, or the
+        name of an object that does not exist, is refused rather than ignored.
       operationId: nagiosStatusJsonCgiAlias
       parameters:
         - $ref: "#/components/parameters/NagiosQuery"
@@ -1317,8 +1317,8 @@ paths:
       summary: The configuration objects, as objectjson.cgi of Nagios Core 4 (alias)
       description: |
         Beside the parameters below, each query takes selectors such as `hostname` or
-        `servicestatus`. `query=help` lists them. A selector that a query does not take is
-        refused rather than ignored.
+        `hostgroup`. `query=help` describes them. A selector that a query does not take, or the
+        name of an object that does not exist, is refused rather than ignored.
       operationId: nagiosObjectJsonCgiAlias
       parameters:
         - $ref: "#/components/parameters/NagiosQuery"
@@ -1347,8 +1347,8 @@ paths:
       summary: The history of alerts, notifications, state changes and availability, as archivejson.cgi of Nagios Core 4 (alias)
       description: |
         Beside the parameters below, each query takes selectors such as `hostname` or
-        `servicestatus`. `query=help` lists them. A selector that a query does not take is
-        refused rather than ignored.
+        `hostgroup`. `query=help` describes them. A selector that a query does not take, or the
+        name of an object that does not exist, is refused rather than ignored.
       operationId: nagiosArchiveJsonCgiAlias
       parameters:
         - $ref: "#/components/parameters/NagiosQuery"
@@ -2727,7 +2727,7 @@ components:
     NagiosFormatOptions:
       name: formatoptions
       in: query
-      description: Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers
+      description: Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers, and `whitespace` to indent the answer
       schema:
         type: string
     NagiosDetails:

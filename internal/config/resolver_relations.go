@@ -33,6 +33,8 @@ func (b *objectBuilder) applyHostExtInfo() {
 		iconAlt := getStr(blk, "icon_image_alt")
 		statusMapImg := getStr(blk, "statusmap_image")
 		coords2D := getStr(blk, "2d_coords")
+		coords3D := getStr(blk, "3d_coords")
+		vrmlImg := getStr(blk, "vrml_image")
 
 		for _, hostName := range targets {
 			h := b.cfg.Hosts[hostName]
@@ -56,6 +58,12 @@ func (b *objectBuilder) applyHostExtInfo() {
 			}
 			if h.Coords2D == "" && coords2D != "" {
 				h.Coords2D = coords2D
+			}
+			if h.Coords3D == "" && coords3D != "" {
+				h.Coords3D = coords3D
+			}
+			if h.VRMLImage == "" && vrmlImg != "" {
+				h.VRMLImage = vrmlImg
 			}
 			b.cfg.Hosts[hostName] = h
 		}

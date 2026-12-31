@@ -727,6 +727,8 @@ func (b *objectBuilder) buildHost(
 		IconImageAlt:               getStr(blk, "icon_image_alt"),
 		StatusMapImage:             getStr(blk, "statusmap_image"),
 		Coords2D:                   getStr(blk, "2d_coords"),
+		Coords3D:                   getStr(blk, "3d_coords"),
+		VRMLImage:                  getStr(blk, "vrml_image"),
 		PollerTag:                  getStr(blk, "poller_tag"),
 		ReactionnerTag:             getStr(blk, "reactionner_tag"),
 		ObsessOver:                 getBool(blk, "obsess_over_host", getBool(blk, "obsess_over", true, hostErr), hostErr),
@@ -949,6 +951,19 @@ func (b *objectBuilder) expandNestedServiceGroups() {
 		sg := b.cfg.ServiceGrp[name]
 		sg.Members = resolved[name]
 		b.cfg.ServiceGrp[name] = sg
+	}
+}
+
+// linkServiceGroupMembers tells services the groups that name them, as linkHostGroupMembers does
+// for hosts.
+func (b *objectBuilder) linkServiceGroupMembers() {
+	for _, name := range slices.Sorted(maps.Keys(b.cfg.ServiceGrp)) {
+		for _, key := range b.cfg.ServiceGrp[name].Members {
+			if svc, ok := b.cfg.Services[key]; ok && !slices.Contains(svc.ServiceGroups, name) {
+				svc.ServiceGroups = append(svc.ServiceGroups, name)
+				b.cfg.Services[key] = svc
+			}
+		}
 	}
 }
 

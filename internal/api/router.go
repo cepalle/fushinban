@@ -70,6 +70,8 @@ type Options struct {
 	OIDC                 *OIDCConfig
 	HTPasswdFile         string
 	HTPasswdDefaultRole  string
+	// CGIConfigFile is the cgi.cfg that the pages of Nagios follow, "" without one.
+	CGIConfigFile string
 }
 
 // Server serves the REST API, SSE event stream, Livestatus endpoint, health checks, and Prometheus metrics.
@@ -105,6 +107,7 @@ type Server struct {
 	sessionLimiter       *RateLimiter
 	configLimiter        *RateLimiter
 	configReadLimiter    *RateLimiter
+	cgiLimiter           *RateLimiter
 	impactLimiter        *RateLimiter
 	discoveryLimiter     *RateLimiter
 	livestatusLimiter    *RateLimiter
@@ -130,6 +133,9 @@ type Server struct {
 	configSnapMu         sync.RWMutex
 	configSnap           *configSnapshot
 	httpMetrics          httpRequestMetrics
+	basicAuth            basicAuthCache
+	cgiConfig            cgiConfigFile
+	cgiState             cgiStateCache
 }
 
 type httpMetricKey struct {
@@ -249,13 +255,14 @@ func NewServer(opts Options) *Server {
 	sessionLimiter := NewRateLimiter(120, time.Minute)
 	configLimiter := NewRateLimiter(60, time.Minute)
 	configReadLimiter := NewRateLimiter(120, time.Minute)
+	cgiLimiter := NewRateLimiter(300, time.Minute)
 	impactLimiter := NewRateLimiter(60, time.Minute)
 	discoveryLimiter := NewRateLimiter(10, time.Minute)
 	livestatusLimiter := NewRateLimiter(120, time.Minute)
 	commandLimiter := NewRateLimiter(120, time.Minute)
 	ticketLimiter := NewRateLimiter(60, time.Minute)
 	streamLimiter := NewRateLimiter(60, time.Minute)
-	for _, rl := range []*RateLimiter{logoutLimiter, oidcLimiter, sessionLimiter, configLimiter, configReadLimiter, impactLimiter, discoveryLimiter, livestatusLimiter, commandLimiter, ticketLimiter, streamLimiter} {
+	for _, rl := range []*RateLimiter{logoutLimiter, oidcLimiter, sessionLimiter, configLimiter, configReadLimiter, cgiLimiter, impactLimiter, discoveryLimiter, livestatusLimiter, commandLimiter, ticketLimiter, streamLimiter} {
 		rl.SetTrustedProxies(trusted)
 	}
 
@@ -345,6 +352,8 @@ func NewServer(opts Options) *Server {
 		sessionLimiter:       sessionLimiter,
 		configLimiter:        configLimiter,
 		configReadLimiter:    configReadLimiter,
+		cgiLimiter:           cgiLimiter,
+		cgiConfig:            cgiConfigFile{path: strings.TrimSpace(opts.CGIConfigFile), logger: opts.Logger},
 		impactLimiter:        impactLimiter,
 		discoveryLimiter:     discoveryLimiter,
 		livestatusLimiter:    livestatusLimiter,
@@ -460,12 +469,14 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/reports/histogram", s.configReadLimiter.Middleware(s.scoped(s.handleReportHistogram)))
 
 	// Nagios Core 4 compatible JSON CGIs (authenticated, contact-scoped, role-redacted).
-	m.HandleFunc("GET /cgi-bin/statusjson.cgi", s.configReadLimiter.Middleware(s.scoped(s.handleNagiosCGI(statusJSON))))
-	m.HandleFunc("GET /cgi-bin/objectjson.cgi", s.configReadLimiter.Middleware(s.scoped(s.handleNagiosCGI(objectJSON))))
-	m.HandleFunc("GET /cgi-bin/archivejson.cgi", s.configReadLimiter.Middleware(s.scoped(s.handleNagiosCGI(archiveJSON))))
-	m.HandleFunc("GET /nagios/cgi-bin/statusjson.cgi", s.configReadLimiter.Middleware(s.scoped(s.handleNagiosCGI(statusJSON))))
-	m.HandleFunc("GET /nagios/cgi-bin/objectjson.cgi", s.configReadLimiter.Middleware(s.scoped(s.handleNagiosCGI(objectJSON))))
-	m.HandleFunc("GET /nagios/cgi-bin/archivejson.cgi", s.configReadLimiter.Middleware(s.scoped(s.handleNagiosCGI(archiveJSON))))
+	m.HandleFunc("GET /cgi-bin/statusjson.cgi", s.nagiosJSON(statusJSON))
+	m.HandleFunc("GET /cgi-bin/objectjson.cgi", s.nagiosJSON(objectJSON))
+	m.HandleFunc("GET /cgi-bin/archivejson.cgi", s.nagiosJSON(archiveJSON))
+	m.HandleFunc("GET /nagios/cgi-bin/statusjson.cgi", s.nagiosJSON(statusJSON))
+	m.HandleFunc("GET /nagios/cgi-bin/objectjson.cgi", s.nagiosJSON(objectJSON))
+	m.HandleFunc("GET /nagios/cgi-bin/archivejson.cgi", s.nagiosJSON(archiveJSON))
+	// And its HTML ones.
+	s.nagiosRoutes(m)
 	m.HandleFunc("POST /api/v1/livestatus", s.livestatusLimiter.Middleware(s.scoped(s.handleLivestatus)))
 	m.HandleFunc("POST /api/v1/stream/ticket", s.ticketLimiter.Middleware(s.unscoped(s.handleCreateStreamTicket)))
 	m.HandleFunc("GET /api/v1/stream", s.streamLimiter.Middleware(s.requireStreamAuth(s.handleStream)))
@@ -1043,10 +1054,14 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
+func writeJSON(w http.ResponseWriter, status int, v any) { writeIndentedJSON(w, status, v, "") }
+
+func writeIndentedJSON(w http.ResponseWriter, status int, v any, indent string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v) //nolint:errcheck // best-effort HTTP JSON response write after status sent
+	e := json.NewEncoder(w)
+	e.SetIndent("", indent)
+	_ = e.Encode(v) //nolint:errcheck // best-effort HTTP JSON response write after status sent
 }
 
 func decodeJSONWithWriter(w http.ResponseWriter, r *http.Request, dst any) error {

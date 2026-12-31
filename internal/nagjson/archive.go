@@ -3,6 +3,7 @@
 package nagjson
 
 import (
+	"cmp"
 	"strings"
 	"time"
 
@@ -28,17 +29,33 @@ var (
 	}
 )
 
+// StateCode returns the number of the state of a host or of a service in the archives: 0 for one
+// that tells nothing, such as pending.
+func StateCode(state string) int {
+	code, _ := archivedStates.value(strings.ToLower(state))
+	return code
+}
+
+// StateName returns the state that has a number, or "".
+func StateName(code int) string {
+	for _, state := range archivedStates {
+		if code != 0 && state.value == code {
+			return strings.ToUpper(state.name)
+		}
+	}
+	return ""
+}
+
 // Alert returns a state change.
 func (f Format) Alert(e *domain.StateHistoryEntry) Object {
 	stateType := 2
 	if e.StateType == domain.StateHard {
 		stateType = 1
 	}
-	state, _ := archivedStates.value(strings.ToLower(e.State)) // nothing is known of a pending object
 	o := f.about(e.ObjectType, e.HostName, e.ServiceDesc)
 	o["timestamp"] = Time(&e.OccurredAt)
 	o["state_type"] = f.enum(stateType, archivedStateTypes)
-	o["state"] = f.enum(state, archivedStates)
+	o["state"] = f.enum(StateCode(e.State), archivedStates)
 	o["plugin_output"] = e.Output
 	return o
 }
@@ -71,14 +88,15 @@ func (f Format) Notification(n *domain.NotificationLogEntry) Object {
 	o := f.about(n.ObjectType, n.HostName, n.ServiceDesc)
 	o["timestamp"] = Time(&n.OccurredAt)
 	o["contact"] = n.ContactName
-	o["notification_type"] = f.enum(notificationType(n), archivedNotifications)
+	o["notification_type"] = f.enum(NotificationCode(n), archivedNotifications)
 	o["method"] = n.CommandName
-	o["message"] = n.Output
+	o["message"] = cmp.Or(n.PluginOutput, n.Output) // the oldest rows only have the second
 	return o
 }
 
-// notificationType returns 0 for the types that Nagios does not count, such as downtimes.
-func notificationType(n *domain.NotificationLogEntry) int {
+// NotificationCode returns the number of the type of a notification: 0 for those that Nagios does
+// not count, such as downtimes.
+func NotificationCode(n *domain.NotificationLogEntry) int {
 	host := !isService(n.ObjectType, n.ServiceDesc)
 	pick := func(forHost, forService int) int {
 		if host {
@@ -95,6 +113,8 @@ func notificationType(n *domain.NotificationLogEntry) int {
 		return pick(32, 4096)
 	case domain.NotificationFlappingStop:
 		return pick(64, 8192)
+	case domain.NotificationCustom:
+		return pick(8, 1024)
 	case domain.NotificationProblem:
 		code, _ := archivedNotifications.value(strings.ToLower(n.State))
 		return code

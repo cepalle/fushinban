@@ -19,6 +19,8 @@ type Format struct {
 	Enumerate bool // name the states instead
 	Bitmask   bool // list the names of the options instead
 	Duration  bool // write durations as "0d 0h 0m 0s" instead of seconds
+
+	Whitespace bool // indent the answer
 }
 
 // ParseFormat reads the formatoptions parameter.
@@ -32,7 +34,8 @@ func ParseFormat(options string) (Format, error) {
 			f.Bitmask = true
 		case "duration":
 			f.Duration = true
-		case "whitespace": // only for the eyes
+		case "whitespace":
+			f.Whitespace = true
 		default:
 			return Format{}, fmt.Errorf("the formatoptions option value '%s' is invalid", option)
 		}

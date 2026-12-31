@@ -57,6 +57,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		return err
 	}
 	slog.SetDefault(logger)
+	apiCfg.findCGIConfig(*cfgDir)
 
 	enabledModules, moduleConfigs, err := modCfg.parse()
 	if err != nil {

@@ -333,8 +333,11 @@ func (c *Catalog) People(a Audience) []string {
 	return slices.Compact(people)
 }
 
-// concerns reports whether a contact, named exactly, is part of the audience.
-func (c *Catalog) concerns(contact string, a *Audience) bool {
+// Concerns reports whether a contact, named exactly, is part of the audience.
+func (c *Catalog) Concerns(contact string, a *Audience) bool {
+	if c == nil {
+		return false
+	}
 	if slices.Contains(a.Contacts, contact) {
 		return true
 	}

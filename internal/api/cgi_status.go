@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"os"
 	"slices"
 	"strconv"
 	"time"
@@ -12,60 +13,134 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/catalog"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/nagfmt"
 	"github.com/cepalle/shinken-go/internal/nagjson"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
 var (
-	cgiHostOptions     = []string{"hostgroup", "hoststatus", "parenthost"}
-	cgiServiceOptions  = []string{"hostname", "servicegroup", "servicedescription", "servicestatus"}
-	cgiDowntimeOptions = []string{"hostname", "servicedescription", "ineffect"}
+	cgiPeriodOptions = []string{"starttime", "endtime"}
+
+	cgiHostOptions = slices.Concat(cgiOnHost, cgiOnObject,
+		[]string{"hoststatus", "hostnotificationtimeperiod", "hosttimefield"}, cgiPeriodOptions)
+	cgiServiceOptions = slices.Concat(cgiOnHost, cgiOnService, cgiOnObject,
+		[]string{"hostname", "servicedescription", "hoststatus", "servicestatus", "servicenotificationtimeperiod", "servicetimefield"}, cgiPeriodOptions)
+	cgiCommentOptions = slices.Concat(
+		[]string{"hostname", "servicedescription", "commenttypes", "entrytypes", "persistence", "expiring", "commenttimefield"}, cgiPeriodOptions)
+	cgiDowntimeOptions = slices.Concat(
+		[]string{"hostname", "servicedescription", "downtimeobjecttypes", "downtimetypes", "triggered", "triggeredby", "ineffect", "downtimetimefield"},
+		cgiPeriodOptions)
 )
 
 // statusJSON is statusjson.cgi: the present state.
 var statusJSON = &nagiosCGI{name: "statusjson.cgi", queries: map[string]cgiQuery{
-	"hostcount":       {cgiHostOptions, (*Server).cgiHostCount},
-	"hostlist":        {cgiHostOptions, (*Server).cgiHostList},
-	"host":            {[]string{"hostname"}, (*Server).cgiHost},
-	"servicecount":    {cgiServiceOptions, (*Server).cgiServiceCount},
-	"servicelist":     {cgiServiceOptions, (*Server).cgiServiceList},
-	"service":         {[]string{"hostname", "servicedescription"}, (*Server).cgiService},
-	"commentcount":    {[]string{"hostname", "servicedescription"}, (*Server).cgiCommentCount},
-	"commentlist":     {[]string{"hostname", "servicedescription"}, (*Server).cgiCommentList},
-	"comment":         {[]string{"commentid"}, (*Server).cgiComment},
-	"downtimecount":   {cgiDowntimeOptions, (*Server).cgiDowntimeCount},
-	"downtimelist":    {cgiDowntimeOptions, (*Server).cgiDowntimeList},
-	"downtime":        {[]string{"downtimeid"}, (*Server).cgiDowntime},
-	"programstatus":   {nil, (*Server).cgiProgramStatus},
-	"performancedata": {nil, (*Server).cgiPerformance},
+	"hostcount":       {"The number of hosts in each state", nil, cgiHostOptions, (*Server).cgiHostCount},
+	"hostlist":        {"The hosts and their states", nil, cgiHostOptions, (*Server).cgiHostList},
+	"host":            {"The state of a host", []string{"hostname"}, nil, (*Server).cgiHost},
+	"servicecount":    {"The number of services in each state", nil, cgiServiceOptions, (*Server).cgiServiceCount},
+	"servicelist":     {"The services and their states", nil, cgiServiceOptions, (*Server).cgiServiceList},
+	"service":         {"The state of a service", []string{"hostname", "servicedescription"}, nil, (*Server).cgiService},
+	"commentcount":    {"The number of comments", nil, cgiCommentOptions, (*Server).cgiCommentCount},
+	"commentlist":     {"The comments", nil, cgiCommentOptions, (*Server).cgiCommentList},
+	"comment":         {"A comment", []string{"commentid"}, nil, (*Server).cgiComment},
+	"downtimecount":   {"The number of downtimes", nil, cgiDowntimeOptions, (*Server).cgiDowntimeCount},
+	"downtimelist":    {"The downtimes", nil, cgiDowntimeOptions, (*Server).cgiDowntimeList},
+	"downtime":        {"A downtime", []string{"downtimeid"}, nil, (*Server).cgiDowntime},
+	"programstatus":   {"What is enabled for the whole installation", nil, nil, (*Server).cgiProgramStatus},
+	"performancedata": {"How the checks perform", nil, nil, (*Server).cgiPerformance},
 }}
 
+// cgiSettings returns what the configuration says of hosts and services, with what operators
+// changed on these hosts. It is nil while the configuration is not known.
+func (s *Server) cgiSettings(r *cgiRequest, changedOn ...string) (*nagfmt.State, error) {
+	if s.config == nil {
+		return nil, nil
+	}
+	snap, err := s.cgiConfiguration(r)
+	if err != nil {
+		return nil, err
+	}
+	state := &nagfmt.State{Catalog: snap.catalog}
+	if state.Settings, err = snap.objectSettings(); err != nil {
+		return nil, err
+	}
+	if len(changedOn) > 0 {
+		state.Overrides, err = s.store.ListObjectOverrides(r.Context(), changedOn)
+	}
+	return state, err
+}
+
+// cgiTimeOf returns one of the times of a host or of a service.
+func cgiTimeOf(field int, st *domain.ServiceStatus, settings *nagfmt.State, key domain.ServiceKey) *time.Time {
+	seen := func(state int) *time.Time {
+		if st.StateTimes[state] == 0 {
+			return nil
+		}
+		return new(time.Unix(st.StateTimes[state], 0))
+	}
+	switch field {
+	case cgiLastUpdate:
+		return &st.UpdatedAt
+	case cgiLastCheck:
+		return st.LastCheck
+	case cgiNextCheck:
+		return st.NextCheck
+	case cgiLastStateChange:
+		return st.LastStateChange
+	case cgiLastHardStateChange:
+		return st.LastHardStateChange
+	case cgiLastTimeUp, cgiLastTimeOK:
+		return seen(int(domain.HostUp))
+	case cgiLastTimeDown, cgiLastTimeWarning:
+		return seen(int(domain.HostDown))
+	case cgiLastTimeUnreachable, cgiLastTimeCritical:
+		return seen(int(domain.HostUnreachable))
+	case cgiLastTimeUnknown:
+		return seen(int(domain.ServiceUnknown))
+	case cgiLastNotification:
+		return st.LastNotification
+	case cgiNextNotification:
+		if settings == nil {
+			return nil
+		}
+		if d, known := settings.Of(key); known {
+			next, _ := d.NextNotification(st)
+			return next
+		}
+	}
+	return nil
+}
+
+// cgiHosts returns the hosts that the options select, sorted by name.
 func (s *Server) cgiHosts(r *cgiRequest) ([]domain.HostStatus, error) {
 	if s.stateStore == nil {
 		return nil, errCGINoStore
 	}
-	states, err := cgiChoices(r, "hoststatus", map[string]domain.HostState{
-		"up": domain.HostUp, "down": domain.HostDown, "unreachable": domain.HostUnreachable, "pending": domain.HostPending,
-	})
+	statuses, err := r.mask("hoststatus")
 	if err != nil {
 		return nil, err
 	}
-	hosts, err := s.stateStore.ListHosts(r.Context(), store.HostFilter{
-		HostGroup: r.get("hostgroup"), AllowedHosts: r.scope.Hosts(), OmitLongOutput: !r.details,
-	})
+	window, err := r.window("hosttimefield")
 	if err != nil {
 		return nil, err
 	}
-	parent := r.get("parenthost")
-	hosts = slices.DeleteFunc(hosts, func(h domain.HostStatus) bool {
-		switch {
-		case states != nil && !slices.Contains(states, h.State):
-			return true
-		case parent == "none": // reachable directly
-			return len(h.Parents) > 0
-		default:
-			return parent != "" && !slices.Contains(h.Parents, parent)
+	chosen, err := s.cgiObjects(r)
+	if err != nil {
+		return nil, err
+	}
+	var settings *nagfmt.State
+	if window.field == cgiNextNotification {
+		if settings, err = s.cgiSettings(r); err != nil {
+			return nil, err
 		}
+	}
+	hosts, err := s.stateStore.ListHosts(r.Context(), store.HostFilter{AllowedHosts: r.scope.Hosts(), OmitLongOutput: !r.details})
+	if err != nil {
+		return nil, err
+	}
+	hosts = slices.DeleteFunc(hosts, func(h domain.HostStatus) bool {
+		return !statuses.has(nagjson.HostStatusCode(h.State)) || !chosen.hasHost(h.Name) ||
+			window.field != 0 && !window.has(cgiTimeOf(window.field, h.AsService(), settings, domain.ServiceKey{HostName: h.Name}))
 	})
 	return redactHostsForRole(hosts, r.role), nil
 }
@@ -83,22 +158,31 @@ func (s *Server) cgiHostList(r *cgiRequest) (nagjson.Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	list := make(nagjson.Object)
-	for _, h := range nagjson.Paged(r.page, hosts) {
-		if r.details {
-			list[h.Name] = r.format.Host(&h)
-		} else {
-			list[h.Name] = r.format.HostStatus(h.State)
+	hosts = nagjson.Paged(r.page, hosts)
+	list := make(nagjson.Object, len(hosts))
+	if !r.details {
+		for i := range hosts {
+			list[hosts[i].Name] = r.format.HostStatus(hosts[i].State)
 		}
+		return nagjson.Object{"hostlist": list}, nil
+	}
+	names := make([]string, len(hosts))
+	for i := range hosts {
+		names[i] = hosts[i].Name
+	}
+	settings, err := s.cgiSettings(r, names...)
+	if err != nil {
+		return nil, err
+	}
+	for i := range hosts {
+		list[hosts[i].Name] = r.format.Host(&hosts[i], settings)
 	}
 	return nagjson.Object{"hostlist": list}, nil
 }
 
 func (s *Server) cgiHost(r *cgiRequest) (nagjson.Object, error) {
-	name, err := r.need("hostname")
+	name := r.get("hostname")
 	switch {
-	case err != nil:
-		return nil, err
 	case s.stateStore == nil:
 		return nil, errCGINoStore
 	case !r.scope.AllowsHost(name):
@@ -108,31 +192,58 @@ func (s *Server) cgiHost(r *cgiRequest) (nagjson.Object, error) {
 	if err != nil {
 		return nil, cgiNotFound(err)
 	}
+	settings, err := s.cgiSettings(r, name)
+	if err != nil {
+		return nil, err
+	}
 	visible := redactHostForRole(*h, r.role)
-	return nagjson.Object{"host": r.format.Host(&visible)}, nil
+	return nagjson.Object{"host": r.format.Host(&visible, settings)}, nil
 }
 
+// cgiServices returns the services that the options select, sorted by host and description.
 func (s *Server) cgiServices(r *cgiRequest) ([]domain.ServiceStatus, error) {
 	if s.stateStore == nil {
 		return nil, errCGINoStore
 	}
-	states, err := cgiChoices(r, "servicestatus", map[string]domain.ServiceState{
-		"ok": domain.ServiceOK, "warning": domain.ServiceWarning, "critical": domain.ServiceCritical,
-		"unknown": domain.ServiceUnknown, "pending": domain.ServicePending,
-	})
+	var hostStatuses, statuses cgiMask
+	if err := r.masks(map[string]*cgiMask{"hoststatus": &hostStatuses, "servicestatus": &statuses}); err != nil {
+		return nil, err
+	}
+	window, err := r.window("servicetimefield")
 	if err != nil {
 		return nil, err
 	}
+	chosen, err := s.cgiObjects(r)
+	if err != nil {
+		return nil, err
+	}
+	var settings *nagfmt.State
+	if window.field == cgiNextNotification {
+		if settings, err = s.cgiSettings(r); err != nil {
+			return nil, err
+		}
+	}
 	services, err := s.stateStore.ListServices(r.Context(), store.ServiceFilter{
-		HostName: r.get("hostname"), ServiceGroup: r.get("servicegroup"),
+		HostName:     r.get("hostname"),
 		AllowedHosts: r.scope.Hosts(), AllowedServices: r.scope.Services(), OmitLongOutput: !r.details,
 	})
 	if err != nil {
 		return nil, err
 	}
-	description := r.get("servicedescription")
+	onHosts := make(map[string]bool)
+	if hostStatuses.given {
+		hosts, err := s.stateStore.ListHosts(r.Context(), store.HostFilter{AllowedHosts: r.scope.Hosts(), OmitLongOutput: true})
+		if err != nil {
+			return nil, err
+		}
+		for i := range hosts {
+			onHosts[hosts[i].Name] = hostStatuses.has(nagjson.HostStatusCode(hosts[i].State))
+		}
+	}
 	services = slices.DeleteFunc(services, func(svc domain.ServiceStatus) bool {
-		return description != "" && svc.Description != description || states != nil && !slices.Contains(states, svc.State)
+		return !statuses.has(nagjson.ServiceStatusCode(svc.State)) || hostStatuses.given && !onHosts[svc.HostName] ||
+			!chosen.hasService(svc.HostName, svc.Description) ||
+			window.field != 0 && !window.has(cgiTimeOf(window.field, &svc, settings, svc.Key()))
 	})
 	return redactServicesForRole(services, r.role), nil
 }
@@ -150,13 +261,24 @@ func (s *Server) cgiServiceList(r *cgiRequest) (nagjson.Object, error) {
 	if err != nil {
 		return nil, err
 	}
+	services = nagjson.Paged(r.page, services)
+	var settings *nagfmt.State
+	if r.details {
+		var names []string // sorted, like the services
+		for i := range services {
+			names = append(names, services[i].HostName)
+		}
+		if settings, err = s.cgiSettings(r, slices.Compact(names)...); err != nil {
+			return nil, err
+		}
+	}
 	hosts := make(map[string]nagjson.Object)
-	for _, svc := range nagjson.Paged(r.page, services) {
+	for _, svc := range services {
 		if hosts[svc.HostName] == nil {
 			hosts[svc.HostName] = make(nagjson.Object)
 		}
 		if r.details {
-			hosts[svc.HostName][svc.Description] = r.format.Service(&svc)
+			hosts[svc.HostName][svc.Description] = r.format.Service(&svc, settings)
 		} else {
 			hosts[svc.HostName][svc.Description] = r.format.ServiceStatus(svc.State)
 		}
@@ -165,14 +287,8 @@ func (s *Server) cgiServiceList(r *cgiRequest) (nagjson.Object, error) {
 }
 
 func (s *Server) cgiService(r *cgiRequest) (nagjson.Object, error) {
-	host, err := r.need("hostname")
-	if err != nil {
-		return nil, err
-	}
-	description, err := r.need("servicedescription")
+	host, description := r.get("hostname"), r.get("servicedescription")
 	switch {
-	case err != nil:
-		return nil, err
 	case s.stateStore == nil:
 		return nil, errCGINoStore
 	case !r.scope.AllowsService(host, description):
@@ -182,19 +298,59 @@ func (s *Server) cgiService(r *cgiRequest) (nagjson.Object, error) {
 	if err != nil {
 		return nil, cgiNotFound(err)
 	}
-	visible := redactServiceForRole(*svc, r.role)
-	return nagjson.Object{"service": r.format.Service(&visible)}, nil
-}
-
-func (s *Server) cgiComments(r *cgiRequest) ([]domain.Comment, error) {
-	if s.opStore == nil {
-		return nil, errCGINoStore
-	}
-	comments, err := s.opStore.ListComments(r.Context(), r.get("hostname"), r.get("servicedescription"))
+	settings, err := s.cgiSettings(r, host)
 	if err != nil {
 		return nil, err
 	}
-	return redactCommentsForRole(commentsInScope(r.scope, comments), r.role), nil
+	visible := redactServiceForRole(*svc, r.role)
+	return nagjson.Object{"service": r.format.Service(&visible, settings)}, nil
+}
+
+// cgiComments returns the comments that the options select: those of users, and those of the
+// acknowledgements in force.
+func (s *Server) cgiComments(r *cgiRequest) ([]nagfmt.Comment, error) {
+	if s.opStore == nil {
+		return nil, errCGINoStore
+	}
+	var types, entries, persistence, expiring cgiMask
+	if err := r.masks(map[string]*cgiMask{
+		"commenttypes": &types, "entrytypes": &entries, "persistence": &persistence, "expiring": &expiring,
+	}); err != nil {
+		return nil, err
+	}
+	window, err := r.window("commenttimefield")
+	if err != nil {
+		return nil, err
+	}
+	host, description := r.get("hostname"), r.get("servicedescription")
+	var state domain.RetentionSnapshot
+	comments, err := s.opStore.ListComments(r.Context(), host, description)
+	if err != nil {
+		return nil, err
+	}
+	state.Comments = redactCommentsForRole(commentsInScope(r.scope, comments), r.role)
+	acks, err := s.opStore.ListAcknowledgements(r.Context(), host, description, true)
+	if err != nil {
+		return nil, err
+	}
+	state.Acknowledgements = redactAcknowledgementsForRole(slices.DeleteFunc(acks, func(a domain.Acknowledgement) bool {
+		return !r.scope.Allows(a.ObjectType, a.HostName, a.ServiceDesc)
+	}), r.role)
+	return slices.DeleteFunc(nagfmt.CommentsOf(&state), func(c nagfmt.Comment) bool {
+		at := c.ExpiresAt
+		if window.field == cgiEntryTime {
+			at = &c.At
+		}
+		return !types.has(cgiObjectCode(c.ObjectType, c.ServiceDesc)) || !entries.has(1<<(c.Entry-1)) ||
+			!persistence.yes(c.Persistent) || !expiring.yes(c.ExpiresAt != nil) || !window.has(at)
+	}), nil
+}
+
+func cgiObjectCode(objType domain.ObjectType, description string) int {
+	if objType == domain.ObjectService || description != "" {
+		return cgiAboutService
+	}
+	return cgiAboutHost
 }
 
 func (s *Server) cgiCommentCount(r *cgiRequest) (nagjson.Object, error) {
@@ -211,20 +367,16 @@ func (s *Server) cgiCommentList(r *cgiRequest) (nagjson.Object, error) {
 		return nil, err
 	}
 	comments = nagjson.Paged(r.page, comments)
-	return nagjson.Object{"commentlist": cgiNumbered(r, comments, (*domain.Comment).Number, r.format.Comment)}, nil
+	return nagjson.Object{"commentlist": cgiNumbered(r, comments, func(c *nagfmt.Comment) int64 { return c.Number }, r.format.Comment)}, nil
 }
 
 func (s *Server) cgiComment(r *cgiRequest) (nagjson.Object, error) {
-	id, err := r.need("commentid")
-	if err != nil {
-		return nil, err
-	}
 	comments, err := s.cgiComments(r)
 	if err != nil {
 		return nil, err
 	}
 	for i := range comments {
-		if c := &comments[i]; domain.Designates(id, c.ID, c.Number()) {
+		if c := &comments[i]; domain.Designates(r.get("commentid"), c.ID, c.Number) {
 			return nagjson.Object{"comment": r.format.Comment(c)}, nil
 		}
 	}
@@ -253,7 +405,13 @@ func (s *Server) cgiDowntimes(r *cgiRequest) ([]domain.Downtime, map[string]int6
 	if s.opStore == nil {
 		return nil, nil, errCGINoStore
 	}
-	inEffect, err := cgiChoices(r, "ineffect", map[string]bool{"yes": true, "no": false})
+	var types, kinds, triggered, inEffect cgiMask
+	if err := r.masks(map[string]*cgiMask{
+		"downtimeobjecttypes": &types, "downtimetypes": &kinds, "triggered": &triggered, "ineffect": &inEffect,
+	}); err != nil {
+		return nil, nil, err
+	}
+	window, err := r.window("downtimetimefield")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -265,8 +423,32 @@ func (s *Server) cgiDowntimes(r *cgiRequest) ([]domain.Downtime, map[string]int6
 	for i := range all {
 		numbers[all[i].ID] = all[i].Number()
 	}
-	current := slices.DeleteFunc(downtimesInScope(r.scope, all), func(d domain.Downtime) bool {
-		return d.Cancelled || !d.ExpiresAt().After(r.at) || inEffect != nil && !slices.Contains(inEffect, d.Active)
+	current := downtimesInScope(r.scope, all)
+	trigger := r.get("triggeredby")
+	if trigger != "" {
+		i := slices.IndexFunc(current, func(d domain.Downtime) bool { return domain.Designates(trigger, d.ID, d.Number()) })
+		if i < 0 {
+			return nil, nil, cgiNoSuch("downtime", trigger)
+		}
+		trigger = current[i].ID
+	}
+	current = slices.DeleteFunc(current, func(d domain.Downtime) bool {
+		var at *time.Time
+		switch window.field {
+		case cgiEntryTime:
+			at = &d.CreatedAt
+		case cgiStartTime:
+			at = &d.StartTime
+		case cgiEndTime:
+			at = &d.EndTime
+		case cgiFlexStart:
+			if d.Flexible() {
+				at = d.StartedAt
+			}
+		}
+		return d.Cancelled || !d.ExpiresAt().After(r.at) || !window.has(at) ||
+			!types.has(cgiObjectCode(d.ObjectType, d.ServiceDesc)) || !kinds.yes(!d.Flexible()) ||
+			!triggered.yes(d.TriggeredBy != "") || trigger != "" && d.TriggeredBy != trigger || !inEffect.yes(d.Active)
 	})
 	return redactDowntimesForRole(current, r.role), numbers, nil
 }
@@ -291,16 +473,12 @@ func (s *Server) cgiDowntimeList(r *cgiRequest) (nagjson.Object, error) {
 }
 
 func (s *Server) cgiDowntime(r *cgiRequest) (nagjson.Object, error) {
-	id, err := r.need("downtimeid")
-	if err != nil {
-		return nil, err
-	}
 	downtimes, numbers, err := s.cgiDowntimes(r)
 	if err != nil {
 		return nil, err
 	}
 	for i := range downtimes {
-		if d := &downtimes[i]; domain.Designates(id, d.ID, d.Number()) {
+		if d := &downtimes[i]; domain.Designates(r.get("downtimeid"), d.ID, d.Number()) {
 			return nagjson.Object{"downtime": r.format.Downtime(d, numbers[d.TriggeredBy])}, nil
 		}
 	}
@@ -329,7 +507,9 @@ func (s *Server) cgiProgramStatus(r *cgiRequest) (nagjson.Object, error) {
 		settings.GlobalServiceEventHandler = redactSecretString(settings.GlobalServiceEventHandler)
 	}
 	started, version := s.programIdentity(r.Context())
-	return nagjson.Object{"programstatus": nagjson.Program(&settings, started, version)}, nil
+	status := nagjson.Program(&settings, started, version)
+	status["nagios_pid"] = os.Getpid()
+	return nagjson.Object{"programstatus": status}, nil
 }
 
 // programIdentity returns when the installation started, and its version.
@@ -368,5 +548,7 @@ func (s *Server) cgiPerformance(r *cgiRequest) (nagjson.Object, error) {
 		return nil, err
 	}
 	started, _ := s.programIdentity(r.Context())
-	return nagjson.Object{"performancedata": nagjson.Performance(hosts, services, started, r.at)}, nil
+	performance := nagjson.Performance(hosts, services, started, r.at)
+	// Nagios itself uses the name of the other query.
+	return nagjson.Object{"performancedata": performance, "programstatus": performance}, nil
 }

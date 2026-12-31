@@ -56,22 +56,22 @@ func newScope(contact string) *Scope {
 func (c *Catalog) computeScope(contact string) *Scope {
 	s := newScope(contact)
 	for name, a := range c.hosts {
-		if c.concerns(contact, &a) {
+		if c.Concerns(contact, &a) {
 			s.hosts[name] = true
 		}
 	}
 	for i := range c.escalated {
-		if e := &c.escalated[i]; e.service == "" && c.concerns(contact, &e.Audience) {
+		if e := &c.escalated[i]; e.service == "" && c.Concerns(contact, &e.Audience) {
 			s.hosts[e.host] = true
 		}
 	}
 	for key, a := range c.services {
-		if !s.hosts[key.HostName] && c.concerns(contact, &a) {
+		if !s.hosts[key.HostName] && c.Concerns(contact, &a) {
 			s.services[key] = true
 		}
 	}
 	for i := range c.escalated {
-		if e := &c.escalated[i]; e.service != "" && !s.hosts[e.host] && c.concerns(contact, &e.Audience) {
+		if e := &c.escalated[i]; e.service != "" && !s.hosts[e.host] && c.Concerns(contact, &e.Audience) {
 			s.services[domain.ServiceKey{HostName: e.host, Description: e.service}] = true
 		}
 	}

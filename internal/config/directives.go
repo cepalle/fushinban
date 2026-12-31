@@ -59,7 +59,7 @@ const (
 // directives of any name.
 var knownDirectives = map[string]map[string]bool{
 	"host": words(everyObject, targets, checkable, display,
-		"address obsess_over_host service_overrides service_excludes service_includes"),
+		"address 3d_coords vrml_image obsess_over_host service_overrides service_excludes service_includes"),
 	"service": words(everyObject, targets, checkable, display,
 		`service_description servicegroups service_groups is_volatile obsess_over_service duplicate_foreach
 		default_value service_dependencies merge_host_contacts host_dependency_enabled`),
@@ -77,7 +77,7 @@ var knownDirectives = map[string]map[string]bool{
 	"escalation":        words(everyObject, escalating, "escalation_name"),
 	"hostescalation":    words(everyObject, escalating, targets),
 	"serviceescalation": words(everyObject, escalating, targets, "service_description servicegroup_name servicegroups"),
-	"hostextinfo":       words(everyObject, targets, display),
+	"hostextinfo":       words(everyObject, targets, display, "3d_coords vrml_image"),
 	"serviceextinfo":    words(everyObject, targets, display, "service_description"),
 	"checkmodulation":   words(everyObject, "checkmodulation_name check_command check_period check_interval normal_check_interval retry_interval retry_check_interval max_check_attempts"),
 	"resultmodulation":  words(everyObject, "resultmodulation_name exit_codes_match exit_code_modulation exit_codes_translate critical_is_warning modulation_period"),

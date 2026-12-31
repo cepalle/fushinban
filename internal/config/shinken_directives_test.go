@@ -3,6 +3,7 @@
 package config
 
 import (
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -230,6 +231,14 @@ define serviceescalation {
 	}
 	if len(cc.ServiceEscs) != 3 {
 		t.Fatalf("expected 3 service escalations (1 wildcard+excl + 2 servicegroup), got %d: %+v", len(cc.ServiceEscs), cc.ServiceEscs)
+	}
+	for key, want := range map[domain.ServiceKey]string{
+		{HostName: "app-1", Description: "HTTP-80"}: "[web-sg]", {HostName: "app-1", Description: "HTTP-443"}: "[]",
+		{HostName: "app-1", Description: "DB"}: "[db-sg]",
+	} {
+		if got := fmt.Sprint(cc.Services[key].ServiceGroups); got != want {
+			t.Errorf("groups of %v: got %s, want %s", key, got, want)
+		}
 	}
 }
 

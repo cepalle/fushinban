@@ -145,7 +145,7 @@ func TestStatusJSON(t *testing.T) {
 
 	_, a = askCGI(t, srv, alice, "statusjson.cgi?query=servicelist&servicestatus=ok+warning&start=1&count=1")
 	expect(t, a.Data, "map[host-b:map[SHARED:4]]", "servicelist")
-	expect(t, a.Data, "ok warning", "selectors", "servicestatus")
+	expect(t, a.Data, "6", "selectors", "service_status")
 
 	_, a = askCGI(t, srv, alice, "statusjson.cgi?query=servicecount")
 	expect(t, a.Data, "map[critical:1 ok:1 pending:0 unknown:0 warning:1]", "count")
@@ -292,7 +292,10 @@ func TestCGIRefusals(t *testing.T) {
 		{"statusjson.cgi?query=hostlist&details=maybe", 400, 6},
 		{"statusjson.cgi?query=hostlist&count=-1", 400, 6},
 		{"statusjson.cgi?query=hostlist&hoststatus=ok", 400, 6},
-		{"statusjson.cgi?query=hostlist&checktimeperiod=24x7", 400, 3}, // not to be ignored silently
+		{"statusjson.cgi?query=hostlist&servicestatus=ok", 400, 3}, // not to be ignored silently
+		{"statusjson.cgi?query=hostlist&starttime=-60", 400, 4},    // of what?
+		{"statusjson.cgi?query=hostlist&hosttimefield=never", 400, 6},
+		{"statusjson.cgi?query=downtimelist&triggeredby=404", 404, 6},
 		{"statusjson.cgi?query=host", 400, 4},
 		{"statusjson.cgi?query=host&hostname=host-b", 403, 6},
 		{"statusjson.cgi?query=service&hostname=host-b&servicedescription=DB", 403, 6},
@@ -312,8 +315,19 @@ func TestCGIRefusals(t *testing.T) {
 	}
 	for _, cgi := range []*nagiosCGI{statusJSON, objectJSON, archiveJSON} {
 		_, a := askCGI(t, srv, tokens["alice_viewer"], cgi.name+"?query=help")
-		if queries, ok := a.Data["queries"].(map[string]any); !ok || len(queries) != len(cgi.queries) {
-			t.Errorf("the help of %s lists %v", cgi.name, a.Data["queries"])
+		queries, ok := at(t, a.Data, "options", "query", "valid_values").(map[string]any)
+		if !ok || len(queries) != len(cgi.queries)+1 {
+			t.Errorf("the help of %s lists %v", cgi.name, queries)
+		}
+		for name, query := range cgi.queries {
+			if query.about == "" {
+				t.Errorf("%s: the query %s is not described", cgi.name, name)
+			}
+			for _, option := range append(query.needs, query.takes...) {
+				if o := cgiOptions[option]; o.label == "" || o.about == "" || o.kind == "" {
+					t.Errorf("%s: the option %s is not described", cgi.name, option)
+				}
+			}
 		}
 	}
 }

@@ -182,8 +182,8 @@ func timeRanges(ranges []domain.TimeRange) string {
 	return strings.Join(parts, ",")
 }
 
-// splitException separates the days of an exception, "july 4", from their time ranges.
-func splitException(raw string) (days, ranges string) {
+// SplitException separates the days of an exception, "july 4", from their time ranges.
+func SplitException(raw string) (days, ranges string) {
 	raw = strings.TrimSpace(raw)
 	if i := strings.IndexByte(raw, ':'); i > 0 {
 		if at := strings.LastIndexByte(raw[:i], ' '); at > 0 {
@@ -198,7 +198,7 @@ func (f *objectsFile) timePeriod(p *domain.TimePeriod) {
 	f.text("timeperiod_name", p.Name)
 	f.text("alias", p.Alias)
 	for i := range p.Exceptions {
-		day, ranges := splitException(oneLine(p.Exceptions[i].Raw))
+		day, ranges := SplitException(oneLine(p.Exceptions[i].Raw))
 		f.raw(day, ranges)
 	}
 	for day := time.Sunday; day <= time.Saturday; day++ {
@@ -257,8 +257,10 @@ func (f *objectsFile) host(h *domain.Host) {
 		IconImage: h.IconImage, IconImageAlt: h.IconImageAlt,
 		RetainStatusInformation: h.RetainStatusInformation, RetainNonStatusInformation: h.RetainNonStatusInformation,
 	})
+	f.text("vrml_image", h.VRMLImage)
 	f.text("statusmap_image", h.StatusMapImage)
 	f.text("2d_coords", h.Coords2D)
+	f.text("3d_coords", h.Coords3D)
 	f.customVars(h.CustomVars)
 	f.close()
 }

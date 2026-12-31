@@ -55,6 +55,15 @@ func (f Format) options(letters []string, meaning map[string]string) any {
 	return f.mask(bits, optionTypes)
 }
 
+// chosenOptions is options for a directive that means all of them unless it is given.
+func (f Format) chosenOptions(letters []string, meaning map[string]string) any {
+	const all = -1
+	if len(letters) == 0 {
+		return f.mask(all, optionTypes)
+	}
+	return f.options(letters, meaning)
+}
+
 // Config answers the queries about the configuration.
 type Config struct {
 	format  Format
@@ -119,6 +128,11 @@ func (c *Config) Hosts(match func(*domain.Host) bool) *Table {
 			x, y, known := coordinates(h.Coords2D)
 			o["have_2d_coords"] = known
 			o["x_2d"], o["y_2d"] = x, y
+			o["vrml_image"] = h.VRMLImage
+			space, placed := domain.Coordinates(h.Coords3D)
+			o["have_3d_coords"] = placed
+			o["x_3d"], o["y_3d"], o["z_3d"] = space[0], space[1], space[2]
+			o["should_be_drawn"] = true
 			return o
 		})
 	}
@@ -177,10 +191,6 @@ func serviceRefs(keys []domain.ServiceKey) []Object {
 // monitored returns the directives that hosts and services share.
 func (c *Config) monitored(s *domain.Service, states names, options map[string]string) Object {
 	f := c.format
-	flapOptions := f.mask(1<<len(states)-1, optionTypes) // every state, unless told otherwise
-	if len(s.FlapDetectionOptions) > 0 {
-		flapOptions = f.options(s.FlapDetectionOptions, options)
-	}
 	return Object{
 		"check_command":                s.CheckCommand,
 		"initial_state":                f.enum(initialState(s.InitialState, states), states),
@@ -198,7 +208,7 @@ func (c *Config) monitored(s *domain.Service, states names, options map[string]s
 		"flap_detection_enabled":       s.FlapDetectionEnabled,
 		"low_flap_threshold":           s.LowFlapThreshold,
 		"high_flap_threshold":          s.HighFlapThreshold,
-		"flap_detection_options":       flapOptions,
+		"flap_detection_options":       f.chosenOptions(s.FlapDetectionOptions, options),
 		"stalking_options":             f.options(s.StalkingOptions, options),
 		"check_freshness":              s.CheckFreshness,
 		"freshness_threshold":          int64(s.FreshnessThreshold / time.Second),
@@ -244,41 +254,51 @@ func customVariables(vars map[string]string) map[string]string {
 }
 
 // HostGroups returns the host groups and their details, by name.
-func (c *Config) HostGroups() *Table {
+func (c *Config) HostGroups(match func(*domain.HostGroup) bool) *Table {
 	t := &Table{}
 	for i := range c.objects.HostGroups {
 		g := &c.objects.HostGroups[i]
+		if !match(g) {
+			continue
+		}
 		t.add(g.Name, func() Object {
-			return group(g.Name, g.Alias, list(g.Members), g.Notes, g.NotesURL, g.ActionURL)
+			return Object{
+				"group_name": g.Name, "alias": g.Alias, "members": list(g.Members),
+				"contacts": list(g.Contacts), "contact_groups": list(g.ContactGroups),
+				"notes": g.Notes, "notes_url": g.NotesURL, "action_url": g.ActionURL,
+			}
 		})
 	}
 	return t
 }
 
 // ServiceGroups returns the service groups and their details, by name.
-func (c *Config) ServiceGroups() *Table {
+func (c *Config) ServiceGroups(match func(*domain.ServiceGroup) bool) *Table {
 	t := &Table{}
 	for i := range c.objects.ServiceGroups {
 		g := &c.objects.ServiceGroups[i]
+		if !match(g) {
+			continue
+		}
 		t.add(g.Name, func() Object {
-			return group(g.Name, g.Alias, serviceRefs(g.Members), g.Notes, g.NotesURL, g.ActionURL)
+			return Object{
+				"group_name": g.Name, "alias": g.Alias, "members": serviceRefs(g.Members),
+				"contacts": list(g.Contacts), "contact_groups": list(g.ContactGroups),
+				"notes": g.Notes, "notes_url": g.NotesURL, "action_url": g.ActionURL,
+			}
 		})
 	}
 	return t
 }
 
-func group(name, alias string, members any, notes, notesURL, actionURL string) Object {
-	return Object{
-		"group_name": name, "alias": alias, "members": members,
-		"notes": notes, "notes_url": notesURL, "action_url": actionURL,
-	}
-}
-
 // ContactGroups returns the contact groups and their details, by name.
-func (c *Config) ContactGroups() *Table {
+func (c *Config) ContactGroups(match func(*domain.ContactGroup) bool) *Table {
 	t := &Table{}
 	for i := range c.objects.ContactGroups {
 		g := &c.objects.ContactGroups[i]
+		if !match(g) {
+			continue
+		}
 		t.add(g.Name, func() Object {
 			return Object{"group_name": g.Name, "alias": g.Alias, "members": list(g.Members)}
 		})
@@ -287,10 +307,13 @@ func (c *Config) ContactGroups() *Table {
 }
 
 // Contacts returns the contacts and their details, by name.
-func (c *Config) Contacts() *Table {
+func (c *Config) Contacts(match func(*domain.Contact) bool) *Table {
 	t := &Table{}
 	for i := range c.objects.Contacts {
 		ct := &c.objects.Contacts[i]
+		if !match(ct) {
+			continue
+		}
 		t.add(ct.Name, func() Object {
 			return Object{
 				"name":                          ct.Name,
@@ -411,10 +434,13 @@ func dateRange(e *domain.DateException) Object {
 
 // HostDependencies returns a row for the notifications and another for the checks that each
 // dependency holds back.
-func (c *Config) HostDependencies() *Table {
+func (c *Config) HostDependencies(match func(master, dependent domain.ServiceKey) bool) *Table {
 	t := &Table{}
 	for i := range c.objects.HostDependencies {
 		d := &c.objects.HostDependencies[i]
+		if !match(domain.ServiceKey{HostName: d.HostName}, domain.ServiceKey{HostName: d.DependentHostName}) {
+			continue
+		}
 		c.dependency(t, d.NotificationFailureCriteria, d.ExecutionFailureCriteria, hostOptions, func() Object {
 			return Object{
 				"dependent_host_name": d.DependentHostName, "host_name": d.HostName,
@@ -426,10 +452,16 @@ func (c *Config) HostDependencies() *Table {
 }
 
 // ServiceDependencies is HostDependencies for services.
-func (c *Config) ServiceDependencies() *Table {
+func (c *Config) ServiceDependencies(match func(master, dependent domain.ServiceKey) bool) *Table {
 	t := &Table{}
 	for i := range c.objects.ServiceDependencies {
 		d := &c.objects.ServiceDependencies[i]
+		if !match(
+			domain.ServiceKey{HostName: d.HostName, Description: d.ServiceDescription},
+			domain.ServiceKey{HostName: d.DependentHostName, Description: d.DependentServiceDescription},
+		) {
+			continue
+		}
 		c.dependency(t, d.NotificationFailureCriteria, d.ExecutionFailureCriteria, serviceOptions, func() Object {
 			return Object{
 				"dependent_host_name":           d.DependentHostName,
@@ -450,7 +482,7 @@ func (c *Config) dependency(t *Table, onNotification, onExecution []string, opti
 		kind     int
 		criteria []string
 	}{{notification, onNotification}, {execution, onExecution}} {
-		if len(failure.criteria) == 0 {
+		if len(failure.criteria) == 0 || slices.Contains(failure.criteria, "n") { // never holds back
 			continue
 		}
 		t.add("", func() Object {
@@ -463,26 +495,39 @@ func (c *Config) dependency(t *Table, onNotification, onExecution []string, opti
 }
 
 // HostEscalations returns the host escalations.
-func (c *Config) HostEscalations() *Table {
+func (c *Config) HostEscalations(match func(*domain.HostEscalation) bool) *Table {
 	t := &Table{}
+	periods := make(map[string]string)
+	for i := range c.objects.Hosts {
+		periods[c.objects.Hosts[i].Name] = c.objects.Hosts[i].NotificationPeriod
+	}
 	for i := range c.objects.HostEscalations {
 		e := &c.objects.HostEscalations[i]
-		t.add("", func() Object { return c.escalation(e, hostOptions) })
+		if match(e) {
+			t.add("", func() Object { return c.escalation(e, periods[e.HostName], hostOptions) })
+		}
 	}
 	return t
 }
 
 // ServiceEscalations returns the service escalations.
-func (c *Config) ServiceEscalations() *Table {
+func (c *Config) ServiceEscalations(match func(*domain.ServiceEscalation) bool) *Table {
 	t := &Table{}
+	periods := make(map[domain.ServiceKey]string)
+	for i := range c.objects.Services {
+		periods[c.objects.Services[i].Key()] = c.objects.Services[i].NotificationPeriod
+	}
 	for i := range c.objects.ServiceEscalations {
 		e := &c.objects.ServiceEscalations[i]
+		if !match(e) {
+			continue
+		}
 		t.add("", func() Object {
 			o := c.escalation(&domain.HostEscalation{
 				HostName: e.HostName, FirstNotification: e.FirstNotification, LastNotification: e.LastNotification,
 				NotificationInterval: e.NotificationInterval, EscalationPeriod: e.EscalationPeriod,
 				EscalationOptions: e.EscalationOptions, Contacts: e.Contacts, ContactGroups: e.ContactGroups,
-			}, serviceOptions)
+			}, periods[domain.ServiceKey{HostName: e.HostName, Description: e.ServiceDescription}], serviceOptions)
 			o["description"] = e.ServiceDescription
 			return o
 		})
@@ -490,14 +535,16 @@ func (c *Config) ServiceEscalations() *Table {
 	return t
 }
 
-func (c *Config) escalation(e *domain.HostEscalation, options map[string]string) Object {
+// escalation returns the details of an escalation. period is the one that it has unless it tells
+// another.
+func (c *Config) escalation(e *domain.HostEscalation, period string, options map[string]string) Object {
 	return Object{
 		"host_name":             e.HostName,
 		"first_notification":    e.FirstNotification,
 		"last_notification":     e.LastNotification,
 		"notification_interval": c.units(e.NotificationInterval),
-		"escalation_period":     e.EscalationPeriod,
-		"escalation_options":    c.format.options(e.EscalationOptions, options),
+		"escalation_period":     cmp.Or(e.EscalationPeriod, period),
+		"escalation_options":    c.format.chosenOptions(e.EscalationOptions, options),
 		"contact_groups":        list(e.ContactGroups),
 		"contacts":              list(e.Contacts),
 	}

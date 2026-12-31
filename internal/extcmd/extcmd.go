@@ -50,6 +50,19 @@ func ParseExternalCommandWithTime(line string, defaultAuthor string, now time.Ti
 	return cmd, nil
 }
 
+// Arguments returns the names of what a command takes, in order. known is false for a command
+// that does not exist.
+func Arguments(command string) (names []string, known bool) {
+	described, known := commands[command]
+	if !known {
+		return nil, false
+	}
+	for _, a := range described.args {
+		names = append(names, a.name)
+	}
+	return names, true
+}
+
 // Names lists the supported command names in alphabetical order.
 func Names() []string {
 	out := make([]string, 0, len(commands))

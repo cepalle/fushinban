@@ -51,6 +51,7 @@ Ce que Shinken-Go comprend de Nagios 3/4 et de Shinken 2.x. Les deux sortes de c
 | NRPE | v2, v3 et v4 |
 | NSCA | v2 et v3 |
 | Traps SNMP | v1, v2c et v3, décrits par des objets `snmptrap` |
+| Pages de Nagios | [Les CGI](./integrations.md#pages-de-nagios), avec `cgi.cfg` |
 | Nagios 4 | CGI JSON, Query Handler, workers, `check_result_path` |
 
 [Intégrations](./integrations.md) explique comment brancher chacun d'eux.
@@ -106,7 +107,7 @@ Ces directives sont acceptées pour que vos fichiers se chargent, mais n'ont auc
 
 - `min_workers`, `max_workers`, `processes_by_worker` et `max_concurrent_checks` : un Poller [n'a pas de workers](./scaling.md#les-contrôles-exécutés-en-même-temps) ;
 - `passive`, `manage_arbiters` et `max_check_age` des démons ;
-- `log_long_plugin_output` et `escape_html_tags=0` ;
+- `log_long_plugin_output`, et `escape_html_tags=0` hors de `cgi.cfg` ;
 - les directives de Shinken pour ce qui marche autrement ici, comme `time_to_orphanage` ou `custom_views`.
 
 `check-config` cite chacune de celles que vos fichiers utilisent, avec la raison. Il signale aussi les directives qu'il ne connaît pas, souvent des fautes de frappe.
@@ -121,3 +122,6 @@ Ces directives sont acceptées pour que vos fichiers se chargent, mais n'ont auc
 - Un service volatil est dans un état HARD dès le premier problème, comme dans Shinken.
 - Dans `status.dat` et `nagios.log`, les commentaires, les maintenances, les événements et les problèmes ont de grands numéros, uniques entre les Schedulers.
 - `PROCESS_FILE` ne lit que des fichiers du dossier du fichier de commandes.
+- Dans les pages et les CGI JSON de Nagios, ce qui suit est accepté et ne change rien, car les états et l'historique survivent aux redémarrages : `assumestateretention`, `assumestatesduringnotrunning`, `assumestatesduringnagiosdowntime`, `backtrack`, `backtrackedarchives`, `initialstateslogged`. Les filtres `noflapping` et `nosystem` ne changent rien non plus.
+- Une maintenance ou un objet qui oscille n'ajoute pas de commentaire. Les statistiques du processus sont données par `shinken nagiostats`, pas par `extinfo.cgi`.
+- Avec `log_rotation_method=n`, les pages montrent l'historique par jour.

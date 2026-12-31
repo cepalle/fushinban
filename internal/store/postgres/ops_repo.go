@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -677,6 +678,15 @@ func queryOverrides(ctx context.Context, q rowQuerier, out []domain.RuntimeOverr
 
 func (s *Store) ListProgramOverrides(ctx context.Context) ([]domain.RuntimeOverride, error) {
 	return queryOverrides(ctx, s.pool, nil, overrideSelectSQL+" WHERE NOT removed AND scope = $1", string(domain.ScopeProgram))
+}
+
+func (s *Store) ListObjectOverrides(ctx context.Context, hostNames []string) (out []domain.RuntimeOverride, err error) {
+	for chunk := range slices.Chunk(sortedUnique(hostNames), retentionHostChunkSize) {
+		if out, err = queryOverrides(ctx, s.pool, out, overrideSelectSQL+" WHERE NOT removed AND host_name = ANY($1)", chunk); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) UpsertRuntimeOverride(ctx context.Context, o domain.RuntimeOverride) error {
