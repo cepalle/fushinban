@@ -45,6 +45,7 @@ func registerBuiltins(r *HybridRunner) {
 	r.RegisterWithEnv("check_snmp", checkSNMP)
 	r.RegisterWithEnv("check_nrpe", checkNRPE)
 	r.RegisterWithEnv("check_dummy", checkDummy)
+	r.RegisterWithEnv("check_repeat", checkRepeat)
 	r.RegisterWithEnv("check_self", checkSelf)
 	r.RegisterWithEnv("check_sim", checkSim)
 	r.RegisterWithEnv("check_json", checkJSON)
@@ -931,6 +932,35 @@ func checkDummy(_ context.Context, _ PluginEnv, args []string) (int, string) {
 		msg = strings.Join(args[1:], " ")
 	}
 	return code, msg
+}
+
+// checkRepeat gives again the last state and output, as the _echo command of Shinken does. Its
+// arguments are the macros HOSTSTATE, SERVICESTATE, HOSTOUTPUT and SERVICEOUTPUT: those of the
+// service are empty for a host.
+func checkRepeat(_ context.Context, _ PluginEnv, args []string) (int, string) {
+	arg := func(i int) string {
+		if i < len(args) && !strings.HasPrefix(args[i], "$") {
+			return args[i]
+		}
+		return ""
+	}
+	state, output := arg(1), arg(3)
+	if state == "" {
+		state, output = arg(0), arg(2)
+	}
+	code := 0
+	switch strings.ToUpper(state) {
+	case "WARNING":
+		code = 1
+	case "CRITICAL", "DOWN", "UNREACHABLE":
+		code = 2
+	case "UNKNOWN":
+		code = 3
+	}
+	if output == "" {
+		output = "No result yet"
+	}
+	return code, output
 }
 
 func checkSelf(_ context.Context, _ PluginEnv, _ []string) (int, string) {

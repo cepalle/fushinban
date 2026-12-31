@@ -635,46 +635,15 @@ func optsOrConfigSatellites(override, fromCfg []domain.SatelliteConfig) []domain
 }
 
 func computeEdges(compiled *config.CompiledConfig) []graph.Edge {
-	hosts := make([]domain.Host, 0, len(compiled.Hosts))
-	hostNames := make([]string, 0, len(compiled.Hosts))
-	for name, h := range compiled.Hosts {
-		hosts = append(hosts, h)
-		hostNames = append(hostNames, name)
-	}
-	svcs := make([]domain.Service, 0, len(compiled.Services))
-	servicesByHost := make(map[string][]string, len(compiled.Hosts))
-	for _, s := range compiled.Services {
-		svcs = append(svcs, s)
-		servicesByHost[s.HostName] = append(servicesByHost[s.HostName], s.Description)
-	}
-	staticLookup := staticBPLookup{
-		hosts:          hostNames,
-		servicesByHost: servicesByHost,
-	}
 	bpDeps := make(map[domain.ServiceKey][]bprule.NodeID)
-	for k, s := range compiled.Services {
-		if s.BPRule != "" {
-			if ast, err := bprule.Parse(s.BPRule); err == nil {
-				bpDeps[k] = bprule.ExtractDependencies(ast, staticLookup)
-			}
+	for key, rule := range compiled.BusinessRules() {
+		if rule.Rule != nil {
+			bpDeps[key] = rule.Rule.Dependencies
 		}
 	}
-	g := graph.New(hosts, svcs, compiled.HostDeps, compiled.ServiceDeps, bpDeps)
+	g := graph.New(slices.Collect(maps.Values(compiled.Hosts)), slices.Collect(maps.Values(compiled.Services)),
+		compiled.HostDeps, compiled.ServiceDeps, bpDeps)
 	return g.Edges()
-}
-
-type staticBPLookup struct {
-	hosts          []string
-	servicesByHost map[string][]string
-}
-
-func (l staticBPLookup) Hosts() []string               { return l.hosts }
-func (l staticBPLookup) Services(host string) []string { return l.servicesByHost[host] }
-func (l staticBPLookup) HostState(string) (domain.HostState, bool) {
-	return domain.HostPending, true
-}
-func (l staticBPLookup) ServiceState(string, string) (domain.ServiceState, bool) {
-	return domain.ServicePending, true
 }
 
 // applyCompiledConfig builds the immutable pre-sorted snapshot outside d.mu.Lock()

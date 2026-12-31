@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
@@ -297,25 +296,13 @@ func (p *placement) groupHosts(c *CompiledConfig, poolOf func(string) *scheduler
 		for _, parent := range svc.Parents {
 			link(func() string { return "service:" + svc.Key().String() }, svc.HostName, parent.HostName)
 		}
-		if strings.TrimSpace(svc.BPRule) == "" {
+	}
+	for key, r := range c.BusinessRules() {
+		if r.Rule == nil {
 			continue
 		}
-		rule, err := bprule.Parse(svc.BPRule)
-		if err != nil {
-			continue
-		}
-		svcKey := svc.Key()
-		svcObj := func() string { return "service:" + svcKey.String() }
-		for pattern := range ruleHosts(rule) {
-			if !strings.ContainsAny(pattern, "*?") {
-				link(svcObj, svc.HostName, pattern)
-				continue
-			}
-			for _, name := range p.hostNames {
-				if bprule.MatchGlob(pattern, name) {
-					link(svcObj, svc.HostName, name)
-				}
-			}
+		for _, id := range r.Rule.Dependencies {
+			link(func() string { return ruleObject(key) }, key.HostName, id.HostName)
 		}
 	}
 	return func(x string) string {
@@ -324,33 +311,6 @@ func (p *placement) groupHosts(c *CompiledConfig, poolOf func(string) *scheduler
 		}
 		return x
 	}
-}
-
-// ruleHosts yields the host names and patterns a business rule refers to.
-func ruleHosts(node bprule.Node) iter.Seq[string] {
-	return func(yield func(string) bool) { walkRuleHosts(node, yield) }
-}
-
-func walkRuleHosts(node bprule.Node, yield func(string) bool) bool {
-	var items []bprule.Node
-	switch n := node.(type) {
-	case bprule.RefNode:
-		return yield(n.HostPattern)
-	case bprule.NotNode:
-		items = []bprule.Node{n.Inner}
-	case bprule.AndNode:
-		items = n.Items
-	case bprule.OrNode:
-		items = n.Items
-	case bprule.ThresholdNode:
-		items = n.Items
-	}
-	for _, it := range items {
-		if !walkRuleHosts(it, yield) {
-			return false
-		}
-	}
-	return true
 }
 
 // place gives each group of hosts to the Scheduler that a consistent hash prefers, so that few

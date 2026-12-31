@@ -3,7 +3,11 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -61,13 +65,19 @@ func (b *objectBuilder) buildCoreObjects(blocks []*RawBlock) {
 			b.hescBlocks = append(b.hescBlocks, blk)
 		case "serviceescalation":
 			b.sescBlocks = append(b.sescBlocks, blk)
+		case "escalation":
+			b.escBlocks = append(b.escBlocks, blk)
 		case "hostextinfo":
 			b.hostExtBlocks = append(b.hostExtBlocks, blk)
 		case "serviceextinfo":
 			b.svcExtBlocks = append(b.svcExtBlocks, blk)
 		default:
 			if spec, ok := LookupObjectSpec(blk.Type); ok && spec.LegacyOnly {
-				b.addWarn(blk.Type, blk, fmt.Sprintf("legacy object type %q is ignored during compilation", blk.Type))
+				object := blk.Type
+				if name := getStr(blk, blk.Type+"_name"); name != "" {
+					object += ":" + name
+				}
+				b.addWarn(object, blk, fmt.Sprintf("legacy object type %q is ignored during compilation", blk.Type))
 			} else {
 				b.addErr(blk.Type, blk, fmt.Sprintf("unknown object type %q", blk.Type))
 			}
@@ -104,6 +114,13 @@ func (b *objectBuilder) buildCommand(blk *RawBlock) {
 		return
 	}
 	b.cfg.Commands[name] = domain.Command{Name: name, CommandLine: cmdLine}
+	defaults := commandDefaults{
+		pollerTag: getStr(blk, "poller_tag"),
+		timeout:   parseDurationSecDir(blk, "timeout", 0, func(msg string) { b.addErr("command:"+name, blk, msg) }),
+	}
+	if defaults != (commandDefaults{}) {
+		b.commandDefaults[name] = defaults
+	}
 }
 
 func (b *objectBuilder) buildTimePeriod(blk *RawBlock) {
@@ -159,6 +176,7 @@ func (b *objectBuilder) buildContact(blk *RawBlock) {
 		NotificationWays:            getList(blk, "notificationways"),
 		ContactGroups:               mergeUniqueLists(getList(blk, "contactgroups"), getList(blk, "contact_groups")),
 		CustomVars:                  getCustomVars(blk),
+		MinBusinessImpact:           domain.BusinessImpact(parseIntDirAny(blk, []string{"min_business_impact", "min_criticity"}, 0, contactErr)).Clamp(),
 	}
 }
 
@@ -173,7 +191,7 @@ func (b *objectBuilder) buildNotificationWay(blk *RawBlock) {
 		return
 	}
 	minBI := domain.ImpactMinimal
-	if rawBI := getStr(blk, "min_business_impact"); rawBI != "" {
+	if rawBI := cmp.Or(getStr(blk, "min_business_impact"), getStr(blk, "min_criticity")); rawBI != "" {
 		biVal, err := strconv.Atoi(rawBI)
 		if err != nil || biVal < int(domain.ImpactMinimal) || biVal > int(domain.ImpactCritical) {
 			b.addErr("notificationway:"+name, blk, fmt.Sprintf("min_business_impact %q must be an integer between 0 and 5", rawBI))
@@ -192,6 +210,15 @@ func (b *objectBuilder) buildNotificationWay(blk *RawBlock) {
 		ServiceNotificationCommands: getList(blk, "service_notification_commands"),
 		MinBusinessImpact:           minBI,
 	}
+	wayErr := func(msg string) { b.addErr("notificationway:"+name, blk, msg) }
+	way := b.cfg.NotificationWays[name]
+	if !getBool(blk, "host_notifications_enabled", true, wayErr) {
+		way.HostNotificationOptions = []string{"n"}
+	}
+	if !getBool(blk, "service_notifications_enabled", true, wayErr) {
+		way.ServiceNotificationOptions = []string{"n"}
+	}
+	b.cfg.NotificationWays[name] = way
 }
 
 func (b *objectBuilder) buildTrigger(blk *RawBlock) {
@@ -251,6 +278,9 @@ func (b *objectBuilder) buildHostGroup(blk *RawBlock) {
 		NotesURL:         getStr(blk, "notes_url"),
 		ActionURL:        getStr(blk, "action_url"),
 	}
+	if realm := getStr(blk, "realm"); realm != "" {
+		b.hostGroupRealms[name] = realm
+	}
 }
 
 func (b *objectBuilder) buildServiceGroup(blk *RawBlock) {
@@ -303,9 +333,11 @@ func (b *objectBuilder) buildSatellite(blk *RawBlock) {
 	}
 }
 
+type directiveWithoutEffect struct{ key, why string }
+
 // satelliteDirectivesWithoutEffect are the directives of Shinken that daemons built differently
 // have no use for. Existing configurations hold them: they are accepted, but not in silence.
-var satelliteDirectivesWithoutEffect = []struct{ key, why string }{
+var satelliteDirectivesWithoutEffect = []directiveWithoutEffect{
 	{"min_workers", workersOption},
 	{"max_workers", workersOption},
 	{"processes_by_worker", workersOption},
@@ -428,7 +460,7 @@ func (b *objectBuilder) buildResultModulation(blk *RawBlock) {
 }
 
 func (b *objectBuilder) buildBusinessImpactModulation(blk *RawBlock) {
-	name := getStr(blk, "businessimpactmodulation_name")
+	name := defaultStr(getStr(blk, "businessimpactmodulation_name"), getStr(blk, "business_impact_modulation_name"))
 	if name == "" {
 		b.addErr("businessimpactmodulation", blk, "missing businessimpactmodulation_name")
 		return
@@ -486,6 +518,7 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 		return
 	}
 	var ports []int
+	portsPattern := ""
 	rawPorts := getStr(blk, "matches_ports")
 	if rawPorts == "" {
 		rawPorts = getStr(blk, "openports")
@@ -493,8 +526,11 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 	if rawPorts != "" {
 		parsedPorts, err := parseIntList(rawPorts)
 		if err != nil {
-			b.addErr("discoveryrule:"+name, blk, fmt.Sprintf("invalid matches_ports %q: %v", rawPorts, err))
-			return
+			if _, reErr := regexp.Compile(rawPorts); reErr != nil || !strings.ContainsAny(rawPorts, `^$[(|.*\`) {
+				b.addErr("discoveryrule:"+name, blk, fmt.Sprintf("invalid matches_ports %q: %v", rawPorts, err))
+				return
+			}
+			portsPattern = rawPorts
 		}
 		for _, p := range parsedPorts {
 			if p < 1 || p > 65535 {
@@ -513,6 +549,7 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 	b.cfg.DiscoveryRules = append(b.cfg.DiscoveryRules, domain.DiscoveryRule{
 		Name:          name,
 		MatchesPorts:  ports,
+		PortsPattern:  portsPattern,
 		MatchesBanner: getStr(blk, "matches_banner"),
 		HostTemplate:  getStr(blk, "host_template"),
 		AddHostGroups: getList(blk, "add_host_groups"),
@@ -520,6 +557,7 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 		Realm:         getStr(blk, "realm"),
 		CreationType:  strings.ToLower(getStr(blk, "creation_type")),
 		OS:            getStr(blk, "os"),
+		NotOS:         getStr(blk, "!os"),
 		IsUp:          getBoolPtr(blk, "isup", drErr),
 		UseTemplates:  useTemplates,
 	})
@@ -580,13 +618,38 @@ func (b *objectBuilder) buildHosts() {
 		b.buildHost(blk, hgMemberSets, hostGroupSets)
 	}
 
+	b.expandAllHostsMembers()
 	b.expandNestedHostGroups()
 	b.linkHostGroupMembers(hostGroupSets)
+	b.applyHostGroupRealms()
 	b.linkContactGroupMembers()
 	b.expandNestedContactGroups()
 
 	// Inherit host realms from parents in O(H + E) via deterministic multi-source BFS.
 	resolveHostRealms(b.cfg)
+}
+
+// expandAllHostsMembers replaces "*" by every host in the members of host groups.
+func (b *objectBuilder) expandAllHostsMembers() {
+	for name, hg := range b.cfg.HostGrp {
+		if slices.Contains(hg.Members, "*") {
+			hg.Members = slices.Sorted(maps.Keys(b.cfg.Hosts))
+			b.cfg.HostGrp[name] = hg
+		}
+	}
+}
+
+// applyHostGroupRealms gives the realm of a host group to its members that have none. The first
+// group in alphabetical order wins.
+func (b *objectBuilder) applyHostGroupRealms() {
+	for _, group := range slices.Sorted(maps.Keys(b.hostGroupRealms)) {
+		for _, name := range b.cfg.HostGrp[group].Members {
+			if h, ok := b.cfg.Hosts[name]; ok && h.Realm == "" {
+				h.Realm = b.hostGroupRealms[group]
+				b.cfg.Hosts[name] = h
+			}
+		}
+	}
 }
 
 func (b *objectBuilder) buildHost(
@@ -635,17 +698,17 @@ func (b *objectBuilder) buildHost(
 		FlapDetectionOptions:       getList(blk, "flap_detection_options"),
 		StalkingOptions:            mergeUniqueLists(getList(blk, "stalking_options"), getList(blk, "stalk_on")),
 		InitialState:               strings.ToLower(getStr(blk, "initial_state")),
-		LowFlapThreshold:           parseFloatDir(blk, "low_flap_threshold", 5, hostErr),
-		HighFlapThreshold:          parseFloatDir(blk, "high_flap_threshold", 20, hostErr),
+		LowFlapThreshold:           parseFloatDir(blk, "low_flap_threshold", b.flap.hostLow, hostErr),
+		HighFlapThreshold:          parseFloatDir(blk, "high_flap_threshold", b.flap.hostHigh, hostErr),
 		BusinessImpact:             domain.BusinessImpact(biVal).Clamp(),
 		Importance:                 parseIntDirAny(blk, []string{"importance", "hourly_value"}, 0, hostErr),
 		Realm:                      getStr(blk, "realm"),
 		EventHandler:               eventHandler,
 		EventHandlerEnabled:        getBool(blk, "event_handler_enabled", eventHandler != "", hostErr),
-		CheckModulations:           getList(blk, "check_modulations"),
-		ResultModulations:          getList(blk, "result_modulations"),
+		CheckModulations:           getAnyList(blk, "check_modulations", "checkmodulations"),
+		ResultModulations:          getAnyList(blk, "result_modulations", "resultmodulations"),
 		BIModulations:              mergeUniqueLists(getList(blk, "business_impact_modulations"), getList(blk, "criticity_modulations")),
-		MacroModulations:           getList(blk, "macro_modulations"),
+		MacroModulations:           getAnyList(blk, "macro_modulations", "macromodulations"),
 		Triggers:                   getList(blk, "triggers"),
 		Notes:                      getStr(blk, "notes"),
 		NotesURL:                   getStr(blk, "notes_url"),
@@ -657,12 +720,24 @@ func (b *objectBuilder) buildHost(
 		PollerTag:                  getStr(blk, "poller_tag"),
 		ReactionnerTag:             getStr(blk, "reactionner_tag"),
 		ObsessOver:                 getBool(blk, "obsess_over_host", getBool(blk, "obsess_over", false, hostErr), hostErr),
-		ProcessPerformanceData:     getBoolPtr(blk, "process_performance_data", hostErr),
+		ProcessPerformanceData:     processPerfData(blk, hostErr),
 		RetainStatusInformation:    getBoolPtr(blk, "retain_status_information", hostErr),
 		RetainNonStatusInformation: getBoolPtr(blk, "retain_nonstatus_information", hostErr),
 		CustomVars:                 getCustomVars(blk),
+		BPRule:                     getStr(blk, "bp_rule"),
+		Labels:                     getList(blk, "labels"),
+		ObjectOptions:              b.objectOptions(blk, []string{"d", "u"}, hostErr),
 	}
+	h.CheckCommand, h.BPRule = splitRuleCommand(h.CheckCommand, h.BPRule)
+	b.applyCommandDefaults(h.CheckCommand, &h.PollerTag, getStr(blk, "check_timeout") == "", &h.CheckTimeout)
 	b.cfg.Hosts[name] = h
+	if rules := b.readServiceRules(name, blk); rules != nil {
+		b.serviceRules[name] = rules
+	}
+	if escs := getList(blk, "escalations"); len(escs) > 0 {
+		b.hostEscalations[name] = escs
+	}
+	b.readRuleNotificationOptions(blk, domain.ServiceKey{HostName: name})
 	if len(h.HostGroups) > 0 {
 		set := make(map[string]struct{}, len(h.HostGroups))
 		for _, hg := range h.HostGroups {

@@ -37,6 +37,12 @@ type RawBlock struct {
 	Directives         map[string]Directive
 	Ordered            []Directive
 	InheritedTemplates map[string]bool
+
+	// attached marks a service that is a template itself and that belongs to host templates, as
+	// services of Shinken packs do: its host_name names templates only.
+	attached bool
+	// index is the rank of the block in the configuration.
+	index int
 }
 
 // RawConfig stores parsed blocks and top-level macros/settings.
@@ -911,10 +917,8 @@ func parseBlockLine(block *RawBlock, line, file string, lineNo int, intern *stri
 	}
 	sep := strings.IndexAny(line, " \t")
 	if sep < 0 {
-		// Like Nagios, a custom variable may be left empty: its macro expands to nothing.
-		if len(line) < 2 || line[0] != '_' {
-			return fmt.Errorf("%s:%d: directive %q is missing a value", file, lineNo, line)
-		}
+		// A directive may be left without a value, which cancels an inherited one. checkDirectives
+		// tells about those that are not custom variables.
 		sep = len(line)
 	}
 	key := strings.TrimSpace(line[:sep])
@@ -930,6 +934,9 @@ func parseBlockLine(block *RawBlock, line, file string, lineNo int, intern *stri
 	if block.Type == "timeperiod" {
 		setTimePeriodDirective(block, d)
 		return nil
+	}
+	if key == serviceOverrides {
+		d = appendOverride(block.Directives[key], d)
 	}
 	block.Directives[key] = d
 	return nil

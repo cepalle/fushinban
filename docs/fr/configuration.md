@@ -99,6 +99,52 @@ define service {
 }
 ```
 
+Une règle peut aussi être donnée à un hôte, qui est alors DOWN quand la règle n'est pas OK. À la place d'un nom, une règle accepte :
+
+| Écriture | Désigne |
+| --- | --- |
+| `web*,HTTP` | Un motif |
+| `g:web-servers`, `g:web-servers,HTTP` | Les hôtes d'un groupe, ou un service sur chacun d'eux |
+| `*,g:databases` | Les services d'un groupe de services |
+| `t:linux` | Les hôtes qui utilisent un modèle |
+| `l:shop` | Les objets dont `labels` contient ce mot |
+| `r:^web-[0-9]+$` | Une expression régulière |
+
+`2 of:`, `50% of:` et `-1 of:` (tous sauf un) disent combien doivent être OK. `3,1,2 of:` donne trois nombres : combien d'OK, combien de problèmes pour WARNING, combien de CRITICAL pour CRITICAL.
+
+```cfg
+define service {
+    host_name                         business-services
+    service_description               Web farm
+    bp_rule                           -1 of: g:web-servers,HTTP
+    business_rule_smart_notifications 1
+    business_rule_output_template     $STATUS$: $($FULLNAME$ is $SHORTSTATUS$ )$
+}
+```
+
+Une règle ne compte un problème qu'une fois certain, après `max_check_attempts`. Elle alerte ses propres contacts, même si ceux du service en panne ont été alertés. Avec `business_rule_smart_notifications`, elle se tait tant que toutes les causes sont acquittées. Ajoutez `business_rule_downtime_as_ack` pour compter aussi les maintenances.
+
+Dans `business_rule_output_template`, ce qui est entre `$(` et `)$` est répété pour chaque objet qui n'est pas OK.
+
+## Services donnés par les modèles et les groupes
+
+Un service avec `register 0` dont le `host_name` est un modèle d'hôte va à tous les hôtes qui utilisent ce modèle. `hostgroup_name` accepte `&`, `|`, `!` et les parenthèses : `linux&!test`.
+
+Un hôte peut refuser un service, ou le modifier :
+
+```cfg
+define host {
+    host_name         web-03
+    use               linux,web
+    hostgroups        web-servers
+    service_excludes  Swap
+    service_overrides HTTP,max_check_attempts 5
+    service_overrides r:Disk.*,notification_period workhours
+}
+```
+
+`service_includes` fait l'inverse de `service_excludes` : l'hôte ne garde que les services qu'il nomme.
+
 ## Plages horaires
 
 ```cfg
@@ -147,6 +193,56 @@ define contact {
 
 Les commandes sont décrites dans [notifications](./extend.md#notifications). `serviceescalation` et `hostescalation` fonctionnent comme dans Nagios.
 
+Pour alerter quelqu'un d'autre quand un problème dure, nommez une escalade dans l'hôte ou le service :
+
+```cfg
+define escalation {
+    escalation_name         to-manager
+    first_notification_time 1h
+    contacts                manager
+}
+
+define service {
+    host_name           web-01
+    service_description HTTP
+    check_command       check_http
+    escalations         to-manager
+}
+```
+
+Sans `notification_interval`, les rappels gardent le rythme de l'hôte ou du service.
+
+## Maintenances planifiées
+
+`maintenance_period` met un hôte ou un service en maintenance pendant une plage horaire, à chaque fois qu'elle revient :
+
+```cfg
+define host {
+    host_name          db-primary
+    maintenance_period sunday-night
+}
+```
+
+Les services d'un hôte en maintenance n'envoient aucune alerte. Si vous annulez une maintenance, elle ne revient pas avant la plage suivante.
+
+## Captures
+
+`snapshot_command` lance une commande quand un objet a un problème, par exemple pour noter ce qui tournait :
+
+```cfg
+define service {
+    host_name           db-primary
+    service_description Load
+    check_command       check_load
+    snapshot_enabled    1
+    snapshot_command    record-processes
+    snapshot_criteria   c
+    snapshot_interval   10m
+}
+```
+
+Elle est relancée au plus une fois par `snapshot_interval`, seulement dans les états de `snapshot_criteria`, et pendant `snapshot_period` s'il y en a une.
+
 ## Un comportement qui change avec l'heure
 
 Quatre sortes de modulation s'appliquent pendant une plage horaire :
@@ -183,7 +279,7 @@ Attachez-les à un hôte ou à un service avec `check_modulations`, `result_modu
 
 ## Liens et notes pour les opérateurs
 
-`notes`, `notes_url`, `action_url` et `icon_image` apparaissent dans la Console web. Mettez-les sur l'objet, ou dans `define hostextinfo` et `define serviceextinfo`. Seules les adresses `http://` et `https://` deviennent des liens.
+`notes`, `notes_url`, `action_url` et `icon_image` apparaissent dans la Console web. Mettez-les sur l'objet, ou dans `define hostextinfo` et `define serviceextinfo`. Seules les adresses `http://` et `https://` deviennent des liens. `action_url` peut en contenir plusieurs : `URL,ICON,TEXT|URL,ICON,TEXT`.
 
 ## Valider avant d'appliquer
 

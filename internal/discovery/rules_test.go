@@ -3,6 +3,7 @@
 package discovery
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -50,5 +51,19 @@ func TestShinkenDiscoveryRules(t *testing.T) {
 	}
 	if len(res.SuggestedService) != 1 || res.SuggestedService[0] != "SSH-Check" {
 		t.Fatalf("unexpected services: %+v", res.SuggestedService)
+	}
+}
+
+func TestDiscoveryRulesWithExpressions(t *testing.T) {
+	rules := []domain.DiscoveryRule{
+		{Name: "web", PortsPattern: "^80|^443$", AddServices: []string{"HTTP"}},
+		{Name: "mail", PortsPattern: "^25$", AddServices: []string{"SMTP"}},
+		{Name: "not-windows", NotOS: "windows", AddHostGroups: []string{"unix"}},
+		{Name: "not-linux", NotOS: "linux", AddHostGroups: []string{"others"}},
+	}
+	res := domain.DiscoveryHostResult{Address: "10.0.0.10", Hostname: "app-01", OpenPorts: []int{22, 8080}}
+	applyRules(&res, "OpenSSH_9.6 Ubuntu", rules)
+	if !slices.Equal(res.MatchedRules, []string{"web", "not-windows"}) {
+		t.Fatalf("matched rules: %q", res.MatchedRules)
 	}
 }

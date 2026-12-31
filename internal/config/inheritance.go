@@ -47,6 +47,7 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 	memo := make(map[string]map[string]*RawBlock, len(templates))
 	tplState := make(map[*RawBlock]uint8) // 0=unvisited, 1=visiting, 2=done
 	tplErr := make(map[*RawBlock]error)
+	var missing missingTemplates
 
 	var flattenTemplate func(b *RawBlock, pool map[string]*RawBlock) (*RawBlock, error)
 	flattenTemplate = func(b *RawBlock, pool map[string]*RawBlock) (*RawBlock, error) {
@@ -75,10 +76,11 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 			for _, tname := range slices.Backward(names) {
 				tpl, exists := pool[tname]
 				if !exists {
-					err := fmt.Errorf("%s:%d: unknown %s template %q", useDir.File, useDir.Line, b.Type, tname)
-					tplState[b] = 2
-					tplErr[b] = err
-					return nil, err
+					missing.add(b.Type, tname, &useDir)
+					if inherited != nil {
+						inherited[tname] = true // services may be attached to it
+					}
+					continue
 				}
 				flatTpl, err := flattenTemplate(tpl, pool)
 				if err != nil {
@@ -135,7 +137,7 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 	// Collect concrete blocks so we can resolve them in parallel into deterministic index slots.
 	concrete := make([]*RawBlock, 0, len(blocks))
 	for _, b := range blocks {
-		if !isTemplate(b) {
+		if !isTemplate(b) || b.Type == "service" {
 			concrete = append(concrete, b)
 		}
 	}
@@ -164,15 +166,26 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 
 	// Stage 2: Resolve concrete blocks (parallelized across CPU cores for large configs).
 	type resolveSlot struct {
-		block  *RawBlock
-		issue  *ValidationIssue
-		errTpl *RawBlock
+		block   *RawBlock
+		issue   *ValidationIssue
+		errTpl  *RawBlock
+		missing []string
 	}
 	slots := make([]resolveSlot, len(concrete))
 
 	resolveOne := func(idx int) {
 		b := concrete[idx]
-		merged, errTpl, err := flattenConcreteBlock(b, memo[b.Type], templates[b.Type], tplErr)
+		merged, errTpl, err := flattenConcreteBlock(b, memo[b.Type], templates[b.Type], tplErr, &slots[idx].missing)
+		if isTemplate(b) {
+			// Only a service of host templates is more than a model for others. What is wrong with
+			// it is told where it is used, or below.
+			if err == nil && getStr(merged, "host_name") != "" {
+				merged.attached, merged.index = true, idx
+				slots[idx].block = merged
+			}
+			slots[idx].missing = nil
+			return
+		}
 		if err != nil {
 			slots[idx].issue = &ValidationIssue{
 				Severity: "error",
@@ -184,6 +197,7 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 			slots[idx].errTpl = errTpl
 			return
 		}
+		merged.index = idx
 		slots[idx].block = merged
 	}
 
@@ -218,6 +232,10 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 	reportedErrTpls := make(map[*RawBlock]bool)
 	resolved := make([]*RawBlock, 0, len(concrete))
 	for i := range slots {
+		for _, tname := range slots[i].missing {
+			use := concrete[i].Directives["use"]
+			missing.add(concrete[i].Type, tname, &use)
+		}
 		if slots[i].issue != nil {
 			issues = append(issues, *slots[i].issue)
 			if slots[i].errTpl != nil {
@@ -228,8 +246,9 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 		}
 	}
 
-	// Report unused broken or cyclic templates deterministically (error for cycles,
-	// warning for unused templates referencing an unknown parent template).
+	issues = append(issues, missing.issues()...)
+
+	// Report unused cyclic templates deterministically.
 	for _, typ := range tplTypes {
 		pool := templates[typ]
 		tplNames := make([]string, 0, len(pool))
@@ -243,12 +262,8 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 			if err == nil || reportedErrTpls[tpl] {
 				continue
 			}
-			sev := "warning"
-			if strings.Contains(err.Error(), "circular template inheritance") {
-				sev = "error"
-			}
 			issues = append(issues, ValidationIssue{
-				Severity: sev,
+				Severity: "error",
 				Object:   tpl.Type + ":" + tname,
 				File:     tpl.File,
 				Line:     tpl.Line,
@@ -257,6 +272,46 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 		}
 	}
 	return resolved, issues
+}
+
+// missingTemplates remembers the templates that do not exist, and the first block that uses each.
+// Like Shinken, the objects do without them.
+type missingTemplates struct {
+	order []templateRef
+	first map[templateRef]*missingTemplate
+}
+
+type templateRef struct{ objType, name string }
+
+type missingTemplate struct {
+	use   Directive
+	count int
+}
+
+func (m *missingTemplates) add(objType, name string, use *Directive) {
+	ref := templateRef{objType, name}
+	if known := m.first[ref]; known != nil {
+		known.count++
+		return
+	}
+	if m.first == nil {
+		m.first = make(map[templateRef]*missingTemplate)
+	}
+	m.first[ref] = &missingTemplate{use: *use, count: 1}
+	m.order = append(m.order, ref)
+}
+
+func (m *missingTemplates) issues() []ValidationIssue {
+	out := make([]ValidationIssue, 0, len(m.order))
+	for _, ref := range m.order {
+		t := m.first[ref]
+		msg := fmt.Sprintf("unknown %s template %q: it is ignored", ref.objType, ref.name)
+		if t.count > 1 {
+			msg += fmt.Sprintf(", as in %d other definitions", t.count-1)
+		}
+		out = append(out, ValidationIssue{Severity: "warning", Object: ref.objType, File: t.use.File, Line: t.use.Line, Message: msg})
+	}
+	return out
 }
 
 func isTemplate(b *RawBlock) bool {
@@ -268,7 +323,7 @@ func isTemplate(b *RawBlock) bool {
 	return v == "0" || strings.EqualFold(v, "false")
 }
 
-func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, tplErr map[*RawBlock]error) (*RawBlock, *RawBlock, error) {
+func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, tplErr map[*RawBlock]error, missing *[]string) (*RawBlock, *RawBlock, error) {
 	outCap := len(b.Directives) + 6
 	if useDir, ok := b.Directives["use"]; ok && strings.TrimSpace(useDir.Value) != "" {
 		first := strings.TrimSpace(useDir.Value)
@@ -323,7 +378,11 @@ func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, t
 		for _, tname := range slices.Backward(names) {
 			rawTpl, exists := rawPool[tname]
 			if !exists {
-				return nil, nil, fmt.Errorf("%s:%d: unknown %s template %q", useDir.File, useDir.Line, b.Type, tname)
+				*missing = append(*missing, tname)
+				if inherited != nil {
+					inherited[tname] = true // services may be attached to it
+				}
+				continue
 			}
 			if err := tplErr[rawTpl]; err != nil {
 				return nil, rawTpl, err
@@ -502,6 +561,12 @@ var additiveAliases = map[string][]string{
 	"contact_groups":              {"contactgroups"},
 	"business_impact_modulations": {"criticity_modulations"},
 	"criticity_modulations":       {"business_impact_modulations"},
+	"check_modulations":           {"checkmodulations"},
+	"checkmodulations":            {"check_modulations"},
+	"result_modulations":          {"resultmodulations"},
+	"resultmodulations":           {"result_modulations"},
+	"macro_modulations":           {"macromodulations"},
+	"macromodulations":            {"macro_modulations"},
 }
 
 func mergeSingleDirective(dst map[string]Directive, k string, d Directive, objType string, isTP bool) {
@@ -510,6 +575,11 @@ func mergeSingleDirective(dst map[string]Directive, k string, d Directive, objTy
 		d.Key = k
 	}
 	if k == "use" || k == "name" || k == "register" {
+		return
+	}
+	if k == serviceOverrides {
+		// Those of an object complete those of its templates.
+		dst[k] = appendOverride(dst[k], d)
 		return
 	}
 	val := strings.TrimSpace(d.Value)

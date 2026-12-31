@@ -3,8 +3,11 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,7 +48,6 @@ type serviceBlockTemplate struct {
 	notifEnabled       bool
 	hasNotifInterval   bool
 	notifInterval      time.Duration
-	hasNotifPeriod     bool
 	notifPeriod        string
 	notifOptions       []string
 	firstNotifDelay    time.Duration
@@ -74,6 +76,13 @@ type serviceBlockTemplate struct {
 	processPerfData    *bool
 	retainStatusInfo   *bool
 	retainNonStatus    *bool
+	escalations        []string
+	masters            []string
+	labels             []string
+	ignoresHost        bool
+	mergeHostContacts  bool
+	hasCheckTimeout    bool
+	options            domain.ObjectOptions
 }
 
 // buildServices runs Pass 3: expands service blocks across host_name,
@@ -91,44 +100,80 @@ func (b *objectBuilder) buildServices() {
 		sgMemberSets[sgName] = set
 	}
 
-	for _, blk := range b.svcBlocks {
+	b.serviceOrigins = make(map[domain.ServiceKey]*serviceOrigin, len(b.svcBlocks))
+	for _, blk := range servicePrecedence(b.svcBlocks) {
 		b.expandServiceBlock(blk, sgMemberSets)
 	}
+	b.serviceOrigins = nil
 	b.linkServiceParents()
 	b.expandNestedServiceGroups()
+}
+
+// serviceOrigin tells which definition gave a service, when another one asks for the same.
+type serviceOrigin struct {
+	blk   *RawBlock
+	order int
+}
+
+// defaultDefinitionOrder is the definition_order of the objects that do not set it, as in Shinken.
+const defaultDefinitionOrder = 100
+
+func definitionOrder(blk *RawBlock) int {
+	return parseIntDir(blk, "definition_order", defaultDefinitionOrder, nil)
+}
+
+// servicePrecedence sorts definitions so that, when several give the same service to a host, the
+// one to keep comes first: the lowest definition_order, then a service of the host rather than one
+// of its templates, then, among templates, the last one defined.
+func servicePrecedence(blocks []*RawBlock) []*RawBlock {
+	out := slices.Clone(blocks)
+	slices.SortStableFunc(out, func(a, b *RawBlock) int {
+		if c := cmp.Compare(definitionOrder(a), definitionOrder(b)); c != 0 {
+			return c
+		}
+		switch {
+		case a.attached && b.attached:
+			return cmp.Compare(b.index, a.index)
+		case a.attached:
+			return 1
+		case b.attached:
+			return -1
+		default:
+			return 0
+		}
+	})
+	return out
+}
+
+// keepsFirst reports whether the service is already defined, by a definition that comes first.
+func (b *objectBuilder) keepsFirst(key domain.ServiceKey, blk *RawBlock) bool {
+	first := b.serviceOrigins[key]
+	if first == nil {
+		return false
+	}
+	order := definitionOrder(blk)
+	switch {
+	case first.order != order, first.blk.attached != blk.attached:
+	case blk.attached:
+		b.addWarn("service:"+key.String(), blk, fmt.Sprintf("two templates of the host give it this service: the one of %s:%d is used. Set definition_order to choose", first.blk.File, first.blk.Line))
+	default:
+		b.addErr("service:"+key.String(), blk, fmt.Sprintf("duplicate service %s", key.String()))
+	}
+	return true
 }
 
 func (b *objectBuilder) expandServiceBlock(blk *RawBlock, sgMemberSets map[string]map[domain.ServiceKey]struct{}) {
 	rawDesc := getStr(blk, "service_description")
 	if rawDesc == "" {
+		if blk.attached {
+			b.addWarn("service", blk, "missing service_description: the service of a template is ignored")
+			return
+		}
 		b.addErr("service", blk, "missing service_description")
 		return
 	}
-	hostNames := getList(blk, "host_name")
-	hostGroups := mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups"))
-	targets := b.targetIdx.expand(hostNames, hostGroups)
-	if len(targets) == 0 {
-		if b.cfg.GlobalSettings.AllowEmptyHostgroupAssignment != nil && *b.cfg.GlobalSettings.AllowEmptyHostgroupAssignment && len(hostGroups) > 0 && len(hostNames) == 0 {
-			allKnownEmpty := true
-			for _, hg := range hostGroups {
-				name := strings.TrimPrefix(hg, "!")
-				if _, exists := b.cfg.HostGrp[name]; !exists {
-					allKnownEmpty = false
-					break
-				}
-			}
-			if allKnownEmpty {
-				b.addWarn("service:"+rawDesc, blk, fmt.Sprintf("service assigned to empty hostgroup(s): %s (allowed by allow_empty_hostgroup_assignment)", strings.Join(hostGroups, ",")))
-				return
-			}
-		}
-		// In Shinken packs, a service attached to an unused host template is benign;
-		// warn instead of erroring when all referenced host_names are declared templates.
-		if allTargetsAreTemplates(hostNames, b.cfg) && len(hostGroups) == 0 {
-			b.addWarn("service:"+rawDesc, blk, fmt.Sprintf("service attached to unused host template(s): %s", strings.Join(hostNames, ",")))
-			return
-		}
-		b.addErr("service:"+rawDesc, blk, "service matches no hosts")
+	targets, ok := b.serviceTargets(blk, rawDesc)
+	if !ok {
 		return
 	}
 
@@ -136,6 +181,7 @@ func (b *objectBuilder) expandServiceBlock(blk *RawBlock, sgMemberSets map[strin
 	if dupMacro != "" && !strings.HasPrefix(dupMacro, "_") {
 		dupMacro = "_" + dupMacro
 	}
+	defaultValue := getStr(blk, "default_value")
 
 	tpl := b.parseServiceBlockTemplate(blk, rawDesc)
 
@@ -143,57 +189,88 @@ func (b *objectBuilder) expandServiceBlock(blk *RawBlock, sgMemberSets map[strin
 		host := b.cfg.Hosts[hostName]
 		instances := []duplicateEntry{{}}
 		if dupMacro != "" {
-			rawVal := ""
-			if host.CustomVars != nil {
-				rawVal = host.CustomVars[dupMacro]
-			}
+			rawVal := host.CustomVars[dupMacro]
 			if strings.TrimSpace(rawVal) == "" {
 				continue
 			}
-			instances = parseDuplicateForeach(rawVal)
+			instances = parseDuplicateForeach(rawVal, defaultValue)
+			// "_!disks" names the disks to leave out.
+			if except := host.CustomVars["_!"+dupMacro[1:]]; except != "" {
+				instances = withoutKeys(instances, except)
+			}
 		}
-
-		realm := tpl.blockRealm
-		if realm == "" {
-			realm = host.Realm
-		}
-		svcBI := int(host.BusinessImpact)
-		if tpl.hasExplicitBI {
-			svcBI = tpl.explicitBI
-		}
-		contacts := tpl.blockContacts
-		if len(contacts) == 0 {
-			contacts = host.Contacts
-		}
-		contactGroups := tpl.blockContactGroups
-		if len(contactGroups) == 0 {
-			contactGroups = host.ContactGroups
-		}
-		// Nagios 3/4 implicit inheritance: services inherit notification_period and
-		// notification_interval from their host when not explicitly defined on the service.
-		notifPeriod := tpl.notifPeriod
-		if !tpl.hasNotifPeriod {
-			notifPeriod = defaultStr(host.NotificationPeriod, b.defaultTP)
-		}
-		notifInterval := tpl.notifInterval
-		if !tpl.hasNotifInterval {
-			notifInterval = host.NotificationInterval
-		}
-
+		rules := b.serviceRules[hostName]
 		for _, inst := range instances {
-			b.materializeServiceInstance(blk, &tpl, hostName, realm, svcBI, notifPeriod, notifInterval, contacts, contactGroups, inst, sgMemberSets)
+			if rules == nil {
+				b.materializeServiceInstance(blk, &tpl, &host, inst, sgMemberSets)
+				continue
+			}
+			desc := applyDuplicateVars(rawDesc, inst)
+			if rules.refuses(desc) {
+				continue
+			}
+			if changed, ok := rules.override(blk, desc); ok {
+				own := b.parseServiceBlockTemplate(changed, rawDesc)
+				b.materializeServiceInstance(blk, &own, &host, inst, sgMemberSets)
+				continue
+			}
+			b.materializeServiceInstance(blk, &tpl, &host, inst, sgMemberSets)
 		}
 	}
+}
+
+// serviceTargets returns the hosts that a definition gives a service to. ok is false when there is
+// nothing to do, which is reported if it has to be.
+func (b *objectBuilder) serviceTargets(blk *RawBlock, rawDesc string) (targets []string, ok bool) {
+	obj := "service:" + rawDesc
+	rawHosts := getStr(blk, "host_name")
+	hostNames := splitList(rawHosts)
+	if blk.attached {
+		// A template that belongs to no host at all is no mistake: packs come with many.
+		targets, err := b.targetIdx.hostsUsing(rawHosts)
+		if err != nil {
+			b.addErr(obj, blk, err.Error())
+		}
+		return targets, len(targets) > 0
+	}
+	hostGroups := mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups"))
+	targets = b.expandTargets(obj, blk)
+	if len(targets) > 0 {
+		return targets, true
+	}
+	if len(hostNames) == 0 && len(hostGroups) == 0 {
+		b.addErr(obj, blk, "service matches no hosts")
+		return nil, false
+	}
+	if allTargetsAreTemplates(hostNames, b.cfg) && len(hostGroups) == 0 {
+		b.addWarn(obj, blk, fmt.Sprintf("service attached to unused host template(s): %s", strings.Join(hostNames, ",")))
+		return nil, false
+	}
+	// Like Shinken, a group may be empty, for now or because of the hosts it excludes.
+	for _, name := range hostNames {
+		if name = strings.TrimPrefix(name, "!"); name != "*" && !b.targetIdx.knows(name) {
+			b.addErr(obj, blk, "service matches no hosts")
+			return nil, false
+		}
+	}
+	for _, name := range targetNames(hostGroups) {
+		if _, known := b.cfg.HostGrp[name]; !known && !hasGlobPattern(name) {
+			b.addErr(obj, blk, fmt.Sprintf("service matches no hosts: unknown hostgroup %q", name))
+			return nil, false
+		}
+	}
+	if allow := b.cfg.GlobalSettings.AllowEmptyHostgroupAssignment; allow != nil && *allow {
+		return nil, false
+	}
+	b.addWarn(obj, blk, fmt.Sprintf("service assigned to no host: %s has none", strings.Join(append(hostNames, hostGroups...), ",")))
+	return nil, false
 }
 
 func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string) serviceBlockTemplate {
 	svcObj := "service:" + rawDesc
 	svcErr := func(msg string) { b.addErr(svcObj, blk, msg) }
 
-	_, hasExplicitBI := blk.Directives["business_impact"]
-	if !hasExplicitBI {
-		_, hasExplicitBI = blk.Directives["criticity"]
-	}
+	hasExplicitBI := getStr(blk, "business_impact") != "" || getStr(blk, "criticity") != ""
 
 	return serviceBlockTemplate{
 		rawDesc:            rawDesc,
@@ -211,7 +288,7 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		baseCustomVars:     getCustomVars(blk),
 		parents:            getList(blk, "parents"),
 		svcGroups:          mergeUniqueLists(getList(blk, "servicegroups"), getList(blk, "service_groups")),
-		checkPeriod:        defaultStr(getStr(blk, "check_period"), b.defaultTP),
+		checkPeriod:        getStr(blk, "check_period"),
 		checkInterval:      parseDurationDirAny(blk, []string{"check_interval", "normal_check_interval"}, 60*time.Second, b.intervalUnit, svcErr),
 		retryInterval:      parseDurationDirAny(blk, []string{"retry_interval", "retry_check_interval"}, 15*time.Second, b.intervalUnit, svcErr),
 		maxAttempts:        parseIntDir(blk, "max_check_attempts", 3, svcErr),
@@ -224,8 +301,7 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		notifEnabled:       getBool(blk, "notifications_enabled", true, svcErr),
 		hasNotifInterval:   getStr(blk, "notification_interval") != "",
 		notifInterval:      parseDurationDirAny(blk, []string{"notification_interval"}, 30*time.Minute, b.intervalUnit, svcErr),
-		hasNotifPeriod:     getStr(blk, "notification_period") != "",
-		notifPeriod:        defaultStr(getStr(blk, "notification_period"), b.defaultTP),
+		notifPeriod:        getStr(blk, "notification_period"),
 		notifOptions:       defaultSlice(getList(blk, "notification_options"), []string{"w", "c", "u", "r"}),
 		firstNotifDelay:    parseDurationDirAny(blk, []string{"first_notification_delay"}, 0, b.intervalUnit, svcErr),
 		blockContacts:      getList(blk, "contacts"),
@@ -234,14 +310,14 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		flapOptions:        getList(blk, "flap_detection_options"),
 		stalkingOptions:    mergeUniqueLists(getList(blk, "stalking_options"), getList(blk, "stalk_on")),
 		initialState:       strings.ToLower(getStr(blk, "initial_state")),
-		lowFlap:            parseFloatDir(blk, "low_flap_threshold", 5, svcErr),
-		highFlap:           parseFloatDir(blk, "high_flap_threshold", 20, svcErr),
+		lowFlap:            parseFloatDir(blk, "low_flap_threshold", b.flap.serviceLow, svcErr),
+		highFlap:           parseFloatDir(blk, "high_flap_threshold", b.flap.serviceHigh, svcErr),
 		hasEHFlag:          blk.Directives["event_handler_enabled"].Value != "",
 		ehFlagVal:          getBool(blk, "event_handler_enabled", true, svcErr),
-		checkMods:          getList(blk, "check_modulations"),
-		resultMods:         getList(blk, "result_modulations"),
+		checkMods:          getAnyList(blk, "check_modulations", "checkmodulations"),
+		resultMods:         getAnyList(blk, "result_modulations", "resultmodulations"),
 		biMods:             mergeUniqueLists(getList(blk, "business_impact_modulations"), getList(blk, "criticity_modulations")),
-		macroMods:          getList(blk, "macro_modulations"),
+		macroMods:          getAnyList(blk, "macro_modulations", "macromodulations"),
 		triggers:           getList(blk, "triggers"),
 		iconImage:          getStr(blk, "icon_image"),
 		iconImageAlt:       getStr(blk, "icon_image_alt"),
@@ -250,40 +326,36 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		pollerTag:          getStr(blk, "poller_tag"),
 		reactionnerTag:     getStr(blk, "reactionner_tag"),
 		obsessOver:         getBool(blk, "obsess_over_service", getBool(blk, "obsess_over", false, svcErr), svcErr),
-		processPerfData:    getBoolPtr(blk, "process_performance_data", svcErr),
+		processPerfData:    processPerfData(blk, svcErr),
 		retainStatusInfo:   getBoolPtr(blk, "retain_status_information", svcErr),
 		retainNonStatus:    getBoolPtr(blk, "retain_nonstatus_information", svcErr),
+		escalations:        getList(blk, "escalations"),
+		masters:            getRawList(blk, "service_dependencies"),
+		labels:             getList(blk, "labels"),
+		ignoresHost:        !getBool(blk, "host_dependency_enabled", true, svcErr),
+		mergeHostContacts:  getBool(blk, "merge_host_contacts", false, svcErr),
+		hasCheckTimeout:    getStr(blk, "check_timeout") != "",
+		options:            b.objectOptions(blk, []string{"w", "c", "u"}, svcErr),
 	}
 }
 
 func (b *objectBuilder) materializeServiceInstance(
 	blk *RawBlock,
 	tpl *serviceBlockTemplate,
-	hostName, realm string,
-	svcBI int,
-	notifPeriod string,
-	notifInterval time.Duration,
-	contacts, contactGroups []string,
+	host *domain.Host,
 	inst duplicateEntry,
 	sgMemberSets map[string]map[domain.ServiceKey]struct{},
 ) {
 	desc := applyDuplicateVars(tpl.rawDesc, inst)
-	key := domain.ServiceKey{HostName: hostName, Description: desc}
-	if _, dup := b.cfg.Services[key]; dup {
-		b.addErr("service:"+key.String(), blk, fmt.Sprintf("duplicate service %s", key.String()))
+	key := domain.ServiceKey{HostName: host.Name, Description: desc}
+	if b.keepsFirst(key, blk) {
 		return
 	}
+	b.serviceOrigins[key] = &serviceOrigin{blk: blk, order: definitionOrder(blk)}
 
 	checkCmd := applyDuplicateVars(tpl.rawCheckCmd, inst)
 	bpRuleExpr := applyDuplicateVars(tpl.rawBPRule, inst)
-	// Support classic Shinken 2.x syntax: check_command bp_rule!<expr>
-	if bpRuleExpr == "" && strings.HasPrefix(strings.ToLower(checkCmd), "bp_rule!") {
-		bpRuleExpr = strings.TrimSpace(checkCmd[len("bp_rule!"):])
-		checkCmd = ""
-	}
-	if checkCmd == "" && strings.HasPrefix(strings.ToLower(bpRuleExpr), "bp_rule ") {
-		bpRuleExpr = strings.TrimSpace(bpRuleExpr[len("bp_rule "):])
-	}
+	checkCmd, bpRuleExpr = splitRuleCommand(checkCmd, bpRuleExpr)
 
 	eventHandler := applyDuplicateVars(tpl.rawEventHandler, inst)
 	ehEnabled := eventHandler != ""
@@ -305,7 +377,7 @@ func (b *objectBuilder) materializeServiceInstance(
 	}
 
 	svc := domain.Service{
-		HostName:                   hostName,
+		HostName:                   host.Name,
 		Description:                desc,
 		DisplayName:                defaultStr(applyDuplicateVars(tpl.rawDisplayName, inst), desc),
 		ServiceGroups:              cloneStringSlice(tpl.svcGroups),
@@ -322,21 +394,21 @@ func (b *objectBuilder) materializeServiceInstance(
 		PassiveChecksEnabled:       tpl.passiveEnabled,
 		IsVolatile:                 tpl.isVolatile,
 		NotificationsEnabled:       tpl.notifEnabled,
-		NotificationInterval:       notifInterval,
-		NotificationPeriod:         notifPeriod,
+		NotificationInterval:       tpl.notifInterval,
+		NotificationPeriod:         tpl.notifPeriod,
 		NotificationOptions:        cloneStringSlice(tpl.notifOptions),
 		FirstNotifDelay:            tpl.firstNotifDelay,
-		Contacts:                   cloneStringSlice(contacts),
-		ContactGroups:              cloneStringSlice(contactGroups),
+		Contacts:                   cloneStringSlice(tpl.blockContacts),
+		ContactGroups:              cloneStringSlice(tpl.blockContactGroups),
 		FlapDetectionEnabled:       tpl.flapEnabled,
 		FlapDetectionOptions:       cloneStringSlice(tpl.flapOptions),
 		StalkingOptions:            cloneStringSlice(tpl.stalkingOptions),
 		InitialState:               tpl.initialState,
 		LowFlapThreshold:           tpl.lowFlap,
 		HighFlapThreshold:          tpl.highFlap,
-		BusinessImpact:             domain.BusinessImpact(svcBI).Clamp(),
+		BusinessImpact:             domain.BusinessImpact(tpl.explicitBI).Clamp(),
 		Importance:                 tpl.importance,
-		Realm:                      realm,
+		Realm:                      tpl.blockRealm,
 		EventHandler:               eventHandler,
 		EventHandlerEnabled:        ehEnabled,
 		CheckModulations:           cloneStringSlice(tpl.checkMods),
@@ -358,8 +430,26 @@ func (b *objectBuilder) materializeServiceInstance(
 		RetainStatusInformation:    domain.CloneBoolPtr(tpl.retainStatusInfo),
 		RetainNonStatusInformation: domain.CloneBoolPtr(tpl.retainNonStatus),
 		CustomVars:                 customVars,
+		Labels:                     cloneStringSlice(tpl.labels),
+		IgnoresHost:                tpl.ignoresHost,
+		ObjectOptions:              tpl.options,
 	}
+	b.applyCommandDefaults(checkCmd, &svc.PollerTag, !tpl.hasCheckTimeout, &svc.CheckTimeout)
+	b.inheritFromHost(&svc, tpl, host)
 	b.cfg.Services[key] = svc
+	if escs := tpl.escalations; len(escs) > 0 {
+		b.serviceEscalations[key] = escs
+	} else if escs := b.hostEscalations[host.Name]; len(escs) > 0 {
+		b.serviceEscalations[key] = escs
+	}
+	if len(tpl.masters) > 0 {
+		masters := make([]string, len(tpl.masters))
+		for i, m := range tpl.masters {
+			masters[i] = applyDuplicateVars(m, inst)
+		}
+		b.serviceMasters[key] = masters
+	}
+	b.readRuleNotificationOptions(blk, key)
 	if len(tpl.parents) > 0 {
 		if b.serviceParents == nil {
 			b.serviceParents = make(map[domain.ServiceKey][]string)
@@ -387,6 +477,43 @@ func (b *objectBuilder) materializeServiceInstance(
 			sg.Members = append(sg.Members, key)
 			b.cfg.ServiceGrp[sgName] = sg
 		}
+	}
+}
+
+// inheritFromHost gives a service what it leaves to its host. Nagios does it for contacts and
+// notifications, Shinken for the rest too.
+func (b *objectBuilder) inheritFromHost(svc *domain.Service, tpl *serviceBlockTemplate, host *domain.Host) {
+	if svc.Realm == "" {
+		svc.Realm = host.Realm
+	}
+	if !tpl.hasExplicitBI {
+		svc.BusinessImpact = host.BusinessImpact
+	}
+	switch {
+	case tpl.mergeHostContacts:
+		svc.Contacts = mergeUniqueLists(svc.Contacts, host.Contacts)
+		svc.ContactGroups = mergeUniqueLists(svc.ContactGroups, host.ContactGroups)
+	default:
+		if len(svc.Contacts) == 0 {
+			svc.Contacts = cloneStringSlice(host.Contacts)
+		}
+		if len(svc.ContactGroups) == 0 {
+			svc.ContactGroups = cloneStringSlice(host.ContactGroups)
+		}
+	}
+	if !tpl.hasNotifInterval {
+		svc.NotificationInterval = host.NotificationInterval
+	}
+	svc.NotificationPeriod = cmp.Or(svc.NotificationPeriod, host.NotificationPeriod, b.defaultTP)
+	svc.CheckPeriod = cmp.Or(svc.CheckPeriod, host.CheckPeriod, b.defaultTP)
+	svc.PollerTag = cmp.Or(svc.PollerTag, host.PollerTag)
+	svc.ReactionnerTag = cmp.Or(svc.ReactionnerTag, host.ReactionnerTag)
+	svc.MaintenancePeriod = cmp.Or(svc.MaintenancePeriod, host.MaintenancePeriod)
+	if len(svc.ResultModulations) == 0 {
+		svc.ResultModulations = cloneStringSlice(host.ResultModulations)
+	}
+	if len(svc.BIModulations) == 0 && !tpl.hasExplicitBI {
+		svc.BIModulations = cloneStringSlice(host.BIModulations)
 	}
 }
 
@@ -634,6 +761,99 @@ func allTargetsAreTemplates(hostNames []string, cfg *CompiledConfig) bool {
 	return true
 }
 
+// knows reports whether name is a host or a host template.
+func (idx *hostTargetIndex) knows(name string) bool {
+	_, ok := idx.cfg.Hosts[name]
+	return ok || idx.cfg.HostTemplates[name] || hasGlobPattern(name)
+}
+
+// hostsUsing returns the hosts that use the templates of a list or an expression.
+func (idx *hostTargetIndex) hostsUsing(raw string) ([]string, error) {
+	resolve := func(name string) []string {
+		if name == "*" {
+			return idx.allHosts
+		}
+		return idx.hostsByTemplate[name]
+	}
+	if !isTargetExpression(raw) && !strings.ContainsRune(raw, '!') {
+		if names := splitList(raw); len(names) == 1 {
+			return resolve(names[0]), nil
+		}
+	}
+	set, negated, err := evalTargetExpression(raw, resolve)
+	if negated {
+		return nil, err
+	}
+	return slices.Sorted(maps.Keys(set)), err
+}
+
+// expandTargets returns the hosts that host_name and hostgroup_name stand for, whether they are
+// lists or expressions.
+func (b *objectBuilder) expandTargets(obj string, blk *RawBlock) []string {
+	return b.expandHosts(obj, blk, "host_name", "hostgroup_name", "hostgroups")
+}
+
+func (b *objectBuilder) expandHosts(obj string, blk *RawBlock, hostKey string, groupKeys ...string) []string {
+	idx := b.targetIdx
+	rawHosts := getStr(blk, hostKey)
+	var rawGroups []string
+	expression := isTargetExpression(rawHosts)
+	for _, k := range groupKeys {
+		if raw := getStr(blk, k); raw != "" {
+			rawGroups = append(rawGroups, raw)
+			expression = expression || isTargetExpression(raw)
+		}
+	}
+	groups := strings.Join(rawGroups, ",")
+	if !expression || idx.useRegexp || idx.useTrueRegexp {
+		return idx.expand(splitList(rawHosts), mergeUniqueLists(splitList(groups), nil))
+	}
+	union, left := stringSet{}, stringSet{}
+	for _, part := range []struct {
+		raw     string
+		resolve func(name string) []string
+	}{
+		{rawHosts, func(name string) []string { return idx.expand([]string{name}, nil) }},
+		{groups, func(name string) []string {
+			if name == "*" {
+				return idx.allHosts
+			}
+			return idx.expand(nil, []string{name})
+		}},
+	} {
+		if part.raw == "" {
+			continue
+		}
+		set, negated, err := evalTargetExpression(part.raw, part.resolve)
+		if err != nil {
+			b.addErr(obj, blk, err.Error())
+			return nil
+		}
+		if negated {
+			maps.Copy(left, set)
+		} else {
+			maps.Copy(union, set)
+		}
+	}
+	for h := range left {
+		delete(union, h)
+	}
+	return slices.Sorted(maps.Keys(union))
+}
+
+// targetNames returns the names that lists or expressions hold.
+func targetNames(items []string) []string {
+	var out []string
+	for _, item := range items {
+		for name := range strings.FieldsFuncSeq(item, func(r rune) bool { return strings.ContainsRune("&|()!+", r) }) {
+			if name = strings.TrimSpace(name); name != "" && name != "*" {
+				out = append(out, name)
+			}
+		}
+	}
+	return out
+}
+
 type duplicateEntry struct {
 	Key    string
 	Value  string
@@ -649,7 +869,8 @@ type duplicateEntry struct {
 //	eth0=1000, eth1=10000
 //
 // As in Shinken, a key such as "port [1-24]" or "port [1-24/2]" stands for several.
-func parseDuplicateForeach(raw string) []duplicateEntry {
+// defaultValue is for the entries without any value.
+func parseDuplicateForeach(raw, defaultValue string) []duplicateEntry {
 	var parts []string
 	var cur strings.Builder
 	depth := 0
@@ -702,12 +923,27 @@ func parseDuplicateForeach(raw string) []duplicateEntry {
 		if entry.Key == "" {
 			continue
 		}
+		if len(entry.Values) == 0 && defaultValue != "" {
+			entry.Value, entry.Values = defaultValue, []string{defaultValue}
+			if _, values, ok := parseShinkenValues(defaultValue); ok {
+				entry.Value, entry.Values = values[0], values
+			}
+		}
 		for _, key := range expandKeyRanges(entry.Key) {
 			entry.Key = key
 			out = append(out, entry)
 		}
 	}
 	return out
+}
+
+// withoutKeys removes the entries whose key is in a list.
+func withoutKeys(entries []duplicateEntry, list string) []duplicateEntry {
+	except := make(map[string]bool)
+	for _, e := range parseDuplicateForeach(list, "") {
+		except[e.Key] = true
+	}
+	return slices.DeleteFunc(entries, func(e duplicateEntry) bool { return except[e.Key] })
 }
 
 // parseShinkenValues splits "key$(value1)$$(value2)$", the form of Shinken.

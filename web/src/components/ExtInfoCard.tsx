@@ -2,6 +2,7 @@
 
 import type React from 'react';
 import { ExternalLink, FileText, Image, MapPin, Wrench } from 'lucide-react';
+import { isSafeHttpUrl, parseActionLinks } from '../utils/actionLinks';
 
 export interface ExtInfoMetadata {
   notes?: string;
@@ -10,18 +11,6 @@ export interface ExtInfoMetadata {
   icon_image?: string;
   icon_image_alt?: string;
   coords_2d?: string;
-}
-
-function isSafeHttpUrl(raw?: string): boolean {
-  if (!raw) return false;
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
 }
 
 export const ExtInfoCard: React.FC<{ info: ExtInfoMetadata }> = ({ info }) => {
@@ -36,7 +25,7 @@ export const ExtInfoCard: React.FC<{ info: ExtInfoMetadata }> = ({ info }) => {
   }
 
   const safeNotesUrl = isSafeHttpUrl(info.notes_url) ? (info.notes_url ?? '').trim() : null;
-  const safeActionUrl = isSafeHttpUrl(info.action_url) ? (info.action_url ?? '').trim() : null;
+  const actionLinks = parseActionLinks(info.action_url);
 
   return (
     <div
@@ -74,7 +63,7 @@ export const ExtInfoCard: React.FC<{ info: ExtInfoMetadata }> = ({ info }) => {
         </div>
       )}
 
-      {(safeNotesUrl || safeActionUrl) && (
+      {(safeNotesUrl || actionLinks.length > 0) && (
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
           {safeNotesUrl && (
             <a
@@ -87,18 +76,19 @@ export const ExtInfoCard: React.FC<{ info: ExtInfoMetadata }> = ({ info }) => {
               Notes / Runbook
             </a>
           )}
-          {safeActionUrl && (
+          {actionLinks.map((link) => (
             <a
-              href={safeActionUrl}
+              key={`${link.url} ${link.label}`}
+              href={link.url}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2.5 py-1 font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20"
             >
               <Wrench className="h-3 w-3" />
-              Action URL
+              {link.label}
               <ExternalLink className="h-3 w-3" />
             </a>
-          )}
+          ))}
         </div>
       )}
     </div>

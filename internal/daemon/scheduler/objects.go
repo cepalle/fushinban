@@ -47,6 +47,8 @@ type objectConfig struct {
 	route               workRoute
 	command             string // "" when no Poller runs anything: passive objects and business rules
 	businessRule        bool
+	ruleOptions         *domain.BusinessRuleOptions
+	snapshot            *domain.Snapshot
 	interval            time.Duration
 	retryInterval       time.Duration
 	checkTimeout        time.Duration
@@ -76,10 +78,13 @@ type objectConfig struct {
 func (d *Daemon) configLocked(key checkKey) (objectConfig, bool) {
 	if key.isHost() {
 		h, ok := d.hostCfg[key.hostName]
-		return objectConfig{
+		c := objectConfig{
 			realm:               h.Realm,
 			route:               newWorkRoute(h.Realm, h.PollerTag),
 			command:             h.CheckCommand,
+			businessRule:        h.BPRule != "",
+			ruleOptions:         h.BusinessRuleOptions,
+			snapshot:            h.Snapshot,
 			interval:            h.CheckInterval,
 			retryInterval:       h.RetryInterval,
 			checkTimeout:        h.CheckTimeout,
@@ -104,7 +109,11 @@ func (d *Daemon) configLocked(key checkKey) (objectConfig, bool) {
 			activeChecks:        h.ActiveChecksEnabled,
 			passiveChecks:       h.PassiveChecksEnabled,
 			eventHandler:        h.EventHandlerEnabled,
-		}, ok
+		}
+		if c.businessRule {
+			c.command = ""
+		}
+		return c, ok
 	}
 	s, ok := d.svcCfg[key.service()]
 	c := objectConfig{
@@ -112,6 +121,8 @@ func (d *Daemon) configLocked(key checkKey) (objectConfig, bool) {
 		route:               newWorkRoute(s.Realm, s.PollerTag),
 		command:             s.CheckCommand,
 		businessRule:        s.BPRule != "",
+		ruleOptions:         s.BusinessRuleOptions,
+		snapshot:            s.Snapshot,
 		interval:            s.CheckInterval,
 		retryInterval:       s.RetryInterval,
 		checkTimeout:        s.CheckTimeout,
@@ -288,6 +299,14 @@ func serviceLiveStatus(s *domain.ServiceStatus) liveStatus {
 // flags returns the on/off flags in the order of objectFlags.
 func (st *liveStatus) flags() [4]*bool {
 	return [4]*bool{st.notifications, st.activeChecks, st.passiveChecks, st.eventHandler}
+}
+
+// sourceProblems names the causes of the state of the object.
+func (st *liveStatus) sourceProblems() []string {
+	if st.host != nil {
+		return st.host.SourceProblems
+	}
+	return st.svc.SourceProblems
 }
 
 // impactOf returns the business impact that counts for an object: its own one, or the one it

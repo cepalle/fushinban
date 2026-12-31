@@ -35,6 +35,7 @@ func (d *Daemon) notifyOutcomeLocked(key checkKey, outcome fsm.CheckOutcome, fx 
 	}
 	ctx := d.buildFSMEvalContextLocked(fx.now, nil, nil)
 	ctx.ProblemsHeldUntil = d.problemsHeldUntilLocked(key)
+	ctx.HoldProblems = d.causesHandledLocked(key)
 	var events []fsm.NotificationEvent
 	if key.isHost() {
 		events = fsm.EvaluateHostNotifications(st.host, d.hostCfg[key.hostName], outcome, d.hostEscs[key.hostName], ctx)
@@ -74,7 +75,9 @@ func (d *Daemon) remindLocked(key checkKey, fx *effects) {
 	d.endNotificationDelayLocked(key, fx)
 
 	ctx := d.buildFSMEvalContextLocked(fx.now, nil, nil)
-	due := !heldUntil.IsZero() && *st.notificationNumber == 0
+	cfg, _ := d.configLocked(key)
+	// No check will come and notify the problem of a rule that something held back until now.
+	due := (!heldUntil.IsZero() || cfg.businessRule) && *st.notificationNumber == 0
 	switch {
 	case due:
 	case key.isHost():
@@ -235,7 +238,7 @@ func (d *Daemon) notificationCommandsLocked(c *domain.Contact, obj domain.Object
 		base.commands = []string{fallbackNotificationCommand}
 	}
 	if len(c.NotificationWays) == 0 {
-		if !accepts(&base) {
+		if !accepts(&base) || (!forced && impact < c.MinBusinessImpact) {
 			return nil
 		}
 		return mergeUniqueStrings(nil, base.commands)

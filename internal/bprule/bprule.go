@@ -79,34 +79,12 @@ func (o OrNode) String() string {
 	return "(" + strings.Join(parts, " | ") + ")"
 }
 
-type ThresholdNode struct {
-	MinOK int
-	Items []Node
-}
-
-func (t ThresholdNode) nodeMarker() {}
-func (t ThresholdNode) String() string {
-	parts := make([]string, len(t.Items))
-	for i, it := range t.Items {
-		parts[i] = it.String()
-	}
-	return fmt.Sprintf("%d of: %s", t.MinOK, strings.Join(parts, ", "))
-}
-
 // StateLookup resolves references (including glob wildcards) against live cluster state.
 type StateLookup interface {
 	Hosts() []string
 	Services(hostName string) []string
 	HostState(hostName string) (domain.HostState, bool)
 	ServiceState(hostName, serviceDesc string) (domain.ServiceState, bool)
-}
-
-// GroupLookup is an optional interface implemented by StateLookup values that
-// support Shinken hostgroup (h:group[,svc]) and servicegroup/hostgroup (g:group[,svc])
-// selectors in bp_rule expressions without changing StateLookup.
-type GroupLookup interface {
-	HostGroupMembers(groupName string) []string
-	ServiceGroupMembers(groupName string) []NodeID
 }
 
 // EvalResult contains the evaluated service state, human-readable explanation, and dependencies.
@@ -123,9 +101,13 @@ type EvalResult struct {
 //	orExpr        := andExpr ( '|' andExpr )*
 //	andExpr       := unaryExpr ( '&' unaryExpr )*
 //	unaryExpr     := '!' unaryExpr | thresholdExpr | '(' expr ')' | ref
-//	thresholdExpr := INT 'of:' item ( ',' item )*
+//	thresholdExpr := counts 'of:' ( unaryExpr ( ('&'|'|') unaryExpr )* | item ( ',' item )* )
+//	counts        := count ( ',' count ',' count )?
+//	count         := '-'? INT '%'?
 //	item          := '(' expr ')' | '!' unaryExpr | thresholdExpr | singleRef
-//	ref           := hostPattern ( ',' servicePattern )?
+//	ref           := hostPattern? ( ',' servicePattern )?
+//
+// A pattern is a name, which may hold wildcards, or a selector: see splitSelector.
 func Parse(input string) (Node, error) {
 	p := &parser{src: strings.TrimSpace(input)}
 	if p.src == "" {
@@ -144,36 +126,7 @@ func Parse(input string) (Node, error) {
 
 // ExtractDependencies returns all concrete NodeIDs referenced by node using lookup.
 func ExtractDependencies(node Node, lookup StateLookup) []NodeID {
-	seen := make(map[NodeID]bool)
-	var deps []NodeID
-	collectDeps(node, lookup, seen, &deps)
-	return deps
-}
-
-func collectDeps(node Node, lookup StateLookup, seen map[NodeID]bool, deps *[]NodeID) {
-	switch n := node.(type) {
-	case RefNode:
-		for _, id := range expandRef(n, lookup) {
-			if !seen[id] {
-				seen[id] = true
-				*deps = append(*deps, id)
-			}
-		}
-	case NotNode:
-		collectDeps(n.Inner, lookup, seen, deps)
-	case AndNode:
-		for _, it := range n.Items {
-			collectDeps(it, lookup, seen, deps)
-		}
-	case OrNode:
-		for _, it := range n.Items {
-			collectDeps(it, lookup, seen, deps)
-		}
-	case ThresholdNode:
-		for _, it := range n.Items {
-			collectDeps(it, lookup, seen, deps)
-		}
-	}
+	return Compile(node, lookup).Dependencies
 }
 
 // CompiledRule holds a bp_rule tree with all host/service wildcard patterns
@@ -182,6 +135,8 @@ func collectDeps(node Node, lookup StateLookup, seen map[NodeID]bool, deps *[]No
 type CompiledRule struct {
 	root         compiledNode
 	Dependencies []NodeID
+	// Unmatched are the references that pick no object that exists.
+	Unmatched []string
 }
 
 type compiledKind uint8
@@ -197,7 +152,7 @@ const (
 type compiledNode struct {
 	kind      compiledKind
 	label     string
-	minOK     int
+	of        ThresholdNode  // the counts of cKindThreshold
 	refs      []NodeID       // populated for cKindRef
 	refLabels []string       // precomputed id.String() for cKindRef
 	children  []compiledNode // populated for cKindNot / cKindAnd / cKindOr / cKindThreshold
@@ -205,70 +160,90 @@ type compiledNode struct {
 
 // Compile expands all glob wildcards against lookup once and caches concrete Dependencies.
 func Compile(node Node, lookup StateLookup) *CompiledRule {
-	seen := make(map[NodeID]struct{})
-	var deps []NodeID
-	root := compileNode(node, lookup, seen, &deps)
-	return &CompiledRule{
-		root:         root,
-		Dependencies: deps,
-	}
+	return CompileFor("", node, lookup)
 }
 
-func compileNode(node Node, lookup StateLookup, seen map[NodeID]struct{}, deps *[]NodeID) compiledNode {
+// CompileFor is Compile for the rule of an object of host bound, which references may leave out.
+func CompileFor(bound string, node Node, lookup StateLookup) *CompiledRule {
+	c := &compiler{bound: bound, lookup: lookup, seen: make(map[NodeID]struct{})}
+	root := c.node(node)
+	return &CompiledRule{root: root, Dependencies: c.deps, Unmatched: c.unmatched}
+}
+
+type compiler struct {
+	bound     string
+	lookup    StateLookup
+	seen      map[NodeID]struct{}
+	deps      []NodeID
+	unmatched []string
+}
+
+// expand returns the objects of a reference and remembers them as dependencies.
+func (c *compiler) expand(ref RefNode) []NodeID {
+	ids := expandRef(ref, c.lookup, c.bound)
+	if len(ids) == 0 || (!ref.selectsMany() && !c.exists(ids[0])) {
+		c.unmatched = append(c.unmatched, ref.String())
+	}
+	for _, id := range ids {
+		if _, ok := c.seen[id]; !ok {
+			c.seen[id] = struct{}{}
+			c.deps = append(c.deps, id)
+		}
+	}
+	return ids
+}
+
+func (c *compiler) exists(id NodeID) bool {
+	if id.IsService() {
+		return slices.Contains(c.lookup.Services(id.HostName), id.ServiceDesc)
+	}
+	_, found := slices.BinarySearch(c.lookup.Hosts(), id.HostName)
+	return found || slices.Contains(c.lookup.Hosts(), id.HostName)
+}
+
+func (c *compiler) nodes(items []Node) []compiledNode {
+	out := make([]compiledNode, len(items))
+	for i, it := range items {
+		out[i] = c.node(it)
+	}
+	return out
+}
+
+func (c *compiler) node(node Node) compiledNode {
 	switch n := node.(type) {
 	case RefNode:
-		ids := expandRef(n, lookup)
-		nLabels := min(len(ids), maxExplParts)
-		var labels []string
-		if nLabels > 0 {
-			labels = make([]string, nLabels)
-			for i := range nLabels {
-				labels[i] = ids[i].String()
-			}
-		}
-		for _, id := range ids {
-			if _, ok := seen[id]; !ok {
-				seen[id] = struct{}{}
-				*deps = append(*deps, id)
-			}
+		ids := c.expand(n)
+		labels := make([]string, min(len(ids), maxExplParts))
+		for i := range labels {
+			labels[i] = ids[i].String()
 		}
 		return compiledNode{kind: cKindRef, label: n.String(), refs: ids, refLabels: labels}
 	case NotNode:
-		return compiledNode{kind: cKindNot, children: []compiledNode{compileNode(n.Inner, lookup, seen, deps)}}
+		return compiledNode{kind: cKindNot, children: []compiledNode{c.node(n.Inner)}}
 	case AndNode:
-		ch := make([]compiledNode, len(n.Items))
-		for i, it := range n.Items {
-			ch[i] = compileNode(it, lookup, seen, deps)
-		}
-		return compiledNode{kind: cKindAnd, children: ch}
+		return compiledNode{kind: cKindAnd, children: c.nodes(n.Items)}
 	case OrNode:
-		ch := make([]compiledNode, len(n.Items))
-		for i, it := range n.Items {
-			ch[i] = compileNode(it, lookup, seen, deps)
-		}
-		return compiledNode{kind: cKindOr, children: ch}
+		return compiledNode{kind: cKindOr, children: c.nodes(n.Items)}
 	case ThresholdNode:
-		var ch []compiledNode
+		out := compiledNode{kind: cKindThreshold, label: n.header(), of: n}
+		out.of.Items = nil
 		for _, it := range n.Items {
-			if ref, negations, ok := unwrapThresholdWildcardRef(it); ok {
-				ids := expandRef(ref, lookup)
-				for _, id := range ids {
-					if _, exists := seen[id]; !exists {
-						seen[id] = struct{}{}
-						*deps = append(*deps, id)
-					}
-					lbl := id.String()
-					node := compiledNode{kind: cKindRef, label: lbl, refs: []NodeID{id}, refLabels: []string{lbl}}
-					for range negations {
-						node = compiledNode{kind: cKindNot, children: []compiledNode{node}}
-					}
-					ch = append(ch, node)
-				}
+			ref, negations, ok := unwrapThresholdWildcardRef(it)
+			// As in Shinken, a selector is a single item when it stands beside others.
+			if !ok || (!n.List && len(n.Items) > 1) {
+				out.children = append(out.children, c.node(it))
 				continue
 			}
-			ch = append(ch, compileNode(it, lookup, seen, deps))
+			for _, id := range c.expand(ref) {
+				lbl := id.String()
+				node := compiledNode{kind: cKindRef, label: lbl, refs: []NodeID{id}, refLabels: []string{lbl}}
+				for range negations {
+					node = compiledNode{kind: cKindNot, children: []compiledNode{node}}
+				}
+				out.children = append(out.children, node)
+			}
 		}
-		return compiledNode{kind: cKindThreshold, minOK: n.MinOK, children: ch}
+		return out
 	default:
 		return compiledNode{kind: cKindRef}
 	}
@@ -280,6 +255,20 @@ func (c *CompiledRule) EvalState(lookup StateLookup) domain.ServiceState {
 		return domain.ServiceUnknown
 	}
 	return evalCompiledState(&c.root, lookup)
+}
+
+// opposite returns the state of "!item". As in Shinken, a WARNING stays one.
+func opposite(st domain.ServiceState) domain.ServiceState {
+	switch st {
+	case domain.ServiceOK:
+		return domain.ServiceCritical
+	case domain.ServiceCritical:
+		return domain.ServiceOK
+	case domain.ServiceWarning:
+		return domain.ServiceWarning
+	default:
+		return domain.ServiceUnknown
+	}
 }
 
 func evalCompiledState(n *compiledNode, lookup StateLookup) domain.ServiceState {
@@ -303,14 +292,7 @@ func evalCompiledState(n *compiledNode, lookup StateLookup) domain.ServiceState 
 		if len(n.children) == 0 {
 			return domain.ServiceUnknown
 		}
-		switch evalCompiledState(&n.children[0], lookup) {
-		case domain.ServiceOK:
-			return domain.ServiceCritical
-		case domain.ServiceCritical, domain.ServiceWarning:
-			return domain.ServiceOK
-		default:
-			return domain.ServiceUnknown
-		}
+		return opposite(evalCompiledState(&n.children[0], lookup))
 	case cKindAnd:
 		worst := domain.ServiceOK
 		for i := range n.children {
@@ -342,39 +324,11 @@ func evalCompiledState(n *compiledNode, lookup StateLookup) domain.ServiceState 
 		if len(n.children) == 0 {
 			return domain.ServiceUnknown
 		}
-		okCount := 0
-		warnCount := 0
-		unknownCount := 0
-		total := len(n.children)
+		var states tally
 		for i := range n.children {
-			st := evalCompiledState(&n.children[i], lookup)
-			switch st {
-			case domain.ServiceOK:
-				okCount++
-				if okCount >= n.minOK {
-					return domain.ServiceOK
-				}
-			case domain.ServiceWarning:
-				warnCount++
-			case domain.ServiceUnknown, domain.ServicePending:
-				unknownCount++
-			default:
-			}
-			remaining := total - (i + 1)
-			if okCount+warnCount+unknownCount+remaining < n.minOK {
-				return domain.ServiceCritical
-			}
+			states.add(evalCompiledState(&n.children[i], lookup))
 		}
-		if okCount >= n.minOK {
-			return domain.ServiceOK
-		}
-		if okCount+warnCount >= n.minOK {
-			return domain.ServiceWarning
-		}
-		if okCount+warnCount+unknownCount >= n.minOK {
-			return domain.ServiceUnknown
-		}
-		return domain.ServiceCritical
+		return n.of.judge(states)
 	default:
 		return domain.ServiceUnknown
 	}
@@ -550,15 +504,7 @@ func evalCompiledInto(buf *[]byte, n *compiledNode, lookup StateLookup, budget *
 		*budget -= len("NOT()=CRITICAL")
 		*buf = append(*buf, "NOT("...)
 		st := evalCompiledInto(buf, &n.children[0], lookup, budget)
-		var inv domain.ServiceState
-		switch st {
-		case domain.ServiceOK:
-			inv = domain.ServiceCritical
-		case domain.ServiceCritical, domain.ServiceWarning:
-			inv = domain.ServiceOK
-		default:
-			inv = domain.ServiceUnknown
-		}
+		inv := opposite(st)
 		*buf = append(*buf, ")="...)
 		*buf = append(*buf, inv.String()...)
 		return inv
@@ -642,17 +588,11 @@ func evalCompiledInto(buf *[]byte, n *compiledNode, lookup StateLookup, budget *
 		return best
 	case cKindThreshold:
 		if len(n.children) == 0 {
-			var tmp [64]byte
-			b := append(tmp[:0], "0 of 0 OK (need "...)
-			b = strconv.AppendInt(b, int64(n.minOK), 10)
-			b = append(b, "): []=UNKNOWN"...)
-			writeExplBounded(buf, budget, string(b))
+			writeExplBounded(buf, budget, "0 of 0 OK (need "+n.label+"): []=UNKNOWN")
 			return domain.ServiceUnknown
 		}
-		okCount := 0
-		warnCount := 0
-		unknownCount := 0
-		hdrLen := 22 + len(strconv.Itoa(len(n.children)))*2 + len(strconv.Itoa(n.minOK))
+		var states tally
+		hdrLen := 22 + len(strconv.Itoa(len(n.children)))*2 + len(n.label)
 		*budget -= hdrLen
 		var subArr [128]byte
 		sub := subArr[:0]
@@ -671,15 +611,7 @@ func evalCompiledInto(buf *[]byte, n *compiledNode, lookup StateLookup, budget *
 			} else {
 				st = evalCompiledState(&n.children[i], lookup)
 			}
-			switch st {
-			case domain.ServiceOK:
-				okCount++
-			case domain.ServiceWarning:
-				warnCount++
-			case domain.ServiceUnknown, domain.ServicePending:
-				unknownCount++
-			default:
-			}
+			states.add(st)
 		}
 		if len(n.children) > maxExplParts && !truncated {
 			sub = append(sub, ", "...)
@@ -689,23 +621,13 @@ func evalCompiledInto(buf *[]byte, n *compiledNode, lookup StateLookup, budget *
 			b = append(b, " more"...)
 			writeExplBounded(&sub, budget, string(b))
 		}
-		var result domain.ServiceState
-		switch {
-		case okCount >= n.minOK:
-			result = domain.ServiceOK
-		case okCount+warnCount >= n.minOK:
-			result = domain.ServiceWarning
-		case okCount+warnCount+unknownCount >= n.minOK:
-			result = domain.ServiceUnknown
-		default:
-			result = domain.ServiceCritical
-		}
+		result := n.of.judge(states)
 		var tmp [64]byte
-		b := strconv.AppendInt(tmp[:0], int64(okCount), 10)
+		b := strconv.AppendInt(tmp[:0], int64(states.ok), 10)
 		b = append(b, " of "...)
 		b = strconv.AppendInt(b, int64(len(n.children)), 10)
 		b = append(b, " OK (need "...)
-		b = strconv.AppendInt(b, int64(n.minOK), 10)
+		b = append(b, n.label...)
 		b = append(b, "): ["...)
 		*buf = append(*buf, b...)
 		*buf = append(*buf, sub...)
@@ -998,7 +920,8 @@ func (h *serviceKeyMinHeap) Pop() any {
 }
 
 // TopologicalOrderCompiled detects cross-service BP cycles using already-expanded
-// CompiledRule.Dependencies (avoiding redundant AST walks and O(B^2) MatchGlob scans).
+// CompiledRule.Dependencies (avoiding redundant AST walks and O(B^2) MatchGlob scans). A key
+// without description is the rule of a host.
 func TopologicalOrderCompiled(rules map[domain.ServiceKey]*CompiledRule) ([]domain.ServiceKey, error) {
 	if len(rules) == 0 {
 		return nil, nil
@@ -1020,9 +943,6 @@ func TopologicalOrderCompiled(rules map[domain.ServiceKey]*CompiledRule) ([]doma
 			continue
 		}
 		for _, dep := range cr.Dependencies {
-			if !dep.IsService() {
-				continue
-			}
 			sk := domain.ServiceKey{HostName: dep.HostName, Description: dep.ServiceDesc}
 			if _, ok := rules[sk]; ok {
 				dependents[sk] = append(dependents[sk], k)
@@ -1170,10 +1090,6 @@ func collectRuleServiceRefs(node Node, allKeys []domain.ServiceKey, rules map[do
 	}
 }
 
-func isGroupSelector(hostPattern string) bool {
-	return strings.HasPrefix(hostPattern, "g:") || strings.HasPrefix(hostPattern, "h:")
-}
-
 // unwrapThresholdWildcardRef checks whether a ThresholdNode item is a wildcard
 // or group RefNode (possibly wrapped in one or more NotNode layers, e.g.
 // !(web-*,HTTP) or g:web-svcs) that expands into multiple sibling threshold items
@@ -1193,123 +1109,10 @@ func unwrapThresholdWildcardRef(node Node) (RefNode, int, bool) {
 	if !ok {
 		return RefNode{}, 0, false
 	}
-	if !hasGlobWildcard(ref.HostPattern) && !hasGlobWildcard(ref.ServicePattern) && !isGroupSelector(ref.HostPattern) {
+	if !ref.selectsMany() {
 		return RefNode{}, 0, false
 	}
 	return ref, negations, true
-}
-
-func expandGroupRef(ref RefNode, lookup StateLookup) []NodeID {
-	gl, ok := lookup.(GroupLookup)
-	if !ok || gl == nil {
-		return nil
-	}
-	groupName := strings.TrimSpace(ref.HostPattern[2:])
-	if groupName == "" {
-		return nil
-	}
-	if strings.HasPrefix(ref.HostPattern, "h:") {
-		members := gl.HostGroupMembers(groupName)
-		if len(members) == 0 {
-			return nil
-		}
-		return expandHostsWithServicePattern(members, ref.ServicePattern, lookup)
-	}
-	if ref.ServicePattern == "" {
-		return gl.ServiceGroupMembers(groupName)
-	}
-	if hosts := gl.HostGroupMembers(groupName); len(hosts) > 0 {
-		return expandHostsWithServicePattern(hosts, ref.ServicePattern, lookup)
-	}
-	members := gl.ServiceGroupMembers(groupName)
-	if len(members) == 0 {
-		return nil
-	}
-	hasWildSvc := hasGlobWildcard(ref.ServicePattern)
-	var out []NodeID
-	for _, id := range members {
-		if !id.IsService() {
-			continue
-		}
-		if hasWildSvc {
-			if MatchBPGlob(ref.ServicePattern, id.ServiceDesc) {
-				out = append(out, id)
-			}
-		} else if id.ServiceDesc == ref.ServicePattern {
-			out = append(out, id)
-		}
-	}
-	if len(out) == 0 && hasWildSvc && strings.ContainsRune(ref.ServicePattern, '[') {
-		for _, id := range members {
-			if id.IsService() && MatchGlob(ref.ServicePattern, id.ServiceDesc) {
-				out = append(out, id)
-			}
-		}
-	}
-	return out
-}
-
-func expandHostsWithServicePattern(hosts []string, servicePattern string, lookup StateLookup) []NodeID {
-	hasWildSvc := hasGlobWildcard(servicePattern)
-	var out []NodeID
-	for _, h := range hosts {
-		if servicePattern == "" {
-			out = append(out, NodeID{HostName: h})
-			continue
-		}
-		if !hasWildSvc {
-			out = append(out, NodeID{HostName: h, ServiceDesc: servicePattern})
-			continue
-		}
-		startLen := len(out)
-		svcs := lookup.Services(h)
-		for _, svc := range svcs {
-			if MatchBPGlob(servicePattern, svc) {
-				out = append(out, NodeID{HostName: h, ServiceDesc: svc})
-			}
-		}
-		if len(out) == startLen && strings.ContainsRune(servicePattern, '[') {
-			for _, svc := range svcs {
-				if MatchGlob(servicePattern, svc) {
-					out = append(out, NodeID{HostName: h, ServiceDesc: svc})
-				}
-			}
-		}
-	}
-	return out
-}
-
-func expandRef(ref RefNode, lookup StateLookup) []NodeID {
-	if isGroupSelector(ref.HostPattern) {
-		return expandGroupRef(ref, lookup)
-	}
-	hasWildHost := hasGlobWildcard(ref.HostPattern)
-	hasWildSvc := hasGlobWildcard(ref.ServicePattern)
-
-	if !hasWildHost && !hasWildSvc {
-		return []NodeID{{HostName: ref.HostPattern, ServiceDesc: ref.ServicePattern}}
-	}
-
-	var matchedHosts []string
-	if hasWildHost {
-		allHosts := lookup.Hosts()
-		for _, h := range allHosts {
-			if MatchBPGlob(ref.HostPattern, h) {
-				matchedHosts = append(matchedHosts, h)
-			}
-		}
-		if len(matchedHosts) == 0 && strings.ContainsRune(ref.HostPattern, '[') {
-			for _, h := range allHosts {
-				if MatchGlob(ref.HostPattern, h) {
-					matchedHosts = append(matchedHosts, h)
-				}
-			}
-		}
-	} else {
-		matchedHosts = []string{ref.HostPattern}
-	}
-
-	return expandHostsWithServicePattern(matchedHosts, ref.ServicePattern, lookup)
 }
 
 type parser struct {
@@ -1430,76 +1233,18 @@ func (p *parser) parseUnary() (Node, error) {
 		return inner, nil
 	}
 
-	minOK, ok, err := p.tryParseThresholdHeader()
+	threshold, err := p.tryParseThresholdHeader()
 	if err != nil {
 		return nil, err
 	}
-	if ok {
+	if threshold != nil {
 		if err := p.enterDepth(); err != nil {
 			return nil, err
 		}
 		defer p.leaveDepth()
-		return p.parseThresholdBody(minOK)
+		return p.parseThresholdBody(threshold)
 	}
-	return p.parseRef(true)
-}
-
-func (p *parser) tryParseThresholdHeader() (int, bool, error) {
-	saved := p.pos
-	p.skipWS()
-	start := p.pos
-	for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
-		p.pos++
-	}
-	if p.pos == start {
-		p.pos = saved
-		return 0, false, nil
-	}
-	numStr := p.src[start:p.pos]
-	p.skipWS()
-	if p.pos+3 <= len(p.src) && strings.EqualFold(p.src[p.pos:p.pos+3], "of:") {
-		n, err := strconv.Atoi(numStr)
-		if err != nil {
-			return 0, true, fmt.Errorf("invalid threshold count %q: %w", numStr, err)
-		}
-		p.pos += 3
-		return n, true, nil
-	}
-	p.pos = saved
-	return 0, false, nil
-}
-
-func (p *parser) parseThresholdBody(minOK int) (Node, error) {
-	if minOK <= 0 {
-		return nil, fmt.Errorf("threshold count must be positive, got %d", minOK)
-	}
-	var items []Node
-	for {
-		item, err := p.parseThresholdItem()
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-		if p.peek() == ',' {
-			p.pos++
-			continue
-		}
-		break
-	}
-	if len(items) == 0 {
-		return nil, fmt.Errorf("threshold expression requires at least one item")
-	}
-	hasWildcard := false
-	for _, it := range items {
-		if _, _, ok := unwrapThresholdWildcardRef(it); ok {
-			hasWildcard = true
-			break
-		}
-	}
-	if !hasWildcard && minOK > len(items) {
-		return nil, fmt.Errorf("threshold %d exceeds item count %d", minOK, len(items))
-	}
-	return ThresholdNode{MinOK: minOK, Items: items}, nil
+	return p.parseRef()
 }
 
 // parseThresholdItem parses a single item inside "N of: ...":
@@ -1543,16 +1288,16 @@ func (p *parser) parseThresholdItem() (Node, error) {
 		}
 		return NotNode{Inner: inner}, nil
 	}
-	nestedMin, ok, err := p.tryParseThresholdHeader()
+	nested, err := p.tryParseThresholdHeader()
 	if err != nil {
 		return nil, err
 	}
-	if ok {
+	if nested != nil {
 		if err := p.enterDepth(); err != nil {
 			return nil, err
 		}
 		defer p.leaveDepth()
-		return p.parseThresholdBody(nestedMin)
+		return p.parseThresholdBody(nested)
 	}
 	return p.parseThresholdRef()
 }
@@ -1591,23 +1336,25 @@ func (p *parser) parseThresholdRef() (Node, error) {
 			return nil, fmt.Errorf("expected service name after ',' in %q: %w", host, err)
 		}
 	}
-	return RefNode{HostPattern: host, ServicePattern: svc}, nil
+	ref := RefNode{HostPattern: host, ServicePattern: svc}
+	return ref, ref.checkSelectors()
 }
 
-func (p *parser) parseRef(allowCommaService bool) (Node, error) {
-	host, err := p.readAtom()
-	if err != nil {
-		return nil, err
-	}
-	var svc string
-	if allowCommaService && p.peek() == ',' {
-		p.pos++
-		svc, err = p.readAtom()
-		if err != nil {
-			return nil, fmt.Errorf("expected service name after ',' in %q: %w", host, err)
+func (p *parser) parseRef() (Node, error) {
+	var ref RefNode
+	var err error
+	if p.peek() != ',' {
+		if ref.HostPattern, err = p.readAtom(); err != nil {
+			return nil, err
 		}
 	}
-	return RefNode{HostPattern: host, ServicePattern: svc}, nil
+	if p.peek() == ',' {
+		p.pos++
+		if ref.ServicePattern, err = p.readAtom(); err != nil {
+			return nil, fmt.Errorf("expected service name after ',' in %q: %w", ref.HostPattern, err)
+		}
+	}
+	return ref, ref.checkSelectors()
 }
 
 func (p *parser) readAtom() (string, error) {
