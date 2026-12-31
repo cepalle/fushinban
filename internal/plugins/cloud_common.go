@@ -44,18 +44,21 @@ const (
 type cloudPluginCache struct {
 	gcpTokens   *oauthTokenCache
 	azureTokens *oauthTokenCache
-	gcpCreds    *gcpCredCache
-	ovhClocks   *ovhClockCache
-	tokenSF     singleflight.Group
-	ovhClockSF  singleflight.Group
+	// Sessions opened on vCenter and ESXi servers.
+	vmwareSessions *oauthTokenCache
+	gcpCreds       *gcpCredCache
+	ovhClocks      *ovhClockCache
+	tokenSF        singleflight.Group
+	ovhClockSF     singleflight.Group
 }
 
 func newCloudPluginCache() *cloudPluginCache {
 	return &cloudPluginCache{
-		gcpTokens:   newOAuthTokenCache(),
-		azureTokens: newOAuthTokenCache(),
-		gcpCreds:    &gcpCredCache{entries: lru.New[gcpCredCacheKey, parsedGCPServiceAccount](maxGCPCredCacheEntries)},
-		ovhClocks:   newOVHClockCache(maxOVHClockCacheEntries),
+		gcpTokens:      newOAuthTokenCache(),
+		azureTokens:    newOAuthTokenCache(),
+		vmwareSessions: newOAuthTokenCache(),
+		gcpCreds:       &gcpCredCache{entries: lru.New[gcpCredCacheKey, parsedGCPServiceAccount](maxGCPCredCacheEntries)},
+		ovhClocks:      newOVHClockCache(maxOVHClockCacheEntries),
 	}
 }
 

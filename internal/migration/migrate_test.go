@@ -298,6 +298,11 @@ func TestMigrate_CanonicalAndTemplateFileBucketsMatchObjectSpecs(t *testing.T) {
 	discoveryrule_name extra_rule
 	matches_ports 80
 }`,
+		"snmptrap": `define snmptrap {
+	snmptrap_name extra_trap
+	trap_oid 1.3.6.1.6.3.1.1.5.3
+	state critical
+}`,
 		"arbiter": `define arbiter {
 	arbiter_name arb-1
 	port 7770

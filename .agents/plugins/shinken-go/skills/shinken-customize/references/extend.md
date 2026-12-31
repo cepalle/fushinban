@@ -44,8 +44,11 @@ A pack contains commands, templates and services ready for one technology.
 | Pack | What it monitors |
 | --- | --- |
 | `linux` | Reachability, SSH, processor, memory and disks through NRPE |
+| `windows` | Processor, memory, disks, services and restarts, through WinRM or NSClient++ |
+| `vmware` | ESXi hosts, datastores, virtual machines, snapshots and alarms |
 | `http` | Status and delay of a site, expiry of its certificate |
 | `postgresql` | Availability, connections, replication lag, long transactions |
+| `mysql` | Availability, connections, replication lag, long transactions, Galera |
 | `redis` | Delay, connections, memory, persistence |
 | `kubernetes` | Health of the API server, expiry of its certificate |
 | `snmp-network` | Uptime, interfaces and processor of network equipment |

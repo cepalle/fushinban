@@ -23,7 +23,7 @@
 - **One binary** for Linux, Windows and macOS, with a PostgreSQL database. It runs everything on one server, or one role per server.
 - **High availability**: checks go on when an Arbiter, a Scheduler or the database stops, and an alert is never sent twice.
 - **A Web Console** with causes, impacts, charts, reports, and a configuration editor with validation and rollback.
-- **Built-in checks**, 12 monitoring packs, network discovery, single sign-on, HTTPS and mutual TLS.
+- **Built-in checks**, 15 monitoring packs, network discovery, single sign-on, HTTPS and mutual TLS.
 
 ## Try it
 

@@ -1,0 +1,7 @@
+{
+  "name": "mysql",
+  "version": "1.0.0",
+  "description": "MySQL and MariaDB monitoring without an agent: availability, connections, replication lag, long transactions, slow queries, and port 3306 discovery rule.",
+  "category": "database",
+  "tags": ["mysql", "mariadb", "database", "sql"]
+}

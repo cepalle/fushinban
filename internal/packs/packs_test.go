@@ -20,7 +20,7 @@ func TestListAndGet(t *testing.T) {
 	list := List()
 	wantNames := []string{
 		"cloud-aws", "cloud-azure", "cloud-cloudflare", "cloud-gcp", "cloud-ovh", "cloud-scaleway",
-		"http", "kubernetes", "linux", "postgresql", "redis", "snmp-network",
+		"http", "kubernetes", "linux", "mysql", "postgresql", "redis", "snmp-network", "vmware", "windows",
 	}
 	if len(list) != len(wantNames) {
 		t.Fatalf("expected %d packs, got %d", len(wantNames), len(list))
@@ -127,7 +127,7 @@ func TestEveryPack_InstallIntoDemoConfigCompilesCleanly(t *testing.T) {
 		})
 	}
 
-	// Test installing ALL 12 packs simultaneously into configs/demo + instantiating hosts/services from every pack template!
+	// Test installing ALL the packs simultaneously into configs/demo + instantiating hosts/services from every pack template!
 	t.Run("all_packs_together_with_concrete_objects", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		copyDemoConfig(t, demoDir, tmpDir)
@@ -218,6 +218,86 @@ define service {
 	service_description Pack SNMP IfOper
 }
 define host {
+	use       pack-mysql-host
+	host_name pack-test-mysql
+	address   10.99.0.7
+}
+define service {
+	use                 pack-mysql-ping-service
+	host_name           pack-test-mysql
+	service_description Pack mysql ping
+}
+define service {
+	use                 pack-mysql-lag-service
+	host_name           pack-test-mysql
+	service_description Pack mysql lag
+}
+define service {
+	use                 pack-mysql-running-service
+	host_name           pack-test-mysql
+	service_description Pack mysql running
+}
+define service {
+	use                 pack-mysql-galera-service
+	host_name           pack-test-mysql
+	service_description Pack mysql galera
+}
+define host {
+	use       pack-vmware-host
+	host_name pack-test-vmware
+	address   10.99.0.8
+}
+define service {
+	use                 pack-vmware-hosts-service
+	host_name           pack-test-vmware
+	service_description Pack vmware hosts
+}
+define service {
+	use                 pack-vmware-datastores-service
+	host_name           pack-test-vmware
+	service_description Pack vmware datastores
+}
+define service {
+	use                 pack-vmware-snapshots-service
+	host_name           pack-test-vmware
+	service_description Pack vmware snapshots
+}
+define service {
+	use                 pack-vmware-alarms-service
+	host_name           pack-test-vmware
+	service_description Pack vmware alarms
+}
+define host {
+	use       pack-windows-host
+	host_name pack-test-windows
+	address   10.99.0.9
+}
+define service {
+	use                 pack-windows-cpu-service
+	host_name           pack-test-windows
+	service_description Pack windows cpu
+}
+define service {
+	use                 pack-windows-disk-service
+	host_name           pack-test-windows
+	service_description Pack windows disk
+}
+define service {
+	use                 pack-windows-services-service
+	host_name           pack-test-windows
+	service_description Pack windows services
+}
+define service {
+	use                 pack-windows-uptime-service
+	host_name           pack-test-windows
+	service_description Pack windows uptime
+}
+define service {
+	use                 pack-windows-nrpe-cpu-service
+	host_name           pack-test-windows
+	service_description Pack windows nrpe-cpu
+}
+define host {
 	use       pack-cloud-aws-host
 	host_name pack-test-aws
 	address   sts.us-east-1.amazonaws.com
@@ -292,8 +372,8 @@ define service {
 		if len(cfg.Triggers) < 2 {
 			t.Fatalf("expected http pack triggers compiled, got %d", len(cfg.Triggers))
 		}
-		if len(cfg.DiscoveryRules) < 15 {
-			t.Fatalf("expected demo + 12 pack discovery rules, got %d", len(cfg.DiscoveryRules))
+		if len(cfg.DiscoveryRules) < 18 {
+			t.Fatalf("expected demo + 15 pack discovery rules, got %d", len(cfg.DiscoveryRules))
 		}
 	})
 }
@@ -410,8 +490,8 @@ func TestRegistry_ComposableLoadDirAndInstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEmbeddedRegistry: %v", err)
 	}
-	if len(reg.List()) != 12 {
-		t.Fatalf("expected 12 embedded packs, got %d", len(reg.List()))
+	if len(reg.List()) != 15 {
+		t.Fatalf("expected 15 embedded packs, got %d", len(reg.List()))
 	}
 
 	// Load custom pack directory on top of embedded registry.
@@ -441,8 +521,8 @@ define command {
 	if err := reg.LoadDir(customRoot); err != nil {
 		t.Fatalf("LoadDir: %v", err)
 	}
-	if len(reg.List()) != 13 {
-		t.Fatalf("expected 13 packs after LoadDir, got %d", len(reg.List()))
+	if len(reg.List()) != 16 {
+		t.Fatalf("expected 16 packs after LoadDir, got %d", len(reg.List()))
 	}
 	got, ok := reg.Get("custom-app")
 	if !ok || got.Version != "1.2.3" {

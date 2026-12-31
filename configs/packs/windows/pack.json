@@ -1,0 +1,7 @@
+{
+  "name": "windows",
+  "version": "1.0.0",
+  "description": "Windows server monitoring: processor, memory, disks, services and restarts, without an agent through WinRM or with NSClient++ through NRPE, and discovery rule.",
+  "category": "os",
+  "tags": ["windows", "os", "winrm", "wmi", "nsclient", "cpu", "memory", "disk", "services"]
+}

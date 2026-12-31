@@ -19,7 +19,7 @@
 - **Un seul binaire** pour Linux, Windows et macOS, avec une base PostgreSQL. Il fait tout tourner sur un serveur, ou un rôle par serveur.
 - **Haute disponibilité** : les contrôles continuent quand un Arbiter, un Scheduler ou la base s'arrête, et une alerte n'est jamais envoyée deux fois.
 - **Une Console web** avec causes, impacts, courbes, rapports, et un éditeur de configuration qui valide et sait revenir en arrière.
-- **Des contrôles intégrés**, 12 packs de surveillance, découverte du réseau, connexion unique, HTTPS et TLS mutuel.
+- **Des contrôles intégrés**, 15 packs de surveillance, découverte du réseau, connexion unique, HTTPS et TLS mutuel.
 
 ## L'essayer
 

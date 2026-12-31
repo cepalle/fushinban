@@ -42,8 +42,11 @@ Un pack contient des commandes, des modèles et des services prêts pour une tec
 | Pack | Ce qu'il surveille |
 | --- | --- |
 | `linux` | Disponibilité, SSH, processeur, mémoire et disques par NRPE |
+| `windows` | Processeur, mémoire, disques, services et redémarrages, par WinRM ou NSClient++ |
+| `vmware` | Hôtes ESXi, banques de données, machines virtuelles, instantanés et alarmes |
 | `http` | État et délai d'un site, expiration de son certificat |
 | `postgresql` | Disponibilité, connexions, retard de réplication, transactions longues |
+| `mysql` | Disponibilité, connexions, retard de réplication, transactions longues, Galera |
 | `redis` | Délai, connexions, mémoire, sauvegarde sur disque |
 | `kubernetes` | Santé du serveur d'API, expiration de son certificat |
 | `snmp-network` | Durée de marche, interfaces et processeur des équipements réseau |

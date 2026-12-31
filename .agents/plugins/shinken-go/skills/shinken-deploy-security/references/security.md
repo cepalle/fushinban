@@ -65,6 +65,7 @@ Behind a proxy, list its addresses in `SHINKEN_TRUSTED_PROXIES`, so that the rea
 | --- | --- | --- |
 | Livestatus | This machine only | `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, or certificates with `SHINKEN_LIVESTATUS_TLS_CA` |
 | NSCA | This machine only | `SHINKEN_NSCA_ALLOWED_CIDRS`, `SHINKEN_NSCA_TLS_CERT` |
+| SNMP traps | Not received | `SHINKEN_SNMP_TRAP_ADDR`, `SHINKEN_SNMP_TRAP_ALLOWED_CIDRS` |
 | Alerts to private addresses | Refused | `SHINKEN_NOTIFIER_ALLOWED_CIDRS` |
 | Discovery of private addresses | Refused | `SHINKEN_DISCOVERY_ALLOWED_CIDRS` |
 | Checks of the Poller's own machine | Refused | `SHINKEN_ALLOW_LOOPBACK_PROBES` |
