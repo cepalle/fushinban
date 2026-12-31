@@ -9,9 +9,11 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/daemon/cluster"
 	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/shinken-go/internal/queryhandler"
 )
 
 func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -32,6 +34,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	cmdFile := fs.String("command-file", envStr("SHINKEN_COMMAND_FILE", ""), "optional Nagios external command file path to watch")
 	checkResultPath := fs.String("check-result-path", envStr("SHINKEN_CHECK_RESULT_PATH", ""), "optional Nagios check_result_path spool directory to watch")
 	querySocket := fs.String("query-socket", envStr("SHINKEN_QUERY_SOCKET", ""), "optional Nagios 4 Query Handler Unix socket path (nagios.qh)")
+	nagiosFiles := addNagiosFilesFlag(fs)
 	rpcBase := fs.Int("rpc-base-port", envInt("SHINKEN_RPC_BASE_PORT", 17770), "base loopback RPC port (0=ephemeral)")
 	retCfg := addRetentionFlags(fs)
 	maxPlugins := addMaxPluginsFlag(fs)
@@ -119,6 +122,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		return err
 	}
 	nscaEnc := resolveNSCAEncryption(nscaCfg.Encryption, nscaCfg.Password)
+	workers := queryhandler.NewWorkers(logger)
 	aio, err := cluster.NewAllInOne(cluster.AllInOneOptions{
 		ConfigDir:                  *cfgDir,
 		StateDir:                   *stateDir,
@@ -140,6 +144,9 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		SNMPTraps:                  trapOpts,
 		CommandFile:                *cmdFile,
 		CheckResultPath:            *checkResultPath,
+		NagiosFiles:                *nagiosFiles,
+		Workers:                    workers,
+		QuerySocketServed:          strings.TrimSpace(*querySocket) != "",
 		ArbiterURLs:                splitCSV(*arbURLsRaw),
 		EnabledModules:             enabledModules,
 		ModuleConfigs:              moduleConfigs,
@@ -206,7 +213,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	}
 
 	var auxListeners []managedAuxListener
-	if qhAux := setupQueryHandlerAuxListener(*querySocket, aio.Broker, logger); qhAux != nil {
+	if qhAux := setupQueryHandlerAuxListener(*querySocket, broker.NewQueryHandler(aio.Broker, workers), logger); qhAux != nil {
 		auxListeners = append(auxListeners, *qhAux)
 	}
 

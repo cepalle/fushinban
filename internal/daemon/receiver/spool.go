@@ -37,7 +37,7 @@ type spoolCheckResult struct {
 	text    string
 }
 
-func (d *Daemon) watchCheckResultPath(ctx context.Context, dir string) error {
+func (d *Daemon) watchCheckResultPath(ctx context.Context, dir string) {
 	d.logger.Info("receiver check_result_path watcher started", "dir", dir)
 	ticker := time.NewTicker(checkResultPollInterval)
 	defer ticker.Stop()
@@ -46,7 +46,7 @@ func (d *Daemon) watchCheckResultPath(ctx context.Context, dir string) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-ticker.C:
 			d.pollCheckResultPath(ctx, dir)
 		}

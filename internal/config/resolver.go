@@ -165,7 +165,7 @@ func newObjectBuilder(raw *RawConfig, hostTemplates map[string]bool) *objectBuil
 		})
 	}
 	cfg.GlobalSettings = parseGlobalSettings(raw.GlobalSettings, globalErr)
-	cfg.GlobalSettings.Files.MainConfig = raw.mainFile
+	cfg.GlobalSettings.Files.MainConfig, cfg.GlobalSettings.Files.InUse = raw.MainFile, raw.UseMainFiles
 	b.flap = commonFlapThresholds{
 		hostLow:     parseGlobalFloat(raw.GlobalSettings, "low_host_flap_threshold", 5, globalErr),
 		hostHigh:    parseGlobalFloat(raw.GlobalSettings, "high_host_flap_threshold", 20, globalErr),
@@ -399,7 +399,7 @@ func parseGlobalSettings(settings map[string]string, onErr func(msg string)) dom
 		ServicePerfdata:                  parsePerfdataExport(settings, "service", onErr),
 		UseLargeInstallationTweaks:       parseGlobalBool(settings, "use_large_installation_tweaks", onErr),
 		WebsiteURL:                       strings.TrimRight(strings.TrimSpace(settings["website_url"]), "/"),
-		Files:                            mainFiles(settings),
+		Files:                            mainFiles(settings, onErr),
 		LogRotationMethod:                strings.ToLower(strings.TrimSpace(settings["log_rotation_method"])),
 		LogNotifications:                 parseGlobalBool(settings, "log_notifications", onErr),
 		LogServiceRetries:                parseGlobalBool(settings, "log_service_retries", onErr),

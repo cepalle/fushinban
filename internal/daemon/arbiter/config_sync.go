@@ -227,7 +227,7 @@ func (s *configSync) loadsAlone(canonical map[string]string) bool {
 	if err != nil {
 		return false
 	}
-	_, val, err := compileVirtualConfig(absBase, s.satellitesFile, selected)
+	_, val, err := loadOptions{satellitesFile: s.satellitesFile}.virtual(absBase, selected)
 	return err == nil && val.Valid
 }
 

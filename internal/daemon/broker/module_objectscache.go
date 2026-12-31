@@ -31,7 +31,7 @@ func (m *objectsCacheModule) Init(ctx context.Context, cfg map[string]any) error
 	if m.broker == nil {
 		return errors.New("objects-cache module needs a Broker")
 	}
-	out, err := openOutputFile(cfgString(cfg, "path"), m.Name())
+	out, err := openOutputFile(cfg, m.Name())
 	if err != nil {
 		return err
 	}

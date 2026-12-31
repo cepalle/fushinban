@@ -22,7 +22,7 @@ var errNestedProcessFile = errors.New("PROCESS_FILE is not allowed in a file it 
 // waiting to be processed, where they get the same retries as any other. Only regular files next
 // to the command file are read: whoever writes there can already send any command.
 func (d *Daemon) includeCommandFile(cmd domain.ExternalCommand) error {
-	commandFile, err := filepath.Abs(d.opts.CommandFile)
+	commandFile, err := filepath.Abs(d.commandFile())
 	if err != nil {
 		return err
 	}

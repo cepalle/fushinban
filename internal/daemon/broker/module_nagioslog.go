@@ -85,7 +85,7 @@ func (m *nagiosLogModule) Init(_ context.Context, cfg map[string]any) error {
 		}
 		m.rotation = &r
 	}
-	m.out, err = openRotatingAppendFile(cfgString(cfg, "path"), m.name, maxBytes)
+	m.out, err = openRotatingAppendFile(cfg, m.name, maxBytes)
 	if err != nil {
 		return err
 	}

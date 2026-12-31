@@ -115,6 +115,33 @@ type MainFiles struct {
 	Temp           string `json:"temp,omitempty"`
 	TempDir        string `json:"temp_dir,omitempty"`
 	QuerySocket    string `json:"query_socket,omitempty"`
+	Lock           string `json:"lock,omitempty"`
+	// StatusInterval is how often the status file is written, 0 when the configuration does not tell.
+	StatusInterval time.Duration `json:"status_interval,omitempty"`
+	// RetentionInterval is the same for the retention file: 0 writes it only at the end.
+	RetentionInterval time.Duration `json:"retention_interval,omitempty"`
+	// NoRetention is set when the retention file is not wanted.
+	NoRetention bool `json:"no_retention,omitempty"`
+}
+
+// FilesInUse are the files of the main file that the Broker and the Receiver read and write.
+type FilesInUse struct {
+	MainFiles
+	HostPerfdata    PerfdataFile `json:"host_perfdata,omitzero"`
+	ServicePerfdata PerfdataFile `json:"service_perfdata,omitzero"`
+	// UserMacros are the $USERn$ macros that the processing commands need.
+	UserMacros map[string]string `json:"user_macros,omitempty"`
+}
+
+// PerfdataFile is a file of performance data, and the command that takes care of it.
+type PerfdataFile struct {
+	Path string `json:"path,omitempty"`
+	Mode string `json:"mode,omitempty"` // see PerfdataExport
+	// CommandLine runs every Interval, "" for none.
+	CommandLine string        `json:"command_line,omitempty"`
+	Args        []string      `json:"args,omitempty"` // $ARGn$
+	Interval    time.Duration `json:"interval,omitempty"`
+	Timeout     time.Duration `json:"timeout,omitempty"`
 }
 
 // Clone returns a deep copy of GlobalSettings.

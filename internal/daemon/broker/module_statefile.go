@@ -33,6 +33,7 @@ type stateFileModule struct {
 	now       func() time.Time
 	version   string
 	interval  time.Duration // 0 rewrites the file after each batch of events
+	atTheEnd  bool          // writes the file only when the program stops
 	startedAt time.Time
 
 	mu       sync.Mutex // guards what follows, and serializes the writes
@@ -70,15 +71,16 @@ func (m *stateFileModule) Init(ctx context.Context, cfg map[string]any) error {
 	if interval < 0 {
 		return fmt.Errorf("%s module interval must be >= 0", m.name)
 	}
-	m.out, err = openOutputFile(cfgString(cfg, "path"), m.name)
+	m.out, err = openOutputFile(cfg, m.name)
 	if err != nil {
 		return err
 	}
 	m.version = moduleVersion(cfg)
 	m.interval = interval
+	m.atTheEnd = cfgString(cfg, "only_at_the_end") == "true"
 	m.startedAt = m.now()
 	m.stopped = make(chan struct{})
-	if interval == 0 {
+	if interval == 0 || m.atTheEnd {
 		close(m.stopped)
 		return nil
 	}
@@ -123,7 +125,7 @@ func (m *stateFileModule) HandleBroks(ctx context.Context, broks []domain.Brok) 
 			m.activity.Note(&broks[i])
 		}
 	}
-	if m.interval == 0 || !m.written {
+	if !m.atTheEnd && (m.interval == 0 || !m.written) {
 		return m.writeLocked(ctx)
 	}
 	return nil

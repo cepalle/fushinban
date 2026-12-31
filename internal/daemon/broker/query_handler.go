@@ -3,202 +3,155 @@
 package broker
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/unixsocket"
+	"github.com/cepalle/shinken-go/internal/queryhandler"
 )
 
-const (
-	queryHandlerMaxBytes = 64 * 1024
-	queryHandlerMaxConns = 64
-	queryHandlerTimeout  = 10 * time.Second
-)
+const coreHelp = "Query handler for manipulating nagios core.\n" +
+	"Available commands:\n" +
+	"  loadctl           Print information about current load control settings\n" +
+	"  squeuestats       scheduling queue statistics\n" +
+	"  programstatus     what the Broker is, and how much it did\n" +
+	"  sinfo             name, version and age of the Broker\n" +
+	"  stats             hosts, services and events\n"
 
-// QueryHandler serves the Nagios Core 4 Query Handler (\0-terminated) protocol
-// over a Unix domain socket for @echo, @core, @wproc, and @nerd.
-type QueryHandler struct {
-	broker *Daemon
-}
-
-// NewQueryHandler creates a QueryHandler backed by broker daemon d.
-func NewQueryHandler(d *Daemon) *QueryHandler {
-	return &QueryHandler{broker: d}
-}
-
-// Dispatch processes one raw Query Handler query (without the trailing \0)
-// and returns the \0-terminated response payload.
-func (qh *QueryHandler) Dispatch(ctx context.Context, raw string) string {
-	raw = strings.TrimRight(raw, "\r\n")
-	if !strings.HasPrefix(raw, "@") {
-		return "400: query must start with '@handler'\x00"
-	}
-	target, body, _ := strings.Cut(raw[1:], " ")
-	target = strings.ToLower(strings.TrimSpace(target))
-
-	switch target {
-	case "echo":
-		return body + "\x00"
-
-	case "core":
-		return qh.handleCore(ctx, strings.TrimSpace(body)) + "\x00"
-
-	case "wproc":
-		return qh.handleWproc(ctx, strings.TrimSpace(body)) + "\x00"
-
-	case "nerd":
-		return qh.handleNerd(strings.TrimSpace(body)) + "\x00"
-
-	default:
-		return fmt.Sprintf("404: unknown handler @%s", target) + "\x00"
-	}
-}
-
-func (qh *QueryHandler) handleCore(ctx context.Context, cmd string) string {
-	cmd = strings.ToLower(cmd)
-	if cmd == "" {
-		cmd = "programstatus"
-	}
-	switch cmd {
-	case "exit", "shutdown", "restart":
-		return "403: lifecycle mutation disabled on read-only query handler"
-	case "programstatus":
-		info := qh.broker.Info()
-		return fmt.Sprintf(
-			"active=%s;healthy=%s;name=%s;realm=%s;version=%s;config_hash=%s;started_at=%d;broks_processed=%d;errors=%d",
-			domain.BoolValue(info.Active),
-			domain.BoolValue(info.Healthy),
-			info.Name,
-			info.Realm,
-			info.Version,
-			info.ConfigHash,
-			info.StartedAt.UTC().Unix(),
-			info.Stats.BroksProcessed,
-			info.Stats.Errors,
-		)
-	case "sinfo":
-		info := qh.broker.Info()
-		return fmt.Sprintf("name=%s;role=broker;version=%s;active=%s;uptime_sec=%d",
-			info.Name, info.Version, domain.BoolValue(info.Active), int64(time.Since(info.StartedAt).Seconds()))
-	case "stats":
-		var hostCount, svcCount int
-		if qh.broker.store != nil {
-			if ov, err := qh.broker.store.GetOverview(ctx); err == nil {
-				hostCount = ov.TotalHosts
-				svcCount = ov.TotalServices
+// NewQueryHandler returns the Query Handler of Nagios for this Broker. workers are the programs
+// that may register to run checks, nil when there is no Poller here to give them any.
+func NewQueryHandler(d *Daemon, workers *queryhandler.Workers) *queryhandler.Server {
+	wproc := workers.Handler(d.describePollers)
+	if workers == nil {
+		serve := wproc.Serve
+		wproc.Serve = func(ctx context.Context, c *queryhandler.Conn, query string) int {
+			if strings.HasPrefix(query, "register") {
+				d.logger.Warn("a worker must register with a poller, on its own query socket")
+				return http.StatusNotFound
 			}
+			return serve(ctx, c, query)
 		}
-		return fmt.Sprintf("hosts=%d;services=%d;broks_processed=%d;dead_lettered=%d;unknown_broks=%d;ingest_lag_ms=%.1f",
-			hostCount, svcCount,
-			qh.broker.processed.Load(),
-			qh.broker.deadLettered.Load(),
-			qh.broker.unknownBroks.Load(),
-			qh.broker.IngestLag().Seconds()*1000.0,
-		)
+	}
+	return queryhandler.New(
+		queryhandler.Handler{Name: "core", Description: "Nagios Core control and info", Serve: d.queryCore},
+		queryhandler.Handler{Name: "nerd", Description: "Nagios Event Radio Dispatcher - Subscriber Service", Serve: d.queryNerd},
+		wproc,
+	)
+}
+
+func (d *Daemon) queryCore(ctx context.Context, c *queryhandler.Conn, query string) int {
+	verb, options, _ := strings.Cut(query, " ")
+	if options != "" {
+		if verb == "loadctl" { // a Poller limits its own load
+			return http.StatusForbidden
+		}
+		return http.StatusNotFound
+	}
+	switch verb {
+	case "", "help":
+		return c.Reply(coreHelp)
 	case "loadctl":
-		return "mode=distributed;load_control=pollers"
-	default:
-		return fmt.Sprintf("400: unknown @core command %q", cmd)
-	}
-}
-
-func (qh *QueryHandler) handleWproc(ctx context.Context, _ string) string {
-	topo, err := qh.broker.GetTopology(ctx)
-	if err != nil {
-		return fmt.Sprintf("500: topology unavailable: %v", err)
-	}
-	type wprocPeer struct {
-		Name    string `json:"name"`
-		Role    string `json:"role"`
-		Realm   string `json:"realm"`
-		Active  bool   `json:"active"`
-		Healthy bool   `json:"healthy"`
-	}
-	var peers []wprocPeer
-	for _, dm := range topo.Daemons {
-		if dm.Role == domain.RolePoller || dm.Role == domain.RoleReactionner {
-			peers = append(peers, wprocPeer{
-				Name:    dm.Name,
-				Role:    string(dm.Role),
-				Realm:   dm.Realm,
-				Active:  dm.Active,
-				Healthy: dm.Healthy,
-			})
+		running := int64(0)
+		for _, p := range d.pollers(ctx) {
+			running += p.Stats.ChecksInFlight
 		}
-	}
-	raw, err := json.Marshal(map[string]any{
-		"workers": peers,
-		"count":   len(peers),
-	})
-	if err != nil {
-		return fmt.Sprintf("500: marshal wproc: %v", err)
-	}
-	return string(raw)
-}
-
-func (qh *QueryHandler) handleNerd(cmd string) string {
-	cmd = strings.ToLower(cmd)
-	switch cmd {
-	case "", "list":
-		return "hostchecks\tHost check results\nservicechecks\tService check results\nopathchecks\tHost and service check results"
-	default:
-		return fmt.Sprintf("400: unsupported @nerd command %q (use list)", cmd)
-	}
-}
-
-// ListenAndServeUnix answers on a Unix domain socket until ctx is cancelled.
-func (qh *QueryHandler) ListenAndServeUnix(ctx context.Context, path string) error {
-	ln, err := unixsocket.Listen(ctx, path)
-	if err != nil {
-		return fmt.Errorf("query handler: %w", err)
-	}
-	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
-	defer stop()
-	defer func() { _ = ln.Close() }()
-
-	slots := make(chan struct{}, queryHandlerMaxConns)
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return nil
+		return c.Reply(fmt.Sprintf("jobs_max=0;jobs_min=0;jobs_running=%d;jobs_limit=0;load=0.00;"+
+			"backoff_limit=0.00;backoff_change=0;rampup_limit=0.00;rampup_change=0;nproc_limit=0;nofile_limit=0;options=0;changes=0;", running))
+	case "squeuestats":
+		return d.queryQueue(ctx, c)
+	case "programstatus":
+		info := d.Info()
+		return c.Reply(fmt.Sprintf(
+			"active=%s;healthy=%s;name=%s;realm=%s;version=%s;config_hash=%s;started_at=%d;broks_processed=%d;errors=%d",
+			domain.BoolValue(info.Active), domain.BoolValue(info.Healthy), info.Name, info.Realm, info.Version,
+			info.ConfigHash, info.StartedAt.UTC().Unix(), info.Stats.BroksProcessed, info.Stats.Errors))
+	case "sinfo":
+		info := d.Info()
+		return c.Reply(fmt.Sprintf("name=%s;role=broker;version=%s;active=%s;uptime_sec=%d",
+			info.Name, info.Version, domain.BoolValue(info.Active), int64(time.Since(info.StartedAt).Seconds())))
+	case "stats":
+		var hosts, services int
+		if d.store != nil {
+			if ov, err := d.store.GetOverview(ctx); err == nil {
+				hosts, services = ov.TotalHosts, ov.TotalServices
 			}
-			return fmt.Errorf("query handler: %w", err)
 		}
-		select {
-		case slots <- struct{}{}:
-			go func() {
-				defer func() { <-slots }()
-				qh.serveConn(ctx, conn)
-			}()
-		default:
-			_ = conn.Close() // too many clients
-		}
+		return c.Reply(fmt.Sprintf("hosts=%d;services=%d;broks_processed=%d;dead_lettered=%d;unknown_broks=%d;ingest_lag_ms=%.1f",
+			hosts, services, d.processed.Load(), d.deadLettered.Load(), d.unknownBroks.Load(), d.IngestLag().Seconds()*1000))
 	}
+	return http.StatusNotFound
 }
 
-func (qh *QueryHandler) serveConn(ctx context.Context, conn net.Conn) {
-	defer func() { _ = conn.Close() }()
-	if err := conn.SetDeadline(time.Now().Add(queryHandlerTimeout)); err != nil {
-		return
+// queryQueue counts what is to come. Nagios also plans its own chores there: they are none here.
+func (d *Daemon) queryQueue(ctx context.Context, c *queryhandler.Conn) int {
+	if d.store == nil {
+		return http.StatusServiceUnavailable
 	}
-	answer := "413: query too large\x00"
-	raw, err := bufio.NewReader(io.LimitReader(conn, queryHandlerMaxBytes+1)).ReadString(0)
-	if err != nil && raw == "" {
-		return
+	snapshot, err := d.store.LoadRetention(ctx, nil)
+	if err != nil {
+		return http.StatusInternalServerError
 	}
-	if len(raw) <= queryHandlerMaxBytes {
-		answer = qh.Dispatch(ctx, strings.TrimSuffix(raw, "\x00"))
+	counts := map[string]int{}
+	for i := range snapshot.Hosts {
+		if h := &snapshot.Hosts[i]; h.ActiveChecksEnabled && h.NextCheck != nil {
+			counts["HOST_CHECK"]++
+		}
 	}
-	if _, err := io.WriteString(conn, answer); err != nil {
-		qh.broker.logger.Debug("query handler client left", "err", err)
+	for i := range snapshot.Services {
+		if s := &snapshot.Services[i]; s.ActiveChecksEnabled && s.NextCheck != nil {
+			counts["SERVICE_CHECK"]++
+		}
 	}
+	now := time.Now()
+	for i := range snapshot.Downtimes {
+		switch dt := &snapshot.Downtimes[i]; {
+		case dt.StartTime.After(now):
+			counts["SCHEDULED_DOWNTIME_START"]++
+		case dt.EndTime.After(now):
+			counts["SCHEDULED_DOWNTIME_END"]++
+		}
+	}
+	var out strings.Builder
+	total := 0
+	for _, event := range []string{
+		"SERVICE_CHECK", "COMMAND_CHECK", "LOG_ROTATION", "PROGRAM_SHUTDOWN", "PROGRAM_RESTART", "CHECK_REAPER",
+		"ORPHAN_CHECK", "RETENTION_SAVE", "STATUS_SAVE", "SCHEDULED_DOWNTIME", "SFRESHNESS_CHECK", "EXPIRE_DOWNTIME",
+		"HOST_CHECK", "HFRESHNESS_CHECK", "RESCHEDULE_CHECKS", "EXPIRE_COMMENT", "CHECK_PROGRAM_UPDATE",
+		"SCHEDULED_DOWNTIME_START", "SCHEDULED_DOWNTIME_END", "SLEEP", "USER_FUNCTION",
+	} {
+		fmt.Fprintf(&out, "%s=%d;", event, counts[event])
+		total += counts[event]
+	}
+	fmt.Fprintf(&out, "SQUEUE_ENTRIES=%d", total)
+	return c.Reply(out.String())
+}
+
+func (d *Daemon) pollers(ctx context.Context) []domain.DaemonInfo {
+	topo, err := d.GetTopology(ctx)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			d.logger.Warn("the query handler does not know the pollers", "err", err)
+		}
+		return nil
+	}
+	var out []domain.DaemonInfo
+	for _, info := range topo.Daemons {
+		if info.Role == domain.RolePoller {
+			out = append(out, info)
+		}
+	}
+	return out
+}
+
+// describePollers presents each Poller as a worker of Nagios.
+func (d *Daemon) describePollers(ctx context.Context) string {
+	var out strings.Builder
+	for _, p := range d.pollers(ctx) {
+		fmt.Fprintf(&out, "name=%s;pid=0;jobs_running=%d;jobs_started=%d\n", p.Name, p.Stats.ChecksInFlight, p.Stats.ChecksExecuted)
+	}
+	return out.String()
 }

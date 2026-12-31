@@ -21,6 +21,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/plugins"
+	"github.com/cepalle/shinken-go/internal/queryhandler"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 )
@@ -36,6 +37,7 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "arbiter"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7770), "advertised port")
 	spare := fs.Bool("spare", envBool("SHINKEN_SPARE", false), "run as standby spare arbiter")
+	nagiosFiles := addNagiosFilesFlag(fs)
 	readOnlyCfg := fs.Bool("read-only-config", envBool("SHINKEN_READ_ONLY_CONFIG", false), "reject runtime config writes (GitOps / read-only ConfigMap mode)")
 	dbCfg := addDBFlags(fs, false)
 	rpcSec := addRPCSecurityFlags(fs)
@@ -95,6 +97,7 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 		Port:                  *advPort,
 		Spare:                 *spare,
 		ReadOnlyConfig:        *readOnlyCfg,
+		NagiosFiles:           *nagiosFiles,
 		Store:                 arbStore,
 		Token:                 rpcSec.Token,
 		TLS:                   *rpcSec.TLS,
@@ -227,6 +230,7 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	drainTimeout := fs.Duration("drain-timeout", envDuration("SHINKEN_DRAIN_TIMEOUT", 0), "graceful shutdown drain timeout (0=daemon default)")
 	rpcSec := addRPCSecurityFlags(fs)
 	plugCfg := addPluginExecutionFlags(fs)
+	querySocket := fs.String("query-socket", envStr("SHINKEN_QUERY_SOCKET", ""), "optional Nagios 4 Query Handler Unix socket path, where workers register to run checks")
 	pprofCfg := addPprofFlags(fs)
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
@@ -266,6 +270,7 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	runner := plugins.NewHybridRunner(rOpts...)
 	defer runner.Close()
 
+	workers := queryhandler.NewWorkers(logger)
 	poll, err := poller.New(poller.Options{
 		Name:         *name,
 		Realm:        *realm,
@@ -279,14 +284,20 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		Tags:         splitCSV(*tags),
 		DrainTimeout: *drainTimeout,
 		Runner:       runner,
+		Workers:      workers,
 		Logger:       logger,
 	})
 	if err != nil {
 		return err
 	}
+	noOthers := func(context.Context) string { return "" }
+	var auxListeners []managedAuxListener
+	if qh := setupQueryHandlerAuxListener(*querySocket, queryhandler.New(workers.Handler(noOthers)), logger); qh != nil {
+		auxListeners = append(auxListeners, *qh)
+	}
 	ctx, cancel := signalContext()
 	defer cancel()
-	return serveDaemonWithContext(ctx, *listen, poll.Handler(), serverTLS, pprofCfg, nil, poll.Run, nil, logger, "poller", *name)
+	return serveDaemonWithContext(ctx, *listen, poll.Handler(), serverTLS, pprofCfg, auxListeners, poll.Run, nil, logger, "poller", *name)
 }
 
 func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -459,6 +470,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	retCfg := addRetentionFlags(fs)
 	lsCfg := addLivestatusFlags(fs)
 	querySocket := fs.String("query-socket", envStr("SHINKEN_QUERY_SOCKET", ""), "optional Nagios 4 Query Handler Unix socket path (nagios.qh)")
+	plugCfg := addExternalProgramFlags(fs)
 	pprofCfg := addPprofFlags(fs)
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
@@ -529,24 +541,27 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 
 	retPolicy := retCfg.PolicyForStore(strings.TrimSpace(dbCfg.DatabaseURL) != "")
 	brk, err := broker.New(broker.Options{
-		Name:               *name,
-		Realm:              *realm,
-		RealmFilterEnabled: *realmFilter,
-		Address:            *advAddr,
-		Port:               *advPort,
-		ArbiterURL:         *arbURL,
-		ArbiterURLs:        arbURLs,
-		IngestLeaseTTL:     *ingestLeaseTTL,
-		EnabledModules:     enabledModules,
-		ModuleConfigs:      moduleConfigs,
-		RetentionPolicy:    retPolicy,
-		RetentionInterval:  retCfg.Interval,
-		Token:              rpcSec.Token,
-		TLS:                *rpcSec.TLS,
-		AuthOptions:        authOpts,
-		Version:            version,
-		Store:              st,
-		Logger:             logger,
+		Name:                 *name,
+		Realm:                *realm,
+		RealmFilterEnabled:   *realmFilter,
+		Address:              *advAddr,
+		Port:                 *advPort,
+		ArbiterURL:           *arbURL,
+		ArbiterURLs:          arbURLs,
+		IngestLeaseTTL:       *ingestLeaseTTL,
+		EnabledModules:       enabledModules,
+		ModuleConfigs:        moduleConfigs,
+		AllowExternalPlugins: plugCfg.AllowExternal,
+		AllowedPluginDir:     plugCfg.PluginDir,
+		QuerySocketServed:    strings.TrimSpace(*querySocket) != "",
+		RetentionPolicy:      retPolicy,
+		RetentionInterval:    retCfg.Interval,
+		Token:                rpcSec.Token,
+		TLS:                  *rpcSec.TLS,
+		AuthOptions:          authOpts,
+		Version:              version,
+		Store:                st,
+		Logger:               logger,
 	})
 	if err != nil {
 		return err
@@ -592,7 +607,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	if lsUnixAux := setupLivestatusUnixAuxListener(lsCfg, lsStore, lsCmdExec, logger); lsUnixAux != nil {
 		auxListeners = append(auxListeners, *lsUnixAux)
 	}
-	if qhAux := setupQueryHandlerAuxListener(*querySocket, brk, logger); qhAux != nil {
+	if qhAux := setupQueryHandlerAuxListener(*querySocket, broker.NewQueryHandler(brk, nil), logger); qhAux != nil {
 		auxListeners = append(auxListeners, *qhAux)
 	}
 

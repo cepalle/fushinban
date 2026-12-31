@@ -57,8 +57,12 @@ type RawConfig struct {
 	Source         string
 	Files          []string
 
-	assumed  assumedInterval
-	mainFile string // where the main file is, "" without any
+	// MainFile is where the main file is, "" without any.
+	MainFile string
+	// UseMainFiles has the files that the main file names read and written, as Nagios does.
+	UseMainFiles bool
+
+	assumed assumedInterval
 }
 
 // Sites with 250,000 services often have one definition for each, or one file for each host, written
@@ -559,7 +563,7 @@ func loadMainFile(root *os.Root, rootCanonical, mainCanonical string, rc *RawCon
 		return fmt.Errorf("read %s: %w", mainCanonical, err)
 	}
 	rc.Files = append(rc.Files, mainCanonical)
-	rc.mainFile = mainCanonical
+	rc.MainFile = mainCanonical
 
 	baseDir := filepath.Dir(mainCanonical)
 	var includes []includeDirective

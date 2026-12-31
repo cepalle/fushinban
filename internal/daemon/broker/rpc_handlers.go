@@ -131,6 +131,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 			d.logger.Warn("some pushed broker modules failed to enable", "modules", req.Modules, "err", err)
 		}
 	}
+	d.useNagiosFiles(req.Files)
 	d.signalSchedulersChanged()
 	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

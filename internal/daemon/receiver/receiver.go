@@ -99,6 +99,8 @@ type Daemon struct {
 	schedulers     []rpc.PeerEndpoint
 	hostRoutes     map[string]string
 	maxResultAge   time.Duration // zero keeps files whatever their age
+	files          watchedFiles
+	filesChanged   chan struct{}
 	nscaBoundAddr  string
 	routes         atomic.Pointer[routingSnapshot]
 	nscaSrv        atomic.Pointer[nsca.Server]
@@ -156,6 +158,8 @@ func New(opts Options) (*Daemon, error) {
 		maxDeadLetterBytes: defaultMaxDeadLetterBytes,
 		hostRoutes:         make(map[string]string),
 		maxResultAge:       defaultMaxCheckResultFileAge,
+		files:              watchedFiles{command: opts.CommandFile, checkResults: opts.CheckResultPath},
+		filesChanged:       make(chan struct{}, 1),
 	}
 	d.active.Store(true) // default active at boot until explicitly placed on standby via PushConfig
 	return d, nil
@@ -205,11 +209,6 @@ func (d *Daemon) NSCAStats() (nsca.Stats, bool) {
 // Nagios command-file polling/FIFO watcher) until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
 	defer d.client.CloseIdleConnections()
-
-	if d.opts.NSCAAddr == "" && d.opts.CommandFile == "" && d.opts.CheckResultPath == "" && d.opts.SNMPTraps.Addr == "" {
-		<-ctx.Done()
-		return nil
-	}
 
 	g, gCtx := errgroup.WithContext(ctx)
 	if d.opts.NSCAAddr != "" {
@@ -261,22 +260,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 		g.Go(func() error { return serve(gCtx) })
 	}
 
-	if d.opts.CommandFile != "" {
-		g.Go(func() error {
-			return d.watchCommandFile(gCtx, d.opts.CommandFile)
-		})
-	}
-
-	if d.opts.CheckResultPath != "" {
-		g.Go(func() error {
-			return d.watchCheckResultPath(gCtx, d.opts.CheckResultPath)
-		})
-	}
-
+	g.Go(func() error {
+		d.watchFiles(gCtx)
+		return nil
+	})
 	return g.Wait()
 }
 
-func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) error {
+func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) {
 	d.logger.Info("receiver command file watcher started", "path", filePath)
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
@@ -295,7 +286,7 @@ func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-ticker.C:
 			made = cmp.Or(d.ensureCommandFIFO(filePath), made)
 			d.pollCommandFile(ctx, filePath)
@@ -483,7 +474,7 @@ func (d *Daemon) streamCommandFIFO(ctx context.Context, filePath string) {
 }
 
 func (d *Daemon) spillFIFOCommand(line string) {
-	cmdFile := strings.TrimSpace(d.opts.CommandFile)
+	cmdFile := strings.TrimSpace(d.commandFile())
 	if cmdFile == "" {
 		return
 	}
@@ -504,7 +495,7 @@ func (d *Daemon) deadLetterLimit() int64 {
 }
 
 func (d *Daemon) deadLetterPipeLine(line, reason string) {
-	if cmdFile := strings.TrimSpace(d.opts.CommandFile); cmdFile != "" {
+	if cmdFile := strings.TrimSpace(d.commandFile()); cmdFile != "" {
 		if dlErr := appendDeadLetterFileWithLimit(cmdFile+deadLetterSuffix, []string{line}, d.deadLetterLimit()); dlErr != nil {
 			d.logger.Warn("failed to dead-letter "+reason+" command pipe line", "err", dlErr)
 		}
@@ -1145,6 +1136,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	} else {
 		d.maxResultAge = defaultMaxCheckResultFileAge
 	}
+	d.setFilesLocked(req.Files)
 	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
 	if req.Peers.HostRoutes != nil {
 		d.hostRoutes = req.Peers.HostRoutes

@@ -5,9 +5,12 @@ package config
 import (
 	"cmp"
 	"fmt"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/macro"
 )
 
 // Templates of Nagios for the lines of performance data files.
@@ -16,10 +19,13 @@ const (
 	servicePerfdataTemplate = "[SERVICEPERFDATA]\t$TIMET$\t$HOSTNAME$\t$SERVICEDESC$\t$SERVICEEXECUTIONTIME$\t$SERVICELATENCY$\t$SERVICEOUTPUT$\t$SERVICEPERFDATA$"
 )
 
+// defaultRetentionMinutes is the retention_update_interval of Nagios.
+const defaultRetentionMinutes = 60
+
 // mainFiles returns the files that the main file names.
-func mainFiles(settings map[string]string) domain.MainFiles {
+func mainFiles(settings map[string]string, onErr func(msg string)) domain.MainFiles {
 	get := func(key string) string { return strings.TrimSpace(settings[key]) }
-	return domain.MainFiles{
+	out := domain.MainFiles{
 		Resource:       get("resource_file"),
 		ObjectCache:    get("object_cache_file"),
 		Precached:      get("precached_object_file"),
@@ -32,7 +38,71 @@ func mainFiles(settings map[string]string) domain.MainFiles {
 		Temp:           get("temp_file"),
 		TempDir:        get("temp_path"),
 		QuerySocket:    get("query_socket"),
+		Lock:           get("lock_file"),
+		StatusInterval: parseGlobalTimeout(settings, "status_update_interval", onErr),
 	}
+	if keep := parseGlobalBool(settings, "retain_state_information", onErr); keep != nil && !*keep {
+		out.NoRetention = true
+	}
+	if out.Retention == "" {
+		return out
+	}
+	minutes := defaultRetentionMinutes // whatever interval_length is
+	if n := parseGlobalInt(settings, "retention_update_interval", onErr); n != nil {
+		minutes = max(*n, 0)
+	}
+	out.RetentionInterval = time.Duration(minutes) * time.Minute
+	return out
+}
+
+// FilesInUse returns the files of the main file that the Broker and the Receiver use, nil when
+// they are to be left alone.
+func (c *CompiledConfig) FilesInUse() *domain.FilesInUse {
+	gs := &c.GlobalSettings
+	if !gs.Files.InUse {
+		return nil
+	}
+	out := &domain.FilesInUse{MainFiles: gs.Files, UserMacros: map[string]string{}}
+	base := filepath.Dir(gs.Files.MainConfig)
+	locate := func(path string) string {
+		if path == "" || filepath.IsAbs(path) || gs.Files.MainConfig == "" {
+			return path
+		}
+		return filepath.Join(base, path)
+	}
+	for _, path := range []*string{
+		&out.ObjectCache, &out.Precached, &out.Status, &out.Retention, &out.Log, &out.LogArchiveDir,
+		&out.Command, &out.CheckResultDir, &out.QuerySocket, &out.Lock,
+	} {
+		*path = locate(*path)
+	}
+	out.HostPerfdata = c.perfdataFile(gs.HostPerfdata, locate, out.UserMacros)
+	out.ServicePerfdata = c.perfdataFile(gs.ServicePerfdata, locate, out.UserMacros)
+	return out
+}
+
+// perfdataFile adds to macros the $USERn$ macros that the processing command needs, and no other:
+// they often are passwords.
+func (c *CompiledConfig) perfdataFile(export domain.PerfdataExport, locate func(string) string, macros map[string]string) domain.PerfdataFile {
+	out := domain.PerfdataFile{Path: locate(export.File), Mode: export.Mode}
+	if out.Path == "" || export.ProcessingCommand == "" || export.ProcessingInterval <= 0 {
+		return out
+	}
+	name, args := macro.SplitCommandCall(export.ProcessingCommand)
+	for i := range c.Commands {
+		if c.Commands[i].Name != name {
+			continue
+		}
+		out.CommandLine, out.Args = c.Commands[i].CommandLine, args
+		out.Interval, out.Timeout = export.ProcessingInterval, c.GlobalSettings.PerfdataTimeout
+		used := strings.ToUpper(out.CommandLine + " " + strings.Join(args, " "))
+		for key, value := range c.UserMacros {
+			if strings.Contains(used, "$"+strings.Trim(strings.ToUpper(key), "$")+"$") {
+				macros[key] = value
+			}
+		}
+	}
+	return out
 }
 
 // parsePerfdataExport reads the *_perfdata_* directives of kind, "host" or "service".
