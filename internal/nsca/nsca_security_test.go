@@ -129,14 +129,7 @@ func TestNSCA_TLSWrappedServerAndClient(t *testing.T) {
 		t.Fatal("expected TLS 1.0 client to be rejected by server enforcing TLS 1.2")
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for srv.Stats().TLSErrors < 2 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	st := srv.Stats()
-	if st.Accepted != 1 || st.TLSErrors < 2 || st.Rejected < 2 {
-		t.Fatalf("unexpected TLS stats: %+v", st)
-	}
+	waitStats(t, srv, func(st Stats) bool { return st.Accepted == 1 && st.TLSErrors >= 2 && st.Rejected >= 2 })
 }
 
 func TestNSCA_ServerEnforcesTLS12WhenCallerSetsLowerMinVersion(t *testing.T) {
@@ -320,19 +313,11 @@ func TestNSCA_ReplayCache_RejectsDuplicateWithinWindowAndBoundsMemory(t *testing
 	if err := Send(ctx, addr, "replay-cache-secret", EncryptXOR, dupPkt); err != nil {
 		t.Fatalf("second Send write: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for srv.Stats().Replayed < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitStats(t, srv, func(st Stats) bool { return st.Accepted == 1 && st.Replayed == 1 && st.Rejected == 1 })
 	select {
 	case extra := <-received:
 		t.Fatalf("expected replayed packet to be blocked, got %+v", extra)
 	default:
-	}
-
-	st := srv.Stats()
-	if st.Accepted != 1 || st.Replayed != 1 || st.Rejected != 1 {
-		t.Fatalf("expected 1 accepted / 1 replayed / 1 rejected, got %+v", st)
 	}
 
 	// Verify bounded replayCache capacity evicts oldest entries cleanly without unbounded growth.
@@ -400,13 +385,7 @@ func TestNSCA_ReplayAtTPlus31sWithMaxAge30s_AndCanonicalHash(t *testing.T) {
 	if err := Send(ctx, addr, "ttl-secret", EncryptXOR, futurePkt); err != nil {
 		t.Fatalf("replay Send write: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for srv.Stats().Replayed < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if st := srv.Stats(); st.Replayed != 1 || st.Accepted != 1 {
-		t.Fatalf("expected replay blocked at T+31s with maxAge=30s, got %+v", st)
-	}
+	waitStats(t, srv, func(st Stats) bool { return st.Replayed == 1 && st.Accepted == 1 })
 
 	// Canonical replay hash: mutating padding & post-NUL bytes with recomputed CRC32 must still match.
 	raw, err := MarshalDataPacket(futurePkt)
