@@ -410,9 +410,9 @@ func (d *Daemon) retainsOverrideLocked(owner overrideOwner, attr domain.Attribut
 	enabled := func(p *bool) bool { return p == nil || *p }
 	switch {
 	case owner.scope == domain.ScopeProgram:
-		return enabled(d.globalSettings.UseRetainedProgramState)
+		return enabled(d.globalSettings.UseRetainedProgramState) && !d.globalSettings.RetainedProcessMasks.Forgets(attr)
 	case owner.scope == domain.ScopeContact:
-		return enabled(d.contacts[owner.contact].RetainNonStatusInformation)
+		return enabled(d.contacts[owner.contact].RetainNonStatusInformation) && !d.globalSettings.RetainedContactMasks.Forgets(attr)
 	case owner.service == "":
 		return enabled(d.hostCfg[owner.host].RetainNonStatusInformation) &&
 			uint64(d.globalSettings.RetainedHostAttributeMask)&attr.ModifiedBit() == 0

@@ -41,37 +41,41 @@ type GlobalSettings struct {
 	UseRetainedProgramState          *bool          `json:"use_retained_program_state,omitempty"`
 	UseRetainedSchedulingInfo        *bool          `json:"use_retained_scheduling_info,omitempty"`
 	RetainedHostAttributeMask        int            `json:"retained_host_attribute_mask,omitempty"`
-	RetainedServiceAttributeMask     int            `json:"retained_service_attribute_mask,omitempty"`
-	IllegalObjectNameChars           string         `json:"illegal_object_name_chars,omitempty"`
-	IllegalMacroOutputChars          string         `json:"illegal_macro_output_chars,omitempty"`
-	UseRegexpMatching                *bool          `json:"use_regexp_matching,omitempty"`
-	UseTrueRegexpMatching            *bool          `json:"use_true_regexp_matching,omitempty"`
-	EnableEnvironmentMacros          *bool          `json:"enable_environment_macros,omitempty"`
-	KeepUnknownMacros                *bool          `json:"keep_unknown_macros,omitempty"`
-	UseTimezone                      string         `json:"use_timezone,omitempty"`
-	DateFormat                       string         `json:"date_format,omitempty"`
-	AdminEmail                       string         `json:"admin_email,omitempty"`
-	AdminPager                       string         `json:"admin_pager,omitempty"`
-	PassiveHostChecksAreSoft         *bool          `json:"passive_host_checks_are_soft,omitempty"`
-	TranslatePassiveHostChecks       *bool          `json:"translate_passive_host_checks,omitempty"`
-	GlobalHostEventHandler           string         `json:"global_host_event_handler,omitempty"`
-	GlobalServiceEventHandler        string         `json:"global_service_event_handler,omitempty"`
-	OCSPCommand                      string         `json:"ocsp_command,omitempty"`
-	OCHPCommand                      string         `json:"ochp_command,omitempty"`
-	OCSPTimeout                      time.Duration  `json:"ocsp_timeout,omitempty"`
-	OCHPTimeout                      time.Duration  `json:"ochp_timeout,omitempty"`
-	PerfdataTimeout                  time.Duration  `json:"perfdata_timeout,omitempty"`
-	HostPerfdata                     PerfdataExport `json:"host_perfdata,omitzero"`
-	ServicePerfdata                  PerfdataExport `json:"service_perfdata,omitzero"`
-	LogRotationMethod                string         `json:"log_rotation_method,omitempty"`
-	LogNotifications                 *bool          `json:"log_notifications,omitempty"`
-	LogServiceRetries                *bool          `json:"log_service_retries,omitempty"`
-	LogHostRetries                   *bool          `json:"log_host_retries,omitempty"`
-	LogEventHandlers                 *bool          `json:"log_event_handlers,omitempty"`
-	LogInitialStates                 *bool          `json:"log_initial_states,omitempty"`
-	LogCurrentStates                 *bool          `json:"log_current_states,omitempty"`
-	TimeChangeThreshold              time.Duration  `json:"time_change_threshold,omitempty"`
-	RetentionSchedulingHorizon       time.Duration  `json:"retention_scheduling_horizon,omitempty"`
+	// The same for what is changed for the whole installation, and for the notifications of a
+	// contact, about hosts and about services.
+	RetainedProcessMasks         AttributeMasks `json:"retained_process_masks,omitzero"`
+	RetainedContactMasks         AttributeMasks `json:"retained_contact_masks,omitzero"`
+	RetainedServiceAttributeMask int            `json:"retained_service_attribute_mask,omitempty"`
+	IllegalObjectNameChars       string         `json:"illegal_object_name_chars,omitempty"`
+	IllegalMacroOutputChars      string         `json:"illegal_macro_output_chars,omitempty"`
+	UseRegexpMatching            *bool          `json:"use_regexp_matching,omitempty"`
+	UseTrueRegexpMatching        *bool          `json:"use_true_regexp_matching,omitempty"`
+	EnableEnvironmentMacros      *bool          `json:"enable_environment_macros,omitempty"`
+	KeepUnknownMacros            *bool          `json:"keep_unknown_macros,omitempty"`
+	UseTimezone                  string         `json:"use_timezone,omitempty"`
+	DateFormat                   string         `json:"date_format,omitempty"`
+	AdminEmail                   string         `json:"admin_email,omitempty"`
+	AdminPager                   string         `json:"admin_pager,omitempty"`
+	PassiveHostChecksAreSoft     *bool          `json:"passive_host_checks_are_soft,omitempty"`
+	TranslatePassiveHostChecks   *bool          `json:"translate_passive_host_checks,omitempty"`
+	GlobalHostEventHandler       string         `json:"global_host_event_handler,omitempty"`
+	GlobalServiceEventHandler    string         `json:"global_service_event_handler,omitempty"`
+	OCSPCommand                  string         `json:"ocsp_command,omitempty"`
+	OCHPCommand                  string         `json:"ochp_command,omitempty"`
+	OCSPTimeout                  time.Duration  `json:"ocsp_timeout,omitempty"`
+	OCHPTimeout                  time.Duration  `json:"ochp_timeout,omitempty"`
+	PerfdataTimeout              time.Duration  `json:"perfdata_timeout,omitempty"`
+	HostPerfdata                 PerfdataExport `json:"host_perfdata,omitzero"`
+	ServicePerfdata              PerfdataExport `json:"service_perfdata,omitzero"`
+	LogRotationMethod            string         `json:"log_rotation_method,omitempty"`
+	LogNotifications             *bool          `json:"log_notifications,omitempty"`
+	LogServiceRetries            *bool          `json:"log_service_retries,omitempty"`
+	LogHostRetries               *bool          `json:"log_host_retries,omitempty"`
+	LogEventHandlers             *bool          `json:"log_event_handlers,omitempty"`
+	LogInitialStates             *bool          `json:"log_initial_states,omitempty"`
+	LogCurrentStates             *bool          `json:"log_current_states,omitempty"`
+	TimeChangeThreshold          time.Duration  `json:"time_change_threshold,omitempty"`
+	RetentionSchedulingHorizon   time.Duration  `json:"retention_scheduling_horizon,omitempty"`
 	// PredictiveHostDependencyChecks and PredictiveServiceDependencyChecks have the objects that
 	// one depends on checked before its contacts are notified. Not set means yes.
 	PredictiveHostDependencyChecks    *bool `json:"predictive_host_dependency_checks,omitempty"`
@@ -87,6 +91,21 @@ type GlobalSettings struct {
 	UseLargeInstallationTweaks     *bool         `json:"use_large_installation_tweaks,omitempty"`
 	WebsiteURL                     string        `json:"website_url,omitempty"`
 	Files                          MainFiles     `json:"files,omitzero"`
+}
+
+// AttributeMasks are the bits of the attributes not kept across restarts.
+type AttributeMasks struct {
+	Host    int `json:"host,omitempty"`
+	Service int `json:"service,omitempty"`
+}
+
+// Forgets reports whether a change of attr is lost at the next start.
+func (m AttributeMasks) Forgets(attr Attribute) bool {
+	mask := m.Service
+	if attr.ConcernsObject(ObjectHost) {
+		mask = m.Host
+	}
+	return uint64(max(mask, 0))&attr.ModifiedBit() != 0
 }
 
 // PerfdataExport tells what to do with the performance data of hosts, or of services, besides

@@ -248,7 +248,8 @@ var usedGlobals = words(`accept_passive_host_checks accept_passive_service_check
 	service_perfdata_process_empty_results perfdata_timeout ocsp_timeout ochp_timeout
 	use_large_installation_tweaks website_url freshness_check_interval log_current_states
 	time_change_threshold retention_scheduling_horizon auto_rescheduling_interval auto_rescheduling_window
-	cached_service_check_horizon`)
+	cached_service_check_horizon retained_process_host_attribute_mask retained_process_service_attribute_mask
+	retained_contact_host_attribute_mask retained_contact_service_attribute_mask use_syslog`)
 
 // quietGlobals tell where Nagios and Shinken keep their files, how their processes work, or ask for
 // what is always done here. No one misses them.
@@ -262,8 +263,7 @@ var quietGlobals = words(`log_file object_cache_file precached_object_file resou
 	max_service_check_spread max_host_check_spread
 	free_child_process_memory child_processes_fork_twice
 	check_for_updates bare_update_checks check_for_orphaned_services check_for_orphaned_hosts
-	event_broker_options retained_process_host_attribute_mask retained_process_service_attribute_mask
-	retained_contact_host_attribute_mask retained_contact_service_attribute_mask use_syslog
+	event_broker_options
 	use_aggressive_host_checking use_agressive_host_checking service_reaper_frequency bare_update_check
 	auth_file enable_failure_prediction prefix workdir config_base_dir modules_dir
 	triggers_dir packs_dir share_dir use_local_log log_level local_log idontcareaboutsecurity daemon_enabled

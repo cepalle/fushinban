@@ -210,3 +210,27 @@ func TestDelayedNotifications(t *testing.T) {
 		t.Fatalf("expected the PROBLEM after the delay, got %v", got)
 	}
 }
+
+func TestRetentionMasksOfProgramAndContacts(t *testing.T) {
+	d, _ := newLoadedScheduler(t, testNow, oneOfEach(domain.GlobalSettings{
+		RetainedProcessMasks: domain.AttributeMasks{Host: int(domain.ModActiveChecks), Service: int(domain.ModPassiveChecks)},
+		RetainedContactMasks: domain.AttributeMasks{Service: int(domain.ModNotifications)},
+	}), nil)
+	alice := overrideOwner{scope: domain.ScopeContact, contact: "alice"}
+	for _, c := range []struct {
+		owner overrideOwner
+		attr  domain.Attribute
+		kept  bool
+	}{
+		{programOwner, domain.AttrExecuteHostChecks, false},
+		{programOwner, domain.AttrExecuteServiceChecks, true},
+		{programOwner, domain.AttrAcceptPassiveService, false},
+		{programOwner, domain.AttrNotifications, true},
+		{alice, domain.AttrHostNotifications, true},
+		{alice, domain.AttrServiceNotifications, false},
+	} {
+		if got := d.retainsOverrideLocked(c.owner, c.attr); got != c.kept {
+			t.Errorf("%v %s: kept %v, want %v", c.owner.scope, c.attr, got, c.kept)
+		}
+	}
+}
