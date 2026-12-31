@@ -172,6 +172,8 @@ networkPolicy:
   # CIDR blocks permitted to reach Receiver NSCA :5667 when receiver.nsca.enabled is true.
   # When empty, defaults to private RFC1918 CIDRs (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).
   nscaAllowedCIDRs: []
+  # Same for SNMP traps, when receiver.snmpTraps.enabled is true.
+  snmpTrapAllowedCIDRs: []
   # NetworkPolicyPeer list permitted to reach Broker TCP Livestatus :6557 when broker.livestatus.enabled is true.
   livestatusAllowedFrom: []
   # Allow Poller egress to monitored targets and Reactionner egress to SMTP/webhook endpoints.
@@ -344,6 +346,15 @@ receiver:
       certFile: "tls.crt"
       keyFile: "tls.key"
       caFile: ""
+  # Reception of SNMP traps v1 and v2c, on port 162/UDP of the Service.
+  snmpTraps:
+    enabled: false
+    # Port inside the container, which has no right to open one below 1024.
+    port: 1162
+    # Secret whose key "community" lists the accepted communities, separated by commas.
+    secretName: ""
+    # Comma-separated CIDRs permitted to send traps. Empty accepts them all.
+    allowedCIDRs: ""
   service:
     type: ClusterIP
   extraEnv: []

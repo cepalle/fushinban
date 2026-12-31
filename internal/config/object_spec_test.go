@@ -514,6 +514,11 @@ define host {
 	action set_exit_code
 	value 1
 }`,
+		"snmptrap": `define snmptrap {
+	snmptrap_name extra_trap
+	trap_oid 1.3.6.1.6.3.1.1.5.3
+	state critical
+}`,
 		"discoveryrule": `define discoveryrule {
 	discoveryrule_name extra_rule
 	matches_ports 80

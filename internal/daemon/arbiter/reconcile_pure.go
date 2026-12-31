@@ -1099,6 +1099,7 @@ func planPhase2Jobs(in phase2PlanInput) phase2Plan {
 		}
 		if sat.cfg.Role == domain.RoleReceiver {
 			req.MaxCheckResultFileAge = in.cfg.GlobalSettings.MaxCheckResultFileAge
+			req.SNMPTraps = in.cfg.SNMPTrapConfig()
 		}
 		if sat.cfg.Role == domain.RoleScheduler && sat.active {
 			if slice, ok := slicesOf()[sat.cfg.Name]; ok {

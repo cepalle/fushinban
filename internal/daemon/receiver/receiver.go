@@ -34,6 +34,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/nsca"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/snmptrap"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
@@ -69,6 +70,7 @@ type Options struct {
 	LegacyStaticXORIV     bool
 	CommandFile           string
 	CheckResultPath       string
+	SNMPTraps             SNMPTrapOptions
 	MaxConcurrentForwards int
 	Clock                 clock.Clock
 	Logger                *slog.Logger
@@ -98,6 +100,10 @@ type Daemon struct {
 	nscaBoundAddr  string
 	routes         atomic.Pointer[routingSnapshot]
 	nscaSrv        atomic.Pointer[nsca.Server]
+	trapRules      atomic.Pointer[snmptrap.Rules]
+	trapBoundAddr  atomic.Pointer[string]
+	trapLoggedAt   atomic.Int64
+	traps          trapStats
 
 	spoolSeq atomic.Uint64
 	received atomic.Int64
@@ -119,6 +125,9 @@ func New(opts Options) (*Daemon, error) {
 	}
 	if opts.MaxConcurrentForwards <= 0 {
 		opts.MaxConcurrentForwards = max(defaultMaxConcurrentForwards, memlimit.Plugins())
+	}
+	if err := checkTrapOptions(&opts.SNMPTraps); err != nil {
+		return nil, err
 	}
 	logger := opts.Logger.With("daemon", opts.Name, "role", "receiver")
 
@@ -195,7 +204,7 @@ func (d *Daemon) NSCAStats() (nsca.Stats, bool) {
 func (d *Daemon) Run(ctx context.Context) error {
 	defer d.client.CloseIdleConnections()
 
-	if d.opts.NSCAAddr == "" && d.opts.CommandFile == "" && d.opts.CheckResultPath == "" {
+	if d.opts.NSCAAddr == "" && d.opts.CommandFile == "" && d.opts.CheckResultPath == "" && d.opts.SNMPTraps.Addr == "" {
 		<-ctx.Done()
 		return nil
 	}
@@ -240,6 +249,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 		g.Go(func() error {
 			return nscaSrv.Serve(gCtx, ln)
 		})
+	}
+
+	if d.opts.SNMPTraps.Addr != "" {
+		serve, err := d.listenSNMPTraps(gCtx)
+		if err != nil {
+			return err
+		}
+		g.Go(func() error { return serve(gCtx) })
 	}
 
 	if d.opts.CommandFile != "" {
@@ -1017,6 +1034,8 @@ func (d *Daemon) Info() domain.DaemonInfo {
 		errs += int64(ns.BadCRC + ns.StaleTimestamp + ns.Replayed + ns.TLSErrors)
 	}
 
+	errs += d.traps.refused.Load() + d.traps.dropped.Load()
+
 	return domain.DaemonInfo{
 		Name:          d.opts.Name,
 		Role:          domain.RoleReceiver,
@@ -1053,6 +1072,11 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err)
 		return
 	}
+	trapRules, err := snmptrap.New(req.SNMPTraps)
+	if err != nil {
+		rpc.WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+		return
+	}
 	maxSchedEpoch := req.SchedulerEpoch
 	for _, s := range req.Peers.Schedulers {
 		if s.SchedulerEpoch > maxSchedEpoch {
@@ -1071,6 +1095,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
 	d.active.Store(req.Active)
 	d.configHash = req.ConfigHash
+	d.trapRules.Store(trapRules)
 	if req.MaxCheckResultFileAge != nil {
 		d.maxResultAge = *req.MaxCheckResultFileAge
 	} else {

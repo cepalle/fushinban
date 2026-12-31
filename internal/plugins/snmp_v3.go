@@ -46,6 +46,8 @@ type snmpV3Config struct {
 	PrivPass        string
 	ContextEngineID []byte
 	ContextName     string
+	// traps is set to read notifications, which nothing asked for, in place of answers.
+	traps *TrapDecoder
 }
 
 type snmpUSMParams struct {
@@ -615,7 +617,7 @@ func decodeSNMPv3Packet(raw []byte, v3 snmpV3Config, verifyAuth bool) (snmpV3Pac
 		if pkt.MsgFlags&snmpFlagAuth == 0 {
 			return pkt, errors.New("SNMPv3 agent responded without authentication flag")
 		}
-		authKul, _, err := snmpDeriveLocalizedKey(v3.AuthPass, pkt.USM.EngineID, v3.AuthProto)
+		authKul, _, err := v3.localizedKey(v3.AuthPass, pkt.USM.EngineID)
 		if err != nil {
 			return pkt, err
 		}
@@ -634,7 +636,7 @@ func decodeSNMPv3Packet(raw []byte, v3 snmpV3Config, verifyAuth bool) (snmpV3Pac
 		if v3.SecLevel != "authPriv" || pkt.MsgFlags&snmpFlagPriv == 0 {
 			return pkt, errors.New("unexpected encrypted SNMPv3 msgData")
 		}
-		privKul, _, err := snmpDeriveLocalizedKey(v3.PrivPass, pkt.USM.EngineID, v3.AuthProto)
+		privKul, _, err := v3.localizedKey(v3.PrivPass, pkt.USM.EngineID)
 		if err != nil {
 			return pkt, err
 		}
@@ -671,7 +673,11 @@ func decodeSNMPv3Packet(raw []byte, v3 snmpV3Config, verifyAuth bool) (snmpV3Pac
 		return pkt, fmt.Errorf("invalid SNMPv3 PDU: %w", err)
 	}
 	pkt.PDUTag = pduTag
-	if pduTag != snmpPDUGetResponse && pduTag != snmpPDUReport && pduTag != snmpPDUGetRequest {
+	expected := pduTag == snmpPDUGetResponse || pduTag == snmpPDUReport || pduTag == snmpPDUGetRequest
+	if v3.traps != nil {
+		expected = pduTag == snmpPDUTrapV2
+	}
+	if !expected {
 		return pkt, fmt.Errorf("unexpected SNMPv3 PDU tag 0x%02x", pduTag)
 	}
 

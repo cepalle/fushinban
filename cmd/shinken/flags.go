@@ -23,10 +23,12 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/api"
 	"github.com/cepalle/shinken-go/internal/daemon/reactionner"
+	"github.com/cepalle/shinken-go/internal/daemon/receiver"
 	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/nsca"
 	"github.com/cepalle/shinken-go/internal/packs"
+	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
@@ -1024,6 +1026,50 @@ func (c *nscaFlags) prepareWithLogger(logger *slog.Logger) (allowedCIDRs []netip
 		logger.Warn("NSCA legacy static XOR IV mode enabled (reuses init IV per packet for send_nsca compatibility; prefer TLS)")
 	}
 	return allowedCIDRs, tlsCfg, nil
+}
+
+type snmpTrapFlags struct {
+	Addr         string
+	Community    string
+	UsersFile    string
+	AllowedCIDRs string
+}
+
+func addSNMPTrapFlags(fs *flag.FlagSet) *snmpTrapFlags {
+	cfg := &snmpTrapFlags{}
+	fs.StringVar(&cfg.Addr, "snmp-trap-addr", envStr("SHINKEN_SNMP_TRAP_ADDR", ""), "UDP listen address for SNMP traps, e.g. :162 (empty disables)")
+	fs.StringVar(&cfg.Community, "snmp-trap-community", envStr("SHINKEN_SNMP_TRAP_COMMUNITY", ""), "comma-separated communities accepted for SNMP v1 and v2c traps (empty refuses them)")
+	fs.StringVar(&cfg.UsersFile, "snmp-trap-users-file", envStr("SHINKEN_SNMP_TRAP_USERS_FILE", ""), "file with the createUser lines of snmptrapd.conf, for SNMPv3 traps")
+	fs.StringVar(&cfg.AllowedCIDRs, "snmp-trap-allowed-cidrs", envStr("SHINKEN_SNMP_TRAP_ALLOWED_CIDRS", ""), "comma-separated CIDR prefixes/IPs allowed to send SNMP traps")
+	return cfg
+}
+
+func (c *snmpTrapFlags) prepare() (receiver.SNMPTrapOptions, error) {
+	out := receiver.SNMPTrapOptions{Addr: strings.TrimSpace(c.Addr)}
+	if out.Addr == "" {
+		return out, nil
+	}
+	var err error
+	if out.AllowedCIDRs, err = parseCIDRList(c.AllowedCIDRs); err != nil {
+		return out, fmt.Errorf("parse --snmp-trap-allowed-cidrs: %w", err)
+	}
+	var users []plugins.TrapUser
+	if c.UsersFile != "" {
+		f, err := os.Open(c.UsersFile)
+		if err != nil {
+			return out, fmt.Errorf("open --snmp-trap-users-file: %w", err)
+		}
+		defer func() { _ = f.Close() }()
+		if users, err = plugins.ReadTrapUsers(f); err != nil {
+			return out, fmt.Errorf("read %s: %w", c.UsersFile, err)
+		}
+	}
+	communities := splitCSV(c.Community)
+	if len(communities) == 0 && len(users) == 0 {
+		return out, errors.New("receiving SNMP traps needs --snmp-trap-community / SHINKEN_SNMP_TRAP_COMMUNITY, or --snmp-trap-users-file / SHINKEN_SNMP_TRAP_USERS_FILE")
+	}
+	out.Decoder, err = plugins.NewTrapDecoder(communities, users)
+	return out, err
 }
 
 type notifierFlags struct {

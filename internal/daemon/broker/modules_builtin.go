@@ -28,6 +28,8 @@ func init() {
 	RegisterModuleFactory("service-perfdata", func() BrokerModule { return &perfdataFileModule{name: "service-perfdata", mode: "service"} })
 	RegisterModuleFactory("host-perfdata", func() BrokerModule { return &perfdataFileModule{name: "host-perfdata", mode: "host"} })
 	RegisterModuleFactory("syslog", func() BrokerModule { return &syslogModule{} })
+	RegisterModuleFactory("graphite", func() BrokerModule { return &graphiteModule{} })
+	RegisterModuleFactory("influxdb", func() BrokerModule { return &influxModule{} })
 }
 
 type auditLogModule struct {

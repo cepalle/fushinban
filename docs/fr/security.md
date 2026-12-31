@@ -63,6 +63,7 @@ Derrière un proxy, listez ses adresses dans `SHINKEN_TRUSTED_PROXIES`, pour que
 | --- | --- | --- |
 | Livestatus | Cette machine seulement | `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, ou des certificats avec `SHINKEN_LIVESTATUS_TLS_CA` |
 | NSCA | Cette machine seulement | `SHINKEN_NSCA_ALLOWED_CIDRS`, `SHINKEN_NSCA_TLS_CERT` |
+| Traps SNMP | Non reçus | `SHINKEN_SNMP_TRAP_ADDR`, `SHINKEN_SNMP_TRAP_ALLOWED_CIDRS` |
 | Alertes vers des adresses privées | Refusées | `SHINKEN_NOTIFIER_ALLOWED_CIDRS` |
 | Découverte d'adresses privées | Refusée | `SHINKEN_DISCOVERY_ALLOWED_CIDRS` |
 | Contrôles de la machine du Poller | Refusés | `SHINKEN_ALLOW_LOOPBACK_PROBES` |

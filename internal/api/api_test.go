@@ -1408,7 +1408,7 @@ func TestAPI_MonitoringPacksListAndInstall(t *testing.T) {
 	adminTok, opTok, viewerTok := seedTestUsers(t, srv, st)
 	handler := srv.Handler()
 
-	// GET /api/v1/packs returns all 12 built-in monitoring packs initially uninstalled.
+	// GET /api/v1/packs returns all 15 built-in monitoring packs initially uninstalled.
 	rec := doAPIReq(handler, http.MethodGet, "/api/v1/packs", viewerTok, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/packs failed: %d %s", rec.Code, rec.Body.String())
@@ -1417,8 +1417,8 @@ func TestAPI_MonitoringPacksListAndInstall(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &packList); err != nil {
 		t.Fatalf("decode packs: %v", err)
 	}
-	if len(packList) != 12 {
-		t.Fatalf("expected 12 built-in packs, got %d", len(packList))
+	if len(packList) != 15 {
+		t.Fatalf("expected 15 built-in packs, got %d", len(packList))
 	}
 	for _, p := range packList {
 		if p.Installed {

@@ -2,7 +2,7 @@
 
 # Checks
 
-Shinken-Go has 22 checks built in: no plugin to install, no interpreter to start. Your own Nagios plugins also work.
+Shinken-Go has 25 checks built in: no plugin to install, no interpreter to start. Your own Nagios plugins also work.
 
 ## Use a check
 
@@ -50,20 +50,73 @@ By default, checks refuse to probe the loopback addresses. Set `--allow-loopback
 | `check_nrpe` | A command run by an NRPE agent | `-H`, `-p`, `-c` command, `-a` arguments, `-n` without encryption, `-S`, `-k`, `-2`, `-3` protocol version |
 | `check_snmp` | A value read over SNMP | `-H`, `-p`, `-P` version `1`, `2c` or `3`, `-C` community, `-o` OIDs, `-s` text, `--regex`, `--eregex`, `-l` name, `-u` unit, `-r` retries, `-m` |
 | `check_postgres` | A PostgreSQL server | `-H`, `-p`, `-d` or `--database`, `-U` or `--user`, `--password`, `--sslmode`, `--mode` |
+| `check_mysql` | A MySQL or MariaDB server | `-H`, `-p`, `-d` or `--database`, `-U` or `--user`, `--password`, `--sslmode`, `--mode`, `--metric`, `--expect` |
 | `check_redis` | A Redis server | `-H`, `-p`, `-S`, `-k`, `--user`, `--password`, `--mode`, `--metric`, `--expect` |
+| `check_winrm` | A Windows server, without an agent | `-H`, `-p`, `-U` or `--user`, `--password`, `--auth`, `--plain`, `-k`, `--mode`, `--name`, `--exclude`, `--query`, `--metric`, `--namespace` |
+| `check_vmware` | A vCenter, or a lone ESXi host | `-H`, `-p`, `-U` or `--user`, `--password`, `-k`, `--mode`, `--name` |
 
 SNMPv3 also takes `-U` or `--username`, `-L` for the level (`noAuthNoPriv`, `authNoPriv` or `authPriv`), `-a` and `-A` for the authentication, `-x` and `-X` for the encryption, and `-E` and `-n` for the context.
 
 ### Databases
 
-`check_postgres --mode` is `ping`, `connections`, `replication-lag`, `database-size` or `tx-age`. `check_redis --mode` is `ping` or `info`.
+`check_postgres --mode` and `check_mysql --mode` are `ping`, `connections`, `replication-lag`, `database-size` or `tx-age`. `check_mysql --mode status` also reads one line of `SHOW GLOBAL STATUS`, named by `--metric`. `check_redis --mode` is `ping` or `info`.
 
-Both connect directly, without an agent. Create a user for the monitoring, and give it `pg_monitor`: without it, the long transactions of other users are invisible, and `tx-age` answers UNKNOWN.
+All connect directly, without an agent. Create a user for the monitoring, and give it the rights below: without them, the long transactions of other users are invisible, and `tx-age` answers UNKNOWN.
+
+PostgreSQL:
 
 ```sql
 CREATE ROLE shinken LOGIN PASSWORD '...';
 GRANT pg_monitor TO shinken;
 ```
+
+MySQL and MariaDB:
+
+```sql
+CREATE USER shinken IDENTIFIED BY '...';
+GRANT PROCESS, REPLICATION CLIENT ON *.* TO shinken;
+```
+
+### Windows
+
+`check_winrm` reads the management data of Windows through its remote management service, WinRM. Its modes:
+
+| Value of `--mode` | What it tests |
+| --- | --- |
+| `cpu` | The processor load |
+| `memory` | The memory used |
+| `disk` | Every local disk, or those in `--name` |
+| `services` | The services in `--name` must run. Without it, no automatic service must have ended with an error |
+| `uptime` | The time since the last start: `-w 600:` warns after a restart |
+| `query` | A WQL query of yours in `--query`: the number of results, or the property in `--metric` |
+
+`--exclude` ignores disks or services. On the server, open WinRM over HTTPS, and give the user the right to read:
+
+```powershell
+winrm quickconfig -transport:https
+Add-LocalGroupMember -Group "Remote Management Users" -Member shinken
+```
+
+Windows also asks for a right on the data itself: in `wmimgmt.msc`, give this user "Enable Account" and "Remote Enable" on `Root\CIMV2`. The list of services is only complete for an administrator.
+
+The sign-in uses NTLM. `--auth basic` sends the password itself: only use it over HTTPS. Windows refuses `--plain`, which is HTTP, unless you allow unencrypted messages.
+
+With NSClient++ on the server, use `check_nrpe` instead.
+
+### VMware
+
+`check_vmware` reads the API of vSphere, on a vCenter or on a lone ESXi host. Its modes:
+
+| Value of `--mode` | What it tests |
+| --- | --- |
+| `host` | Each ESXi host is connected, out of maintenance, and in good health |
+| `cpu`, `memory` | What each ESXi host uses |
+| `datastore` | How full each datastore is |
+| `vm` | The heartbeat of the virtual machines. Those named by `--name` must also be on |
+| `snapshots` | The age of the snapshots |
+| `alarms` | The alarms of vSphere that nobody has acknowledged |
+
+`--name` restricts the check to the objects with this name, and accepts `*` and `?`. The read-only role on the whole inventory is enough for the user.
 
 ## Cloud
 
@@ -148,13 +201,17 @@ Units depend on the check:
 | `check_dns`, `check_json --time-warn`, `check_cloudflare` | seconds | none |
 | `check_tcp` | milliseconds | 200 and 1000 |
 | `check_icmp` | milliseconds and losses | `200,20%` and `500,60%` |
-| `check_redis --mode ping`, `check_postgres --mode ping` | milliseconds | none |
+| `check_redis --mode ping`, `check_postgres --mode ping`, `check_mysql --mode ping` | milliseconds | none |
 | `check_tls`, `check_ovh --mode domain` | days left | 30 and 7 |
 | `check_smtp --cert-warn` | days left | none |
-| `check_postgres --mode connections` | % of the maximum | 80 and 95 |
-| `check_postgres --mode replication-lag` | seconds | 30 and 120 |
-| `check_postgres --mode tx-age` | seconds | 60 and 300 |
-| `check_postgres --mode database-size` | bytes | none |
+| `check_postgres --mode connections`, `check_mysql --mode connections` | % of the maximum | 80 and 95 |
+| `check_postgres --mode replication-lag`, `check_mysql --mode replication-lag` | seconds | 30 and 120 |
+| `check_postgres --mode tx-age`, `check_mysql --mode tx-age` | seconds | 60 and 300 |
+| `check_postgres --mode database-size`, `check_mysql --mode database-size` | bytes | none |
+| `check_winrm --mode cpu`, `check_winrm --mode memory` | % used | 85 and 95 |
+| `check_winrm --mode disk`, `check_vmware --mode cpu`, `check_vmware --mode memory`, `check_vmware --mode datastore` | % used | 80 and 90 |
+| `check_winrm --mode uptime` | seconds | none |
+| `check_vmware --mode snapshots` | days | 3 and 7 |
 | `check_aws --mode cloudwatch`, `check_gcp --mode monitoring`, `check_azure --mode monitor` | those of the metric | none |
 
 Days left are plain numbers, not ranges.

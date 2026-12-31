@@ -41,6 +41,7 @@ D'autres programmes peuvent envoyer des résultats au lieu d'être contrôlés. 
 | NSCA v2 et v3 | `--nsca-addr`, par défaut `127.0.0.1:5667` |
 | Fichier de commandes (`nagios.cmd`) | `--command-file /var/run/shinken/nagios.cmd` |
 | Dossier de résultats de Nagios 4 | `--check-result-path` |
+| Traps SNMP v1, v2c et v3 | `--snmp-trap-addr` : voir [Traps SNMP](#traps-snmp) |
 
 ### NSCA
 
@@ -53,6 +54,49 @@ Définissez `SHINKEN_NSCA_PASSWORD`, et la même méthode que dans `send_nsca.cf
 | `14`, `15`, `16` | Rijndael (AES). Prenez `14` avec `send_nsca` |
 
 Pour écouter sur le réseau, utilisez TLS (`SHINKEN_NSCA_TLS_CERT` et `SHINKEN_NSCA_TLS_KEY`), ou acceptez le trafic en clair avec `SHINKEN_ALLOW_INSECURE_NSCA=true` et limitez les émetteurs avec `SHINKEN_NSCA_ALLOWED_CIDRS`.
+
+### Traps SNMP
+
+Un équipement peut signaler de lui-même qu'il s'est passé quelque chose. Choisissez où écouter, et qui croire :
+
+```bash
+SHINKEN_SNMP_TRAP_ADDR=:162
+SHINKEN_SNMP_TRAP_COMMUNITY=my-community
+SHINKEN_SNMP_TRAP_ALLOWED_CIDRS=10.0.0.0/8
+```
+
+Dites ensuite, dans la configuration, ce que chaque trap veut dire :
+
+```cfg
+define snmptrap {
+    snmptrap_name       link-down
+    trap_oid            1.3.6.1.6.3.1.1.5.3
+    service_description Network
+    state               critical
+    output              Port $1 is down
+}
+define snmptrap {
+    snmptrap_name       link-up
+    trap_oid            1.3.6.1.6.3.1.1.5.4
+    service_description Network
+    state               ok
+    output              Port $1 is up
+}
+```
+
+| Directive | Sens |
+| --- | --- |
+| `trap_oid` | OID du trap. `1.3.6.1.4.1.9.*` couvre tout ce qui est en dessous, et `*` tous les traps. L'objet le plus précis l'emporte |
+| `state` | `ok`, `warning`, `critical` ou `unknown`, ou bien `up` et `down` pour un hôte |
+| `service_description` | Service qui reçoit le résultat, avec `passive_checks_enabled 1`. Sans elle, le résultat est celui de l'hôte |
+| `host_name` | Hôte concerné. Sans elle, celui dont l'`address` est celle de l'équipement |
+| `variable`, `variable_matches` | Seulement les traps dont une variable, donnée par sa position ou son OID, correspond à une expression régulière |
+| `output` | Texte du résultat : `$1` est la première variable, `$*` toutes, `$O` l'OID et `$A` l'adresse de l'équipement |
+
+- Un trap dont aucun objet ne parle est seulement compté. Le journal du Receiver le dit, une fois par minute au plus.
+- Pour SNMPv3, `SHINKEN_SNMP_TRAP_USERS_FILE` nomme un fichier qui contient les lignes `createUser` de `snmptrapd.conf` : `createUser alice SHA256 "password" AES "password"`. Les versions 1 et 2c envoient leur communauté en clair : préférez la version 3 sur un réseau que vous ne maîtrisez pas.
+- Les demandes « inform » reçoivent une réponse en version 2c. La version 3 n'accepte que les traps.
+- Les traps se perdent quand le réseau tombe. Gardez un contrôle régulier pour ce qui compte, ou utilisez `check_freshness`.
 
 ## Commandes externes
 
@@ -101,6 +145,34 @@ Pour écrire `objects.cache` une seule fois, sans Broker :
 ```bash
 shinken objects-cache --config-dir /etc/shinken --output /tmp/objects.cache
 ```
+
+## Graphite et InfluxDB
+
+Deux modules du Broker envoient chaque mesure à une base de séries temporelles, en plus des graphiques intégrés :
+
+```bash
+shinken broker \
+  --modules graphite,influxdb \
+  --module-config graphite.addr=graphite.example.com:2003 \
+  --module-config influxdb.url=https://influxdb.example.com:8086 \
+  --module-config influxdb.org=ops \
+  --module-config influxdb.bucket=shinken \
+  --module-config influxdb.token_file=/run/secrets/influxdb-token
+```
+
+| Réglage | Sens |
+| --- | --- |
+| `graphite.addr` | Adresse de Carbon. Le port est `2003` si vous n'en donnez pas |
+| `graphite.network` | `tcp` (par défaut) ou `udp` |
+| `graphite.prefix` | Texte placé devant chaque chemin. Les chemins sont `prefix.host.service.metric`, avec `__HOST__` comme service pour les contrôles d'hôtes |
+| `graphite.thresholds` | `true` envoie aussi les seuils : `metric_warn`, `metric_crit`, `metric_min` et `metric_max` |
+| `influxdb.url` | Adresse d'InfluxDB, `http://127.0.0.1:8086` par défaut |
+| `influxdb.bucket`, `influxdb.org`, `influxdb.token` | Pour InfluxDB 2 et 3 |
+| `influxdb.database`, `influxdb.username`, `influxdb.password`, `influxdb.retention_policy` | Pour InfluxDB 1, VictoriaMetrics et d'autres |
+| `influxdb.measurement` | Nom de la mesure, `perfdata` par défaut |
+| `graphite.timeout`, `influxdb.timeout` | Attente maximale d'une réponse, `5s` par défaut |
+
+`token_file` et `password_file` lisent le secret dans un fichier. Quand le serveur ne répond pas, les mesures attendent en mémoire et partent dès son retour ; les plus anciennes sont abandonnées si cela dure trop. Les contrôles et les alertes ne l'attendent jamais.
 
 ## Prometheus
 

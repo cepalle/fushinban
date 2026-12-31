@@ -719,7 +719,11 @@ func handleLegacyModule(b *config.RawBlock, report *MigrationReport) {
 		mapped = "Built-in Broker module `perfdata-file` (enable via SHINKEN_BROKER_MODULES=perfdata-file)"
 	case strings.Contains(modType, "syslog") || strings.Contains(lowerName, "syslog"):
 		mapped = "Built-in Broker module `syslog` (enable via SHINKEN_BROKER_MODULES=syslog)"
-	case strings.Contains(modType, "graphite") || strings.Contains(modType, "influx") || strings.Contains(modType, "npcd") || strings.Contains(modType, "pnp"):
+	case strings.Contains(modType, "graphite"):
+		mapped = "Built-in Broker module `graphite` (enable via SHINKEN_BROKER_MODULES=graphite)"
+	case strings.Contains(modType, "influx"):
+		mapped = "Built-in Broker module `influxdb` (enable via SHINKEN_BROKER_MODULES=influxdb)"
+	case strings.Contains(modType, "npcd") || strings.Contains(modType, "pnp"):
 		mapped = "Built-in PostgreSQL perfdata_points + hourly rollups (perfdata_hourly) + Prometheus /metrics"
 	case strings.Contains(modType, "log"):
 		mapped = "Built-in structured slog + PostgreSQL state_history & audit_log"

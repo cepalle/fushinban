@@ -120,7 +120,8 @@ Pour revenir en arrière, arrêtez Shinken-Go et relancez l'ancien service : rie
 | `webui`, `webui2` | La Console web |
 | `pickle-retention-file`, `mongodb`, `sqlitedb` | La base de données |
 | `nsca`, `named-pipe`, `ws-arbiter` | Les [résultats passifs](./integrations.md#résultats-passifs) |
-| `graphite`, `influxdb`, `npcdmod`, `pnp` | Graphiques intégrés, `/metrics`, et [fichiers de données de performance](./integrations.md#fichiers-pour-dautres-outils) |
+| `graphite`, `influxdb` | [Modules du Broker](./integrations.md#graphite-et-influxdb) du même nom |
+| `npcdmod`, `pnp` | Graphiques intégrés, `/metrics`, et [fichiers de données de performance](./integrations.md#fichiers-pour-dautres-outils) |
 | `status-dat`, `objects-cache`, `retention-dat`, `nagios-log`, `simple-log`, `syslog` | [Modules du Broker](./integrations.md#fichiers-pour-dautres-outils) du même nom |
 | `auth-htpasswd` | `--htpasswd-file` |
 | `ldap`, `active-directory-ui`, `auth-cfg-password` | Comptes locaux, ou [connexion unique](./security.md#connexion-unique) |

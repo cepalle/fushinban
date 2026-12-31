@@ -127,6 +127,8 @@ type configCatalog struct {
 	dirtyGraphSvcs  map[domain.ServiceKey]struct{}
 	// maintenanceObjects are the objects that each maintenance_period is for.
 	maintenanceObjects map[string][]checkKey
+	// maintenanceProbed are the objects that have a maintenance check.
+	maintenanceProbed []checkKey
 	ruleBook
 }
 
@@ -134,6 +136,8 @@ type configCatalog struct {
 // annotations (downtimes, acknowledgements, comments). Guarded by Daemon.mu.
 type checkEngine struct {
 	checkQueue
+	// maintenanceChecks are the checks that tell whether an object is in maintenance.
+	maintenanceChecks checkQueue
 	downtimeBook
 	lastSnapshots map[checkKey]time.Time
 	ackBook
@@ -362,6 +366,7 @@ func New(opts Options) (*Daemon, error) {
 		},
 		checkEngine: checkEngine{
 			checkQueue:           newCheckQueue(),
+			maintenanceChecks:    newCheckQueue(),
 			downtimeBook:         newDowntimeBook(),
 			ackBook:              newAckBook(),
 			operatorSettings:     newOperatorSettings(),
@@ -507,7 +512,7 @@ func (d *Daemon) DrainForShutdown(ctx context.Context, timeout time.Duration) {
 	d.draining.Store(true)
 	d.active = false
 	d.activeAtomic.Store(false)
-	d.checkQueue = newCheckQueue()
+	d.checkQueue, d.maintenanceChecks = newCheckQueue(), newCheckQueue()
 	d.alerts.clearWaiting()
 	prevCommit := d.lastBrokDone
 	d.notifyCheckWaitersLocked()
@@ -641,9 +646,10 @@ func (d *Daemon) tick() {
 	}
 	if d.active {
 		arbiterLog = d.noteArbiterSilenceLocked(fx.now)
-		prevQueued := d.checkHeapCountLocked()
+		prevQueued := d.checkHeapCountLocked() + d.maintenanceChecks.checkHeapCountLocked()
 		d.requeueExpiredCheckLeasesLocked(fx.now)
-		if d.checkHeapCountLocked() > prevQueued {
+		d.maintenanceChecks.requeueExpiredCheckLeasesLocked(fx.now)
+		if d.checkHeapCountLocked()+d.maintenanceChecks.checkHeapCountLocked() > prevQueued {
 			d.notifyCheckWaitersLocked()
 		}
 		d.scheduleMaintenanceLocked(fx)
@@ -774,7 +780,7 @@ func (d *Daemon) demoteLocked() {
 	d.freshSvcs = nil
 	d.lastFreshnessTrigger = make(map[checkKey]time.Time)
 
-	d.checkQueue = newCheckQueue()
+	d.checkQueue, d.maintenanceChecks = newCheckQueue(), newCheckQueue()
 	d.alerts.clearWaiting()
 	d.lastOutboxSweep = time.Time{}
 	d.owned = ownership{}
@@ -813,6 +819,7 @@ func (d *Daemon) demoteLocked() {
 
 func (d *Daemon) shrinkHighChurnLocked() {
 	d.shrinkLocked()
+	d.maintenanceChecks.shrinkLocked()
 	d.alerts.shrink()
 	if len(d.downtimes) == 0 && d.downtimesPeak > shrinkThreshold {
 		d.downtimes = make(map[string]domain.Downtime)
@@ -822,8 +829,8 @@ func (d *Daemon) shrinkHighChurnLocked() {
 
 func (d *Daemon) syncQueueStatsLocked() {
 	d.needsConfig.Store(d.needsConfigLocked())
-	d.statChecksScheduled.Store(int64(d.checkHeapCountLocked()))
-	d.statChecksInFlight.Store(int64(len(d.inflight)))
+	d.statChecksScheduled.Store(int64(d.checkHeapCountLocked() + d.maintenanceChecks.checkHeapCountLocked()))
+	d.statChecksInFlight.Store(int64(len(d.inflight) + len(d.maintenanceChecks.inflight)))
 	waiting := int64(d.alerts.waitingCount())
 	d.statActionsQueued.Store(waiting)
 	if d.mayAlertLocked(d.clk.Now()) {

@@ -1,6 +1,6 @@
 # Contrôles
 
-Shinken-Go intègre 22 contrôles : aucun plugin à installer, aucun interpréteur à démarrer. Vos propres plugins Nagios fonctionnent aussi.
+Shinken-Go intègre 25 contrôles : aucun plugin à installer, aucun interpréteur à démarrer. Vos propres plugins Nagios fonctionnent aussi.
 
 ## Utiliser un contrôle
 
@@ -48,20 +48,73 @@ Par défaut, les contrôles refusent de sonder les adresses de bouclage. Utilise
 | `check_nrpe` | Une commande exécutée par un agent NRPE | `-H`, `-p`, `-c` commande, `-a` arguments, `-n` sans chiffrement, `-S`, `-k`, `-2`, `-3` version du protocole |
 | `check_snmp` | Une valeur lue par SNMP | `-H`, `-p`, `-P` version `1`, `2c` ou `3`, `-C` communauté, `-o` OID, `-s` texte, `--regex`, `--eregex`, `-l` nom, `-u` unité, `-r` essais, `-m` |
 | `check_postgres` | Un serveur PostgreSQL | `-H`, `-p`, `-d` ou `--database`, `-U` ou `--user`, `--password`, `--sslmode`, `--mode` |
+| `check_mysql` | Un serveur MySQL ou MariaDB | `-H`, `-p`, `-d` ou `--database`, `-U` ou `--user`, `--password`, `--sslmode`, `--mode`, `--metric`, `--expect` |
 | `check_redis` | Un serveur Redis | `-H`, `-p`, `-S`, `-k`, `--user`, `--password`, `--mode`, `--metric`, `--expect` |
+| `check_winrm` | Un serveur Windows, sans agent | `-H`, `-p`, `-U` ou `--user`, `--password`, `--auth`, `--plain`, `-k`, `--mode`, `--name`, `--exclude`, `--query`, `--metric`, `--namespace` |
+| `check_vmware` | Un vCenter, ou un hôte ESXi seul | `-H`, `-p`, `-U` ou `--user`, `--password`, `-k`, `--mode`, `--name` |
 
 SNMPv3 prend aussi `-U` ou `--username`, `-L` pour le niveau (`noAuthNoPriv`, `authNoPriv` ou `authPriv`), `-a` et `-A` pour l'authentification, `-x` et `-X` pour le chiffrement, et `-E` et `-n` pour le contexte.
 
 ### Bases de données
 
-`check_postgres --mode` vaut `ping`, `connections`, `replication-lag`, `database-size` ou `tx-age`. `check_redis --mode` vaut `ping` ou `info`.
+`check_postgres --mode` et `check_mysql --mode` valent `ping`, `connections`, `replication-lag`, `database-size` ou `tx-age`. `check_mysql --mode status` lit aussi une ligne de `SHOW GLOBAL STATUS`, nommée par `--metric`. `check_redis --mode` vaut `ping` ou `info`.
 
-Les deux se connectent directement, sans agent. Créez un utilisateur pour la surveillance, et donnez-lui `pg_monitor` : sans ce rôle, les transactions longues des autres utilisateurs sont invisibles, et `tx-age` répond UNKNOWN.
+Tous se connectent directement, sans agent. Créez un utilisateur pour la surveillance, et donnez-lui les droits ci-dessous : sans eux, les transactions longues des autres utilisateurs sont invisibles, et `tx-age` répond UNKNOWN.
+
+PostgreSQL :
 
 ```sql
 CREATE ROLE shinken LOGIN PASSWORD '...';
 GRANT pg_monitor TO shinken;
 ```
+
+MySQL et MariaDB :
+
+```sql
+CREATE USER shinken IDENTIFIED BY '...';
+GRANT PROCESS, REPLICATION CLIENT ON *.* TO shinken;
+```
+
+### Windows
+
+`check_winrm` lit les données de gestion de Windows par son service d'administration à distance, WinRM. Ses modes :
+
+| Valeur de `--mode` | Ce qu'il teste |
+| --- | --- |
+| `cpu` | La charge du processeur |
+| `memory` | La mémoire utilisée |
+| `disk` | Chaque disque local, ou ceux de `--name` |
+| `services` | Les services de `--name` doivent tourner. Sans cette option, aucun service automatique ne doit s'être arrêté sur une erreur |
+| `uptime` | Le temps depuis le dernier démarrage : `-w 600:` prévient après un redémarrage |
+| `query` | Votre requête WQL dans `--query` : le nombre de résultats, ou la propriété de `--metric` |
+
+`--exclude` ignore des disques ou des services. Sur le serveur, ouvrez WinRM en HTTPS, et donnez à l'utilisateur le droit de lire :
+
+```powershell
+winrm quickconfig -transport:https
+Add-LocalGroupMember -Group "Remote Management Users" -Member shinken
+```
+
+Windows demande aussi un droit sur les données elles-mêmes : dans `wmimgmt.msc`, donnez à cet utilisateur « Activer le compte » et « Appel à distance autorisé » sur `Root\CIMV2`. La liste des services n'est complète que pour un administrateur.
+
+La connexion utilise NTLM. `--auth basic` envoie le mot de passe lui-même : ne l'utilisez qu'en HTTPS. Windows refuse `--plain`, c'est-à-dire HTTP, sauf si vous autorisez les messages non chiffrés.
+
+Avec NSClient++ sur le serveur, utilisez plutôt `check_nrpe`.
+
+### VMware
+
+`check_vmware` lit l'API de vSphere, sur un vCenter ou sur un hôte ESXi seul. Ses modes :
+
+| Valeur de `--mode` | Ce qu'il teste |
+| --- | --- |
+| `host` | Chaque hôte ESXi est connecté, hors maintenance, et en bonne santé |
+| `cpu`, `memory` | Ce que chaque hôte ESXi utilise |
+| `datastore` | Le remplissage de chaque banque de données |
+| `vm` | Le signal de vie des machines virtuelles. Celles nommées par `--name` doivent aussi être allumées |
+| `snapshots` | L'âge des instantanés |
+| `alarms` | Les alarmes de vSphere que personne n'a acquittées |
+
+`--name` limite le contrôle aux objets de ce nom, et accepte `*` et `?`. Le rôle en lecture seule sur tout l'inventaire suffit à l'utilisateur.
 
 ## Cloud
 
@@ -146,13 +199,17 @@ Les unités dépendent du contrôle :
 | `check_dns`, `check_json --time-warn`, `check_cloudflare` | secondes | aucun |
 | `check_tcp` | millisecondes | 200 et 1000 |
 | `check_icmp` | millisecondes et pertes | `200,20%` et `500,60%` |
-| `check_redis --mode ping`, `check_postgres --mode ping` | millisecondes | aucun |
+| `check_redis --mode ping`, `check_postgres --mode ping`, `check_mysql --mode ping` | millisecondes | aucun |
 | `check_tls`, `check_ovh --mode domain` | jours restants | 30 et 7 |
 | `check_smtp --cert-warn` | jours restants | aucun |
-| `check_postgres --mode connections` | % du maximum | 80 et 95 |
-| `check_postgres --mode replication-lag` | secondes | 30 et 120 |
-| `check_postgres --mode tx-age` | secondes | 60 et 300 |
-| `check_postgres --mode database-size` | octets | aucun |
+| `check_postgres --mode connections`, `check_mysql --mode connections` | % du maximum | 80 et 95 |
+| `check_postgres --mode replication-lag`, `check_mysql --mode replication-lag` | secondes | 30 et 120 |
+| `check_postgres --mode tx-age`, `check_mysql --mode tx-age` | secondes | 60 et 300 |
+| `check_postgres --mode database-size`, `check_mysql --mode database-size` | octets | aucun |
+| `check_winrm --mode cpu`, `check_winrm --mode memory` | % utilisé | 85 et 95 |
+| `check_winrm --mode disk`, `check_vmware --mode cpu`, `check_vmware --mode memory`, `check_vmware --mode datastore` | % utilisé | 80 et 90 |
+| `check_winrm --mode uptime` | secondes | aucun |
+| `check_vmware --mode snapshots` | jours | 3 et 7 |
 | `check_aws --mode cloudwatch`, `check_gcp --mode monitoring`, `check_azure --mode monitor` | ceux de la métrique | aucun |
 
 Les jours restants sont des nombres simples, pas des intervalles.

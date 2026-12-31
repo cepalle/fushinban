@@ -255,8 +255,19 @@ type Service struct {
 type ObjectOptions struct {
 	// MaintenancePeriod is when the object is in downtime.
 	MaintenancePeriod   string               `json:"maintenance_period,omitempty"`
+	MaintenanceCheck    *MaintenanceCheck    `json:"maintenance_check,omitempty"`
 	BusinessRuleOptions *BusinessRuleOptions `json:"business_rule_options,omitempty"`
 	Snapshot            *Snapshot            `json:"snapshot,omitempty"`
+}
+
+// MaintenanceCheck is the command that tells whether an object is in maintenance: it exits with 2 when
+// it is, and with 0 when it is in production.
+type MaintenanceCheck struct {
+	Command  string        `json:"command"`
+	Period   string        `json:"period,omitempty"`
+	Interval time.Duration `json:"interval"`
+	// RetryInterval replaces Interval while the object is in maintenance, unless it is 0.
+	RetryInterval time.Duration `json:"retry_interval,omitempty"`
 }
 
 // BusinessRuleOptions complete the rule of an object.
@@ -453,6 +464,29 @@ type Trigger struct {
 	Target    string        `json:"target,omitempty"`
 	Value     string        `json:"value"`
 	Enabled   bool          `json:"enabled"`
+}
+
+// SNMPTrapRule turns the SNMP traps it matches into a passive result.
+type SNMPTrapRule struct {
+	Name string `json:"name"`
+	// OID is that of the trap. "1.3.6.1.4.1.9.*" matches every trap below it, and "*" them all.
+	OID string `json:"oid"`
+	// Variable and Matches keep only the traps in which a variable, designated by its position
+	// from 1 or by its OID, matches a regular expression.
+	Variable string `json:"variable,omitempty"`
+	Matches  string `json:"matches,omitempty"`
+	// HostName is the host to report on: "" for the one that has the address of the sender.
+	HostName    string `json:"host_name,omitempty"`
+	ServiceDesc string `json:"service_desc,omitempty"`
+	ExitCode    int    `json:"exit_code"`
+	Output      string `json:"output,omitempty"`
+}
+
+// SNMPTrapConfig is what a Receiver needs to turn traps into passive results.
+type SNMPTrapConfig struct {
+	Rules []SNMPTrapRule `json:"rules"`
+	// Senders gives the hosts that have an address.
+	Senders map[string][]string `json:"senders,omitempty"`
 }
 
 // PackManifest describes an installable Shinken monitoring pack.

@@ -31,6 +31,34 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: shinken
+          MYSQL_DATABASE: shinken
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pshinken"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: shinken
+          MARIADB_DATABASE: shinken
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      vsphere:
+        image: vmware/vcsim:v0.56.2
+        ports:
+          - 8989:8989
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,6 +89,13 @@ jobs:
           go test -race -count=1 ./...
           SHINKEN_TEST_DATABASE_URL="postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable" \
             go test -race -count=1 -p=1 ./internal/store/postgres/... ./internal/daemon/cluster/...
+      - name: Run the checks against real servers
+        env:
+          SHINKEN_TEST_DATABASE_URL: postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable
+          SHINKEN_TEST_MYSQL_URL: mysql://root:shinken@127.0.0.1:3306/shinken
+          SHINKEN_TEST_MARIADB_URL: mysql://root:shinken@127.0.0.1:3307/shinken
+          SHINKEN_TEST_VSPHERE_URL: https://user:pass@127.0.0.1:8989
+        run: go test -count=1 -run 'Live$' ./internal/plugins
       - name: Fuzz smoke pass (all packages with Fuzz* targets)
         shell: bash
         run: |
@@ -112,6 +147,21 @@ jobs:
           go run ./cmd/shinken packs list
       - name: Run tests with race detector on Windows
         run: go test -race -count=1 ./...
+      - name: Run check_winrm against this Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $password = "Sk1-$([guid]::NewGuid())"
+          New-LocalUser -Name shinken -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
+          Add-LocalGroupMember -Group Administrators -Member shinken
+          # A local administrator who signs in from the network keeps its rights.
+          New-ItemProperty -Path HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System -Name LocalAccountTokenFilterPolicy -Value 1 -PropertyType DWord -Force | Out-Null
+          Start-Service WinRM
+          $cert = New-SelfSignedCertificate -DnsName localhost -CertStoreLocation Cert:\LocalMachine\My
+          Get-ChildItem WSMan:\localhost\Listener | Where-Object Keys -Contains 'Transport=HTTPS' | Remove-Item -Recurse -Force
+          New-Item WSMan:\localhost\Listener -Transport HTTPS -Address * -CertificateThumbPrint $cert.Thumbprint -Force | Out-Null
+          $env:SHINKEN_TEST_WINRM_URL = "https://shinken:$password@127.0.0.1:5986"
+          go test -count=1 -v -run TestCheckWinRM_Live ./internal/plugins
 
   frontend:
     runs-on: ubuntu-latest

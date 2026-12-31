@@ -39,7 +39,7 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 | Shinken | `bp_rule`, `business_impact`, realms and `manage_sub_realms`, `poller_tag` and `reactionner_tag`, the four modulations |
 | Services of Shinken | Services of host templates, `service_excludes`, `service_includes`, `service_overrides`, `duplicate_foreach`, `definition_order`, expressions of groups |
 | Business rules | On hosts and services, all the selectors, `business_rule_smart_notifications`, `business_rule_downtime_as_ack`, `business_rule_output_template` |
-| Time | `escalation` objects based on time, `maintenance_period`, snapshots (`snapshot_command`) |
+| Time | `escalation` objects based on time, `maintenance_period`, `maintenance_check_command`, snapshots (`snapshot_command`) |
 
 ## Plugins and protocols
 
@@ -50,6 +50,7 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 | Livestatus | 18 tables, including `statehist` and `log` |
 | NRPE | v2, v3 and v4 |
 | NSCA | v2 and v3 |
+| SNMP traps | v1, v2c and v3, described by `snmptrap` objects |
 | Nagios 4 | JSON CGIs, Query Handler, `check_result_path` |
 
 [Integrations](./integrations.md) describes how to connect each of them.
@@ -62,7 +63,6 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 | Python modules of Shinken | Use the [built-in replacement](./migration.md#what-replaces-the-shinken-modules) |
 | LDAP and Active Directory | Use [single sign-on](./security.md#single-sign-on), or an `htpasswd` file |
 | `satellitelinks` over several hops, `passive` satellites | The Arbiter must reach every daemon directly |
-| Checks that open a downtime (`maintenance_check_command`) | Set `maintenance_period`, or call the [API](./integrations.md) |
 | Binary RRD files | Export them with `rrdtool dump` |
 | NRPE without a certificate (ADH) | Use a certificate, or `-n` without encryption |
 

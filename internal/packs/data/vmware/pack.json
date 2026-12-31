@@ -1,0 +1,7 @@
+{
+  "name": "vmware",
+  "version": "1.0.0",
+  "description": "VMware vSphere monitoring through the API of a vCenter or of a lone ESXi host: hosts, processor, memory, datastores, virtual machines, old snapshots and alarms.",
+  "category": "virtualization",
+  "tags": ["vmware", "vsphere", "vcenter", "esxi", "virtualization"]
+}

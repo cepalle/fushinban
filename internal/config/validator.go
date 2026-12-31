@@ -289,6 +289,12 @@ func validateObjectOptions(cfg *CompiledConfig, o *domain.ObjectOptions, states 
 		}
 	}
 	checkPeriod("maintenance_period", o.MaintenancePeriod)
+	if m := o.MaintenanceCheck; m != nil {
+		checkPeriod("maintenance_check_period", m.Period)
+		if name := commandNameOf(m.Command); cfg.Commands[name].Name == "" {
+			pushErr(getObj(), fmt.Sprintf("unknown maintenance_check_command %q", name))
+		}
+	}
 	if s := o.Snapshot; s != nil {
 		checkPeriod("snapshot_period", s.Period)
 		if name := commandNameOf(s.Command); cfg.Commands[name].Name == "" {
@@ -553,6 +559,8 @@ func validateCommandsAndRules(cfg *CompiledConfig, addErr, addWarn func(obj, msg
 			addErr(obj, err.Error())
 		}
 	}
+
+	validateSNMPTraps(cfg, addErr, addWarn)
 
 	for name, cm := range cfg.CheckMods {
 		obj := "checkmodulation:" + name

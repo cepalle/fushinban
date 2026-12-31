@@ -57,6 +57,7 @@ type AllInOneOptions struct {
 	NSCATLSConfig              *tls.Config
 	NSCAAllowInsecure          bool
 	NSCALegacyStaticXORIV      bool
+	SNMPTraps                  receiver.SNMPTrapOptions
 	CommandFile                string
 	CheckResultPath            string
 	ArbiterURLs                []string
@@ -466,6 +467,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		NSCAAllowedCIDRs:  opts.NSCAAllowedCIDRs,
 		NSCATLSConfig:     opts.NSCATLSConfig,
 		LegacyStaticXORIV: opts.NSCALegacyStaticXORIV,
+		SNMPTraps:         opts.SNMPTraps,
 		CommandFile:       opts.CommandFile,
 		CheckResultPath:   opts.CheckResultPath,
 		Logger:            opts.Logger,

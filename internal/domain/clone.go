@@ -275,6 +275,10 @@ func (o ObjectOptions) cloneOptions() ObjectOptions {
 		rule := *o.BusinessRuleOptions
 		o.BusinessRuleOptions = &rule
 	}
+	if o.MaintenanceCheck != nil {
+		check := *o.MaintenanceCheck
+		o.MaintenanceCheck = &check
+	}
 	if o.Snapshot != nil {
 		snap := *o.Snapshot
 		snap.Criteria = CloneStrings(snap.Criteria)

@@ -208,10 +208,7 @@ func (d *Daemon) handleLeaseChecks(w http.ResponseWriter, r *http.Request) {
 	checks := longPoll(d, r, req.WaitMs, d.checkWaitChan, func() []domain.CheckRequest {
 		return d.LeaseChecksForRealmAndTags(req.PollerName, req.Realm, req.Tags, req.Max)
 	}, func(time.Time) (time.Time, bool) {
-		if it := d.nextItemLocked(normalizeRealmKey(req.Realm), req.Tags); it != nil {
-			return it.dueAt, true
-		}
-		return time.Time{}, false
+		return d.nextCheckDueLocked(normalizeRealmKey(req.Realm), req.Tags)
 	})
 	rpc.WriteJSONForRequest(w, r, http.StatusOK, rpc.LeaseChecksResponse{
 		Checks:         checks,

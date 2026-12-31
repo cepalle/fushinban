@@ -3,11 +3,14 @@
 package config
 
 import (
+	"cmp"
 	"strings"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 )
+
+const defaultMaintenanceCheckInterval = 5 * time.Minute
 
 // objectOptions reads the settings that hosts and services share. snapshotStates are the states in
 // which a snapshot is taken when the definition names none.
@@ -20,6 +23,18 @@ func (b *objectBuilder) objectOptions(blk *RawBlock, snapshotStates []string, on
 	}
 	if rule != (domain.BusinessRuleOptions{}) {
 		out.BusinessRuleOptions = &rule
+	}
+	if getBool(blk, "maintenance_checks_enabled", false, onErr) {
+		if command := getStr(blk, "maintenance_check_command"); command == "" {
+			onErr("maintenance_checks_enabled needs a maintenance_check_command")
+		} else {
+			out.MaintenanceCheck = &domain.MaintenanceCheck{
+				Command:       command,
+				Period:        getStr(blk, "maintenance_check_period"),
+				Interval:      cmp.Or(parseDurationDirAny(blk, []string{"maintenance_check_interval"}, 0, b.intervalUnit, onErr), defaultMaintenanceCheckInterval),
+				RetryInterval: parseDurationDirAny(blk, []string{"maintenance_retry_interval"}, 0, b.intervalUnit, onErr),
+			}
+		}
 	}
 	command := getStr(blk, "snapshot_command")
 	if getBool(blk, "snapshot_enabled", false, onErr) {

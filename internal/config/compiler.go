@@ -43,6 +43,7 @@ type CompiledConfig struct {
 	BIMods                 map[string]domain.BusinessImpactModulation
 	MacroMods              map[string]domain.MacroModulation
 	Triggers               map[string]domain.Trigger
+	SNMPTraps              map[string]domain.SNMPTrapRule
 	DiscoveryRules         []domain.DiscoveryRule
 	HostTemplates          map[string]bool
 	HostInheritedTemplates map[string]map[string]bool
@@ -72,6 +73,7 @@ func (c *CompiledConfig) Counts() map[string]int {
 		"macro_modulations":           len(c.MacroMods),
 		"notification_ways":           len(c.NotificationWays),
 		"triggers":                    len(c.Triggers),
+		"snmp_traps":                  len(c.SNMPTraps),
 		"discovery_rules":             len(c.DiscoveryRules),
 	}
 }
@@ -590,6 +592,11 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 	}
 	if err := encodeSortedMapStream(bw, tw, elemEnc, c.Triggers, nil); err != nil {
 		return "", err
+	}
+	if len(c.SNMPTraps) > 0 {
+		if err := encodeSortedMapStream(bw, tw, elemEnc, c.SNMPTraps, nil); err != nil {
+			return "", err
+		}
 	}
 	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.DiscoveryRules, func(a, b domain.DiscoveryRule) int {
 		if x := cmp.Compare(a.Name, b.Name); x != 0 {

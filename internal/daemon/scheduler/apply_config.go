@@ -58,6 +58,7 @@ type precompiledSlice struct {
 	biModSvcs        []domain.ServiceKey
 	rules            ruleBook
 	maintenance      map[string][]checkKey
+	probed           []checkKey
 	depGraph         *graph.DependencyGraph
 }
 
@@ -221,7 +222,7 @@ func (d *Daemon) precompileSlice(slice *domain.RealmConfigSlice) *precompiledSli
 		}
 	}
 
-	out.maintenance = maintenanceObjects(out)
+	out.maintenance, out.probed = maintenanceObjects(out), maintenanceProbed(out)
 	out.rules = d.compileRules(out)
 	bpDeps := make(map[domain.ServiceKey][]bprule.NodeID, len(out.rules.bpCompiled))
 	for k, rule := range out.rules.bpCompiled {
@@ -490,7 +491,7 @@ func (d *Daemon) swapCompiledCatalogLocked(c *precompiledSlice) {
 	d.biModHosts = c.biModHosts
 	d.biModSvcs = c.biModSvcs
 	d.ruleBook = c.rules
-	d.maintenanceObjects = c.maintenance
+	d.maintenanceObjects, d.maintenanceProbed = c.maintenance, c.probed
 	d.depGraph = c.depGraph
 	maps.DeleteFunc(d.lastSnapshots, func(key checkKey, _ time.Time) bool {
 		cfg, _ := d.configLocked(key)
