@@ -78,15 +78,23 @@ The default limits grow with the memory each daemon may use:
 
 A machine with 512 GB therefore gives 128 GB to each daemon as a basis. Each one writes it in its log when it starts: `default limits follow this machine`. This is a ceiling: a daemon only takes the memory it needs.
 
+**When a daemon has a server of its own**, give it more with a single setting, such as 85% of the machine:
+
+```bash
+SHINKEN_MEMLIMIT_RATIO=0.85
+```
+
+All the limits follow, and there is nothing else to set. On a server shared by several daemons, keep the default.
+
 ### When the database stops
 
 The Schedulers keep the results until the database is back, in a quarter of the memory they may use. A check takes about 1.5 KB. For 250,000 services checked every 5 minutes by a single Scheduler:
 
-| Memory of the machine | Kept for the results | Outage covered |
+| Memory of the machine | Outage covered by default | With `SHINKEN_MEMLIMIT_RATIO=0.85` |
 | --- | --- | --- |
-| 32 GB | 2 GB | About 25 minutes |
-| 128 GB | 8 GB | About 1 hour 40 minutes |
-| 512 GB | 32 GB | About 6 hours 30 minutes |
+| 32 GB | About 25 minutes | About 1 hour 25 minutes |
+| 128 GB | About 1 hour 40 minutes | About 5 hours 40 minutes |
+| 512 GB | About 6 hours 30 minutes | About 22 hours |
 
 With several Schedulers, each on its own machine, the duration is multiplied by their number. Beyond it, only the oldest measurements are lost. When the database is back, the Web Console catches up from the oldest result to the newest. To change this share, set `SHINKEN_LATE_EVENTS_MEMORY`, in MiB. These results are lost if the Scheduler itself stops.
 

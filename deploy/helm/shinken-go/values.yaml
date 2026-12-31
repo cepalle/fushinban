@@ -117,7 +117,7 @@ lifecycle:
 # plus optional explicit GOMEMLIMIT / GOGC overrides).
 runtime:
   autoMemLimit: true
-  memLimitRatio: "0.85"
+  memLimitRatio: "" # part of the memory limit that may be used, 0.85 by default
   gomemlimit: ""
   gogc: ""
 

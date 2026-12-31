@@ -206,6 +206,6 @@ These limits apply only when `SHINKEN_DATABASE_URL` is empty. `-1` removes a lim
 | --- | --- | --- |
 | `SHINKEN_LATE_EVENTS_MEMORY` | Memory of a Scheduler for the results [the database has not received](./scaling.md#when-the-database-stops), in MiB | A quarter of what it may use |
 | `SHINKEN_AUTO_MEMLIMIT` | Follow the memory limit of the container | `true` |
-| `SHINKEN_MEMLIMIT_RATIO` | Part of this limit that may be used | `0.85` |
+| `SHINKEN_MEMLIMIT_RATIO` | Part of the memory of the container, or of the machine, that a daemon [may use](./scaling.md#limits-that-follow-the-machine) | `0.85` in a container, `0.25` on a machine |
 | `SHINKEN_PPROF_ADDR` | Address of the Go profiler | |
 | `SHINKEN_ALLOW_INSECURE_PPROF` | Let other machines use it | `false` |

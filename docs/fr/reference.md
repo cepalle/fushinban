@@ -206,6 +206,6 @@ Ces limites ne s'appliquent que si `SHINKEN_DATABASE_URL` est vide. `-1` retire 
 | --- | --- | --- |
 | `SHINKEN_LATE_EVENTS_MEMORY` | Mémoire d'un Scheduler pour les résultats [que la base n'a pas reçus](./scaling.md#quand-la-base-sarrête), en Mio | Un quart de ce qu'il peut utiliser |
 | `SHINKEN_AUTO_MEMLIMIT` | Suivre la limite de mémoire du conteneur | `true` |
-| `SHINKEN_MEMLIMIT_RATIO` | Part de cette limite qui peut être utilisée | `0.85` |
+| `SHINKEN_MEMLIMIT_RATIO` | Part de la mémoire du conteneur, ou de la machine, qu'un démon [peut utiliser](./scaling.md#les-limites-qui-suivent-la-machine) | `0.85` dans un conteneur, `0.25` sur une machine |
 | `SHINKEN_PPROF_ADDR` | Adresse du profileur Go | |
 | `SHINKEN_ALLOW_INSECURE_PPROF` | Laisser d'autres machines l'utiliser | `false` |

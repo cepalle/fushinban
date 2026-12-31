@@ -76,15 +76,23 @@ Les limites par défaut grandissent avec la mémoire que chaque démon peut util
 
 Une machine de 512 Go donne donc 128 Go comme base à chaque démon. Chacun l'écrit dans son journal au démarrage : `default limits follow this machine`. C'est un plafond : un démon ne prend que la mémoire dont il a besoin.
 
+**Quand un démon a son propre serveur**, donnez-lui plus avec un seul réglage, par exemple 85 % de la machine :
+
+```bash
+SHINKEN_MEMLIMIT_RATIO=0.85
+```
+
+Toutes les limites suivent, et il n'y a rien d'autre à régler. Sur un serveur partagé par plusieurs démons, gardez la valeur par défaut.
+
 ### Quand la base s'arrête
 
 Les Schedulers gardent les résultats jusqu'au retour de la base, dans un quart de la mémoire qu'ils peuvent utiliser. Un contrôle prend environ 1,5 Ko. Pour 250 000 services contrôlés toutes les 5 minutes par un seul Scheduler :
 
-| Mémoire de la machine | Gardée pour les résultats | Panne couverte |
+| Mémoire de la machine | Panne couverte par défaut | Avec `SHINKEN_MEMLIMIT_RATIO=0.85` |
 | --- | --- | --- |
-| 32 Go | 2 Go | Environ 25 minutes |
-| 128 Go | 8 Go | Environ 1 heure 40 |
-| 512 Go | 32 Go | Environ 6 heures 30 |
+| 32 Go | Environ 25 minutes | Environ 1 heure 25 |
+| 128 Go | Environ 1 heure 40 | Environ 5 heures 40 |
+| 512 Go | Environ 6 heures 30 | Environ 22 heures |
 
 Avec plusieurs Schedulers, chacun sur sa machine, la durée est multipliée par leur nombre. Au-delà, seules les mesures les plus anciennes se perdent. Au retour de la base, la Console web rattrape son retard du plus ancien résultat au plus récent. Pour changer cette part, réglez `SHINKEN_LATE_EVENTS_MEMORY`, en Mio. Ces résultats se perdent si le Scheduler lui-même s'arrête.
 

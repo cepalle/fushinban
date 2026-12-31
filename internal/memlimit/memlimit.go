@@ -35,6 +35,7 @@ const (
 	SourceEnv      = "env"
 	SourceCgroupV2 = "cgroup-v2"
 	SourceCgroupV1 = "cgroup-v1"
+	SourceMachine  = "machine"
 	SourceDisabled = "disabled"
 	SourceNone     = "none"
 )
@@ -46,7 +47,8 @@ type Config struct {
 	Auto bool
 	// Ratio is the fraction of the detected cgroup limit to assign to Go's
 	// memory limit. Non-positive or non-finite values default to DefaultRatio
-	// (0.85); positive values are clamped to (0.1, 0.98].
+	// (0.85); positive values are clamped to (0.1, 0.98]. Without a container,
+	// a positive value applies to the memory of the machine.
 	Ratio float64
 	// Logger receives a single structured info log line when a limit is applied
 	// or preserved from the environment. Nil disables logging.
@@ -56,8 +58,7 @@ type Config struct {
 // DefaultConfig returns the recommended default configuration.
 func DefaultConfig() Config {
 	return Config{
-		Auto:  true,
-		Ratio: DefaultRatio,
+		Auto: true,
 	}
 }
 
@@ -91,13 +92,15 @@ func DetectedCgroupLimitBytes() int64 {
 //     detected cgroup limit.
 //  3. On Linux, if a valid cgroup v2 or v1 memory limit (>= 32 MiB) is found,
 //     Apply calls debug.SetMemoryLimit(int64(float64(cgroupBytes) * ratio)).
+//  4. Otherwise, it does the same with the memory of the machine, only if cfg.Ratio is set.
 func Apply(cfg Config) Result {
-	return applyWith(cfg, detectCgroupLimit, os.Getenv, debug.SetMemoryLimit)
+	return applyWith(cfg, detectCgroupLimit, hostMemory, os.Getenv, debug.SetMemoryLimit)
 }
 
 func applyWith(
 	cfg Config,
 	detect func() (int64, string),
+	host func() int64,
 	getenv func(string) string,
 	setLimit func(int64) int64,
 ) Result {
@@ -140,7 +143,11 @@ func applyWith(
 		}
 	}
 
-	if cgroupBytes <= 0 || cgroupSource == "" {
+	total, source := cgroupBytes, cgroupSource
+	if total <= 0 && cfg.Ratio > 0 {
+		total, source = host(), SourceMachine
+	}
+	if total <= 0 || source == "" {
 		active := setLimit(-1)
 		return Result{
 			Applied:          false,
@@ -151,7 +158,7 @@ func applyWith(
 		}
 	}
 
-	limitBytes := int64(float64(cgroupBytes) * ratio)
+	limitBytes := int64(float64(total) * ratio)
 	if limitBytes <= 0 || limitBytes == math.MaxInt64 {
 		active := setLimit(-1)
 		return Result{
@@ -166,13 +173,13 @@ func applyWith(
 	setLimit(limitBytes)
 	res := Result{
 		Applied:          true,
-		Source:           cgroupSource,
+		Source:           source,
 		CgroupLimitBytes: cgroupBytes,
 		MemoryLimitBytes: limitBytes,
 		Ratio:            ratio,
 	}
 	if cfg.Logger != nil {
-		cfg.Logger.Info("configured GOMEMLIMIT from container cgroup memory limit",
+		cfg.Logger.Info("configured GOMEMLIMIT from the memory of the container or of the machine",
 			"source", res.Source,
 			"cgroup_limit_bytes", res.CgroupLimitBytes,
 			"gomemlimit_bytes", res.MemoryLimitBytes,

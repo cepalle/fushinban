@@ -210,6 +210,7 @@ func TestDetectFromFS_RealDirFS(t *testing.T) {
 
 func TestApply_PrecedenceAndClamping(t *testing.T) {
 	const cgroup1GiB int64 = 1 << 30
+	host := func() int64 { return 512 << 30 }
 
 	t.Run("env_precedence_including_off_still_exposes_cgroup", func(t *testing.T) {
 		var setCalls []int64
@@ -219,6 +220,7 @@ func TestApply_PrecedenceAndClamping(t *testing.T) {
 		res := applyWith(
 			Config{Auto: true, Ratio: 0.85, Logger: logger},
 			func() (int64, string) { return cgroup1GiB, SourceCgroupV2 },
+			host,
 			func(k string) string {
 				if k == "GOMEMLIMIT" {
 					return "off"
@@ -252,6 +254,7 @@ func TestApply_PrecedenceAndClamping(t *testing.T) {
 		res := applyWith(
 			Config{Auto: false, Ratio: 0.85},
 			func() (int64, string) { return cgroup1GiB, SourceCgroupV2 },
+			host,
 			func(string) string { return "" },
 			func(n int64) int64 {
 				setCalls = append(setCalls, n)
@@ -277,6 +280,7 @@ func TestApply_PrecedenceAndClamping(t *testing.T) {
 		res := applyWith(
 			DefaultConfigWithLogger(logger),
 			func() (int64, string) { return cgroup1GiB, SourceCgroupV2 },
+			host,
 			func(string) string { return "" },
 			func(n int64) int64 {
 				setCalls = append(setCalls, n)
@@ -300,11 +304,35 @@ func TestApply_PrecedenceAndClamping(t *testing.T) {
 		res := applyWith(
 			DefaultConfig(),
 			func() (int64, string) { return 0, "" },
+			host,
 			func(string) string { return "" },
 			func(n int64) int64 { return math.MaxInt64 },
 		)
 		if res.Applied || res.Source != SourceNone || res.CgroupLimitBytes != 0 || DetectedCgroupLimitBytes() != 0 {
 			t.Fatalf("unexpected Result for none: %+v (atomic=%d)", res, DetectedCgroupLimitBytes())
+		}
+	})
+
+	t.Run("a chosen ratio applies to the machine", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			cgroup int64
+			source string
+			total  int64
+			want   string
+		}{
+			"machine":   {0, "", 512 << 30, SourceMachine},
+			"container": {cgroup1GiB, SourceCgroupV2, cgroup1GiB, SourceCgroupV2},
+		} {
+			res := applyWith(
+				Config{Auto: true, Ratio: 0.5},
+				func() (int64, string) { return tc.cgroup, tc.source },
+				host,
+				func(string) string { return "" },
+				func(n int64) int64 { return n },
+			)
+			if !res.Applied || res.Source != tc.want || res.MemoryLimitBytes != tc.total/2 {
+				t.Errorf("%s: unexpected result %+v", name, res)
+			}
 		}
 	})
 

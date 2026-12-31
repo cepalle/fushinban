@@ -120,7 +120,7 @@ func envFloat(key string, fallback float64) float64 {
 func applyRuntimeMemLimit(logger *slog.Logger) {
 	memlimit.Apply(memlimit.Config{
 		Auto:   envBool("SHINKEN_AUTO_MEMLIMIT", true),
-		Ratio:  envFloat("SHINKEN_MEMLIMIT_RATIO", memlimit.DefaultRatio),
+		Ratio:  envFloat("SHINKEN_MEMLIMIT_RATIO", 0),
 		Logger: logger,
 	})
 	logger.Info("default limits follow this machine", "memory_mib", memlimit.Budget()>>20, "processors", runtime.GOMAXPROCS(0))
