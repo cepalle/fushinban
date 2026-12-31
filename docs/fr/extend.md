@@ -1,0 +1,169 @@
+# Étendre
+
+Corrigez des résultats avec des triggers, regroupez vos contrôles, découvrez un réseau, et choisissez comment les alertes sont envoyées.
+
+## Triggers
+
+Un trigger modifie un résultat avant que Shinken-Go décide de l'état. Il remplace les triggers Python de Shinken par des conditions simples, incapables d'exécuter du code.
+
+```cfg
+define trigger {
+    trigger_name slow-is-serious
+    condition    metric("time") > 300 && state != "OK"
+    action       set_business_impact
+    value        5
+}
+
+define trigger {
+    trigger_name mark-timeouts
+    condition    exit_code == 2 && contains(lower(output), "timeout")
+    action       set_output
+    value        $OUTPUT$ [network]
+}
+```
+
+Attachez-les à un hôte ou à un service avec `triggers slow-is-serious,mark-timeouts`. Ils s'exécutent dans cet ordre, et chacun voit les changements du précédent.
+
+| Élément | Valeurs |
+| --- | --- |
+| Textes | `state`, `output`, `host`, `service` |
+| Nombres | `exit_code`, `business_impact`, `metric("name")` |
+| Fonctions | `contains(a, b)`, `lower(text)`, `upper(text)`, `abs(number)` |
+| Comparaisons | `==`, `!=`, `<`, `<=`, `>`, `>=`, et `=~` ou `!~` avec une expression régulière |
+| Combinaisons | `&&`, `\|\|`, `!` et les parenthèses |
+| Actions | `set_exit_code`, `set_output`, `add_metric` (son nom dans `target`), `set_business_impact` |
+
+Le champ est à gauche, la valeur fixe à droite. Une comparaison sur une mesure que le contrôle n'a pas renvoyée est fausse.
+
+## Packs de surveillance
+
+Un pack contient des commandes, des modèles et des services prêts pour une technologie.
+
+| Pack | Ce qu'il surveille |
+| --- | --- |
+| `linux` | Disponibilité, SSH, processeur, mémoire et disques par NRPE |
+| `http` | État et délai d'un site, expiration de son certificat |
+| `postgresql` | Disponibilité, connexions, retard de réplication, transactions longues |
+| `redis` | Délai, connexions, mémoire, sauvegarde sur disque |
+| `kubernetes` | Santé du serveur d'API, expiration de son certificat |
+| `snmp-network` | Durée de marche, interfaces et processeur des équipements réseau |
+| `cloud-aws` | Compte, EC2, RDS, S3 et CloudWatch |
+| `cloud-gcp` | Incidents, Compute Engine, Cloud SQL, Cloud Storage et métriques |
+| `cloud-ovh` | Incidents, Public Cloud, serveurs dédiés, VPS et domaines |
+| `cloud-azure` | Santé des ressources, machines virtuelles, AKS et métriques |
+| `cloud-scaleway` | Incidents, Instances, bases de données et Kapsule |
+| `cloud-cloudflare` | Incidents, jeton, zones et pools Load Balancer |
+
+```bash
+shinken packs list
+shinken packs info postgresql
+shinken packs install postgresql --config-dir /etc/shinken
+shinken packs uninstall postgresql --config-dir /etc/shinken
+```
+
+Utilisez ensuite le modèle du pack sur vos hôtes :
+
+```cfg
+define host {
+    use       pack-postgresql-host
+    host_name db-01
+    address   10.10.1.30
+}
+```
+
+Une installation qui casserait la configuration est annulée. Les packs s'installent aussi depuis la Console web.
+
+### Écrire votre propre pack
+
+Un pack est un dossier avec un `pack.json`, un `commands.cfg` et un `templates.cfg`, et si besoin un `triggers.cfg` et un `discovery.cfg` :
+
+```json
+{
+  "name": "my-service",
+  "version": "1.0.0",
+  "description": "Checks of MyService.",
+  "category": "application",
+  "tags": ["my-service", "http"]
+}
+```
+
+- Commencez chaque nom d'objet par `pack-my-service-`, pour que deux packs ne se gênent jamais.
+- Donnez une valeur par défaut à chaque macro `$_HOST...$` dans le modèle d'hôte.
+- Placez le dossier dans celui que désigne `--packs-dir`, ou `SHINKEN_PACKS_DIR`. `shinken packs list --packs-dir <directory>` doit l'afficher.
+
+## Découverte
+
+Shinken-Go analyse un réseau et propose une configuration pour ce qui répond :
+
+```bash
+shinken discover --targets 10.0.0.0/24 --allowed-cidrs 10.0.0.0/8 \
+  --ports 22,80,443,5432 --config-dir /etc/shinken
+```
+
+Les adresses privées sont refusées tant que `--allowed-cidrs` ne les cite pas.
+
+Une analyse couvre 256 adresses au plus. La page *Discovery* de la Console web fait la même chose, pour les administrateurs, sur les réseaux listés dans `SHINKEN_DISCOVERY_ALLOWED_CIDRS`.
+
+Des règles décident quel modèle va à quelle machine :
+
+```cfg
+define discoveryrule {
+    discoveryrule_name web-servers
+    matches_ports      80,443
+    matches_banner     nginx|apache
+    host_template      pack-http-host
+    add_host_groups    web-servers
+    realm              All
+}
+```
+
+Une règle s'applique quand un des ports est ouvert et que le texte correspond au titre de la page ou à l'en-tête `Server`.
+
+## Notifications
+
+| Commande | Ce qu'elle fait |
+| --- | --- |
+| `builtin://notify_smtp` | Envoie un e-mail : `-t` destinataire, `-s` sujet, `--html`, et `-H`, `-p`, `-f`, `-u`, `-P`, `-A`, `--tls-mode` pour passer par un autre serveur |
+| `builtin://notify_webhook` | Envoie du JSON à une adresse : `--url`, `--header`, `--secret` pour le signer |
+| `builtin://notify_log` | Écrit dans le journal, pour les tests |
+
+```cfg
+define command {
+    command_name notify-mail
+    command_line builtin://notify_smtp -t $CONTACTEMAIL$ -s "$NOTIFICATIONTYPE$ $HOSTNAME$" --html
+}
+
+define command {
+    command_name notify-chat
+    command_line builtin://notify_webhook --url https://chat.example.com/hooks/monitoring --header "X-Team: ops"
+}
+```
+
+Indiquez le serveur de messagerie dans l'environnement du `reactionner`, ou de `all-in-one` : `SHINKEN_SMTP_HOST`, `SHINKEN_SMTP_PORT`, `SHINKEN_SMTP_FROM`, `SHINKEN_SMTP_USER`, `SHINKEN_SMTP_PASSWORD`, et `SHINKEN_SMTP_TLS_MODE` (`opportunistic`, `require` ou `implicit`).
+
+Les adresses privées sont refusées par défaut. Listez vos serveurs internes dans `SHINKEN_NOTIFIER_ALLOWED_CIDRS`.
+
+### Votre propre script de notification
+
+Il suit les mêmes règles que [vos propres plugins](./checks.md#vos-propres-plugins), sur le `reactionner`. Son code de sortie compte :
+
+| Code de sortie | Sens |
+| --- | --- |
+| `0` | L'alerte est partie |
+| `75` | Il est certain que rien n'est parti : Shinken-Go réessaie plus tard |
+| Tout autre code, ou un délai dépassé | L'alerte est peut-être partie. Elle est signalée comme non confirmée, et n'est pas renvoyée |
+
+## Gestionnaires d'événements
+
+Un gestionnaire d'événements se lance quand un état change, par exemple pour redémarrer un service. Utilisez `builtin://remediate_webhook`, `builtin://remediate_log` ou un script à vous :
+
+```cfg
+define service {
+    use                   generic-service
+    host_name             app-01
+    service_description   Queue
+    check_command         check_queue
+    event_handler         restart-queue
+    event_handler_enabled 1
+}
+```

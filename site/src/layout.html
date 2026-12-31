@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="{{{lang}}}">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{{{title}}}</title>
+    {{{meta}}}
+    <link rel="icon" type="image/svg+xml" href="{{{root}}}assets/favicon.svg" />
+    <link rel="preload" href="{{{root}}}assets/fonts/atkinson-hyperlegible-next-latin-700.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="{{{root}}}assets/fonts/atkinson-hyperlegible-next-latin-400.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="{{{root}}}assets/style.css" />
+    <script>
+      // Before the first paint: the chosen theme, or the one of the system.
+      try {
+        var theme = localStorage.getItem('shinken_site_theme');
+      } catch (e) {}
+      document.documentElement.dataset.theme =
+        theme || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+      document.documentElement.classList.add('js');
+    </script>
+  </head>
+  <body>
+    <a class="skip-link" href="#content">{{skip_link}}</a>
+    <header class="navbar">
+      <div class="container nav-inner">
+        <a class="brand" href="{{{home}}}"><img src="{{{root}}}assets/favicon.svg" alt="" width="30" height="30" />Shinken-Go</a>
+        <nav class="nav-links" id="nav-links" aria-label="{{nav_label}}">
+          <a class="nav-link" href="{{{home}}}"{{{current_home}}}>{{nav_home}}</a>
+          <a class="nav-link" href="{{{home}}}docs/"{{{current_docs}}}>{{nav_docs}}</a>
+          <a class="nav-link" href="{{{home}}}skills/"{{{current_skills}}}>{{nav_skills}}</a>
+          <a class="nav-link" href="https://github.com/cepalle/shinken-go">GitHub</a>
+        </nav>
+        <div class="nav-actions">
+          <a class="icon-btn" href="{{{other_url}}}" lang="{{{other}}}" hreflang="{{{other}}}">{{other_lang}}</a>
+          <button type="button" class="icon-btn needs-js" id="theme-toggle" aria-label="{{js_theme_to_light}}">
+            <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2" /><path d="M12 2.5v2.6M12 18.9v2.6M2.5 12h2.6M18.9 12h2.6M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8" /></svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.2A8.3 8.3 0 0 1 9.8 4a8.3 8.3 0 1 0 10.2 10.2Z" /></svg>
+          </button>
+          <button type="button" class="icon-btn mobile-menu-btn needs-js" id="mobile-menu-btn" aria-label="{{menu}}" aria-expanded="false" aria-controls="nav-links">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+{{{body}}}
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <span>{{footer_license}}</span>
+        <div class="footer-links">
+          <a href="{{{home}}}docs/">{{nav_docs}}</a>
+          <a href="{{{home}}}skills/">{{nav_skills}}</a>
+          <a href="{{{root}}}downloads/raw/openapi.yaml" download>OpenAPI</a>
+          <a href="https://github.com/cepalle/shinken-go/releases">{{footer_releases}}</a>
+          <a href="https://github.com/cepalle/shinken-go">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script type="application/json" id="texts">{{{texts}}}</script>
+    <script src="{{{root}}}assets/app.js" defer></script>
+  </body>
+</html>

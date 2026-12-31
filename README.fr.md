@@ -1,0 +1,57 @@
+# Shinken-Go
+
+[English version](./README.md) · [Site web](https://cepalle.github.io/shinken-go/fr/) · [Documentation](https://cepalle.github.io/shinken-go/fr/docs/) · [Skills IA](https://cepalle.github.io/shinken-go/fr/skills/)
+
+**Gardez votre configuration Nagios. Changez le moteur.** Shinken-Go charge les fichiers de Nagios 3/4 et de Shinken 2.x tels quels, montre la cause d'une panne avant ses conséquences, et continue de surveiller quand un serveur tombe.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="./site/src/assets/console/problems-light.webp" />
+  <img src="./site/src/assets/console/problems-dark.webp" alt="Page des problèmes de la Console web : une ligne par cause, avec les hôtes et services touchés en dessous" />
+</picture>
+
+## Volumétrie visée
+
+**250 000 services dans un cluster, contrôlés toutes les 5 minutes, ou 100 000 contrôlés chaque minute.** Au-delà, ajoutez des Schedulers. La documentation de Shinken en Python conseille 60 000 services au plus.
+
+Ces deux charges ont été mesurées sur un ordinateur portable avec des contrôles simulés : le moteur et sa base utilisent environ un cœur de processeur, et vos propres contrôles viennent en plus. Voir [la méthode, les limites et comment dimensionner une installation](https://cepalle.github.io/shinken-go/fr/docs/scaling/).
+
+## Ce que vous obtenez
+
+- **Compatibilité** : modèles, groupes, plages horaires, macros, plugins Nagios, 165 commandes externes, Livestatus, NSCA et NRPE. Voir [ce qui est pris en charge et ce qui ne l'est pas](https://cepalle.github.io/shinken-go/fr/docs/compatibility/).
+- **Un seul binaire** pour Linux, Windows et macOS, avec une base PostgreSQL. Il fait tout tourner sur un serveur, ou un rôle par serveur.
+- **Haute disponibilité** : les contrôles continuent quand un Arbiter, un Scheduler ou la base s'arrête, et une alerte n'est jamais envoyée deux fois.
+- **Une Console web** avec causes, impacts, courbes, rapports, et un éditeur de configuration qui valide et sait revenir en arrière.
+- **Des contrôles intégrés**, 12 packs de surveillance, découverte du réseau, connexion unique, HTTPS et TLS mutuel.
+
+## L'essayer
+
+```bash
+git clone https://github.com/cepalle/shinken-go.git
+cd shinken-go
+docker compose up -d --build
+```
+
+Ouvrez <http://localhost:8085> et connectez-vous avec `admin` et `shinken-admin`. Pour la production, voir [binaires, systemd et Kubernetes](https://cepalle.github.io/shinken-go/fr/docs/install/).
+
+Pour voir comment Shinken-Go lit vos propres fichiers, sans les modifier :
+
+```bash
+shinken check-config -s --config-dir /etc/nagios
+```
+
+## Documentation
+
+| | |
+| --- | --- |
+| Commencer | [Installer](./docs/fr/install.md) · [Migrer depuis Nagios ou Shinken](./docs/fr/migration.md) · [Compatibilité](./docs/fr/compatibility.md) |
+| Utiliser | [Configurer](./docs/fr/configuration.md) · [Contrôles](./docs/fr/checks.md) · [Étendre](./docs/fr/extend.md) · [Intégrations](./docs/fr/integrations.md) |
+| Exploiter | [Haute disponibilité](./docs/fr/high-availability.md) · [Volumétrie](./docs/fr/scaling.md) · [Stockage](./docs/fr/storage.md) · [Sécurité](./docs/fr/security.md) |
+| Consulter | [Commandes, API et variables](./docs/fr/reference.md) |
+
+Elle est aussi [sur le site](https://cepalle.github.io/shinken-go/fr/docs/), avec un champ de recherche.
+
+Les **skills IA** apprennent à un assistant à configurer, étendre, migrer, exploiter et sécuriser Shinken-Go. [Téléchargez-les](https://cepalle.github.io/shinken-go/fr/skills/), ou lisez-les dans [.agents/plugins/shinken-go](./.agents/plugins/shinken-go).
+
+## Licence
+
+[GNU AGPL v3.0 ou ultérieure](./LICENSE).

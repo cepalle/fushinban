@@ -1,0 +1,107 @@
+# Intégrations
+
+Branchez les outils que vous utilisez déjà : tableaux de bord qui lisent Livestatus, émetteurs de résultats passifs, scripts, et fichiers attendus par d'autres programmes.
+
+## Livestatus
+
+Thruk, NagVis et d'autres outils peuvent lire Shinken-Go comme si c'était Nagios. Le Broker, ou `all-in-one`, sert 18 tables.
+
+| Accès | Réglage | Droits |
+| --- | --- | --- |
+| Socket Unix | `--livestatus-socket` | Tous, commandes comprises. Protégez le fichier |
+| TCP | `--livestatus-addr`, par défaut `127.0.0.1:6557` | Lecture seule. Les messages et les commandes apparaissent comme `[REDACTED]` |
+| HTTP | `POST /api/v1/livestatus` | Ceux du compte |
+
+Thruk et NagVis affichent les messages des contrôles : branchez-les sur le socket Unix, sur la même machine que le Broker.
+
+```text
+GET services
+Columns: host_name description state plugin_output
+Filter: state = 2
+OutputFormat: json
+```
+
+- Pour écouter ailleurs que sur la boucle locale, listez les réseaux autorisés dans `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, ou exigez des certificats clients avec `SHINKEN_LIVESTATUS_TLS_CA`.
+- `AuthUser` limite la réponse à ce dont un contact s'occupe.
+- `WaitTrigger`, `WaitCondition`, `StatsGroupBy` et les formats `json`, `python`, `python3`, `csv` et `wrapped_json` sont pris en charge.
+- Une requête qui lirait plus de 100 000 lignes est refusée. Au-delà de ce nombre de services, ajoutez un filtre, par exemple sur un groupe. Voyez les [limites](./scaling.md#limites-connues).
+
+## Résultats passifs
+
+D'autres programmes peuvent envoyer des résultats au lieu d'être contrôlés. Le Receiver, ou `all-in-one`, les accepte de plusieurs façons :
+
+| Moyen | Comment l'activer |
+| --- | --- |
+| API HTTP | Toujours actif : `POST /api/v1/passive` |
+| `ws-arbiter` de Shinken | Toujours actif : `POST /push_check_result`, `POST /push_host_status` |
+| NSCA v2 et v3 | `--nsca-addr`, par défaut `127.0.0.1:5667` |
+| Fichier de commandes (`nagios.cmd`) | `--command-file /var/run/shinken/nagios.cmd` |
+| Dossier de résultats de Nagios 4 | `--check-result-path` |
+
+### NSCA
+
+Définissez `SHINKEN_NSCA_PASSWORD`, et la même méthode que dans `send_nsca.cfg` avec `SHINKEN_NSCA_ENCRYPTION` :
+
+| Valeur | Méthode |
+| --- | --- |
+| `0` | Aucune |
+| `1` | XOR, la valeur par défaut avec un mot de passe. Elle masque, mais ne protège pas |
+| `14`, `15`, `16` | Rijndael (AES). Prenez `14` avec `send_nsca` |
+
+Pour écouter sur le réseau, utilisez TLS (`SHINKEN_NSCA_TLS_CERT` et `SHINKEN_NSCA_TLS_KEY`), ou acceptez le trafic en clair avec `SHINKEN_ALLOW_INSECURE_NSCA=true` et limitez les émetteurs avec `SHINKEN_NSCA_ALLOWED_CIDRS`.
+
+## Commandes externes
+
+165 commandes externes sont prises en charge : acquitter, planifier une maintenance, forcer un contrôle, envoyer un résultat, etc. Envoyez-les au fichier de commandes, par Livestatus, ou avec l'API :
+
+```bash
+curl -X POST https://monitoring.example.com/api/v1/commands/raw \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"command": "[1700000000] ACKNOWLEDGE_HOST_PROBLEM;web-01;1;1;0;admin;Looking into it"}'
+```
+
+## Interfaces de Nagios 4
+
+| Interface | Adresse |
+| --- | --- |
+| CGI JSON | `/cgi-bin/statusjson.cgi`, `/cgi-bin/objectjson.cgi`, `/cgi-bin/archivejson.cgi`, aussi sous `/nagios`. `?query=help` liste les requêtes |
+| Query Handler | `--query-socket`, avec `@echo`, `@core`, `@wproc` et `@nerd` |
+
+## Fichiers pour d'autres outils
+
+Des modules du Broker écrivent les fichiers que Nagios et Shinken écrivaient :
+
+| Module | Fichier |
+| --- | --- |
+| `status-dat` | `status.dat` |
+| `retention-dat` | `retention.dat` |
+| `objects-cache` | `objects.cache` |
+| `nagios-log`, `simple-log` | `nagios.log`, avec sa rotation |
+| `perfdata-file`, `service-perfdata`, `host-perfdata` | Données de performance, par exemple pour PNP4Nagios |
+| `syslog` | Événements envoyés à syslog |
+| `json-file` | Événements, un objet JSON par ligne. Son chemin est `--json-file-path` |
+| `audit-log` | Événements, dans le journal du Broker |
+
+```bash
+shinken broker \
+  --modules status-dat,nagios-log \
+  --module-config status-dat.path=/var/lib/shinken/status.dat \
+  --module-config status-dat.interval=5s \
+  --module-config nagios-log.path=/var/log/shinken/nagios.log
+```
+
+`status-dat` et `retention-dat` écrivent toutes les 10 secondes, sauf si `interval` dit autre chose. Les variables sont `SHINKEN_BROKER_MODULES` et `SHINKEN_BROKER_MODULE_CONFIGS`.
+
+Pour écrire `objects.cache` une seule fois, sans Broker :
+
+```bash
+shinken objects-cache --config-dir /etc/shinken --output /tmp/objects.cache
+```
+
+## Prometheus
+
+L'API sert `/metrics` : états des hôtes et des services, santé du cluster, et activité. Les [métriques à surveiller](./high-availability.md#surveiller-shinken-go) sont listées avec la haute disponibilité.
+
+## API REST
+
+Tout ce que fait la Console web passe par l'API, décrite dans [openapi.yaml](https://cepalle.github.io/shinken-go/downloads/raw/openapi.yaml). Voyez la [référence](./reference.md#api).

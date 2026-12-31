@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'site/**'
+      - 'docs/**'
       - '.agents/plugins/shinken-go/**'
       - 'api/openapi.yaml'
       - '.github/workflows/pages.yml'

@@ -1,0 +1,294 @@
+    <main id="content" tabindex="-1">
+      <section class="hero">
+        <div class="container">
+          <div class="hero-text">
+            <h1>{{hero_title}}</h1>
+            <div>
+              <p class="hero-sub">{{hero_sub}}</p>
+              <div class="actions">
+                <a class="btn btn-primary" href="#quickstart">{{cta_start}}</a>
+                <a class="btn" href="{{{home}}}docs/migration/">{{cta_migrate}}</a>
+              </div>
+            </div>
+          </div>
+          <ul class="hero-meta">
+            <li>{{meta_license}}</li>
+            <li>{{meta_platforms}}</li>
+            <li><a href="#scale">{{meta_target}}</a></li>
+          </ul>
+          <div class="console" data-tabs>
+            <div class="tabs" aria-label="{{views_label}}">
+              <button type="button" class="tab-btn active" data-tab="view-problems">{{view_problems}}</button>
+              <button type="button" class="tab-btn" data-tab="view-impact">{{view_impact}}</button>
+              <button type="button" class="tab-btn" data-tab="view-service">{{view_service}}</button>
+            </div>
+            <div class="tab-panel active" id="view-problems">
+              <figure>
+                <img class="only-dark" src="{{{root}}}assets/console/problems-dark.webp" width="1600" height="900" loading="lazy" alt="{{alt_problems}}" />
+                <img class="only-light" src="{{{root}}}assets/console/problems-light.webp" width="1600" height="900" loading="lazy" alt="{{alt_problems}}" />
+                <figcaption>{{cap_problems}}</figcaption>
+              </figure>
+            </div>
+            <div class="tab-panel" id="view-impact">
+              <figure>
+                <img class="only-dark" src="{{{root}}}assets/console/impact-dark.webp" width="1600" height="900" loading="lazy" alt="{{alt_impact}}" />
+                <img class="only-light" src="{{{root}}}assets/console/impact-light.webp" width="1600" height="900" loading="lazy" alt="{{alt_impact}}" />
+                <figcaption>{{cap_impact}}</figcaption>
+              </figure>
+            </div>
+            <div class="tab-panel" id="view-service">
+              <figure>
+                <img class="only-dark" src="{{{root}}}assets/console/service-dark.webp" width="1600" height="900" loading="lazy" alt="{{alt_service}}" />
+                <img class="only-light" src="{{{root}}}assets/console/service-light.webp" width="1600" height="900" loading="lazy" alt="{{alt_service}}" />
+                <figcaption>{{cap_service}}</figcaption>
+              </figure>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="compatibility">
+        <div class="container">
+          <div class="section-header">
+            <h2>{{compat_title}}</h2>
+            <p>{{compat_sub}}</p>
+          </div>
+          <div class="split">
+            <div class="code-wrap" data-no-copy>
+              <pre><code>define service {
+    use                    generic-service
+    hostgroup_name         all-web
+    host_name              !staging-*
+    service_description    HTTP
+    check_command          check_http!/health
+    normal_check_interval  5
+}</code></pre>
+              <pre><code>$ shinken check-config --config-dir ./nagios
+Objects: hosts=5 services=11 commands=6 contacts=2
+<span class="tok-ok">Configuration OK — zero errors.</span></code></pre>
+            </div>
+            <div>
+              <dl class="facts facts-2">
+                <div>
+                  <dt>{{compat_cfg_t}}</dt>
+                  <dd>{{compat_cfg_p}}</dd>
+                </div>
+                <div>
+                  <dt>{{compat_plugins_t}}</dt>
+                  <dd>{{compat_plugins_p}}</dd>
+                </div>
+                <div>
+                  <dt>{{compat_tools_t}}</dt>
+                  <dd>{{compat_tools_p}}</dd>
+                </div>
+                <div>
+                  <dt>{{compat_history_t}}</dt>
+                  <dd>{{compat_history_p}}</dd>
+                </div>
+              </dl>
+              <div class="actions">
+                <a class="btn" href="{{{home}}}docs/compatibility/">{{compat_matrix_cta}}</a>
+                <a href="{{{home}}}docs/migration/">{{compat_migrate_cta}}</a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="scale">
+        <div class="container">
+          <div class="section-header">
+            <h2>{{scale_title}}</h2>
+            <p>{{scale_sub}}</p>
+          </div>
+          <ul class="figures">
+            <li><strong>{{scale_1_n}}</strong> <span>{{scale_1_t}}</span></li>
+            <li><strong>{{scale_2_n}}</strong> <span>{{scale_2_t}}</span></li>
+            <li><strong>{{scale_3_n}}</strong> <span>{{scale_3_t}}</span></li>
+          </ul>
+          <p class="figures-note">{{scale_note}}</p>
+        </div>
+      </section>
+
+      <section class="section" id="architecture">
+        <div class="container">
+          <div class="section-header">
+            <h2>{{arch_title}}</h2>
+            <p>{{arch_sub}}</p>
+          </div>
+          <div class="board" id="outage-board">
+            <fieldset class="board-controls needs-js">
+              <legend>{{outage_label}}</legend>
+              <label><input type="radio" name="outage" value="none" autocomplete="off" checked /><span>{{outage_none}}</span></label>
+              <label><input type="radio" name="outage" value="scheduler" autocomplete="off" /><span>{{outage_scheduler}}</span></label>
+              <label><input type="radio" name="outage" value="arbiter" autocomplete="off" /><span>{{outage_arbiter}}</span></label>
+              <label><input type="radio" name="outage" value="database" autocomplete="off" /><span>{{outage_database}}</span></label>
+            </fieldset>
+            <div class="board-body">
+              <ul class="tiers">
+                <li class="tier">
+                  <span class="tier-role">{{tier_arbiter}}</span>
+                  <ul class="nodes">
+                    <li class="node" data-node="arbiter" data-state="up"><span class="node-name">arbiter</span><span class="node-state">{{js_state_up}}</span></li>
+                    <li class="node" data-node="arbiter-spare" data-state="standby"><span class="node-name">arbiter-spare</span><span class="node-state">{{js_state_standby}}</span></li>
+                  </ul>
+                </li>
+                <li class="tier">
+                  <span class="tier-role">{{tier_scheduler}}</span>
+                  <ul class="nodes">
+                    <li class="node" data-node="scheduler-1" data-state="up"><span class="node-name">scheduler-1</span><span class="node-state">{{js_state_up}}</span></li>
+                    <li class="node" data-node="scheduler-spare" data-state="standby"><span class="node-name">scheduler-spare</span><span class="node-state">{{js_state_standby}}</span></li>
+                  </ul>
+                </li>
+                <li class="tier">
+                  <span class="tier-role">{{tier_workers}}</span>
+                  <ul class="nodes">
+                    <li class="node" data-node="poller-1" data-state="up"><span class="node-name">poller-1</span><span class="node-state">{{js_state_up}}</span></li>
+                    <li class="node" data-node="poller-2" data-state="up"><span class="node-name">poller-2</span><span class="node-state">{{js_state_up}}</span></li>
+                    <li class="node" data-node="reactionner-1" data-state="up"><span class="node-name">reactionner-1</span><span class="node-state">{{js_state_up}}</span></li>
+                    <li class="node" data-node="receiver-1" data-state="up"><span class="node-name">receiver-1</span><span class="node-state">{{js_state_up}}</span></li>
+                  </ul>
+                </li>
+                <li class="tier">
+                  <span class="tier-role">{{tier_broker}}</span>
+                  <ul class="nodes">
+                    <li class="node" data-node="broker-1" data-state="up"><span class="node-name">broker-1</span><span class="node-state">{{js_state_up}}</span></li>
+                    <li class="node" data-node="broker-2" data-state="up"><span class="node-name">broker-2</span><span class="node-state">{{js_state_up}}</span></li>
+                    <li class="node" data-node="database" data-state="up"><span class="node-name">database</span><span class="node-state">{{js_state_up}}</span></li>
+                    <li class="node" data-node="web-console" data-state="up"><span class="node-name">web-console</span><span class="node-state">{{js_state_up}}</span></li>
+                  </ul>
+                </li>
+              </ul>
+              <dl class="outcome" aria-live="polite">
+                <dt>{{out_checks}}</dt>
+                <dd id="out-checks">{{js_none_checks}}</dd>
+                <dt>{{out_alerts}}</dt>
+                <dd id="out-alerts">{{js_none_alerts}}</dd>
+                <dt>{{out_console}}</dt>
+                <dd id="out-console">{{js_none_console}}</dd>
+              </dl>
+            </div>
+          </div>
+          <p class="after"><a href="{{{home}}}docs/high-availability/">{{arch_cta}}</a></p>
+        </div>
+      </section>
+
+      <section class="section" id="advantages">
+        <div class="container">
+          <div class="section-header">
+            <h2>{{adv_title}}</h2>
+          </div>
+          <dl class="facts facts-3">
+            <div>
+              <dt>{{adv_binary_t}}</dt>
+              <dd>{{adv_binary_p}}</dd>
+            </div>
+            <div>
+              <dt>{{adv_editor_t}}</dt>
+              <dd>{{adv_editor_p}}</dd>
+            </div>
+            <div>
+              <dt>{{adv_history_t}}</dt>
+              <dd>{{adv_history_p}}</dd>
+            </div>
+            <div>
+              <dt>{{adv_access_t}}</dt>
+              <dd>{{adv_access_p}}</dd>
+            </div>
+            <div>
+              <dt>{{adv_discovery_t}}</dt>
+              <dd>{{adv_discovery_p}}</dd>
+            </div>
+            <div>
+              <dt>{{adv_triggers_t}}</dt>
+              <dd>{{adv_triggers_p}}</dd>
+            </div>
+          </dl>
+        </div>
+      </section>
+
+      <section class="section" id="packs">
+        <div class="container split">
+          <div class="section-header">
+            <h2>{{packs_title}}</h2>
+            <p>{{packs_sub}}</p>
+          </div>
+          <dl class="defs">
+            <div>
+              <dt>{{packs_servers_t}}</dt>
+              <dd>{{packs_servers_p}}</dd>
+            </div>
+            <div>
+              <dt>{{packs_apps_t}}</dt>
+              <dd>{{packs_apps_p}}</dd>
+            </div>
+            <div>
+              <dt>{{packs_cloud_t}}</dt>
+              <dd>{{packs_cloud_p}}</dd>
+            </div>
+          </dl>
+        </div>
+      </section>
+
+      <section class="section" id="quickstart">
+        <div class="container">
+          <div class="section-header">
+            <h2>{{qs_title}}</h2>
+            <p>{{qs_sub}}</p>
+          </div>
+          <div class="code-wrap">
+            <pre><code>git clone https://github.com/cepalle/shinken-go.git
+cd shinken-go
+docker compose up -d --build</code></pre>
+          </div>
+          <p class="after">{{qs_after}}</p>
+          <p class="after">{{qs_more}}</p>
+        </div>
+      </section>
+
+      <section class="section" id="questions">
+        <div class="container">
+          <div class="section-header">
+            <h2>{{faq_title}}</h2>
+          </div>
+          <div class="faq">
+            <details>
+              <summary><h3>{{faq_rewrite_q}}</h3></summary>
+              <p>{{faq_rewrite_a}}</p>
+            </details>
+            <details>
+              <summary><h3>{{faq_risk_q}}</h3></summary>
+              <p>{{faq_risk_a}}</p>
+            </details>
+            <details>
+              <summary><h3>{{faq_scale_q}}</h3></summary>
+              <p>{{faq_scale_a}}</p>
+            </details>
+            <details>
+              <summary><h3>{{faq_tools_q}}</h3></summary>
+              <p>{{faq_tools_a}}</p>
+            </details>
+            <details>
+              <summary><h3>{{faq_ldap_q}}</h3></summary>
+              <p>{{faq_ldap_a}}</p>
+            </details>
+            <details>
+              <summary><h3>{{faq_price_q}}</h3></summary>
+              <p>{{faq_price_a}}</p>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="container">
+          <div class="band">
+            <div>
+              <h2>{{skills_cta_title}}</h2>
+              <p>{{skills_cta_sub}}</p>
+            </div>
+            <a class="btn" href="{{{home}}}skills/">{{skills_cta_btn}}</a>
+          </div>
+        </div>
+      </section>
+    </main>

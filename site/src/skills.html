@@ -1,81 +1,34 @@
-<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AI skills — Shinken-Go</title>
-    <meta
-      name="description"
-      content="Download the Shinken-Go plugin for AI assistants (.zip or .tar.gz), or one skill at a time: configuration, extension, migration, operations and security."
-    />
-    <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
-    <link rel="preload" href="./assets/fonts/atkinson-hyperlegible-next-latin-700.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="preload" href="./assets/fonts/atkinson-hyperlegible-next-latin-400.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="stylesheet" href="./assets/style.css" />
-    <script>
-      // Before the first paint: the chosen theme, or the one of the system.
-      try {
-        var theme = localStorage.getItem('shinken_site_theme');
-      } catch (e) {}
-      document.documentElement.dataset.theme =
-        theme || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
-    </script>
-  </head>
-  <body>
-    <header class="navbar">
-      <div class="container nav-inner">
-        <a class="brand" href="./"><img src="./assets/favicon.svg" alt="" width="30" height="30" />Shinken-Go</a>
-        <nav class="nav-links" id="nav-links" aria-label="Primary">
-          <a class="nav-link" href="./" data-i18n="nav_home">Overview</a>
-          <a class="nav-link" href="./docs.html" data-i18n="nav_docs">Documentation</a>
-          <a class="nav-link active" href="./skills.html" aria-current="page" data-i18n="nav_skills">AI skills</a>
-          <a class="nav-link" href="https://github.com/cepalle/shinken-go">GitHub</a>
-        </nav>
-        <div class="nav-actions">
-          <button type="button" class="icon-btn" id="lang-toggle" aria-label="Passer en français">FR</button>
-          <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch to light theme">
-            <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2" /><path d="M12 2.5v2.6M12 18.9v2.6M2.5 12h2.6M18.9 12h2.6M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8" /></svg>
-            <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.2A8.3 8.3 0 0 1 9.8 4a8.3 8.3 0 1 0 10.2 10.2Z" /></svg>
-          </button>
-          <button type="button" class="icon-btn mobile-menu-btn" id="mobile-menu-btn" aria-label="Menu" aria-expanded="false" aria-controls="nav-links">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
-          </button>
-        </div>
+    <main class="container" id="content" tabindex="-1">
+      <div class="page-hero">
+        <h1>{{skills_h1}}</h1>
+        <p>{{skills_sub}}</p>
       </div>
-    </header>
-
-    <main class="container">
-      <section class="page-hero">
-        <h1 data-i18n="skills_page_title">Skills for your AI assistant</h1>
-        <p data-i18n="skills_page_sub">Instructions, references, rules and migration scripts that teach an assistant to work with Shinken-Go. Take them all, or one at a time.</p>
-      </section>
 
       <section class="bundle">
         <div class="bundle-head">
           <div>
-            <h2 data-i18n="bundle_title">The complete plugin</h2>
-            <p data-i18n="bundle_sub">The five skills, their references, the rules and the Bash and PowerShell scripts.</p>
+            <h2>{{bundle_title}}</h2>
+            <p>{{bundle_sub}}</p>
           </div>
           <div class="actions">
-            <a class="btn btn-primary" id="bundle-zip-btn" href="./downloads/shinken-go-agent-plugin.zip" download data-i18n="download_zip">Download .zip</a>
-            <a class="btn" id="bundle-tgz-btn" href="./downloads/shinken-go-agent-plugin.tar.gz" download data-i18n="download_tgz">Download .tar.gz</a>
+            <a class="btn btn-primary" href="{{{root}}}downloads/shinken-go-agent-plugin.zip" download>{{download_zip}} ({{{zip_size}}})</a>
+            <a class="btn" href="{{{root}}}downloads/shinken-go-agent-plugin.tar.gz" download>{{download_tgz}} ({{{tgz_size}}})</a>
           </div>
         </div>
         <div data-tabs>
-          <div class="tabs" role="tablist">
-            <button type="button" class="tab-btn active" data-tab="bash" role="tab" aria-selected="true" data-i18n="tab_bash">Linux and macOS</button>
-            <button type="button" class="tab-btn" data-tab="ps" role="tab" aria-selected="false">Windows</button>
-            <button type="button" class="tab-btn" data-tab="json" role="tab" aria-selected="false">plugins.json</button>
+          <div class="tabs" aria-label="{{bundle_label}}">
+            <button type="button" class="tab-btn active" data-tab="bundle-bash">{{tab_bash}}</button>
+            <button type="button" class="tab-btn" data-tab="bundle-ps">Windows</button>
+            <button type="button" class="tab-btn" data-tab="bundle-json">plugins.json</button>
           </div>
-          <div class="tab-panel active" data-panel="bash" role="tabpanel">
+          <div class="tab-panel active" id="bundle-bash">
             <div class="code-wrap">
               <pre><code>mkdir -p .agents/plugins
 curl -fsSL https://cepalle.github.io/shinken-go/downloads/shinken-go-agent-plugin.tar.gz \
-  | tar -xz -C .agents/plugins
-# Installs to .agents/plugins/shinken-go/</code></pre>
+  | tar -xz -C .agents/plugins</code></pre>
             </div>
           </div>
-          <div class="tab-panel" data-panel="ps" role="tabpanel">
+          <div class="tab-panel" id="bundle-ps">
             <div class="code-wrap">
               <pre><code>New-Item -ItemType Directory -Force -Path ".agents\plugins" | Out-Null
 Invoke-WebRequest -Uri "https://cepalle.github.io/shinken-go/downloads/shinken-go-agent-plugin.zip" -OutFile "shinken-go-plugin.zip"
@@ -83,7 +36,7 @@ Expand-Archive -Path "shinken-go-plugin.zip" -DestinationPath ".agents\plugins" 
 Remove-Item "shinken-go-plugin.zip"</code></pre>
             </div>
           </div>
-          <div class="tab-panel" data-panel="json" role="tabpanel">
+          <div class="tab-panel" id="bundle-json">
             <div class="code-wrap">
               <pre><code>{
   "plugins": [
@@ -97,56 +50,25 @@ Remove-Item "shinken-go-plugin.zip"</code></pre>
             </div>
           </div>
         </div>
-        <div class="checksum-line mono" id="bundle-checksum"></div>
+        <p class="checksum-line mono">SHA-256 .zip {{{zip_sha}}}<br />SHA-256 .tar.gz {{{tgz_sha}}}</p>
       </section>
 
       <section class="section">
         <div class="section-header">
-          <h2 data-i18n="skills_list_title">One skill at a time</h2>
+          <h2>{{skills_list_title}}</h2>
         </div>
-        <div class="rows" id="skills-grid">
-          <!-- Links that work without JavaScript -->
-          <article class="row"><div><h3>shinken-configure</h3></div><div class="actions"><a class="btn btn-sm" href="./downloads/skill-shinken-configure.zip" download>Download .zip</a></div></article>
-          <article class="row"><div><h3>shinken-customize</h3></div><div class="actions"><a class="btn btn-sm" href="./downloads/skill-shinken-customize.zip" download>Download .zip</a></div></article>
-          <article class="row"><div><h3>shinken-migrate-legacy</h3></div><div class="actions"><a class="btn btn-sm" href="./downloads/skill-shinken-migrate-legacy.zip" download>Download .zip</a></div></article>
-          <article class="row"><div><h3>shinken-ha-operations</h3></div><div class="actions"><a class="btn btn-sm" href="./downloads/skill-shinken-ha-operations.zip" download>Download .zip</a></div></article>
-          <article class="row"><div><h3>shinken-deploy-security</h3></div><div class="actions"><a class="btn btn-sm" href="./downloads/skill-shinken-deploy-security.zip" download>Download .zip</a></div></article>
+        <div class="rows">
+{{{skills}}}
         </div>
       </section>
 
       <section class="section">
         <div class="section-header">
-          <h2 data-i18n="extras_title">Rules and scripts</h2>
-          <p data-i18n="extras_sub">The rules every skill relies on, and the migration scripts on their own.</p>
+          <h2>{{extras_title}}</h2>
+          <p>{{extras_sub}}</p>
         </div>
-        <div class="rows" id="extras-grid"></div>
+        <div class="rows">
+{{{extras}}}
+        </div>
       </section>
     </main>
-
-    <div class="modal-backdrop" id="skill-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-hidden="true">
-      <div class="modal-dialog">
-        <div class="modal-header">
-          <h3 id="modal-title">Skill</h3>
-          <button type="button" class="icon-btn" id="modal-close" data-i18n="close">Close</button>
-        </div>
-        <div class="tabs" id="modal-tabs"></div>
-        <div class="modal-body" id="modal-body" tabindex="0"></div>
-      </div>
-    </div>
-
-    <footer class="footer">
-      <div class="container footer-inner">
-        <span data-i18n="footer_license">Shinken-Go is free software, under the GNU AGPL v3.0 or later.</span>
-        <div class="footer-links">
-          <a href="./docs.html" data-i18n="nav_docs">Documentation</a>
-          <a href="./skills.html" data-i18n="nav_skills">AI skills</a>
-          <a href="./downloads/raw/openapi.yaml" download>OpenAPI</a>
-          <a href="https://github.com/cepalle/shinken-go/releases">Releases</a>
-          <a href="https://github.com/cepalle/shinken-go">GitHub</a>
-        </div>
-      </div>
-    </footer>
-
-    <script src="./assets/app.js" defer></script>
-  </body>
-</html>
