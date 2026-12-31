@@ -1,0 +1,213 @@
+# Configurer
+
+Shinken-Go lit les fichiers `.cfg` de Nagios et de Shinken. Si vous les connaissez, seules [la validation](#valider-avant-dappliquer) et [l'édition en direct](#modifier-un-système-en-marche) sont nouvelles.
+
+Les exemples ci-dessous sont des extraits : les commandes, plages horaires et contacts qu'ils citent doivent exister dans votre configuration.
+
+## Les fichiers
+
+Tout part de `shinken.cfg` ou de `nagios.cfg`, qui liste les autres fichiers :
+
+```cfg
+$USER1$=builtin://
+
+cfg_file=timeperiods.cfg
+cfg_file=contacts.cfg
+cfg_file=commands.cfg
+cfg_file=templates.cfg
+cfg_file=hosts.cfg
+cfg_file=services.cfg
+cfg_dir=packs
+```
+
+Gardez `cfg_dir=packs` : c'est là que s'installent les [packs de surveillance](./extend.md#packs-de-surveillance). Ne touchez pas au dossier `.shinken`, et tenez-le hors du gestionnaire de versions : il appartient à Shinken-Go.
+
+## Hôtes, services et modèles
+
+Un modèle a un `name` et `register 0`. Les autres reprennent ses valeurs avec `use`.
+
+```cfg
+define host {
+    name                  linux-base
+    check_command         check_icmp
+    check_interval        60s
+    retry_interval        15s
+    max_check_attempts    3
+    check_period          24x7
+    notification_period   24x7
+    register              0
+}
+
+define host {
+    use        linux-base
+    host_name  app-eu-01
+    address    10.10.1.21
+    parents    core-router-eu
+    hostgroups +web-servers
+    _HTTP_PORT 8443
+}
+```
+
+- Avec `use a,b`, le premier modèle l'emporte.
+- `+` ajoute à la liste héritée au lieu de la remplacer. `null` annule une valeur héritée.
+- Un nom qui commence par `_` est une variable à vous, lue dans les commandes avec `$_HOSTHTTP_PORT$` ou `$_SERVICEHTTP_PORT$`.
+- Les durées s'écrivent `60s` ou `5m`. Un nombre seul est multiplié par `interval_length`, qui vaut une seconde quand il est absent. Nagios prend alors 60 secondes : [précisez-le](./migration.md#les-intervalles) quand vous chargez des fichiers Nagios.
+- `host_name` accepte des motifs : `web-*`, `!staging-*`.
+
+## Un service pour beaucoup d'hôtes
+
+Attachez un service à un groupe avec `hostgroup_name`, ou à un modèle : chaque hôte qui utilise le modèle reçoit le service. `duplicate_foreach` crée un service par entrée d'une variable.
+
+```cfg
+define host {
+    use       linux-base
+    host_name db-01
+    address   10.10.1.30
+    _DISKS    / (80,90), /var (85,95)
+}
+
+define service {
+    host_name           linux-base
+    service_description Disk $KEY$
+    check_command       check_nrpe!check_disk!$KEY$ $VALUE1$ $VALUE2$
+    duplicate_foreach   _disks
+    check_interval      60s
+}
+```
+
+## Causes et impacts
+
+Dites ce qui dépend de quoi, et une panne déclenche une alerte au lieu de cent :
+
+- `parents` sur un hôte : le commutateur ou le routeur derrière lequel il se trouve.
+- `define servicedependency` et `define hostdependency` : un service qui a besoin d'un autre.
+- `business_impact`, de `0` (minime) à `5` (critique) : son importance. Une cause prend l'importance la plus haute de ce qu'elle casse.
+
+Les hôtes ainsi liés sont surveillés par le même Scheduler. Voyez la [volumétrie](./scaling.md#plusieurs-schedulers) si un seul groupe contient la plupart de vos hôtes.
+
+## Services métier
+
+`bp_rule` calcule un état à partir d'autres, avec `&` (et), `|` (ou), `!` (non), `N of:` et des motifs :
+
+```cfg
+define service {
+    host_name           business-services
+    service_description Online shop
+    bp_rule             (web-01,HTTP | web-02,HTTP) & db-primary,PostgreSQL
+    business_impact     5
+    check_interval      15s
+}
+```
+
+## Plages horaires
+
+```cfg
+define timeperiod {
+    timeperiod_name workhours
+    monday          08:00-19:00
+    tuesday         08:00-19:00
+    wednesday       08:00-19:00
+    thursday        08:00-19:00
+    friday          08:00-19:00
+    exclude         holidays
+}
+
+define timeperiod {
+    timeperiod_name    holidays
+    january 1          00:00-24:00
+    monday 1 september 00:00-24:00
+    2026-12-25         00:00-24:00
+}
+```
+
+Les heures sont en UTC, sauf si `use_timezone` dit autre chose dans `shinken.cfg`.
+
+## Qui est alerté, et comment
+
+Un contact peut être joint de plusieurs façons, chacune avec ses horaires et son importance minimale :
+
+```cfg
+define notificationway {
+    notificationway_name          pager-critical
+    host_notification_period      24x7
+    service_notification_period   24x7
+    host_notification_options     d,u,r
+    service_notification_options  c,r
+    host_notification_commands    notify-webhook
+    service_notification_commands notify-webhook
+    min_business_impact           4
+}
+
+define contact {
+    contact_name     oncall
+    email            oncall@example.com
+    notificationways email-workhours,pager-critical
+}
+```
+
+Les commandes sont décrites dans [notifications](./extend.md#notifications). `serviceescalation` et `hostescalation` fonctionnent comme dans Nagios.
+
+## Un comportement qui change avec l'heure
+
+Quatre sortes de modulation s'appliquent pendant une plage horaire :
+
+```cfg
+define checkmodulation {
+    checkmodulation_name maintenance-check
+    check_command        check_dummy!0!Maintenance
+    check_period         maintenance-window
+}
+
+define resultmodulation {
+    resultmodulation_name night-downgrade
+    exit_codes_match      2
+    exit_code_modulation  1
+    modulation_period     nonworkhours
+}
+
+define businessimpactmodulation {
+    businessimpactmodulation_name daytime-critical
+    business_impact               5
+    modulation_period             workhours
+}
+
+define macromodulation {
+    macromodulation_name night-thresholds
+    modulation_period    nonworkhours
+    _WARN_MS             400
+    _CRIT_MS             1000
+}
+```
+
+Attachez-les à un hôte ou à un service avec `check_modulations`, `result_modulations`, `business_impact_modulations` et `macro_modulations`.
+
+## Liens et notes pour les opérateurs
+
+`notes`, `notes_url`, `action_url` et `icon_image` apparaissent dans la Console web. Mettez-les sur l'objet, ou dans `define hostextinfo` et `define serviceextinfo`. Seules les adresses `http://` et `https://` deviennent des liens.
+
+## Valider avant d'appliquer
+
+```bash
+shinken check-config --config-dir /etc/shinken
+shinken check-config -s --config-dir /etc/shinken
+```
+
+La commande ne fait que lire les fichiers. Elle se termine par `Configuration OK — zero errors.` et le code de sortie `0`, ou liste les erreurs. Lisez aussi ses avertissements : ils citent les directives sans effet, et les groupes trop gros pour un seul Scheduler. `-s` ajoute le nombre de contrôles par minute, d'où l'on tire le [nombre de workers](./scaling.md#les-workers-des-pollers).
+
+## Modifier un système en marche
+
+- **Dans la Console web**, sur la page *Config & Validator*. Une modification est validée avant de remplacer un fichier, comparée ligne par ligne, et annulée en un clic. Si quelqu'un d'autre a changé le même fichier entre-temps, la vôtre est refusée plutôt que d'écraser la sienne.
+- **Sur le disque** : modifiez les fichiers, validez-les, puis rechargez avec `systemctl reload`, un `SIGHUP`, ou `POST /api/v1/config/reload`. Sous Windows, utilisez l'API.
+- **Depuis un script**, avec l'API :
+
+| Requête | Usage |
+| --- | --- |
+| `POST /api/v1/config/validate` | Valider un extrait, sans rien écrire |
+| `PUT /api/v1/config/file` | Remplacer un fichier, puis recharger. Envoyez l'empreinte lue dans `expected_sha256` |
+| `DELETE /api/v1/config/file` | Supprimer un fichier |
+| `GET /api/v1/config/revisions` | Lister les versions précédentes |
+| `POST /api/v1/config/revisions/{id}/rollback` | En restaurer une |
+
+Un fichier invalide est refusé avec le code `422`, et un fichier changé par quelqu'un d'autre avec `409` ou `412`. Rien n'est écrit dans ces deux cas.
+
+Les fichiers changés sur le disque et dans la Console web sont fusionnés au démarrage. Si le même fichier a changé des deux côtés, la version de la Console web l'emporte et l'autre est gardée dans `.shinken/backup` (les 20 dernières).

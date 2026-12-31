@@ -1,0 +1,139 @@
+<!-- Copy of docs/en/high-availability.md. Change that file, then run: node site/scripts/references.mjs -->
+
+# High availability
+
+Checks go on when a server stops, and an alert is never sent twice. This page says what happens for each outage, and how to be warned.
+
+## Choose your installation
+
+| Installation | Survives | Good for |
+| --- | --- | --- |
+| One `all-in-one` | A database outage | A single server, a site you can restart by hand |
+| Separate roles, with spares | The loss of any daemon | Production without interruption |
+
+Run **one `all-in-one` per database**. Two of them would both send the alerts. To share the load or survive the loss of a server, use the separate roles.
+
+PostgreSQL is yours to make reliable, with a replica or a managed service.
+
+## When something stops
+
+| What stops | Checks | Alerts | Web Console |
+| --- | --- | --- | --- |
+| The database, with `all-in-one` | Go on | Sent at once, and noted on the local disk | Unavailable, then catches up |
+| The database, with separate roles | Go on | Held until it is back, because another Scheduler could send them too | Unavailable, then catches up |
+| The Arbiter | Go on with the last configuration | Sent. No Scheduler is replaced until an Arbiter is back | Works, without configuration changes |
+| A Scheduler | Its hosts go to the spare, or to the other Schedulers | The new owner sends those that had not left | Works |
+| A Poller, a Reactionner or a Broker | The others take over | The others take over | Works, on another Broker |
+
+Automated tests stop each part, with a real database, and verify that no alert is sent twice.
+
+### Unconfirmed alerts
+
+Sometimes nobody can tell whether an alert left, for example when a server stops while sending it. Shinken-Go reports it as **unconfirmed** instead of sending it again. Ask the recipient before sending it by hand.
+
+### The state directory
+
+`all-in-one` notes the alerts sent during a database outage in `SHINKEN_STATE_DIR` (by default `.shinken`, in the configuration directory). Keep it on a permanent disk and never delete it: after a restart, it is the only way to know which alerts left.
+
+## Set up a cluster
+
+1. Prepare a PostgreSQL database that every Arbiter, Scheduler and Broker can reach. A Scheduler refuses to start without `SHINKEN_DATABASE_URL`.
+2. Give all daemons the same `SHINKEN_RPC_TOKEN`, and [mutual TLS](https://cepalle.github.io/shinken-go/docs/security/#between-the-daemons) if the network is not yours alone.
+3. Describe the daemons in the configuration:
+
+```cfg
+define arbiter {
+    arbiter_name arbiter-1
+    address      arbiter-1.internal
+    port         7770
+}
+
+define arbiter {
+    arbiter_name arbiter-spare
+    address      arbiter-2.internal
+    port         7770
+    spare        1
+}
+
+define scheduler {
+    scheduler_name scheduler-1
+    address        scheduler-1.internal
+    port           7768
+    realm          All
+}
+
+define scheduler {
+    scheduler_name scheduler-spare
+    address        scheduler-2.internal
+    port           7768
+    realm          All
+    spare          1
+}
+
+define poller {
+    poller_name poller-1
+    address     poller-1.internal
+    port        7771
+    realm       All
+}
+```
+
+4. Add a `define reactionner`, `define receiver` and `define broker` in the same way.
+5. Start each daemon with its name, and the second Arbiter with `--spare`:
+
+```bash
+shinken arbiter --name arbiter-spare --spare --config-dir /etc/shinken --advertise arbiter-2.internal
+shinken scheduler --name scheduler-1 --advertise scheduler-1.internal
+shinken broker --name broker-1 --arbiter-urls http://arbiter-1.internal:7770,http://arbiter-2.internal:7770
+```
+
+The Helm chart and `docker compose --profile cluster` do all this for you. See [install](https://cepalle.github.io/shinken-go/docs/install/).
+
+| Role | Port |
+| --- | --- |
+| `scheduler` | 7768 |
+| `reactionner` | 7769 |
+| `arbiter` | 7770 |
+| `poller` | 7771 |
+| `broker` | 7772, and 8090 for the API |
+| `receiver` | 7773 |
+
+## How a failover works
+
+- The Arbiters elect a leader in the database. Each change of owner gets a higher number, checked by every write: a former owner that wakes up can no longer change anything.
+- An Arbiter that misses three heartbeats of a Scheduler, 3 seconds apart, first tells it to stop, then gives its hosts to the spare.
+- The new Scheduler reads the states, acknowledgements, downtimes and comments from the database before it starts.
+- One Broker at a time stores the results of a Scheduler. Another one takes over if it stops.
+- A Scheduler records an alert in the database before handing it over, and only the owner of the host can do so.
+
+The *Topology* page of the Web Console and `GET /api/v1/topology` show who is active. All the daemons must have the same `config_hash`.
+
+## Test it
+
+Stop a Scheduler, then look at the *Topology* page: the spare must become active in about ten seconds. Do it before you need it.
+
+```bash
+docker compose --profile cluster stop scheduler-1
+docker compose --profile cluster start scheduler-1
+```
+
+## Watch Shinken-Go
+
+Something else must warn you if Shinken-Go itself stops. Each daemon serves `/metrics` on its own port, even when the database is down, to whoever has the `SHINKEN_METRICS_TOKEN`.
+
+| Metric | Warn when |
+| --- | --- |
+| `shinken_ingest_lag_seconds` | It stays above 60: the Web Console shows old data |
+| `shinken_alerts_held` | It is not 0: alerts wait for the database |
+| `shinken_alerts_unconfirmed_total` | It increases: someone may not have been told |
+| `shinken_database_up` | It is 0 |
+| `shinken_daemons_healthy` | It is below `shinken_daemons_total` |
+| `shinken_events_emitted_total` | It grows faster than `shinken_events_stored_total`: [measurements are being lost](./scaling.md#known-limits) |
+
+`/healthz` and `/readyz` answer `200` when a daemon is alive and ready. A late Web Console stays ready: old data is better than none.
+
+With Helm, set `serviceMonitor.enabled=true` and `serviceMonitor.daemons.enabled=true`.
+
+## Silence someone, not a host
+
+A contact downtime stops the alerts of one person, on leave for example, without silencing the hosts for the others. Plan it from the Web Console, or with `POST /api/v1/commands/contact-downtime`.

@@ -1,6 +1,6 @@
 [Unit]
 Description=Shinken-Go Monitoring Server (all-in-one)
-Documentation=https://cepalle.github.io/shinken-go/docs.html
+Documentation=https://cepalle.github.io/shinken-go/docs/
 After=network-online.target postgresql.service
 Wants=network-online.target
 

@@ -1,0 +1,137 @@
+# Haute disponibilité
+
+Les contrôles continuent quand un serveur s'arrête, et une alerte n'est jamais envoyée deux fois. Cette page dit ce qui se passe pour chaque panne, et comment en être averti.
+
+## Choisir son installation
+
+| Installation | Survit à | Convient pour |
+| --- | --- | --- |
+| Un seul `all-in-one` | Une panne de la base | Un serveur unique, un site que vous pouvez relancer à la main |
+| Des rôles séparés, avec des réserves | La perte de n'importe quel démon | Une production sans interruption |
+
+Lancez **un seul `all-in-one` par base de données**. Deux enverraient chacun les alertes. Pour partager la charge ou survivre à la perte d'un serveur, utilisez les rôles séparés.
+
+La fiabilité de PostgreSQL dépend de vous, avec un réplica ou un service géré.
+
+## Quand un élément s'arrête
+
+| Ce qui s'arrête | Contrôles | Alertes | Console web |
+| --- | --- | --- | --- |
+| La base, avec `all-in-one` | Continuent | Envoyées tout de suite, et notées sur le disque local | Indisponible, puis rattrape son retard |
+| La base, avec des rôles séparés | Continuent | Retenues jusqu'à son retour, car un autre Scheduler pourrait aussi les envoyer | Indisponible, puis rattrape son retard |
+| L'Arbiter | Continuent avec la dernière configuration | Envoyées. Aucun Scheduler n'est remplacé avant le retour d'un Arbiter | Fonctionne, sans modification de la configuration |
+| Un Scheduler | Ses hôtes passent à la réserve, ou aux autres Schedulers | Le repreneur envoie celles qui n'étaient pas parties | Fonctionne |
+| Un Poller, un Reactionner ou un Broker | Les autres prennent le relais | Les autres prennent le relais | Fonctionne, sur un autre Broker |
+
+Des tests automatiques arrêtent chaque élément, avec une vraie base, et vérifient qu'aucune alerte n'est envoyée deux fois.
+
+### Les alertes non confirmées
+
+Parfois, personne ne peut dire si une alerte est partie, par exemple quand un serveur s'arrête pendant l'envoi. Shinken-Go la signale comme **non confirmée** au lieu de la renvoyer. Demandez au destinataire avant de l'envoyer à la main.
+
+### Le dossier d'état
+
+`all-in-one` note les alertes envoyées pendant une panne de la base dans `SHINKEN_STATE_DIR` (par défaut `.shinken`, dans le dossier de configuration). Gardez-le sur un disque permanent et ne le supprimez jamais : après un redémarrage, c'est le seul moyen de savoir quelles alertes sont parties.
+
+## Monter un cluster
+
+1. Préparez une base PostgreSQL que chaque Arbiter, Scheduler et Broker peut joindre. Un Scheduler refuse de démarrer sans `SHINKEN_DATABASE_URL`.
+2. Donnez à tous les démons le même `SHINKEN_RPC_TOKEN`, et activez le [TLS mutuel](./security.md#entre-les-démons) si le réseau n'est pas à vous seul.
+3. Décrivez les démons dans la configuration :
+
+```cfg
+define arbiter {
+    arbiter_name arbiter-1
+    address      arbiter-1.internal
+    port         7770
+}
+
+define arbiter {
+    arbiter_name arbiter-spare
+    address      arbiter-2.internal
+    port         7770
+    spare        1
+}
+
+define scheduler {
+    scheduler_name scheduler-1
+    address        scheduler-1.internal
+    port           7768
+    realm          All
+}
+
+define scheduler {
+    scheduler_name scheduler-spare
+    address        scheduler-2.internal
+    port           7768
+    realm          All
+    spare          1
+}
+
+define poller {
+    poller_name poller-1
+    address     poller-1.internal
+    port        7771
+    realm       All
+}
+```
+
+4. Ajoutez de la même façon un `define reactionner`, un `define receiver` et un `define broker`.
+5. Démarrez chaque démon avec son nom, et le second Arbiter avec `--spare` :
+
+```bash
+shinken arbiter --name arbiter-spare --spare --config-dir /etc/shinken --advertise arbiter-2.internal
+shinken scheduler --name scheduler-1 --advertise scheduler-1.internal
+shinken broker --name broker-1 --arbiter-urls http://arbiter-1.internal:7770,http://arbiter-2.internal:7770
+```
+
+Le chart Helm et `docker compose --profile cluster` font tout cela pour vous. Voyez [installer](./install.md).
+
+| Rôle | Port |
+| --- | --- |
+| `scheduler` | 7768 |
+| `reactionner` | 7769 |
+| `arbiter` | 7770 |
+| `poller` | 7771 |
+| `broker` | 7772, et 8090 pour l'API |
+| `receiver` | 7773 |
+
+## Comment se passe une bascule
+
+- Les Arbiters élisent un chef dans la base. Chaque changement de propriétaire reçoit un numéro plus grand, vérifié à chaque écriture : un ancien propriétaire qui se réveille ne peut plus rien changer.
+- Un Arbiter à qui manquent trois battements d'un Scheduler, espacés de 3 secondes, lui demande d'abord de s'arrêter, puis donne ses hôtes à la réserve.
+- Le nouveau Scheduler lit les états, acquittements, maintenances et commentaires dans la base avant de commencer.
+- Un seul Broker à la fois enregistre les résultats d'un Scheduler. Un autre prend le relais s'il s'arrête.
+- Un Scheduler inscrit une alerte dans la base avant de la confier, et seul le propriétaire de l'hôte peut le faire.
+
+La page *Topology* de la Console web et `GET /api/v1/topology` montrent qui est actif. Tous les démons doivent avoir le même `config_hash`.
+
+## Faites l'essai
+
+Arrêtez un Scheduler, puis regardez la page *Topology* : la réserve doit devenir active en une dizaine de secondes. Faites-le avant d'en avoir besoin.
+
+```bash
+docker compose --profile cluster stop scheduler-1
+docker compose --profile cluster start scheduler-1
+```
+
+## Surveiller Shinken-Go
+
+Autre chose doit vous avertir si Shinken-Go lui-même s'arrête. Chaque démon sert `/metrics` sur son propre port, même quand la base est en panne, à qui possède le `SHINKEN_METRICS_TOKEN`.
+
+| Métrique | Alertez quand |
+| --- | --- |
+| `shinken_ingest_lag_seconds` | Elle reste au-dessus de 60 : la Console web montre des données anciennes |
+| `shinken_alerts_held` | Elle n'est pas à 0 : des alertes attendent la base |
+| `shinken_alerts_unconfirmed_total` | Elle augmente : quelqu'un n'a peut-être pas été prévenu |
+| `shinken_database_up` | Elle est à 0 |
+| `shinken_daemons_healthy` | Elle est sous `shinken_daemons_total` |
+| `shinken_events_emitted_total` | Elle augmente plus vite que `shinken_events_stored_total` : [des mesures se perdent](./scaling.md#limites-connues) |
+
+`/healthz` et `/readyz` répondent `200` quand un démon est vivant et prêt. Une Console web en retard reste prête : des données anciennes valent mieux que rien.
+
+Avec Helm, mettez `serviceMonitor.enabled=true` et `serviceMonitor.daemons.enabled=true`.
+
+## Mettre une personne en silence, pas un hôte
+
+Une maintenance de contact arrête les alertes d'une seule personne, en congé par exemple, sans faire taire les hôtes pour les autres. Planifiez-la dans la Console web, ou avec `POST /api/v1/commands/contact-downtime`.

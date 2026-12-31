@@ -1,291 +1,75 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Zero-dependency static site & skill-archive builder for GitHub Pages.
-// Generates pure-JS PKZIP (.zip) and USTAR+gzip (.tar.gz) archives identically on Windows and Linux.
+// Builds the site, in English and in French, and the skill archives, without any dependency.
+//
+//   src/layout.html, src/*.html   templates: {{key}} is a text of src/i18n/<lang>.json, {{{name}}} raw HTML
+//   ../docs/<lang>/*.md           the documentation
+//   ../.agents/plugins/shinken-go the skills
+//
+// The build fails when a text, a page, a link or an anchor is missing, or when the two languages
+// do not have the same headings, code blocks and inline codes.
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import zlib from 'node:zlib';
+import {
+  buildTarGz,
+  buildZip,
+  isExecutableEntry,
+  sha256Hex,
+  verifyTarGzBuffer,
+  verifyZipBuffer,
+} from './archives.mjs';
+import { escapeHtml, renderInline, renderMarkdown, slugify } from './markdown.mjs';
+import { checkReferences } from './references.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const SITE_DIR = path.resolve(__dirname, '..');
+const SITE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC_DIR = path.join(SITE_DIR, 'src');
 const DIST_DIR = path.join(SITE_DIR, 'dist');
 const DOWNLOADS_DIR = path.join(DIST_DIR, 'downloads');
 const RAW_DIR = path.join(DOWNLOADS_DIR, 'raw');
 const REPO_ROOT = path.resolve(SITE_DIR, '..');
+const DOCS_DIR = path.join(REPO_ROOT, 'docs');
 const PLUGIN_ROOT = path.join(REPO_ROOT, '.agents', 'plugins', 'shinken-go');
 const OPENAPI_PATH = path.join(REPO_ROOT, 'api', 'openapi.yaml');
+const REPO_URL = 'https://github.com/cepalle/shinken-go';
+const PAGES_URL = 'https://cepalle.github.io/shinken-go/';
 
-const SKILL_META = {
-  'shinken-configure': {
-    title: 'Configure',
-    titleFr: 'Configurer',
-    summary:
-      'Hosts, services, templates, realms, time periods, contacts, escalations, business processes and modulations, in files or in the live editor.',
-    summaryFr:
-      'Hôtes, services, modèles, royaumes, plages horaires, contacts, escalades, processus métier et modulations, dans les fichiers ou dans l’éditeur en direct.',
-  },
-  'shinken-customize': {
-    title: 'Extend',
-    titleFr: 'Étendre',
-    summary: 'Triggers, your own monitoring packs and plugins, event handlers, notifications and discovery rules.',
-    summaryFr:
-      'Triggers, packs de surveillance et plugins à vous, gestionnaires d’événements, notifications et règles de découverte.',
-  },
-  'shinken-migrate-legacy': {
-    title: 'Migrate from Nagios or Shinken',
-    titleFr: 'Migrer depuis Nagios ou Shinken',
-    summary:
-      'Moves an existing installation without touching the original, with its states, acknowledgements, downtimes, comments, history and measurements.',
-    summaryFr:
-      'Reprend une installation existante sans toucher à l’original, avec ses états, acquittements, maintenances, commentaires, historique et mesures.',
-  },
-  'shinken-ha-operations': {
-    title: 'Operate a cluster',
-    titleFr: 'Exploiter un cluster',
-    summary: 'Failover, scaling, passive checks, retention and troubleshooting, one role at a time.',
-    summaryFr: 'Bascule, montée en charge, contrôles passifs, rétention et dépannage, rôle par rôle.',
-  },
-  'shinken-deploy-security': {
-    title: 'Deploy and secure',
-    titleFr: 'Déployer et sécuriser',
-    summary: 'Docker Compose or Kubernetes, single sign-on, HTTPS and mutual TLS, users and roles, monitoring of Shinken-Go itself.',
-    summaryFr:
-      'Docker Compose ou Kubernetes, connexion unique, HTTPS et TLS mutuel, utilisateurs et rôles, surveillance de Shinken-Go lui-même.',
-  },
+const LANGS = ['en', 'fr'];
+const HOME = { en: '', fr: 'fr/' };
+
+// The menu of the documentation. Every page of docs/ is in it.
+const DOCS_MENU = [
+  ['', ['index']],
+  ['docs_group_start', ['install', 'migration', 'compatibility']],
+  ['docs_group_use', ['configuration', 'checks', 'extend', 'integrations']],
+  ['docs_group_run', ['high-availability', 'scaling', 'storage', 'security']],
+  ['docs_group_reference', ['reference']],
+];
+const DOCS_ORDER = DOCS_MENU.flatMap(([, pages]) => pages);
+
+// Anchors of the former single page, docs.html, that other sites and the systemd units may still use.
+const FORMER_ANCHORS = {
+  'getting-started': './install.md',
+  'docker-compose': './install.md#docker-compose',
+  cluster: './install.md#cluster-on-one-machine',
+  binaries: './install.md#binaries',
+  kubernetes: './install.md#kubernetes',
+  'ha-architecture': './high-availability.md',
+  outages: './high-availability.md#when-something-stops',
+  storage: './storage.md',
+  performance: './scaling.md',
+  'config-migration': './migration.md',
+  'compatibility-matrix': './compatibility.md',
+  'convert-and-import': './migration.md#the-steps',
+  'probes-packs': './checks.md',
+  'cloud-checks': './checks.md#cloud',
+  'database-checks': './checks.md#databases',
+  thresholds: './checks.md#thresholds',
+  'security-protocols': './security.md',
+  'api-cli-env': './reference.md',
+  commands: './reference.md#commands',
+  variables: './reference.md#variables',
 };
-
-// Precomputed IEEE 802.3 CRC-32 table.
-const CRC_TABLE = new Uint32Array(256);
-for (let i = 0; i < 256; i++) {
-  let c = i;
-  for (let k = 0; k < 8; k++) {
-    c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  }
-  CRC_TABLE[i] = c >>> 0;
-}
-
-function crc32(buf) {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    crc = CRC_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
-function sha256Hex(buf) {
-  return crypto.createHash('sha256').update(buf).digest('hex');
-}
-
-function dosDateTime(date) {
-  const year = Math.max(1980, date.getUTCFullYear());
-  const dosDate = ((year - 1980) << 9) | ((date.getUTCMonth() + 1) << 5) | date.getUTCDate();
-  const dosTime = (date.getUTCHours() << 11) | (date.getUTCMinutes() << 5) | Math.floor(date.getUTCSeconds() / 2);
-  return { dosDate, dosTime };
-}
-
-function isExecutableEntry(relPath) {
-  return relPath.endsWith('.sh') || relPath.endsWith('.ps1');
-}
-
-/**
- * Build a standards-compliant PKZIP archive with UTF-8 flag, deflate compression,
- * CRC-32, and Unix external file attributes (0o755 for scripts, 0o644 for docs).
- */
-function buildZip(entries) {
-  const fixedDate = new Date('2026-01-01T00:00:00Z');
-  const { dosDate, dosTime } = dosDateTime(fixedDate);
-  const localParts = [];
-  const centralParts = [];
-  let offset = 0;
-
-  for (const entry of entries) {
-    const nameBuf = Buffer.from(entry.name.replaceAll('\\', '/'), 'utf8');
-    const rawData = entry.data;
-    const crc = crc32(rawData);
-    const deflated = zlib.deflateRawSync(rawData, { level: 9 });
-    const useDeflate = deflated.length < rawData.length;
-    const compData = useDeflate ? deflated : rawData;
-    const method = useDeflate ? 8 : 0;
-    const flags = 0x0800; // UTF-8 filenames
-    const unixMode = (entry.executable ? 0o100755 : 0o100644) >>> 0;
-
-    // Local file header (30 bytes + name)
-    const lh = Buffer.alloc(30);
-    lh.writeUInt32LE(0x04034b50, 0);
-    lh.writeUInt16LE(20, 4); // version needed: 2.0
-    lh.writeUInt16LE(flags, 6);
-    lh.writeUInt16LE(method, 8);
-    lh.writeUInt16LE(dosTime, 10);
-    lh.writeUInt16LE(dosDate, 12);
-    lh.writeUInt32LE(crc, 14);
-    lh.writeUInt32LE(compData.length, 18);
-    lh.writeUInt32LE(rawData.length, 22);
-    lh.writeUInt16LE(nameBuf.length, 26);
-    lh.writeUInt16LE(0, 28); // extra len
-
-    localParts.push(lh, nameBuf, compData);
-
-    // Central directory header (46 bytes + name)
-    const cd = Buffer.alloc(46);
-    cd.writeUInt32LE(0x02014b50, 0);
-    cd.writeUInt16LE(0x0314, 4); // made by: Unix (3), spec 2.0 (20)
-    cd.writeUInt16LE(20, 6); // version needed: 2.0
-    cd.writeUInt16LE(flags, 8);
-    cd.writeUInt16LE(method, 10);
-    cd.writeUInt16LE(dosTime, 12);
-    cd.writeUInt16LE(dosDate, 14);
-    cd.writeUInt32LE(crc, 16);
-    cd.writeUInt32LE(compData.length, 20);
-    cd.writeUInt32LE(rawData.length, 24);
-    cd.writeUInt16LE(nameBuf.length, 28);
-    cd.writeUInt16LE(0, 30); // extra len
-    cd.writeUInt16LE(0, 32); // comment len
-    cd.writeUInt16LE(0, 34); // disk start
-    cd.writeUInt16LE(0, 36); // internal attrs
-    cd.writeUInt32LE((unixMode << 16) >>> 0, 38); // external attrs
-    cd.writeUInt32LE(offset, 42);
-
-    centralParts.push(cd, nameBuf);
-    offset += lh.length + nameBuf.length + compData.length;
-  }
-
-  const centralBuf = Buffer.concat(centralParts);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(0, 4);
-  eocd.writeUInt16LE(0, 6);
-  eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10);
-  eocd.writeUInt32LE(centralBuf.length, 12);
-  eocd.writeUInt32LE(offset, 16);
-  eocd.writeUInt16LE(0, 20);
-
-  return Buffer.concat([...localParts, centralBuf, eocd]);
-}
-
-function verifyZipBuffer(zipBuf, label, expectedCount) {
-  if (zipBuf.length < 22) {
-    throw new Error(`Invalid zip ${label}: buffer too small (${zipBuf.length} bytes)`);
-  }
-  if (zipBuf.readUInt32LE(0) !== 0x04034b50) {
-    throw new Error(`Invalid zip ${label}: bad local file header signature`);
-  }
-  const eocdPos = zipBuf.length - 22;
-  if (zipBuf.readUInt32LE(eocdPos) !== 0x06054b50) {
-    throw new Error(`Invalid zip ${label}: bad EOCD signature`);
-  }
-  const totalDisk = zipBuf.readUInt16LE(eocdPos + 8);
-  const totalEntries = zipBuf.readUInt16LE(eocdPos + 10);
-  const cdSize = zipBuf.readUInt32LE(eocdPos + 12);
-  const cdOffset = zipBuf.readUInt32LE(eocdPos + 16);
-  if (totalDisk !== totalEntries) {
-    throw new Error(`Invalid zip ${label}: entry count mismatch (${totalDisk} vs ${totalEntries})`);
-  }
-  if (typeof expectedCount === 'number' && totalEntries !== expectedCount) {
-    throw new Error(`Invalid zip ${label}: expected ${expectedCount} entries, found ${totalEntries}`);
-  }
-  if (cdOffset + cdSize !== eocdPos) {
-    throw new Error(`Invalid zip ${label}: central directory bounds mismatch`);
-  }
-  let pos = cdOffset;
-  let seen = 0;
-  while (pos < eocdPos) {
-    if (pos + 46 > eocdPos || zipBuf.readUInt32LE(pos) !== 0x02014b50) {
-      throw new Error(`Invalid zip ${label}: bad central directory header at offset ${pos}`);
-    }
-    const nameLen = zipBuf.readUInt16LE(pos + 28);
-    const extraLen = zipBuf.readUInt16LE(pos + 30);
-    const commentLen = zipBuf.readUInt16LE(pos + 32);
-    const entryName = zipBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
-    if (!entryName) {
-      throw new Error(`Invalid zip ${label}: empty entry filename at index ${seen}`);
-    }
-    pos += 46 + nameLen + extraLen + commentLen;
-    seen += 1;
-  }
-  if (seen !== totalEntries) {
-    throw new Error(`Invalid zip ${label}: parsed ${seen} central directory entries, EOCD claims ${totalEntries}`);
-  }
-}
-
-function writeOctal(buf, offset, length, value) {
-  const oct = Math.floor(value).toString(8).padStart(length - 1, '0');
-  buf.write(`${oct}\0`, offset, length, 'ascii');
-}
-
-/**
- * Build a deterministic USTAR + gzip (.tar.gz) archive with pure Node built-ins.
- */
-function buildTarGz(entries) {
-  const chunks = [];
-  const mtime = Math.floor(new Date('2026-01-01T00:00:00Z').getTime() / 1000);
-
-  for (const entry of entries) {
-    const fullName = entry.name.replaceAll('\\', '/');
-    let namePart = fullName;
-    let prefixPart = '';
-    if (Buffer.byteLength(fullName, 'utf8') > 100) {
-      let splitIdx = fullName.lastIndexOf('/');
-      while (splitIdx > 0) {
-        const p = fullName.slice(0, splitIdx);
-        const n = fullName.slice(splitIdx + 1);
-        if (Buffer.byteLength(n, 'utf8') <= 100 && Buffer.byteLength(p, 'utf8') <= 155) {
-          prefixPart = p;
-          namePart = n;
-          break;
-        }
-        splitIdx = fullName.lastIndexOf('/', splitIdx - 1);
-      }
-    }
-    if (Buffer.byteLength(namePart, 'utf8') > 100 || Buffer.byteLength(prefixPart, 'utf8') > 155) {
-      throw new Error(`TAR path too long for USTAR header: ${fullName}`);
-    }
-
-    const header = Buffer.alloc(512, 0);
-    header.write(namePart, 0, 100, 'utf8');
-    writeOctal(header, 100, 8, entry.executable ? 0o755 : 0o644);
-    writeOctal(header, 108, 8, 0);
-    writeOctal(header, 116, 8, 0);
-    writeOctal(header, 124, 12, entry.data.length);
-    writeOctal(header, 136, 12, mtime);
-    header.fill(0x20, 148, 156); // spaces during checksum calc
-    header.write('0', 156, 1, 'ascii'); // regular file
-    header.write('ustar\0', 257, 6, 'ascii');
-    header.write('00', 263, 2, 'ascii');
-    if (prefixPart) {
-      header.write(prefixPart, 345, 155, 'utf8');
-    }
-
-    let sum = 0;
-    for (let i = 0; i < 512; i++) sum += header[i];
-    header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
-
-    chunks.push(header, entry.data);
-    const rem = entry.data.length % 512;
-    if (rem !== 0) {
-      chunks.push(Buffer.alloc(512 - rem, 0));
-    }
-  }
-
-  // Two 512-byte zero blocks terminate a tar archive.
-  chunks.push(Buffer.alloc(1024, 0));
-  return zlib.gzipSync(Buffer.concat(chunks), { level: 9 });
-}
-
-function verifyTarGzBuffer(tgzBuf, label) {
-  const inflated = zlib.gunzipSync(tgzBuf);
-  if (inflated.length < 1024 || inflated.length % 512 !== 0) {
-    throw new Error(`Invalid tar.gz ${label}: unexpected inflated size ${inflated.length}`);
-  }
-  const magic = inflated.subarray(257, 262).toString('ascii');
-  if (magic !== 'ustar') {
-    throw new Error(`Invalid tar.gz ${label}: missing ustar magic`);
-  }
-}
 
 function walkFilesSorted(rootDir, baseDir = rootDir) {
   const results = [];
@@ -375,180 +159,426 @@ function copyDirRecursive(src, dst) {
   }
 }
 
-function main() {
-  if (!fs.existsSync(PLUGIN_ROOT)) {
-    throw new Error(`Plugin root not found: ${PLUGIN_ROOT}`);
-  }
-  if (!fs.existsSync(SRC_DIR)) {
-    throw new Error(`Site src directory not found: ${SRC_DIR}`);
-  }
+function formatBytes(bytes, lang) {
+  const [value, unit] = bytes < 1024 * 1024 ? [bytes / 1024, 'KB'] : [bytes / (1024 * 1024), 'MB'];
+  const number = value.toFixed(1);
+  return lang === 'fr' ? `${number.replace('.', ',')} ${unit === 'KB' ? 'Ko' : 'Mo'}` : `${number} ${unit}`;
+}
 
-  // Clean and recreate dist directory.
-  fs.rmSync(DIST_DIR, { recursive: true, force: true });
-  fs.mkdirSync(RAW_DIR, { recursive: true });
-
-  // Copy static site source files and disable Jekyll processing.
-  copyDirRecursive(SRC_DIR, DIST_DIR);
-  writeFileEnsure(path.join(DIST_DIR, '.nojekyll'), '');
-
-  // Build full agent plugin archives (.zip & .tar.gz).
-  const pluginFiles = walkFilesSorted(PLUGIN_ROOT);
-  const pluginEntries = pluginFiles.map((f) => ({
+/** Build the archives and the raw files, and describe them. */
+function buildSkills() {
+  const pluginEntries = walkFilesSorted(PLUGIN_ROOT).map((f) => ({
     name: `shinken-go/${f.rel}`,
     data: fs.readFileSync(f.abs),
     executable: isExecutableEntry(f.rel),
   }));
+  const publish = (relative, data) => {
+    writeFileEnsure(path.join(DOWNLOADS_DIR, relative), data);
+    return { url: `./downloads/${relative}`, size: data.length, sha256: sha256Hex(data) };
+  };
 
-  const pluginZip = buildZip(pluginEntries);
-  verifyZipBuffer(pluginZip, 'shinken-go-agent-plugin.zip', pluginEntries.length);
-  writeFileEnsure(path.join(DOWNLOADS_DIR, 'shinken-go-agent-plugin.zip'), pluginZip);
+  const zip = buildZip(pluginEntries);
+  verifyZipBuffer(zip, 'shinken-go-agent-plugin.zip', pluginEntries.length);
+  const tarGz = buildTarGz(pluginEntries);
+  verifyTarGzBuffer(tarGz, 'shinken-go-agent-plugin.tar.gz');
 
-  const pluginTgz = buildTarGz(pluginEntries);
-  verifyTarGzBuffer(pluginTgz, 'shinken-go-agent-plugin.tar.gz');
-  writeFileEnsure(path.join(DOWNLOADS_DIR, 'shinken-go-agent-plugin.tar.gz'), pluginTgz);
-
-  // Copy plugin.json & rules/AGENTS.md raw files.
-  const pluginJsonBuf = fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'));
-  writeFileEnsure(path.join(RAW_DIR, 'plugin.json'), pluginJsonBuf);
-
-  const agentsMdBuf = fs.readFileSync(path.join(PLUGIN_ROOT, 'rules', 'AGENTS.md'));
-  writeFileEnsure(path.join(RAW_DIR, 'AGENTS.md'), agentsMdBuf);
-
-  // Copy OpenAPI 3.1 spec for direct download from Docs.
-  let openApiMeta = null;
-  if (fs.existsSync(OPENAPI_PATH)) {
-    const openApiBuf = fs.readFileSync(OPENAPI_PATH);
-    writeFileEnsure(path.join(RAW_DIR, 'openapi.yaml'), openApiBuf);
-    openApiMeta = {
-      path: './downloads/raw/openapi.yaml',
-      size: openApiBuf.length,
-      sha256: sha256Hex(openApiBuf),
-    };
-  }
-
-  // Build per-skill archives and metadata manifest.
-  const skillsDir = path.join(PLUGIN_ROOT, 'skills');
-  const skillNames = fs
-    .readdirSync(skillsDir, { withFileTypes: true })
-    .filter((d) => d.isDirectory())
-    .map((d) => d.name)
-    .sort();
-
-  const skills = [];
   const scripts = [];
-
-  for (const name of skillNames) {
-    const dir = path.join(skillsDir, name);
-    const skillFiles = walkFilesSorted(dir);
-    const skillMdPath = path.join(dir, 'SKILL.md');
-    const skillMdRaw = fs.readFileSync(skillMdPath, 'utf8');
-    const parsed = parseFrontmatter(skillMdRaw);
-    const meta = SKILL_META[name];
-    if (!meta) {
-      throw new Error(`Missing SKILL_META entry for skill "${name}" in site/scripts/build.mjs`);
-    }
-
-    const entries = [];
-    const fileList = [];
-    const references = [];
-
-    for (const f of skillFiles) {
-      const buf = fs.readFileSync(f.abs);
-      const exec = isExecutableEntry(f.rel);
-      entries.push({
-        name: `${name}/${f.rel}`,
-        data: buf,
-        executable: exec,
+  const skillsDir = path.join(PLUGIN_ROOT, 'skills');
+  const names = fs.readdirSync(skillsDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+  const skills = names
+    .map((d) => d.name)
+    .sort()
+    .map((id) => {
+      const entries = walkFilesSorted(path.join(skillsDir, id)).map((f) => ({
+        name: `${id}/${f.rel}`,
+        data: fs.readFileSync(f.abs),
+        executable: isExecutableEntry(f.rel),
+      }));
+      const files = entries.map((entry) => {
+        const file = { path: entry.name.slice(id.length + 1), ...publish(`raw/${entry.name}`, entry.data) };
+        if (file.path.startsWith('scripts/')) scripts.push({ name: path.basename(file.path), skill: id, ...file });
+        return file;
       });
-      fileList.push({
-        path: f.rel,
-        size: buf.length,
-        executable: exec,
-        rawUrl: `./downloads/raw/${name}/${f.rel}`,
-      });
-      writeFileEnsure(path.join(RAW_DIR, name, f.rel), buf);
-
-      if (f.rel.startsWith('references/') && f.rel.endsWith('.md')) {
-        references.push({
-          name: path.basename(f.rel),
-          path: f.rel,
-          rawUrl: `./downloads/raw/${name}/${f.rel}`,
-          content: buf.toString('utf8'),
-        });
-      }
-      if (f.rel.startsWith('scripts/')) {
-        scripts.push({
-          name: path.basename(f.rel),
-          skill: name,
-          size: buf.length,
-          sha256: sha256Hex(buf),
-          rawUrl: `./downloads/raw/${name}/${f.rel}`,
-          platform: f.rel.endsWith('.ps1') ? 'Windows (PowerShell)' : 'Linux / macOS (Bash)',
-        });
-      }
-    }
-
-    const zipName = `skill-${name}.zip`;
-    const zipBuf = buildZip(entries);
-    verifyZipBuffer(zipBuf, zipName, entries.length);
-    writeFileEnsure(path.join(DOWNLOADS_DIR, zipName), zipBuf);
-
-    skills.push({
-      id: name,
-      name: parsed.name || name,
-      title: meta.title,
-      titleFr: meta.titleFr,
-      summary: meta.summary,
-      summaryFr: meta.summaryFr,
-      description: parsed.description,
-      zipUrl: `./downloads/${zipName}`,
-      zipSize: zipBuf.length,
-      zipSha256: sha256Hex(zipBuf),
-      rawSkillUrl: `./downloads/raw/${name}/SKILL.md`,
-      files: fileList,
-      markdown: parsed.body,
-      references,
+      const archive = buildZip(entries);
+      verifyZipBuffer(archive, id, entries.length);
+      const { name, description } = parseFrontmatter(fs.readFileSync(path.join(skillsDir, id, 'SKILL.md'), 'utf8'));
+      if (name !== id || !description) throw new Error(`${id}/SKILL.md must have its name and a description`);
+      return { id, description, zip: publish(`skill-${id}.zip`, archive), files };
     });
-  }
 
   const manifest = {
-    generatedAt: new Date().toISOString(),
-    repo: 'cepalle/shinken-go',
-    repoUrl: 'https://github.com/cepalle/shinken-go',
-    pagesUrl: 'https://cepalle.github.io/shinken-go/',
+    repoUrl: REPO_URL,
+    pagesUrl: PAGES_URL,
     plugin: {
       name: 'shinken-go',
       fileCount: pluginEntries.length,
-      zip: {
-        url: './downloads/shinken-go-agent-plugin.zip',
-        size: pluginZip.length,
-        sha256: sha256Hex(pluginZip),
-      },
-      tarGz: {
-        url: './downloads/shinken-go-agent-plugin.tar.gz',
-        size: pluginTgz.length,
-        sha256: sha256Hex(pluginTgz),
-      },
-      pluginJsonUrl: './downloads/raw/plugin.json',
+      zip: publish('shinken-go-agent-plugin.zip', zip),
+      tarGz: publish('shinken-go-agent-plugin.tar.gz', tarGz),
+      pluginJson: publish('raw/plugin.json', fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'))),
     },
-    rules: {
-      name: 'AGENTS.md',
-      url: './downloads/raw/AGENTS.md',
-      size: agentsMdBuf.length,
-      sha256: sha256Hex(agentsMdBuf),
-      content: agentsMdBuf.toString('utf8'),
-    },
-    openApi: openApiMeta,
+    rules: { name: 'AGENTS.md', ...publish('raw/AGENTS.md', fs.readFileSync(path.join(PLUGIN_ROOT, 'rules', 'AGENTS.md'))) },
+    openApi: publish('raw/openapi.yaml', fs.readFileSync(OPENAPI_PATH)),
     scripts,
     skills,
   };
-
   writeFileEnsure(path.join(DIST_DIR, 'skills-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+  return manifest;
+}
+
+function loadTexts() {
+  const texts = Object.fromEntries(
+    LANGS.map((lang) => [lang, JSON.parse(fs.readFileSync(path.join(SRC_DIR, 'i18n', `${lang}.json`), 'utf8'))])
+  );
+  for (const lang of LANGS) {
+    const missing = Object.keys(texts.en).concat(Object.keys(texts.fr)).filter((key) => !texts[lang][key]);
+    if (missing.length) throw new Error(`i18n/${lang}.json lacks: ${missing.join(', ')}`);
+  }
+  return texts;
+}
+
+/** The address, from the root of the site, of a link written in docs/<lang>. */
+function docPath(lang, url) {
+  if (url.startsWith(PAGES_URL)) return url.slice(PAGES_URL.length);
+  const [, page, anchor = ''] = url.match(/^\.\/([a-z-]+)\.md(#.+)?$/) ?? [];
+  if (!page) {
+    if (/^(https:\/\/|#)/.test(url)) return null;
+    throw new Error(`docs/${lang}: unsupported link ${url}`);
+  }
+  return `${HOME[lang]}docs/${page === 'index' ? '' : `${page}/`}${anchor}`;
+}
+
+const linkFrom = (lang, root) => (url) => {
+  const target = docPath(lang, url);
+  return target === null ? url : `${root}${target}`;
+};
+
+function codeBlock(html, language) {
+  const text = /^(bash|ini|yaml|cfg)$/.test(language)
+    ? html.replace(/(^|\s)(# .*)$/gm, '$1<span class="tok-comment">$2</span>')
+    : html;
+  return `<div class="code-wrap"><pre><code>${text}</code></pre></div>`;
+}
+
+function loadDocs() {
+  const docs = {};
+  for (const lang of LANGS) {
+    const dir = path.join(DOCS_DIR, lang);
+    const found = fs.readdirSync(dir).map((file) => file.replace(/\.md$/, ''));
+    const wrong = found.filter((page) => !DOCS_ORDER.includes(page)).concat(DOCS_ORDER.filter((page) => !found.includes(page)));
+    if (wrong.length) throw new Error(`docs/${lang} and DOCS_MENU differ: ${wrong.join(', ')}`);
+    docs[lang] = {};
+    for (const page of DOCS_ORDER) {
+      try {
+        const root = '../'.repeat(HOME[lang].split('/').length - 1 + (page === 'index' ? 1 : 2));
+        docs[lang][page] = renderMarkdown(fs.readFileSync(path.join(dir, `${page}.md`), 'utf8'), {
+          link: linkFrom(lang, root),
+          code: codeBlock,
+        });
+      } catch (err) {
+        throw new Error(`docs/${lang}/${page}.md: ${err.message}`, { cause: err });
+      }
+    }
+  }
+  return docs;
+}
+
+/** The facts of a page are in its codes, its tables and its structure: they must be the same in both languages. */
+function checkTranslations(docs) {
+  const errors = [];
+  const facts = {
+    'heading levels': (page) => page.headings.map((h) => h.level),
+    'code blocks': (page) => page.blocks.map((b) => b.text.replace(/(^|\s)#( .*)?$/gm, '').trim()),
+    'inline codes': (page) => [...page.codes].sort(),
+    links: (page) => page.links.map((url) => url.replace(/#.*/, '').replace('/fr/', '/')).sort(),
+  };
+  for (const name of DOCS_ORDER) {
+    for (const [label, read] of Object.entries(facts)) {
+      const [en, fr] = LANGS.map((lang) => read(docs[lang][name]));
+      const only = (a, b) => {
+        const rest = [...b];
+        return a.filter((x) => (rest.includes(x) ? (rest.splice(rest.indexOf(x), 1), false) : true));
+      };
+      if (JSON.stringify(en) !== JSON.stringify(fr)) {
+        errors.push(`${name}.md: ${label} differ. English only: ${JSON.stringify(only(en, fr))}. French only: ${JSON.stringify(only(fr, en))}`);
+      }
+    }
+  }
+  if (errors.length) throw new Error(`docs/en and docs/fr differ:\n${errors.join('\n')}`);
+}
+
+/** Every relative link of a skill leads to a file of this skill, and to a heading that exists. */
+function checkSkillLinks() {
+  const errors = [];
+  const anchors = (file) => fs.readFileSync(file, 'utf8').split('\n').flatMap((l) => l.match(/^#{1,4} (.+)$/)?.[1] ?? []).map(slugify);
+  for (const { abs, rel } of walkFilesSorted(PLUGIN_ROOT).filter((f) => f.rel.endsWith('.md'))) {
+    for (const [, url] of fs.readFileSync(abs, 'utf8').matchAll(/\]\((\.\/[^)]+|#[^)]+)\)/g)) {
+      const [target, anchor] = url.split('#');
+      const file = target ? path.resolve(path.dirname(abs), target) : abs;
+      if (!fs.existsSync(file)) errors.push(`${rel}: ${url} leads nowhere`);
+      else if (anchor && !anchors(file).includes(anchor)) errors.push(`${rel}: ${url} has no such anchor`);
+    }
+  }
+  if (errors.length) throw new Error(`broken links in the skills:\n${errors.join('\n')}`);
+}
+
+function main() {
+  fs.rmSync(DIST_DIR, { recursive: true, force: true });
+  fs.mkdirSync(RAW_DIR, { recursive: true });
+  copyDirRecursive(path.join(SRC_DIR, 'assets'), path.join(DIST_DIR, 'assets'));
+  writeFileEnsure(path.join(DIST_DIR, '.nojekyll'), '');
+
+  const texts = loadTexts();
+  const docs = loadDocs();
+  checkTranslations(docs);
+  checkReferences();
+  checkSkillLinks();
+  const manifest = buildSkills();
+
+  const templates = Object.fromEntries(
+    ['layout', 'home', 'docs', 'skills', '404'].map((name) => [name, fs.readFileSync(path.join(SRC_DIR, `${name}.html`), 'utf8')])
+  );
+  const usedKeys = new Set();
+  const fill = (template, lang, values) => {
+    const text = (key, language) => {
+      if (!(key in texts[language])) throw new Error(`missing text "${key}"`);
+      usedKeys.add(key);
+      return texts[language][key];
+    };
+    return template
+      .replace(/="\{\{([\w-]+)\}\}"/g, (_, key) => `="${escapeHtml(text(key, lang))}"`)
+      .replace(/\{\{\{([\w-]+)\}\}\}/g, (_, name) => {
+        if (!(name in values)) throw new Error(`missing value "${name}"`);
+        return values[name];
+      })
+      .replace(/\{\{(?:(fr):)?([\w-]+)\}\}/g, (_, language, key) =>
+        renderInline(text(key, language ?? lang), linkFrom(language ?? lang, values.root))
+      );
+  };
+
+  /** Write one page. `address` is its path without the language, such as "docs/install/". */
+  const writePage = (template, lang, address, { title, description, menu, file, root, ...values }) => {
+    const other = LANGS.find((l) => l !== lang);
+    const full = `${HOME[lang]}${address}`;
+    const up = root ?? ('../'.repeat(full.split('/').length - 1) || './');
+    const url = (l) => `${PAGES_URL}${HOME[l]}${address}`;
+    const common = { root: up, home: `${up}${HOME[lang]}` };
+    const script = Object.fromEntries(Object.entries(texts[lang]).filter(([key]) => key.startsWith('js_')));
+    Object.keys(script).forEach((key) => usedKeys.add(key));
+    const meta = file
+      ? '<meta name="robots" content="noindex" />'
+      : [
+          `<meta name="description" content="${escapeHtml(description)}" />`,
+          `<link rel="canonical" href="${url(lang)}" />`,
+          ...LANGS.map((l) => `<link rel="alternate" hreflang="${l}" href="${url(l)}" />`),
+          `<link rel="alternate" hreflang="x-default" href="${url('en')}" />`,
+          `<meta property="og:title" content="${escapeHtml(title)}" />`,
+          `<meta property="og:description" content="${escapeHtml(description)}" />`,
+          '<meta property="og:type" content="website" />',
+          `<meta property="og:url" content="${url(lang)}" />`,
+        ].join('\n    ');
+    const current = (name) => (menu === name ? ` aria-current="${address === `${name}/` || !address ? 'page' : 'true'}"` : '');
+    const body = fill(templates[template], lang, { ...common, ...values });
+    const html = fill(templates.layout, lang, {
+      ...common,
+      lang,
+      other,
+      other_url: `${up}${HOME[other]}${address}`,
+      title: escapeHtml(title),
+      meta,
+      current_home: current('home'),
+      current_docs: current('docs'),
+      current_skills: current('skills'),
+      texts: JSON.stringify(script).replaceAll('<', '\\u003c'),
+      body: body.trimEnd(),
+    });
+    writeFileEnsure(path.join(DIST_DIR, file ?? `${full}index.html`), html);
+  };
+
+  for (const lang of LANGS) {
+    const t = texts[lang];
+    ['home_title', 'home_description', 'skills_title', 'skills_description'].forEach((key) => usedKeys.add(key));
+    writePage('home', lang, '', { title: t.home_title, description: t.home_description, menu: 'home' });
+
+    // Documentation
+    const search = [];
+    DOCS_ORDER.forEach((name, position) => {
+      const page = docs[lang][name];
+      const address = name === 'index' ? 'docs/' : `docs/${name}/`;
+      const up = name === 'index' ? './' : '../';
+      const href = (other) => (other === 'index' ? up : `${up}${other}/`);
+      const nav = DOCS_MENU.map(([group, pages]) => {
+        if (group) usedKeys.add(group);
+        const items = pages.map((other) => {
+          const here = other === name;
+          const inside = here
+            ? page.headings.filter((h) => h.level === 2).map((h) => `<li><a class="sidebar-sub" href="#${h.id}">${escapeHtml(h.text)}</a></li>`)
+            : [];
+          return (
+            `<li><a class="sidebar-link" href="${href(other)}"${here ? ' aria-current="page"' : ''}>${escapeHtml(docs[lang][other].title)}</a>` +
+            `${inside.length ? `<ul>${inside.join('')}</ul>` : ''}</li>`
+          );
+        });
+        const id = `menu-${group || 'top'}`;
+        return `${group ? `<p class="sidebar-group" id="${id}">${escapeHtml(t[group])}</p>` : ''}<ul${group ? ` aria-labelledby="${id}"` : ''}>${items.join('')}</ul>`;
+      }).join('\n');
+      const pager = [
+        ['docs_previous', DOCS_ORDER[position - 1], 'prev'],
+        ['docs_next', DOCS_ORDER[position + 1], 'next'],
+      ]
+        .filter(([, other]) => other)
+        .map(([key, other, rel]) => {
+          usedKeys.add(key);
+          return `<a class="pager-${rel}" rel="${rel}" href="${href(other)}"><span>${escapeHtml(t[key])}</span> ${escapeHtml(docs[lang][other].title)}</a>`;
+        })
+        .join('\n');
+      writePage('docs', lang, address, {
+        title: name === 'index' ? `${page.title} — Shinken-Go` : `${page.title} — Shinken-Go documentation`,
+        description: page.description,
+        menu: 'docs',
+        nav,
+        heading: escapeHtml(page.title),
+        content: page.html,
+        edit_url: `${REPO_URL}/edit/main/docs/${lang}/${name}.md`,
+        pager,
+      });
+      for (const section of page.sections) {
+        search.push({
+          page: page.title,
+          title: section.title,
+          url: `${name === 'index' ? '' : `${name}/`}${section.id ? `#${section.id}` : ''}`,
+          text: section.text.join(' · '),
+        });
+      }
+    });
+    writeFileEnsure(path.join(DIST_DIR, `${HOME[lang]}docs/search.json`), JSON.stringify(search));
+
+    // Skills
+    const up = lang === 'en' ? '../' : '../../';
+    const row = ({ title, id, size, text, links, sha256 }) => {
+      const heading = id ? `<h3>${escapeHtml(title)}</h3>\n    <p class="mono">${id}</p>` : `<h3 class="mono">${escapeHtml(title)}</h3>`;
+      return `<article class="row">
+  <div>
+    ${heading}
+    <p class="meta">${formatBytes(size, lang)}</p>
+  </div>
+  <div>
+    <p>${escapeHtml(text)}</p>
+    <div class="actions">
+      ${links.map(([label, href, download]) => `<a class="btn btn-sm" href="${href}"${download ? ' download' : ''} aria-label="${escapeHtml(`${label} — ${title}`)}">${escapeHtml(label)}</a>`).join('\n      ')}
+    </div>
+    <p class="checksum-line mono">SHA-256 ${sha256}</p>
+  </div>
+</article>`;
+    };
+    const say = (key) => {
+      if (!t[key]) throw new Error(`missing text "${key}"`);
+      usedKeys.add(key);
+      return t[key];
+    };
+    const site = (url) => `${up}${url.slice(2)}`;
+    writePage('skills', lang, 'skills/', {
+      title: t.skills_title,
+      description: t.skills_description,
+      menu: 'skills',
+      zip_size: formatBytes(manifest.plugin.zip.size, lang),
+      tgz_size: formatBytes(manifest.plugin.tarGz.size, lang),
+      zip_sha: manifest.plugin.zip.sha256,
+      tgz_sha: manifest.plugin.tarGz.sha256,
+      skills: manifest.skills
+        .map((skill) =>
+          row({
+            title: say(`skill_${skill.id}_t`),
+            id: skill.id,
+            size: skill.zip.size,
+            text: say(`skill_${skill.id}_p`),
+            links: [
+              [say('download_zip'), site(skill.zip.url), true],
+              [say('skill_read'), `${REPO_URL}/blob/main/.agents/plugins/shinken-go/skills/${skill.id}/SKILL.md`],
+            ],
+            sha256: skill.zip.sha256,
+          })
+        )
+        .join('\n'),
+      extras: [{ ...manifest.rules, text: say('extras_rules') }]
+        .concat(manifest.scripts.map((s) => ({ ...s, text: say(s.name.endsWith('.ps1') ? 'extras_script_ps1' : 'extras_script_sh') })))
+        .map((file) => row({ title: file.name, size: file.size, text: file.text, links: [[say('download_file'), site(file.url), true]], sha256: file.sha256 }))
+        .join('\n'),
+    });
+  }
+
+  // GitHub Pages serves this page at any address: its links start from the domain.
+  writePage('404', 'en', '', { title: `${texts.en.nf_title} — Shinken-Go`, file: '404.html', root: new URL(PAGES_URL).pathname });
+
+  // Former addresses
+  const redirect = (file, target, anchors = {}) => {
+    const map = JSON.stringify(Object.fromEntries(Object.entries(anchors).map(([from, url]) => [`#${from}`, docPath('en', url)])));
+    writeFileEnsure(
+      path.join(DIST_DIR, file),
+      `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Shinken-Go</title>
+    <link rel="canonical" href="${PAGES_URL}${target}" />
+    <script>
+      location.replace('./' + (${map}[location.hash] || '${target}'));
+    </script>
+    <meta http-equiv="refresh" content="0; url=./${target}" />
+  </head>
+  <body>
+    <p>This page is now <a href="./${target}">here</a>.</p>
+${Object.values(anchors).map((url) => `    <a hidden href="./${docPath('en', url)}"></a>`).join('\n')}
+  </body>
+</html>
+`
+    );
+  };
+  redirect('docs.html', 'docs/', FORMER_ANCHORS);
+  redirect('skills.html', 'skills/');
+
+  const pages = LANGS.flatMap((lang) => ['', ...DOCS_ORDER.map((p) => (p === 'index' ? 'docs/' : `docs/${p}/`)), 'skills/'].map((p) => `${PAGES_URL}${HOME[lang]}${p}`));
+  writeFileEnsure(
+    path.join(DIST_DIR, 'sitemap.xml'),
+    `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${pages.map((p) => `  <url><loc>${p}</loc></url>`).join('\n')}\n</urlset>\n`
+  );
+
+  const unused = Object.keys(texts.en).filter((key) => !usedKeys.has(key));
+  if (unused.length) throw new Error(`texts that no page uses: ${unused.join(', ')}`);
+  checkLinks();
 
   console.log(
-    `Built site/dist successfully: ${skills.length} skills, ${pluginEntries.length} plugin files, ` +
-      `bundle zip=${pluginZip.length}B, tar.gz=${pluginTgz.length}B`
+    `Built site/dist: ${pages.length} pages in ${LANGS.length} languages, ${manifest.skills.length} skills, ${manifest.plugin.fileCount} plugin files`
   );
+}
+
+/** Every local link of every page leads to a file, and to an anchor that exists. */
+function checkLinks() {
+  const htmlFiles = walkFilesSorted(DIST_DIR).filter((f) => f.rel.endsWith('.html'));
+  const read = (file) => fs.readFileSync(file, 'utf8');
+  const ids = new Map(htmlFiles.map((f) => [f.abs, new Set([...read(f.abs).matchAll(/ id="([^"]+)"/g)].map((m) => m[1]))]));
+  const errors = [];
+  for (const { abs, rel } of htmlFiles) {
+    for (const [, raw] of read(abs).matchAll(/ (?:href|src|data-index)="([^"]*)"/g)) {
+      let url = raw.replaceAll('&amp;', '&');
+      if (url.startsWith(PAGES_URL)) url = new URL(url).pathname + new URL(url).hash;
+      if (/^https?:/.test(url)) continue;
+      const base = new URL(PAGES_URL).pathname;
+      const [target, anchor] = url.split('#');
+      let file = abs;
+      if (target.startsWith('/')) {
+        file = path.join(DIST_DIR, target.startsWith(base) ? target.slice(base.length) : `outside${target}`);
+      } else if (target) {
+        file = path.resolve(path.dirname(abs), target);
+      }
+      if (target && (target.endsWith('/') || target === '.')) file = path.join(file, 'index.html');
+      if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
+        errors.push(`${rel}: ${raw} leads nowhere`);
+      } else if (anchor && !ids.get(file)?.has(decodeURIComponent(anchor))) {
+        errors.push(`${rel}: ${raw} has no such anchor`);
+      }
+    }
+  }
+  if (errors.length) throw new Error(`broken links:\n${[...new Set(errors)].join('\n')}`);
 }
 
 main();

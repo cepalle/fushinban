@@ -1,6 +1,6 @@
 [Unit]
 Description=Shinken-Go Daemon (%i)
-Documentation=https://cepalle.github.io/shinken-go/docs.html
+Documentation=https://cepalle.github.io/shinken-go/docs/
 After=network-online.target
 Wants=network-online.target
 
