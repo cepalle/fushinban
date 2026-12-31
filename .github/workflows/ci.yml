@@ -126,6 +126,64 @@ jobs:
       - name: Go benchmark sanity check
         run: go test -run='^$' -bench=. -benchtime=100ms ./internal/api ./internal/config ./internal/graph ./internal/macro ./internal/perfdata ./internal/trigger ./internal/outputcodec ./internal/daemon/scheduler
 
+  databases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: shinken
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pshinken"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: shinken
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      oracle:
+        image: gvenzl/oracle-free:23-slim-faststart
+        env:
+          ORACLE_PASSWORD: shinken
+        ports:
+          - 1521:1521
+        options: >-
+          --health-cmd="healthcheck.sh"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27'
+      # Transactions need a replica set, and a service of the job cannot be given the option.
+      - name: Start MongoDB
+        run: |
+          docker run -d --name mongo -p 27017:27017 mongo:8.0 --replSet rs0 --bind_ip_all
+          timeout 60 bash -c 'until docker exec mongo mongosh --quiet --eval "rs.initiate({_id: \"rs0\", members: [{_id: 0, host: \"127.0.0.1:27017\"}]})"; do sleep 1; done'
+          timeout 60 bash -c 'until docker exec mongo mongosh --quiet --eval "quit(db.hello().isWritablePrimary ? 0 : 1)"; do sleep 1; done'
+      - name: Run the store on every database
+        env:
+          SHINKEN_TEST_MYSQL_URL: mysql://root:shinken@127.0.0.1:3306/shinken
+          SHINKEN_TEST_MARIADB_URL: mariadb://root:shinken@127.0.0.1:3307/shinken
+          SHINKEN_TEST_ORACLE_URL: oracle://system:shinken@127.0.0.1:1521/FREEPDB1
+          SHINKEN_TEST_MONGODB_URL: mongodb://127.0.0.1:27017/?replicaSet=rs0
+        run: go test -race -count=1 ./internal/store/docstore/... ./internal/store/database
+
   backend-windows:
     runs-on: windows-latest
     timeout-minutes: 25
