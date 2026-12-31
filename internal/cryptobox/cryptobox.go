@@ -43,10 +43,10 @@ const (
 	// DecryptionPlaceholder replaces unreadable operational fields instead of blocking reads/retention.
 	DecryptionPlaceholder = "[decryption error]"
 
-	prefixV1     = "enc:v1:"
-	prefixV2     = "enc:v2:"
-	literalMark  = "lit:v1:"
-	keySize      = 32
+	prefixV1    = "enc:v1:"
+	prefixV2    = "enc:v2:"
+	literalMark = "lit:v1:"
+	keySize     = 32
 )
 
 var (

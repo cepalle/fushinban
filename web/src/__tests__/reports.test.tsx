@@ -7,7 +7,8 @@ import { MemoryRouter } from 'react-router-dom';
 import { ReportsPage } from '../pages/ReportsPage';
 import { DowntimesPage } from '../pages/DowntimesPage';
 import { api } from '../api/client';
-import { buildAvailabilityCsv } from '../utils/bulkActions';
+import { enterpriseApi } from '../api/enterprise';
+import { buildAvailabilityCsv, buildSLAComplianceCsv } from '../utils/bulkActions';
 
 function renderWithClient(ui: React.ReactElement) {
   const qc = new QueryClient({
@@ -115,6 +116,85 @@ describe('ReportsPage & DowntimesPage', () => {
     await waitFor(() => {
       expect(screen.getByTestId('reports-histogram-svg')).toBeInTheDocument();
     });
+  });
+
+  it('renders SLA Compliance with configured targets only by default and trend chart', async () => {
+    const slaSpy = vi.spyOn(enterpriseApi, 'slaCompliance').mockResolvedValue({
+      from: '2027-03-01T00:00:00Z',
+      to: '2027-03-31T00:00:00Z',
+      summary: { total: 1, met: 1, warning: 0, breached: 0 },
+      items: [
+        {
+          object_type: 'service',
+          host_name: 'pay-01',
+          service_desc: 'Checkout',
+          status: 'met',
+          target_pct: 99.9,
+          warning_threshold_pct: 99.95,
+          actual_pct: 99.97,
+          margin_pct: 0.07,
+          total_seconds: 86400,
+          known_seconds: 86400,
+          unplanned_downtime_seconds: 26,
+          error_budget_seconds: 86,
+          downtime_budget_remaining_seconds: 60,
+          scheduled_downtime_seconds: 0,
+          indeterminate_seconds: 0,
+          transitions: 1,
+          window: 'month',
+          period: 'workhours',
+          configured: true,
+        },
+      ],
+      alerts: [],
+    });
+    vi.spyOn(enterpriseApi, 'slaTrend').mockResolvedValue({
+      from: '2027-03-01T00:00:00Z',
+      to: '2027-03-31T00:00:00Z',
+      window: '30d',
+      points: [
+        {
+          day: '2027-03-30T00:00:00Z',
+          object_type: 'service',
+          host_name: 'pay-01',
+          service_desc: 'Checkout',
+          time_period: 'workhours',
+          total_seconds: 28800,
+          available_seconds: 28780,
+          unplanned_downtime_seconds: 20,
+          scheduled_downtime_seconds: 0,
+          indeterminate_seconds: 0,
+          transitions: 1,
+        },
+      ],
+    });
+
+    const csv = buildSLAComplianceCsv([
+      {
+        object_type: 'service',
+        host_name: 'pay-01',
+        service_desc: '=Checkout',
+        status: 'met',
+        actual_pct: 99.97,
+        target_pct: 99.9,
+        margin_pct: 0.07,
+        window: 'month',
+        period: 'workhours',
+        downtime_budget_remaining_seconds: 60,
+        unplanned_downtime_seconds: 26,
+        configured: true,
+      },
+    ]);
+    expect(csv).toContain("'=Checkout");
+
+    renderWithClient(<ReportsPage />);
+    fireEvent.click(screen.getByRole('tab', { name: 'SLA Compliance' }));
+    await waitFor(() => {
+      expect(screen.getByText('pay-01')).toBeInTheDocument();
+      expect(screen.getByText('workhours')).toBeInTheDocument();
+      expect(screen.getByTestId('sla-trend-svg')).toBeInTheDocument();
+    });
+    expect(slaSpy).toHaveBeenCalledWith(expect.objectContaining({ target_pct: undefined }));
   });
 
   it('lists global downtimes, comments, and acknowledgements in DowntimesPage', async () => {

@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -113,5 +115,78 @@ func testSavedViewsAndDelegation(t *testing.T, st FullStore) {
 	}
 	if err := st.DeleteSavedView(ctx, "nonexistent"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound deleting missing view, got %v", err)
+	}
+
+	// 3. SLA daily rollups upsert, update, and date-range filtering.
+	d1 := time.Date(2027, 4, 1, 0, 0, 0, 0, time.UTC)
+	d2 := time.Date(2027, 4, 2, 0, 0, 0, 0, time.UTC)
+	if err := st.UpsertSLADailyRollups(ctx, []store.SLADailyRollup{
+		{
+			Day: d1, ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HTTP",
+			TimePeriod: "workhours", TotalSeconds: 28800, AvailableSeconds: 28000, UnplannedDowntimeSeconds: 800, Transitions: 2,
+		},
+		{
+			Day: d2, ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HTTP",
+			TimePeriod: "workhours", TotalSeconds: 28800, AvailableSeconds: 28800, Transitions: 0,
+		},
+	}); err != nil {
+		t.Fatalf("UpsertSLADailyRollups: %v", err)
+	}
+	// Idempotent upsert updates counters for the same key.
+	if err := st.UpsertSLADailyRollups(ctx, []store.SLADailyRollup{
+		{
+			Day: d1, ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HTTP",
+			TimePeriod: "workhours", TotalSeconds: 28800, AvailableSeconds: 28500, UnplannedDowntimeSeconds: 300, Transitions: 1,
+		},
+	}); err != nil {
+		t.Fatalf("UpsertSLADailyRollups update: %v", err)
+	}
+	rollups, err := st.ListSLADailyRollups(ctx, "web-01", "HTTP", d1, d2)
+	if err != nil || len(rollups) != 2 {
+		t.Fatalf("ListSLADailyRollups: len=%d err=%v", len(rollups), err)
+	}
+	if rollups[0].AvailableSeconds != 28500 {
+		t.Fatalf("expected updated AvailableSeconds=28500, got %+v", rollups[0])
+	}
+
+	// 4. ConfigDrafts CRUD & validation.
+	if _, err := st.SaveConfigDraft(ctx, store.ConfigDraft{ID: "bad", Title: "Bad", Author: "alice", Status: "bogus"}); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid draft status, got %v", err)
+	}
+	draft, err := st.SaveConfigDraft(ctx, store.ConfigDraft{
+		ID: "draft-1", Title: "Add app-02", Author: "alice", Status: "draft",
+		Changes: []store.ConfigDraftChange{{Path: "hosts.cfg", Action: "upsert", Content: "define host {\n host_name app-02\n}\n"}},
+	})
+	if err != nil || draft.Status != "draft" || len(draft.Changes) != 1 {
+		t.Fatalf("SaveConfigDraft: got=%+v err=%v", draft, err)
+	}
+	draft.Status = "pending_review"
+	draftUpd, err := st.SaveConfigDraft(ctx, *draft)
+	if err != nil || draftUpd.Status != "pending_review" {
+		t.Fatalf("SaveConfigDraft update: got=%+v err=%v", draftUpd, err)
+	}
+	listedDrafts, err := st.ListConfigDrafts(ctx, "alice", "pending_review")
+	if err != nil || len(listedDrafts) != 1 || listedDrafts[0].ID != "draft-1" {
+		t.Fatalf("ListConfigDrafts: got=%+v err=%v", listedDrafts, err)
+	}
+	if err := st.DeleteConfigDraft(ctx, "draft-1"); err != nil {
+		t.Fatalf("DeleteConfigDraft: %v", err)
+	}
+	if _, err := st.GetConfigDraft(ctx, "draft-1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after draft delete, got %v", err)
+	}
+
+	// 5. CollectorRuns persistence & filtering.
+	t0 := time.Date(2027, 4, 3, 10, 0, 0, 0, time.UTC)
+	if err := st.SaveCollectorRun(ctx, store.CollectorRun{
+		ID: "crun-1", SourceName: "vcenter-prod", SourceType: "vmware", Status: "ok",
+		AssetsSeen: 42, AddedCount: 2, ChangedCount: 1, MissingCount: 0,
+		DraftID: "draft-sync-1", StartedAt: t0, CompletedAt: t0.Add(3 * time.Second),
+	}); err != nil {
+		t.Fatalf("SaveCollectorRun: %v", err)
+	}
+	runs, err := st.ListCollectorRuns(ctx, "vcenter-prod", 10)
+	if err != nil || len(runs) != 1 || runs[0].AssetsSeen != 42 {
+		t.Fatalf("ListCollectorRuns: got=%+v err=%v", runs, err)
 	}
 }

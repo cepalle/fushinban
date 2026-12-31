@@ -27,6 +27,7 @@ type Target struct {
 	TargetPct     float64           `json:"target_pct"`
 	WarningMargin float64           `json:"warning_margin_pct"`
 	Window        string            `json:"window,omitempty"`
+	Period        string            `json:"period,omitempty"`
 }
 
 // Compliance evaluates one monitored object's availability against an SLA target.
@@ -48,6 +49,7 @@ type Compliance struct {
 	IndeterminateSeconds        float64           `json:"indeterminate_seconds"`
 	Transitions                 int               `json:"transitions"`
 	Window                      string            `json:"window,omitempty"`
+	Period                      string            `json:"period,omitempty"`
 	Configured                  bool              `json:"configured"`
 }
 
@@ -169,6 +171,7 @@ func EvaluateCompliance(
 			IndeterminateSeconds:        round(a.IndeterminateSecs),
 			Transitions:                 a.Transitions,
 			Window:                      window,
+			Period:                      tgt.Period,
 			Configured:                  configured,
 		}
 		res.Items = append(res.Items, item)

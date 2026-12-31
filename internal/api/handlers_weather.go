@@ -15,28 +15,28 @@ import (
 // WeatherTile summarizes monitoring health for one realm, hostgroup, servicegroup,
 // or business impact tier.
 type WeatherTile struct {
-	Key                  string  `json:"key"`
-	GroupBy              string  `json:"group_by"`
-	Weather              string  `json:"weather"` // "sun" | "partly_cloudy" | "cloudy" | "storm" | "pending"
-	WorstState           string  `json:"worst_state"`
-	HealthPct            float64 `json:"health_pct"`
-	HostsTotal           int     `json:"hosts_total"`
-	HostsUp              int     `json:"hosts_up"`
-	HostsDown            int     `json:"hosts_down"`
-	HostsPending         int     `json:"hosts_pending"`
-	ServicesTotal        int     `json:"services_total"`
-	ServicesOK           int     `json:"services_ok"`
-	ServicesWarn         int     `json:"services_warning"`
-	ServicesCrit         int     `json:"services_critical"`
-	ServicesUnk          int     `json:"services_unknown"`
-	ServicesPending      int     `json:"services_pending"`
-	RootProblems         int     `json:"root_problems"`
-	UnhandledCritical    int     `json:"unhandled_critical"`
-	UnhandledWarning     int     `json:"unhandled_warning"`
-	HandledProblems      int     `json:"handled_problems"`
-	Acknowledged         int     `json:"acknowledged"`
-	InDowntime           int     `json:"in_downtime"`
-	MaxImpact            int     `json:"max_business_impact"`
+	Key               string  `json:"key"`
+	GroupBy           string  `json:"group_by"`
+	Weather           string  `json:"weather"` // "sun" | "partly_cloudy" | "cloudy" | "storm" | "pending"
+	WorstState        string  `json:"worst_state"`
+	HealthPct         float64 `json:"health_pct"`
+	HostsTotal        int     `json:"hosts_total"`
+	HostsUp           int     `json:"hosts_up"`
+	HostsDown         int     `json:"hosts_down"`
+	HostsPending      int     `json:"hosts_pending"`
+	ServicesTotal     int     `json:"services_total"`
+	ServicesOK        int     `json:"services_ok"`
+	ServicesWarn      int     `json:"services_warning"`
+	ServicesCrit      int     `json:"services_critical"`
+	ServicesUnk       int     `json:"services_unknown"`
+	ServicesPending   int     `json:"services_pending"`
+	RootProblems      int     `json:"root_problems"`
+	UnhandledCritical int     `json:"unhandled_critical"`
+	UnhandledWarning  int     `json:"unhandled_warning"`
+	HandledProblems   int     `json:"handled_problems"`
+	Acknowledged      int     `json:"acknowledged"`
+	InDowntime        int     `json:"in_downtime"`
+	MaxImpact         int     `json:"max_business_impact"`
 }
 
 func (s *Server) handleWeather(w http.ResponseWriter, r *http.Request) {

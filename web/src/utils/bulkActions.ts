@@ -271,6 +271,57 @@ export function buildAvailabilityCsv(items: readonly AvailabilityEntry[]): strin
 }
 
 /**
+ * Builds an RFC 4180 formula-safe CSV export for SLA compliance rows.
+ */
+export function buildSLAComplianceCsv(
+  items: ReadonlyArray<{
+    object_type: string;
+    host_name: string;
+    service_desc?: string;
+    status: string;
+    actual_pct: number;
+    target_pct: number;
+    margin_pct: number;
+    window?: string;
+    period?: string;
+    downtime_budget_remaining_seconds: number;
+    unplanned_downtime_seconds: number;
+    configured: boolean;
+  }>,
+): string {
+  return buildCsv(
+    [
+      'object_type',
+      'host_name',
+      'service_desc',
+      'status',
+      'actual_pct',
+      'target_pct',
+      'margin_pct',
+      'window',
+      'period',
+      'budget_remaining_seconds',
+      'unplanned_downtime_seconds',
+      'configured',
+    ],
+    items.map((item) => [
+      item.object_type,
+      item.host_name,
+      item.service_desc ?? '',
+      item.status,
+      item.actual_pct.toFixed(4),
+      item.target_pct.toFixed(4),
+      item.margin_pct.toFixed(4),
+      item.window ?? '',
+      item.period ?? '',
+      Math.round(item.downtime_budget_remaining_seconds),
+      Math.round(item.unplanned_downtime_seconds),
+      item.configured,
+    ]),
+  );
+}
+
+/**
  * Triggers a browser download of a UTF-8 CSV string.
  */
 export function downloadCsvFile(filename: string, csvContent: string): void {

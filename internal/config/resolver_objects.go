@@ -715,6 +715,7 @@ func (b *objectBuilder) buildHost(
 		SLATarget:                  parseFloatDir(blk, "sla_target", 0, hostErr),
 		SLAWarningMargin:           parseFloatDir(blk, "sla_warning_margin", 0, hostErr),
 		SLAWindow:                  strings.TrimSpace(getStr(blk, "sla_window")),
+		SLAPeriod:                  strings.TrimSpace(getStr(blk, "sla_period")),
 		Realm:                      getStr(blk, "realm"),
 		EventHandler:               eventHandler,
 		EventHandlerEnabled:        getBool(blk, "event_handler_enabled", eventHandler != "", hostErr),

@@ -38,6 +38,7 @@ type serviceBlockTemplate struct {
 	slaTarget          float64
 	slaWarningMargin   float64
 	slaWindow          string
+	slaPeriod          string
 	checkPeriod        string
 	checkInterval      time.Duration
 	retryInterval      time.Duration
@@ -113,6 +114,71 @@ func (b *objectBuilder) buildServices() {
 	b.expandNestedServiceGroups()
 	b.linkServiceGroupMembers()
 	b.applyServiceGroupContacts()
+	b.synthesizeSLAServices()
+}
+
+// synthesizeSLAServices creates a passive "SLA" (or "SLA: <service>") service
+// for every host/service declaring sla_target > 0, inheriting contacts,
+// notification period, impact, and realm so SLA breach alerts pass through the
+// Scheduler's normal notification & at-most-once outbox pipeline.
+func (b *objectBuilder) synthesizeSLAServices() {
+	addPassiveSLA := func(hostName, desc, subjectType, subjectDesc string, contacts, contactGroups []string, notifPeriod string, notifInterval time.Duration, bi domain.BusinessImpact, realm string, target, warnMargin float64, window, period string) {
+		key := domain.ServiceKey{HostName: hostName, Description: desc}
+		if _, exists := b.cfg.Services[key]; exists {
+			return
+		}
+		custom := map[string]string{
+			"_SLA_MANAGED":      "1",
+			"_SLA_SUBJECT_TYPE": subjectType,
+			"_SLA_SUBJECT_DESC": subjectDesc,
+			"_SLA_TARGET":       fmt.Sprintf("%.4g", target),
+		}
+		if warnMargin > 0 {
+			custom["_SLA_WARNING_MARGIN"] = fmt.Sprintf("%.4g", warnMargin)
+		}
+		if window != "" {
+			custom["_SLA_WINDOW"] = window
+		}
+		if period != "" {
+			custom["_SLA_PERIOD"] = period
+		}
+		b.cfg.Services[key] = domain.Service{
+			HostName:             hostName,
+			Description:          desc,
+			DisplayName:          desc,
+			CheckPeriod:          b.defaultTP,
+			CheckInterval:        5 * time.Minute,
+			RetryInterval:        time.Minute,
+			MaxCheckAttempts:     1,
+			ActiveChecksEnabled:  false,
+			PassiveChecksEnabled: true,
+			NotificationsEnabled: true,
+			NotificationInterval: notifInterval,
+			NotificationPeriod:   defaultStr(notifPeriod, b.defaultTP),
+			NotificationOptions:  []string{"w", "c", "r"},
+			Contacts:             cloneStringSlice(contacts),
+			ContactGroups:        cloneStringSlice(contactGroups),
+			BusinessImpact:       bi,
+			Realm:                realm,
+			CustomVars:           custom,
+		}
+	}
+
+	for hostName, h := range b.cfg.Hosts {
+		if h.SLATarget <= 0 {
+			continue
+		}
+		addPassiveSLA(hostName, "SLA", "host", "", h.Contacts, h.ContactGroups, h.NotificationPeriod, h.NotificationInterval, h.BusinessImpact, h.Realm, h.SLATarget, h.SLAWarningMargin, h.SLAWindow, h.SLAPeriod)
+	}
+	existingSvcs := make([]domain.Service, 0, len(b.cfg.Services))
+	for _, s := range b.cfg.Services {
+		if s.SLATarget > 0 && s.CustomVars["_SLA_MANAGED"] != "1" {
+			existingSvcs = append(existingSvcs, s)
+		}
+	}
+	for _, s := range existingSvcs {
+		addPassiveSLA(s.HostName, "SLA: "+s.Description, "service", s.Description, s.Contacts, s.ContactGroups, s.NotificationPeriod, s.NotificationInterval, s.BusinessImpact, s.Realm, s.SLATarget, s.SLAWarningMargin, s.SLAWindow, s.SLAPeriod)
+	}
 }
 
 // serviceOrigin tells which definition gave a service, when another one asks for the same.
@@ -294,6 +360,7 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		slaTarget:          parseFloatDir(blk, "sla_target", 0, svcErr),
 		slaWarningMargin:   parseFloatDir(blk, "sla_warning_margin", 0, svcErr),
 		slaWindow:          strings.TrimSpace(getStr(blk, "sla_window")),
+		slaPeriod:          strings.TrimSpace(getStr(blk, "sla_period")),
 		baseCustomVars:     getCustomVars(blk),
 		parents:            getList(blk, "parents"),
 		svcGroups:          mergeUniqueLists(getList(blk, "servicegroups"), getList(blk, "service_groups")),
@@ -422,6 +489,7 @@ func (b *objectBuilder) materializeServiceInstance(
 		SLATarget:                  tpl.slaTarget,
 		SLAWarningMargin:           tpl.slaWarningMargin,
 		SLAWindow:                  tpl.slaWindow,
+		SLAPeriod:                  tpl.slaPeriod,
 		EventHandler:               eventHandler,
 		EventHandlerEnabled:        ehEnabled,
 		CheckModulations:           cloneStringSlice(tpl.checkMods),

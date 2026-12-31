@@ -475,6 +475,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/contact-downtimes", s.scoped(s.handleListContactDowntimes))
 	m.HandleFunc("GET /api/v1/reports/availability", s.configReadLimiter.Middleware(s.scoped(s.handleReportAvailability)))
 	m.HandleFunc("GET /api/v1/reports/sla-compliance", s.configReadLimiter.Middleware(s.scoped(s.handleReportSLACompliance)))
+	m.HandleFunc("GET /api/v1/reports/sla-trend", s.configReadLimiter.Middleware(s.scoped(s.handleReportSLATrend)))
 	m.HandleFunc("GET /api/v1/reports/summary", s.configReadLimiter.Middleware(s.scoped(s.handleReportSummary)))
 	m.HandleFunc("GET /api/v1/reports/histogram", s.configReadLimiter.Middleware(s.scoped(s.handleReportHistogram)))
 

@@ -81,10 +81,10 @@ type Store struct {
 	droppedPublish  atomic.Int64
 	droppedDispatch atomic.Int64
 
-	outputCodec *outputcodec.Codec
-	trainCh     chan outputTrainJob
-	trainCancel context.CancelFunc
-	trainWG     sync.WaitGroup
+	outputCodec    *outputcodec.Codec
+	trainCh        chan outputTrainJob
+	trainCancel    context.CancelFunc
+	trainWG        sync.WaitGroup
 	dictSyncMu     sync.Mutex
 	dictSyncAt     time.Time
 	crypto         *cryptobox.Box

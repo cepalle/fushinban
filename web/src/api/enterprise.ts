@@ -22,7 +22,29 @@ export interface SLAComplianceItem {
   indeterminate_seconds: number;
   transitions: number;
   window?: string;
+  period?: string;
   configured: boolean;
+}
+
+export interface SLADailyRollupPoint {
+  day: string;
+  object_type: 'host' | 'service';
+  host_name: string;
+  service_desc?: string;
+  time_period?: string;
+  total_seconds: number;
+  available_seconds: number;
+  unplanned_downtime_seconds: number;
+  scheduled_downtime_seconds: number;
+  indeterminate_seconds: number;
+  transitions: number;
+}
+
+export interface SLATrendResponse {
+  from: string;
+  to: string;
+  window: string;
+  points: SLADailyRollupPoint[];
 }
 
 export interface SLAComplianceAlert {
@@ -151,18 +173,33 @@ export interface InventoryAsset {
 export const enterpriseApi = {
   slaCompliance: (params: {
     from?: string;
+    window?: string;
     target_pct?: number;
     warning_margin_pct?: number;
     include_soft?: boolean;
   }): Promise<SLAComplianceResponse> => {
     const qs = new URLSearchParams();
     if (params.from) qs.set('from', params.from);
+    if (params.window) qs.set('window', params.window);
     if (params.target_pct !== undefined) qs.set('target_pct', String(params.target_pct));
     if (params.warning_margin_pct !== undefined) {
       qs.set('warning_margin_pct', String(params.warning_margin_pct));
     }
     if (params.include_soft) qs.set('include_soft', 'true');
-    return apiFetch<SLAComplianceResponse>(`/api/v1/reports/sla-compliance?${qs.toString()}`);
+    const s = qs.toString();
+    return apiFetch<SLAComplianceResponse>(`/api/v1/reports/sla-compliance${s ? `?${s}` : ''}`);
+  },
+  slaTrend: (params: {
+    window?: string;
+    host?: string;
+    service?: string;
+  }): Promise<SLATrendResponse> => {
+    const qs = new URLSearchParams();
+    if (params.window) qs.set('window', params.window);
+    if (params.host) qs.set('host', params.host);
+    if (params.service) qs.set('service', params.service);
+    const s = qs.toString();
+    return apiFetch<SLATrendResponse>(`/api/v1/reports/sla-trend${s ? `?${s}` : ''}`);
   },
   listViews: (params?: { kind?: SavedViewKind; team?: string }): Promise<SavedView[]> => {
     const qs = new URLSearchParams();

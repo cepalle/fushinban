@@ -673,6 +673,9 @@ type APIStore interface {
 	AuthSecurityStore
 	UserDelegationStore
 	SavedViewStore
+	SLARollupStore
+	ConfigDraftStore
+	CollectorRunStore
 	DiscoveryStore
 	ContactDowntimeStore
 	RuntimeOverrideStore
@@ -695,6 +698,9 @@ type Store interface {
 	AuthStore
 	UserDelegationStore
 	SavedViewStore
+	SLARollupStore
+	ConfigDraftStore
+	CollectorRunStore
 	DiscoveryStore
 	RetentionStore
 	CompactRetentionStore

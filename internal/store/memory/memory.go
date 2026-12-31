@@ -265,6 +265,9 @@ type Store struct {
 	configRevisions      []domain.ConfigRevision
 	users                map[string]store.User
 	savedViews           map[string]store.SavedView
+	slaRollups           map[slaRollupKey]store.SLADailyRollup
+	configDrafts         map[string]store.ConfigDraft
+	collectorRuns        []store.CollectorRun
 	discoveryRuns        []domain.DiscoveryRun
 	oidcStates           map[string]store.OIDCState
 	sseTickets           map[string]store.SSETicket
@@ -447,6 +450,8 @@ func NewWithOptions(opts Options) *Store {
 		daemons:          make(map[string]domain.DaemonInfo),
 		users:            make(map[string]store.User),
 		savedViews:       make(map[string]store.SavedView),
+		slaRollups:       make(map[slaRollupKey]store.SLADailyRollup),
+		configDrafts:     make(map[string]store.ConfigDraft),
 		leases:           make(map[string]store.Lease),
 		brokCursors:      make(map[string]store.BrokCursor),
 		canonicalConfigs: make(map[string]store.CanonicalConfigFile),

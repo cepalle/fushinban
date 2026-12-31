@@ -2710,6 +2710,22 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /api/v1/reports/sla-trend:
+    get:
+      tags:
+        - Monitoring
+      summary: Daily SLA rollup and error budget trend
+      operationId: getSLATrend
+      responses:
+        "200":
+          description: Daily SLA rollups over the selected window
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /api/v1/views:
     get:
       tags:

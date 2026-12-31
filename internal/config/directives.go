@@ -40,7 +40,7 @@ const (
 		business_rule_output_template business_rule_smart_notifications business_rule_downtime_as_ack
 		business_rule_host_notification_options business_rule_service_notification_options
 		maintenance_period maintenance_checks_enabled maintenance_check_command maintenance_check_period
-		maintenance_check_interval maintenance_retry_interval sla_target sla_warning_margin sla_window snapshot_enabled snapshot_command snapshot_period snapshot_criteria snapshot_interval `
+		maintenance_check_interval maintenance_retry_interval sla_period sla_target sla_warning_margin sla_window snapshot_enabled snapshot_command snapshot_period snapshot_criteria snapshot_interval `
 	display    = " notes notes_url action_url icon_image icon_image_alt statusmap_image 2d_coords "
 	groupTexts = " alias notes notes_url action_url members "
 	notifying  = ` host_notifications_enabled service_notifications_enabled host_notification_period

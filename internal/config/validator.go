@@ -11,6 +11,7 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/shinken-go/internal/sla"
 	"github.com/cepalle/shinken-go/internal/trigger"
 )
 
@@ -199,6 +200,14 @@ func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIs
 		if h.SLAWarningMargin < 0 || h.SLAWarningMargin > 100 {
 			pushErr("host:"+name, fmt.Sprintf("invalid sla_warning_margin %g: must be between 0 and 100", h.SLAWarningMargin))
 		}
+		if err := sla.ValidateWindow(h.SLAWindow); err != nil {
+			pushErr("host:"+name, err.Error())
+		}
+		if h.SLAPeriod != "" {
+			if _, ok := cfg.TimePeriod[h.SLAPeriod]; !ok {
+				pushErr("host:"+name, fmt.Sprintf("unknown sla_period %q", h.SLAPeriod))
+			}
+		}
 		validateOptionLetters(h.NotificationOptions, validHostNotifOpts, "notification_options", func() string { return "host:" + name }, pushErr)
 		validateOptionLetters(h.FlapDetectionOptions, validHostStateOpts, "flap_detection_options", func() string { return "host:" + name }, pushErr)
 		validateStalkingOptionLetters(h.StalkingOptions, validHostStateOpts, "stalking_options", func() string { return "host:" + name }, pushErr)
@@ -338,6 +347,14 @@ func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]Validatio
 		}
 		if s.SLAWarningMargin < 0 || s.SLAWarningMargin > 100 {
 			pushErr(getObj(), fmt.Sprintf("invalid sla_warning_margin %g: must be between 0 and 100", s.SLAWarningMargin))
+		}
+		if err := sla.ValidateWindow(s.SLAWindow); err != nil {
+			pushErr(getObj(), err.Error())
+		}
+		if s.SLAPeriod != "" {
+			if _, ok := cfg.TimePeriod[s.SLAPeriod]; !ok {
+				pushErr(getObj(), fmt.Sprintf("unknown sla_period %q", s.SLAPeriod))
+			}
 		}
 		if s.CheckPeriod != "" {
 			if _, ok := cfg.TimePeriod[s.CheckPeriod]; !ok {
