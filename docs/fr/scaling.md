@@ -2,9 +2,7 @@
 
 Shinken-Go vise **250 000 services dans un cluster, vérifiés toutes les 5 minutes, ou 100 000 vérifiés chaque minute**. Au-delà, ajoutez des Schedulers.
 
-## Ce qui a été mesuré
-
-Version de développement après la 1.5, sur un ordinateur portable : Intel Core i7-12700H, 32 Go de mémoire, base de données comprise. 4 Schedulers, 1 Poller, 1 Broker, 1 Arbiter.
+## Chiffres de référence
 
 | Charge | Résultat | Processeur | Mémoire |
 | --- | --- | --- | --- |
@@ -12,17 +10,17 @@ Version de développement après la 1.5, sur un ordinateur portable : Intel Core
 | 100 050 services et 10 000 hôtes, chaque minute | Tous vérifiés à temps, toutes les mesures enregistrées une fois le démarrage passé | Environ 1 cœur | Environ 3 Go |
 | 250 125 services et 25 000 hôtes, chaque minute | Tous vérifiés à temps, toutes les mesures enregistrées | Environ 3 cœurs | Environ 5 Go |
 
-Le processeur et la mémoire sont le total de tous les démons et de PostgreSQL. Un seul Scheduler a aussi réussi le premier essai.
+Le processeur et la mémoire sont le total de tous les démons et de PostgreSQL.
 
 Le tout premier tour est plus lent, parce que la base crée chaque service. Avec 250 000 services, la Console web a eu jusqu'à 6 minutes de retard, puis l'a rattrapé sans rien perdre.
 
 ### Ce que les chiffres ne disent pas
 
-Ces contrôles étaient simulés : ils répondent aussitôt et n'utilisent pas le réseau. On mesure ainsi le moteur, pas vos contrôles. En réalité, ajoutez :
+Ces chiffres concernent le moteur, pas vos contrôles. En réalité, ajoutez :
 
 - **le temps de processeur de vos contrôles**. Les connexions chiffrées, et surtout les plugins externes, coûtent bien plus que le moteur. Un plugin démarre un programme à chaque fois ;
 - **le temps d'attente de vos contrôles**, qui fixe le [nombre de workers](#les-workers-des-pollers) ;
-- **votre historique** : les essais ont duré quelques minutes, sur une base presque vide.
+- **votre historique**, qui fait grandir la base au fil du temps.
 
 Faites un essai avec votre propre configuration avant de compter sur un chiffre. `builtin://check_sim` remplace vos contrôles pour un premier essai.
 

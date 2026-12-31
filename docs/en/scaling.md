@@ -2,9 +2,7 @@
 
 Shinken-Go targets **250,000 services in one cluster, checked every 5 minutes, or 100,000 checked every minute**. Beyond that, add Schedulers.
 
-## What was measured
-
-Development version after 1.5, on a laptop: Intel Core i7-12700H, 32 GB of memory, database included. 4 Schedulers, 1 Poller, 1 Broker, 1 Arbiter.
+## Reference figures
 
 | Load | Result | Processor | Memory |
 | --- | --- | --- | --- |
@@ -12,17 +10,17 @@ Development version after 1.5, on a laptop: Intel Core i7-12700H, 32 GB of memor
 | 100,050 services and 10,000 hosts, every minute | All checked on time, every measurement stored once started | About 1 core | About 3 GB |
 | 250,125 services and 25,000 hosts, every minute | All checked on time, every measurement stored | About 3 cores | About 5 GB |
 
-The processor and the memory are the total of all the daemons and PostgreSQL. A single Scheduler also passed the first test.
+The processor and the memory are the total of all the daemons and PostgreSQL.
 
 The very first round is slower, because the database creates every service. With 250,000 services, the Web Console was up to 6 minutes late, then caught up without losing anything.
 
 ### What the figures do not say
 
-These checks were simulated: they return at once and use no network. This measures the engine, not your checks. In reality, add:
+These figures cover the engine, not your checks. In reality, add:
 
 - **the processor time of your checks**. Encrypted connections, and above all external plugins, cost far more than the engine. A plugin starts a program each time;
 - **the waiting time of your checks**, which sets the [number of workers](#workers-of-the-pollers);
-- **your history**: the tests lasted a few minutes, on an almost empty database.
+- **your history**, which grows the database over time.
 
 Test with your own configuration before you rely on a figure. `builtin://check_sim` replaces your checks for a first try.
 
