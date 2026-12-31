@@ -46,6 +46,26 @@ class MockEventSource {
   }
 }
 
+describe('patchCacheFromStreamEvent refreshes the lists of the operators', () => {
+  it.each([
+    ['downtime', ['downtimes']],
+    ['acknowledgement', ['acknowledgements']],
+    ['comment', ['comments']],
+    ['comment_delete', ['comments']],
+    ['contact_downtime', ['contact-downtimes']],
+    // After a configuration change, this event alone may stand for all the others.
+    ['initial_sync', ['downtimes', 'comments', 'acknowledgements', 'contact-downtimes']],
+  ])('%s', (type, lists) => {
+    const keys = patchCacheFromStreamEvent(new QueryClient(), {
+      type,
+      source: 'sched-1',
+      timestamp: '2026-12-31T12:00:00Z',
+      data: {},
+    });
+    expect(keys).toEqual(expect.arrayContaining(lists.map((list) => [list])));
+  });
+});
+
 describe('patchCacheFromStreamEvent long_output mutualization', () => {
   it('preserves cached host long_output and invalidates detail query when long_output_changed is true', () => {
     const qc = new QueryClient();
