@@ -15,7 +15,7 @@
 
 ## Target scale
 
-**250,000 services in one cluster, checked every 5 minutes, or 100,000 checked every minute.** Beyond that, add Schedulers. See [the method, the limits and how to size an installation](https://cepalle.github.io/shinken-go/docs/scaling/).
+**250,000 services in one cluster, checked every 5 minutes, or 100,000 checked every minute.** Beyond that, add Schedulers. See [the limits and how to size an installation](https://cepalle.github.io/shinken-go/docs/scaling/).
 
 ## What you get
 

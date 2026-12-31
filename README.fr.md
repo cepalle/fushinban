@@ -11,9 +11,7 @@
 
 ## Volumétrie visée
 
-**250 000 services dans un cluster, contrôlés toutes les 5 minutes, ou 100 000 contrôlés chaque minute.** Au-delà, ajoutez des Schedulers. La documentation de Shinken en Python conseille 60 000 services au plus.
-
-Ces deux charges ont été mesurées sur un ordinateur portable avec des contrôles simulés : le moteur et sa base utilisent environ un cœur de processeur, et vos propres contrôles viennent en plus. Voir [la méthode, les limites et comment dimensionner une installation](https://cepalle.github.io/shinken-go/fr/docs/scaling/).
+**250 000 services dans un cluster, contrôlés toutes les 5 minutes, ou 100 000 contrôlés chaque minute.** Au-delà, ajoutez des Schedulers. Voir [les limites et comment dimensionner une installation](https://cepalle.github.io/shinken-go/fr/docs/scaling/).
 
 ## Ce que vous obtenez
 

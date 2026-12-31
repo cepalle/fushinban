@@ -38,7 +38,7 @@ Observe before you change anything:
 
 - Start a second Scheduler or `all-in-one` on another database to "bring the alerts back": people would be alerted twice.
 - Delete `.shinken` or `SHINKEN_STATE_DIR` during an outage.
-- Announce a capacity from the published figures alone. They come from simulated checks: measure with the user's own.
+- Announce a capacity from the published figures alone. They cover the engine only: measure with the user's own checks.
 
 ## Done when
 
