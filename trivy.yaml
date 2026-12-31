@@ -1,0 +1,6 @@
+# What blocks an image: the CI of pull requests and the release both read this file.
+severity:
+  - CRITICAL
+  - HIGH
+vulnerability:
+  ignore-unfixed: true

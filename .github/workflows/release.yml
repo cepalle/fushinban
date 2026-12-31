@@ -415,18 +415,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install Trivy (SHA-256 verified)
-        shell: bash
-        run: |
-          set -euo pipefail
-          TRIVY_VERSION="0.77.0"
-          TRIVY_SHA256="c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
-          TARBALL="/tmp/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o "${TARBALL}"
-          echo "${TRIVY_SHA256}  ${TARBALL}" | sha256sum -c -
-          tar -xz -C /tmp -f "${TARBALL}" trivy
-          sudo install -m 0755 /tmp/trivy /usr/local/bin/trivy
-          mkdir -p "${RUNNER_TEMP}/trivy-cache"
-          trivy --version
+        uses: ./.github/actions/install-trivy
 
       - name: Compute image refs & OCI labels
         id: meta
@@ -496,11 +485,11 @@ jobs:
           set -euo pipefail
           set +e
           trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" \
-            --severity CRITICAL,HIGH --ignore-unfixed --format table --exit-code 1 \
+            --format table --exit-code 1 \
             "${IMAGE_REF}"
           gate_rc=$?
           trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" \
-            --severity CRITICAL,HIGH --ignore-unfixed --format sarif \
+            --format sarif \
             --output "trivy-${COMPONENT}-amd64.sarif" --exit-code 0 \
             "${IMAGE_REF}"
           sarif_rc=$?
@@ -538,11 +527,11 @@ jobs:
           set -euo pipefail
           set +e
           trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" \
-            --severity CRITICAL,HIGH --ignore-unfixed --format table --exit-code 1 \
+            --format table --exit-code 1 \
             "${IMAGE_REF}"
           gate_rc=$?
           trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" \
-            --severity CRITICAL,HIGH --ignore-unfixed --format sarif \
+            --format sarif \
             --output "trivy-${COMPONENT}-arm64.sarif" --exit-code 0 \
             "${IMAGE_REF}"
           sarif_rc=$?
