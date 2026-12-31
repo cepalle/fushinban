@@ -180,6 +180,7 @@ Except for `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` and `SHINKEN_MEMLIMIT_RATIO
 | `SHINKEN_CHECK_RESULT_PATH` | Result directory of Nagios 4 | |
 | `SHINKEN_QUERY_SOCKET` | Query Handler of Nagios 4 | |
 | `SHINKEN_NAGIOS_FILES` | [Read and write the files that `nagios.cfg` names](https://cepalle.github.io/shinken-go/docs/compatibility/#files-of-nagioscfg) | `false` |
+| `SHINKEN_CGI_CONFIG_FILE` | `cgi.cfg` for the [pages of Nagios](https://cepalle.github.io/shinken-go/docs/integrations/#pages-of-nagios) | The one of `--config-dir` |
 | `SHINKEN_ALLOW_EXTERNAL_PLUGINS`, `SHINKEN_PLUGIN_DIR` | [Your own plugins](https://cepalle.github.io/shinken-go/docs/checks/#your-own-plugins) | `false` |
 | `SHINKEN_CREDENTIALS_DIR` | Directory of the cloud key files | |
 

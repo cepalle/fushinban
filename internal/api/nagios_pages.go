@@ -369,7 +369,7 @@ func commandErrorStatus(err error) int {
 
 // runNagiosForm sends the commands that a form asks for, on behalf of the caller.
 func (s *Server) runNagiosForm(r *http.Request, site *nagcgi.Site, o nagcgi.Options) error {
-	access, actor, ctx := cgiAccessOf(r), currentActor(r), r.Context()
+	access, actor := cgiAccessOf(r), currentActor(r)
 	if access.rights.ReadOnly {
 		return errCGIReadOnly
 	}
@@ -377,22 +377,24 @@ func (s *Server) runNagiosForm(r *http.Request, site *nagcgi.Site, o nagcgi.Opti
 	if err != nil {
 		return err
 	}
-	if access.program { // cgi.cfg lets them do what otherwise takes an administrator
-		claims := *currentClaims(r)
-		claims.Role = "admin"
-		ctx = context.WithValue(ctx, claimsKey, &claims)
-	}
-	for _, line := range lines {
+	orders := make([]bool, len(lines)) // whether each is about the whole installation
+	for i, line := range lines {
 		cmd, err := extcmd.ParseExternalCommand(line, actor)
 		if err != nil {
 			return errors.Join(errInvalidCommand, err)
 		}
-		if cmd.AboutProgram() && !access.rights.SystemCommands {
+		if orders[i] = cmd.AboutProgram(); orders[i] && !access.rights.SystemCommands {
 			return errCGIProgram
 		}
 	}
-	for _, line := range lines {
-		if _, err := s.runRawCommand(ctx, access.commands, actor, line); err != nil {
+	for i, line := range lines {
+		ctx, scope := r.Context(), access.commands
+		if orders[i] && access.program { // cgi.cfg lets them do what otherwise takes an administrator
+			claims := *currentClaims(r)
+			claims.Role = "admin"
+			ctx, scope = context.WithValue(ctx, claimsKey, &claims), catalog.Everything()
+		}
+		if _, err := s.runRawCommand(ctx, scope, actor, line); err != nil {
 			return err
 		}
 	}

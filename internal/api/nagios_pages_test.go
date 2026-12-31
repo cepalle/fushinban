@@ -341,7 +341,12 @@ func TestCGIConfig(t *testing.T) {
 	}
 	restart := url.Values{"cmd_mod": {"2"}, "cmd_typ": {"13"}}
 	if rec := postForm(t, srv, "reader", "secret-reader", "cmd.cgi", restart); rec.Code != http.StatusOK {
-		t.Logf("a contact sends commands about its own objects only: %d", rec.Code)
+		t.Errorf("a user whom cgi.cfg lets command the program is refused: %d %s", rec.Code, rec.Body)
+	}
+	// That says nothing about the hosts of others.
+	disable := url.Values{"cmd_mod": {"2"}, "cmd_typ": {"48"}, "host": {"host-b"}}
+	if rec := postForm(t, srv, "reader", "secret-reader", "cmd.cgi", disable); rec.Code != http.StatusForbidden {
+		t.Errorf("a command about the host of someone else: %d", rec.Code)
 	}
 }
 

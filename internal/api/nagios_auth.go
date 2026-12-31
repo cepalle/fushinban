@@ -7,6 +7,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
@@ -242,7 +243,8 @@ func (a *cgiAccess) add(granted nagcgi.Rights) {
 
 // cgiConfigFile is cgi.cfg, read again when it changes.
 type cgiConfigFile struct {
-	path string
+	path   string
+	logger *slog.Logger
 
 	mu       sync.Mutex
 	config   *nagcgi.Config
@@ -269,6 +271,9 @@ func (f *cgiConfigFile) load() (*nagcgi.Config, error) {
 	config, err := nagcgi.LoadConfig(f.path)
 	if err != nil {
 		return nil, err
+	}
+	if len(config.Ignored) > 0 {
+		f.logger.Info("cgi.cfg has directives without effect here", "path", f.path, "directives", config.Ignored)
 	}
 	f.config, f.modified, f.size = config, info.ModTime(), info.Size()
 	return config, nil

@@ -178,6 +178,7 @@ Sauf `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` et `SHINKEN_MEMLIMIT_RATIO`, chaq
 | `SHINKEN_CHECK_RESULT_PATH` | Dossier de résultats de Nagios 4 | |
 | `SHINKEN_QUERY_SOCKET` | Query Handler de Nagios 4 | |
 | `SHINKEN_NAGIOS_FILES` | [Lire et écrire les fichiers que nomme `nagios.cfg`](./compatibility.md#fichiers-de-nagioscfg) | `false` |
+| `SHINKEN_CGI_CONFIG_FILE` | `cgi.cfg` pour les [pages de Nagios](./integrations.md#pages-de-nagios) | Celui de `--config-dir` |
 | `SHINKEN_ALLOW_EXTERNAL_PLUGINS`, `SHINKEN_PLUGIN_DIR` | [Vos propres plugins](./checks.md#vos-propres-plugins) | `false` |
 | `SHINKEN_CREDENTIALS_DIR` | Dossier des fichiers de clé cloud | |
 

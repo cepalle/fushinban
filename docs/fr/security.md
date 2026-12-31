@@ -21,6 +21,8 @@ Ce qu'il faut régler avant d'ouvrir Shinken-Go à d'autres, et comment fonction
 
 Un compte lié à un contact (`contact_name`) ne voit que les hôtes et les services de ce contact.
 
+Pour les [pages de Nagios](./integrations.md#pages-de-nagios), `cgi.cfg` peut donner plus. `authorized_for_system_commands` permet même à un compte d'arrêter le programme : vérifiez ces listes avant de réutiliser un fichier.
+
 Les échecs de connexion répétés depuis une même adresse sont ralentis.
 
 ## Connexion unique

@@ -353,7 +353,7 @@ func NewServer(opts Options) *Server {
 		configLimiter:        configLimiter,
 		configReadLimiter:    configReadLimiter,
 		cgiLimiter:           cgiLimiter,
-		cgiConfig:            cgiConfigFile{path: strings.TrimSpace(opts.CGIConfigFile)},
+		cgiConfig:            cgiConfigFile{path: strings.TrimSpace(opts.CGIConfigFile), logger: opts.Logger},
 		impactLimiter:        impactLimiter,
 		discoveryLimiter:     discoveryLimiter,
 		livestatusLimiter:    livestatusLimiter,

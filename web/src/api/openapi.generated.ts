@@ -487,8 +487,8 @@ export interface paths {
         /**
          * The present state of hosts, services, comments, downtimes and program status, as statusjson.cgi of Nagios Core 4
          * @description Beside the parameters below, each query takes selectors such as `hostname` or
-         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
-         *     refused rather than ignored.
+         *     `hostgroup`. `query=help` describes them. A selector that a query does not take, or the
+         *     name of an object that does not exist, is refused rather than ignored.
          */
         get: operations["nagiosStatusJsonCgi"];
         put?: never;
@@ -509,8 +509,8 @@ export interface paths {
         /**
          * The configuration objects, as objectjson.cgi of Nagios Core 4
          * @description Beside the parameters below, each query takes selectors such as `hostname` or
-         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
-         *     refused rather than ignored.
+         *     `hostgroup`. `query=help` describes them. A selector that a query does not take, or the
+         *     name of an object that does not exist, is refused rather than ignored.
          */
         get: operations["nagiosObjectJsonCgi"];
         put?: never;
@@ -531,8 +531,8 @@ export interface paths {
         /**
          * The history of alerts, notifications, state changes and availability, as archivejson.cgi of Nagios Core 4
          * @description Beside the parameters below, each query takes selectors such as `hostname` or
-         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
-         *     refused rather than ignored.
+         *     `hostgroup`. `query=help` describes them. A selector that a query does not take, or the
+         *     name of an object that does not exist, is refused rather than ignored.
          */
         get: operations["nagiosArchiveJsonCgi"];
         put?: never;
@@ -553,8 +553,8 @@ export interface paths {
         /**
          * The present state of hosts, services, comments, downtimes and program status, as statusjson.cgi of Nagios Core 4 (alias)
          * @description Beside the parameters below, each query takes selectors such as `hostname` or
-         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
-         *     refused rather than ignored.
+         *     `hostgroup`. `query=help` describes them. A selector that a query does not take, or the
+         *     name of an object that does not exist, is refused rather than ignored.
          */
         get: operations["nagiosStatusJsonCgiAlias"];
         put?: never;
@@ -575,8 +575,8 @@ export interface paths {
         /**
          * The configuration objects, as objectjson.cgi of Nagios Core 4 (alias)
          * @description Beside the parameters below, each query takes selectors such as `hostname` or
-         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
-         *     refused rather than ignored.
+         *     `hostgroup`. `query=help` describes them. A selector that a query does not take, or the
+         *     name of an object that does not exist, is refused rather than ignored.
          */
         get: operations["nagiosObjectJsonCgiAlias"];
         put?: never;
@@ -597,8 +597,8 @@ export interface paths {
         /**
          * The history of alerts, notifications, state changes and availability, as archivejson.cgi of Nagios Core 4 (alias)
          * @description Beside the parameters below, each query takes selectors such as `hostname` or
-         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
-         *     refused rather than ignored.
+         *     `hostgroup`. `query=help` describes them. A selector that a query does not take, or the
+         *     name of an object that does not exist, is refused rather than ignored.
          */
         get: operations["nagiosArchiveJsonCgiAlias"];
         put?: never;
@@ -2388,7 +2388,7 @@ export interface components {
     };
     parameters: {
         NagiosQuery: string;
-        /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+        /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers, and `whitespace` to indent the answer */
         NagiosFormatOptions: string;
         NagiosDetails: boolean;
         /** @description The first item of a list, from 0 */
@@ -3323,7 +3323,7 @@ export interface operations {
         parameters: {
             query: {
                 query: components["parameters"]["NagiosQuery"];
-                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers, and `whitespace` to indent the answer */
                 formatoptions?: components["parameters"]["NagiosFormatOptions"];
                 details?: components["parameters"]["NagiosDetails"];
                 /** @description The first item of a list, from 0 */
@@ -3349,7 +3349,7 @@ export interface operations {
         parameters: {
             query: {
                 query: components["parameters"]["NagiosQuery"];
-                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers, and `whitespace` to indent the answer */
                 formatoptions?: components["parameters"]["NagiosFormatOptions"];
                 details?: components["parameters"]["NagiosDetails"];
                 /** @description The first item of a list, from 0 */
@@ -3375,7 +3375,7 @@ export interface operations {
         parameters: {
             query: {
                 query: components["parameters"]["NagiosQuery"];
-                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers, and `whitespace` to indent the answer */
                 formatoptions?: components["parameters"]["NagiosFormatOptions"];
                 details?: components["parameters"]["NagiosDetails"];
                 /** @description The first item of a list, from 0 */
@@ -3401,7 +3401,7 @@ export interface operations {
         parameters: {
             query: {
                 query: components["parameters"]["NagiosQuery"];
-                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers, and `whitespace` to indent the answer */
                 formatoptions?: components["parameters"]["NagiosFormatOptions"];
                 details?: components["parameters"]["NagiosDetails"];
                 /** @description The first item of a list, from 0 */
@@ -3427,7 +3427,7 @@ export interface operations {
         parameters: {
             query: {
                 query: components["parameters"]["NagiosQuery"];
-                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers, and `whitespace` to indent the answer */
                 formatoptions?: components["parameters"]["NagiosFormatOptions"];
                 details?: components["parameters"]["NagiosDetails"];
                 /** @description The first item of a list, from 0 */
@@ -3453,7 +3453,7 @@ export interface operations {
         parameters: {
             query: {
                 query: components["parameters"]["NagiosQuery"];
-                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers, and `whitespace` to indent the answer */
                 formatoptions?: components["parameters"]["NagiosFormatOptions"];
                 details?: components["parameters"]["NagiosDetails"];
                 /** @description The first item of a list, from 0 */
