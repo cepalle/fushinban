@@ -440,6 +440,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	ingestLeaseTTL := fs.Duration("ingest-lease-ttl", envDuration("SHINKEN_INGEST_LEASE_TTL", 0), "distributed broker ingestion lease TTL (0=daemon default)")
 	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization codec on PostgreSQL")
 	dbCfg := addDBFlags(fs, true)
+	memCfg := addMemoryStoreFlags(fs)
 	rpcSec, apiCfg := addRPCAndAPIFlags(fs)
 	retCfg := addRetentionFlags(fs)
 	lsCfg := addLivestatusFlags(fs)
@@ -478,10 +479,17 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	if _, err := dbCfg.openOptions(dbRoleBroker, !*outputMut); err != nil {
 		return err
 	}
+	if err := memCfg.validate(); err != nil {
+		return err
+	}
 	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
 		return err
 	}
-	applyRuntimeMemLimit(logger)
+	memLimitRes := applyRuntimeMemLimit(logger)
+	memOpts, memAutoScaled, err := memCfg.options(!*outputMut, memLimitRes.MemoryLimitBytes)
+	if err != nil {
+		return err
+	}
 
 	arbURLs := splitCSV(*arbURLsRaw)
 	if *arbURL == "" {
@@ -499,12 +507,13 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	st, err := openStoreWithCodecOption(ctx, *dbCfg, dbRoleBroker, !*outputMut, logger)
+	st, err := openStoreWithCodecOption(ctx, *dbCfg, memOpts, memAutoScaled, dbRoleBroker, !*outputMut, logger)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
+	retPolicy := retCfg.PolicyForStore(strings.TrimSpace(dbCfg.DatabaseURL) != "")
 	brk, err := broker.New(broker.Options{
 		Name:               *name,
 		Realm:              *realm,
@@ -516,7 +525,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		IngestLeaseTTL:     *ingestLeaseTTL,
 		EnabledModules:     enabledModules,
 		ModuleConfigs:      moduleConfigs,
-		RetentionPolicy:    retCfg.PolicyForStore(strings.TrimSpace(dbCfg.DatabaseURL) != ""),
+		RetentionPolicy:    retPolicy,
 		RetentionInterval:  retCfg.Interval,
 		Token:              rpcSec.Token,
 		TLS:                *rpcSec.TLS,
@@ -529,7 +538,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		return err
 	}
 
-	apiSrv := apiCfg.buildServer(brk, st, trustedProxies, packReg, logger)
+	apiSrv := apiCfg.buildServer(brk, st, trustedProxies, packReg, retPolicy, logger)
 	defer apiSrv.Close()
 	if err := apiCfg.seedAdmin(ctx, apiSrv, st, logger); err != nil {
 		return err

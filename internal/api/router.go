@@ -51,6 +51,7 @@ type Options struct {
 	Store                store.Store
 	AuthStore            store.AuthStore
 	Packs                *packs.Registry
+	RetentionPolicy      store.RetentionPolicy
 	JWTSecret            string
 	PreviousJWTSecret    string
 	CORSOrigins          []string
@@ -90,6 +91,7 @@ type Server struct {
 	contactDTStore       store.ContactDowntimeStore
 	configRevStore       store.ConfigRevisionStore
 	maintStore           store.MaintenanceStore
+	retentionPolicy      store.RetentionPolicy
 	dictStore            store.OutputDictionaryStore
 	packs                *packs.Registry
 	auth                 *AuthManager
@@ -322,9 +324,15 @@ func NewServer(opts Options) *Server {
 		htpasswd = newHTPasswdFile(opts.HTPasswdFile, opts.Logger)
 	}
 
+	retPolicy := opts.RetentionPolicy
+	if retPolicy == (store.RetentionPolicy{}) {
+		retPolicy = store.DefaultRetentionPolicy()
+	}
+
 	s := &Server{
 		store:                st,
 		authStore:            authSt,
+		retentionPolicy:      retPolicy,
 		packs:                packReg,
 		auth:                 authMgr,
 		oidc:                 NewOIDCProvider(oidcCfg, authSt, authMgr, opts.Logger),

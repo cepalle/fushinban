@@ -460,7 +460,10 @@ func (s *Server) handleMaintenancePrune(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	policy := store.DefaultRetentionPolicy()
+	policy := s.retentionPolicy
+	if policy == (store.RetentionPolicy{}) {
+		policy = store.DefaultRetentionPolicy()
+	}
 	overrides := []struct {
 		name string
 		val  int

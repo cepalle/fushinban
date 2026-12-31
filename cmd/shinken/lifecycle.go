@@ -385,14 +385,28 @@ func serveDaemonWithContext(
 
 // --- Store & Outbox Adapter Helpers ---
 
-func openStoreWithCodecOption(ctx context.Context, cfg dbFlags, role dbRoleDefaults, disableOutputCodec bool, logger *slog.Logger) (store.Store, error) {
+func openStoreWithCodecOption(ctx context.Context, cfg dbFlags, memOpts memory.Options, memAutoScaled bool, role dbRoleDefaults, disableOutputCodec bool, logger *slog.Logger) (store.Store, error) {
 	pgOpts, err := cfg.openOptions(role, disableOutputCodec)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
-		logger.Warn("SHINKEN_DATABASE_URL is empty; running with ephemeral in-memory store")
-		return memory.NewWithOptions(memory.Options{DisableOutputCodec: disableOutputCodec}), nil //nolint:contextcheck // in-memory store lifecycle is bound to Store.Close(), not open ctx
+		memOpts.DisableOutputCodec = disableOutputCodec
+		st := memory.NewWithOptions(memOpts) //nolint:contextcheck // in-memory store lifecycle is bound to Store.Close(), not open ctx
+		eff := st.Options()
+		logger.Warn("SHINKEN_DATABASE_URL is empty; running with ephemeral in-memory store",
+			"auto_scaled", memAutoScaled,
+			"max_perfdata_points", eff.MaxPerfdataPoints,
+			"max_hourly_buckets", eff.MaxHourlyBuckets,
+			"max_history_rows", eff.MaxHistoryRows,
+			"max_notification_rows", eff.MaxNotificationRows,
+			"max_audit_rows", eff.MaxAuditRows,
+			"max_outbox_rows", eff.MaxOutboxRows,
+			"max_snapshots", eff.MaxSnapshots,
+			"max_config_revisions", eff.MaxConfigRevisions,
+			"max_discovery_runs", eff.MaxDiscoveryRuns,
+		)
+		return st, nil
 	}
 	return openPostgresWithRetryOpts(ctx, cfg.DatabaseURL, pgOpts, logger)
 }

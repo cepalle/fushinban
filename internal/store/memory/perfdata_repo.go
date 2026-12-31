@@ -115,6 +115,7 @@ func (s *Store) evictExcessPerfdataLocked() {
 		clear(s.perfSeries)
 		clear(s.perfIdemp)
 		s.perfdataCount = 0
+		s.pruneOrphanMetricCatalogLocked(nil)
 		return
 	}
 	slices.Sort(ts)
@@ -126,6 +127,7 @@ func (s *Store) evictExcessPerfdataLocked() {
 	tieDrop := int(toDrop) - strictOlder
 
 	var dropped int64
+	var emptied []metricCatalogKey
 	for sk, byMetric := range s.perfSeries {
 		for metric, series := range byMetric {
 			kept, pn := compactSlice(series, func(sp storedPerfPoint) bool {
@@ -141,6 +143,11 @@ func (s *Store) evictExcessPerfdataLocked() {
 			dropped += pn
 			if len(kept) == 0 {
 				delete(byMetric, metric)
+				emptied = append(emptied, metricCatalogKey{
+					hostName:    sk.HostName,
+					serviceDesc: sk.Description,
+					metric:      metric,
+				})
 			} else {
 				byMetric[metric] = kept
 			}
@@ -158,6 +165,74 @@ func (s *Store) evictExcessPerfdataLocked() {
 			delete(s.perfIdemp, ik)
 		}
 	}
+	if len(emptied) > 0 {
+		s.pruneOrphanMetricCatalogLocked(emptied)
+	}
+}
+
+// pruneOrphanMetricCatalogLocked removes metricCatalog entries that have no remaining
+// raw points in s.perfSeries and no remaining buckets in s.perfdataHourly.
+// Passing candidates == nil checks the entire catalog (after a full perfSeries clear).
+func (s *Store) pruneOrphanMetricCatalogLocked(candidates []metricCatalogKey) {
+	if len(s.metricCatalog) == 0 {
+		return
+	}
+	observeMapPeak(len(s.metricCatalog), &s.peakMetricCatalog)
+
+	if candidates == nil {
+		if len(s.perfdataHourly) == 0 {
+			clear(s.metricCatalog)
+			s.metricCatalog = shrinkMapIfSparse(s.metricCatalog, &s.peakMetricCatalog)
+			return
+		}
+		hourlyMetrics := make(map[metricCatalogKey]struct{}, len(s.metricCatalog))
+		for hk := range s.perfdataHourly {
+			hourlyMetrics[metricCatalogKey{
+				hostName:    hk.hostName,
+				serviceDesc: hk.serviceDesc,
+				metric:      hk.metric,
+			}] = struct{}{}
+		}
+		for mk := range s.metricCatalog {
+			if _, ok := hourlyMetrics[mk]; !ok {
+				delete(s.metricCatalog, mk)
+			}
+		}
+		s.metricCatalog = shrinkMapIfSparse(s.metricCatalog, &s.peakMetricCatalog)
+		return
+	}
+
+	var missingRaw []metricCatalogKey
+	for _, mk := range candidates {
+		if _, inCat := s.metricCatalog[mk]; !inCat {
+			continue
+		}
+		sk := domain.ServiceKey{HostName: mk.hostName, Description: mk.serviceDesc}
+		if len(s.perfSeries[sk][mk.metric]) == 0 {
+			missingRaw = append(missingRaw, mk)
+		}
+	}
+	if len(missingRaw) == 0 {
+		return
+	}
+
+	var hourlyMetrics map[metricCatalogKey]struct{}
+	if len(s.perfdataHourly) > 0 {
+		hourlyMetrics = make(map[metricCatalogKey]struct{}, len(s.metricCatalog))
+		for hk := range s.perfdataHourly {
+			hourlyMetrics[metricCatalogKey{
+				hostName:    hk.hostName,
+				serviceDesc: hk.serviceDesc,
+				metric:      hk.metric,
+			}] = struct{}{}
+		}
+	}
+	for _, mk := range missingRaw {
+		if _, ok := hourlyMetrics[mk]; !ok {
+			delete(s.metricCatalog, mk)
+		}
+	}
+	s.metricCatalog = shrinkMapIfSparse(s.metricCatalog, &s.peakMetricCatalog)
 }
 
 func (s *Store) InsertPerfdata(ctx context.Context, points []domain.PerfdataPoint) error {
@@ -794,10 +869,18 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 			}
 			return 0
 		})
+		evictedMetrics := make([]metricCatalogKey, 0, excess)
 		for i := range excess {
-			delete(s.perfdataHourly, keys[i])
+			k := keys[i]
+			delete(s.perfdataHourly, k)
+			evictedMetrics = append(evictedMetrics, metricCatalogKey{
+				hostName:    k.hostName,
+				serviceDesc: k.serviceDesc,
+				metric:      k.metric,
+			})
 			pruned++
 		}
+		s.pruneOrphanMetricCatalogLocked(evictedMetrics)
 	}
 	for k, lastSeen := range s.metricCatalog {
 		if lastSeen.Before(hourlyCutoff) {

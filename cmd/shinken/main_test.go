@@ -1358,7 +1358,7 @@ func TestAPIFlags_PacksDirOverlayWiredToServer(t *testing.T) {
 	}
 
 	st := memory.New()
-	srv := apiCfg.buildServer(nil, st, proxies, packReg, nil)
+	srv := apiCfg.buildServer(nil, st, proxies, packReg, store.RetentionPolicy{}, nil)
 	if err := srv.Auth().SeedDefaultAdmin(context.Background(), st, "admin", "secret123"); err != nil {
 		t.Fatalf("seed admin: %v", err)
 	}
@@ -2039,5 +2039,113 @@ func TestRetentionFlags_PolicyForStore(t *testing.T) {
 	}
 	if memOverride.HistoryDays != defMem.HistoryDays {
 		t.Fatalf("unmodified HistoryDays = %d, want memory default %d", memOverride.HistoryDays, defMem.HistoryDays)
+	}
+}
+
+func TestMemoryStoreFlags(t *testing.T) {
+	for _, env := range []string{
+		"SHINKEN_MEMORY_AUTO_SCALE",
+		"SHINKEN_MEMORY_MAX_PERFDATA_POINTS",
+		"SHINKEN_MEMORY_MAX_HOURLY_BUCKETS",
+		"SHINKEN_MEMORY_MAX_HISTORY_ROWS",
+		"SHINKEN_MEMORY_MAX_NOTIFICATION_ROWS",
+		"SHINKEN_MEMORY_MAX_AUDIT_ROWS",
+		"SHINKEN_MEMORY_MAX_OUTBOX_ROWS",
+		"SHINKEN_MEMORY_MAX_SNAPSHOTS",
+		"SHINKEN_MEMORY_MAX_CONFIG_REVISIONS",
+		"SHINKEN_MEMORY_MAX_DISCOVERY_RUNS",
+	} {
+		t.Setenv(env, "")
+	}
+
+	// Defaults with unlimited memory (0) resolve to standard defaults, unscaled.
+	fs := newFlagSet("mem-default", &bytes.Buffer{})
+	mc := addMemoryStoreFlags(fs)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	opts, scaled, err := mc.options(true, 0)
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	if scaled || opts.MaxPerfdataPoints != memory.DefaultMaxPerfdataPoints || opts.MaxOutboxRows != memory.DefaultMaxOutboxRows {
+		t.Fatalf("unexpected default memory options: scaled=%v opts=%+v", scaled, opts)
+	}
+
+	// With a 256 MiB memory limit and auto-scale enabled (default), unset caps scale down.
+	opts256, scaled, err := mc.options(true, 256<<20)
+	if err != nil {
+		t.Fatalf("options 256MiB: %v", err)
+	}
+	if !scaled || opts256.MaxPerfdataPoints != 125_000 || opts256.MaxOutboxRows != 5_000 {
+		t.Fatalf("unexpected 256 MiB auto-scaled options: scaled=%v opts=%+v", scaled, opts256)
+	}
+
+	// --memory-auto-scale=false keeps full defaults even under a 256 MiB memory limit.
+	fsNoScale := newFlagSet("mem-noscale", &bytes.Buffer{})
+	mcNoScale := addMemoryStoreFlags(fsNoScale)
+	if err := fsNoScale.Parse([]string{"--memory-auto-scale=false"}); err != nil {
+		t.Fatalf("Parse noscale: %v", err)
+	}
+	optsFixed, scaled, err := mcNoScale.options(true, 256<<20)
+	if err != nil {
+		t.Fatalf("options noscale: %v", err)
+	}
+	if scaled || optsFixed.MaxPerfdataPoints != memory.DefaultMaxPerfdataPoints {
+		t.Fatalf("expected unscaled defaults with --memory-auto-scale=false, got scaled=%v opts=%+v", scaled, optsFixed)
+	}
+
+	// CLI flags and env vars override individual caps, including -1 (unlimited).
+	t.Setenv("SHINKEN_MEMORY_MAX_AUDIT_ROWS", "1234")
+	t.Setenv("SHINKEN_MEMORY_MAX_HISTORY_ROWS", "-1")
+	fsOv := newFlagSet("mem-override", &bytes.Buffer{})
+	mcOv := addMemoryStoreFlags(fsOv)
+	if err := fsOv.Parse([]string{
+		"--memory-max-perfdata-points=25000",
+		"--memory-max-hourly-buckets=10000",
+		"--memory-max-notification-rows=4000",
+		"--memory-max-outbox-rows=2000",
+		"--memory-max-snapshots=8",
+		"--memory-max-config-revisions=40",
+		"--memory-max-discovery-runs=12",
+	}); err != nil {
+		t.Fatalf("Parse override: %v", err)
+	}
+	optsOv, scaled, err := mcOv.options(true, 256<<20)
+	if err != nil {
+		t.Fatalf("options override: %v", err)
+	}
+	if scaled {
+		t.Fatalf("expected scaled=false when all caps are explicitly configured, got %+v", optsOv)
+	}
+	if optsOv.MaxPerfdataPoints != 25_000 || optsOv.MaxHourlyBuckets != 10_000 ||
+		optsOv.MaxHistoryRows != -1 || optsOv.MaxNotificationRows != 4_000 ||
+		optsOv.MaxAuditRows != 1_234 || optsOv.MaxOutboxRows != 2_000 ||
+		optsOv.MaxSnapshots != 8 || optsOv.MaxConfigRevisions != 40 || optsOv.MaxDiscoveryRuns != 12 {
+		t.Fatalf("unexpected override options: %+v", optsOv)
+	}
+
+	// openStoreWithCodecOption wires resolved options into the opened memory.Store.
+	st, err := openStoreWithCodecOption(context.Background(), dbFlags{}, optsOv, false, dbRoleAllInOne, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("openStoreWithCodecOption: %v", err)
+	}
+	defer st.Close()
+	memSt, ok := st.(*memory.Store)
+	if !ok {
+		t.Fatalf("expected *memory.Store, got %T", st)
+	}
+	if memSt.Options().MaxPerfdataPoints != 25_000 || memSt.Options().MaxHistoryRows != -1 {
+		t.Fatalf("opened store options mismatch: %+v", memSt.Options())
+	}
+
+	// Values < -1 are rejected cleanly.
+	fsBad := newFlagSet("mem-bad", &bytes.Buffer{})
+	mcBad := addMemoryStoreFlags(fsBad)
+	if err := fsBad.Parse([]string{"--memory-max-perfdata-points=-2"}); err != nil {
+		t.Fatalf("Parse bad: %v", err)
+	}
+	if _, _, err := mcBad.options(true, 0); err == nil || !strings.Contains(err.Error(), "--memory-max-perfdata-points") {
+		t.Fatalf("expected validation error for -2, got %v", err)
 	}
 }

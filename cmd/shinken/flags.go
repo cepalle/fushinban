@@ -27,6 +27,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/packs"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/store/memory"
 	"github.com/cepalle/shinken-go/internal/store/postgres"
 )
 
@@ -581,7 +582,7 @@ func (c *apiFlags) validateAndPrepare(logger *slog.Logger) ([]netip.Prefix, *tls
 	return trustedProxies, apiTLS, packReg, nil
 }
 
-func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedProxies []netip.Prefix, packReg *packs.Registry, logger *slog.Logger) *api.Server {
+func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedProxies []netip.Prefix, packReg *packs.Registry, retPolicy store.RetentionPolicy, logger *slog.Logger) *api.Server {
 	var discoveryPolicy *netguard.Policy
 	discoveryCIDRs := c.discoveryCIDRs
 	if !c.cidrsValidated && strings.TrimSpace(c.DiscoveryAllowedCIDRs) != "" {
@@ -604,6 +605,7 @@ func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedPro
 		Broker:               brk,
 		Store:                st,
 		Packs:                packReg,
+		RetentionPolicy:      retPolicy,
 		JWTSecret:            c.JWTSecret,
 		PreviousJWTSecret:    c.JWTPreviousSecret,
 		CORSOrigins:          splitCSV(c.CORSOrigins),
@@ -714,6 +716,85 @@ func (r *retentionFlags) PolicyForStore(hasDatabase bool) store.RetentionPolicy 
 		mem.OutputDictDays = r.OutputDictDays
 	}
 	return mem
+}
+
+type memoryStoreFlags struct {
+	AutoScale           bool
+	MaxPerfdataPoints   int
+	MaxHourlyBuckets    int
+	MaxHistoryRows      int
+	MaxNotificationRows int
+	MaxAuditRows        int
+	MaxOutboxRows       int
+	MaxSnapshots        int
+	MaxConfigRevisions  int
+	MaxDiscoveryRuns    int
+}
+
+func addMemoryStoreFlags(fs *flag.FlagSet) *memoryStoreFlags {
+	cfg := &memoryStoreFlags{}
+	fs.BoolVar(&cfg.AutoScale, "memory-auto-scale", envBool("SHINKEN_MEMORY_AUTO_SCALE", true), "scale unset in-memory store caps proportionally when GOMEMLIMIT is below 1 GiB")
+	fs.IntVar(&cfg.MaxPerfdataPoints, "memory-max-perfdata-points", envInt("SHINKEN_MEMORY_MAX_PERFDATA_POINTS", 0), fmt.Sprintf("max raw perfdata points in memory store (0=default %d, -1=unlimited)", memory.DefaultMaxPerfdataPoints))
+	fs.IntVar(&cfg.MaxHourlyBuckets, "memory-max-hourly-buckets", envInt("SHINKEN_MEMORY_MAX_HOURLY_BUCKETS", 0), fmt.Sprintf("max hourly perfdata rollup buckets in memory store (0=default %d, -1=unlimited)", memory.DefaultMaxHourlyBuckets))
+	fs.IntVar(&cfg.MaxHistoryRows, "memory-max-history-rows", envInt("SHINKEN_MEMORY_MAX_HISTORY_ROWS", 0), fmt.Sprintf("max state history rows in memory store (0=default %d, -1=unlimited)", memory.DefaultMaxHistoryRows))
+	fs.IntVar(&cfg.MaxNotificationRows, "memory-max-notification-rows", envInt("SHINKEN_MEMORY_MAX_NOTIFICATION_ROWS", 0), fmt.Sprintf("max notification log rows in memory store (0=default %d, -1=unlimited)", memory.DefaultMaxNotificationRows))
+	fs.IntVar(&cfg.MaxAuditRows, "memory-max-audit-rows", envInt("SHINKEN_MEMORY_MAX_AUDIT_ROWS", 0), fmt.Sprintf("max audit log rows in memory store (0=default %d, -1=unlimited)", memory.DefaultMaxAuditRows))
+	fs.IntVar(&cfg.MaxOutboxRows, "memory-max-outbox-rows", envInt("SHINKEN_MEMORY_MAX_OUTBOX_ROWS", 0), fmt.Sprintf("max notification outbox rows in memory store (0=default %d, -1=unlimited)", memory.DefaultMaxOutboxRows))
+	fs.IntVar(&cfg.MaxSnapshots, "memory-max-snapshots", envInt("SHINKEN_MEMORY_MAX_SNAPSHOTS", 0), fmt.Sprintf("max config snapshots in memory store (0=default %d, -1=unlimited)", memory.DefaultMaxSnapshots))
+	fs.IntVar(&cfg.MaxConfigRevisions, "memory-max-config-revisions", envInt("SHINKEN_MEMORY_MAX_CONFIG_REVISIONS", 0), fmt.Sprintf("max config revisions in memory store (0=default %d, -1=unlimited)", memory.DefaultMaxConfigRevisions))
+	fs.IntVar(&cfg.MaxDiscoveryRuns, "memory-max-discovery-runs", envInt("SHINKEN_MEMORY_MAX_DISCOVERY_RUNS", 0), fmt.Sprintf("max discovery runs in memory store (0=default %d, -1=unlimited)", memory.DefaultMaxDiscoveryRuns))
+	return cfg
+}
+
+func (c *memoryStoreFlags) validate() error {
+	if c == nil {
+		return nil
+	}
+	checks := []struct {
+		flag string
+		val  int
+	}{
+		{"--memory-max-perfdata-points", c.MaxPerfdataPoints},
+		{"--memory-max-hourly-buckets", c.MaxHourlyBuckets},
+		{"--memory-max-history-rows", c.MaxHistoryRows},
+		{"--memory-max-notification-rows", c.MaxNotificationRows},
+		{"--memory-max-audit-rows", c.MaxAuditRows},
+		{"--memory-max-outbox-rows", c.MaxOutboxRows},
+		{"--memory-max-snapshots", c.MaxSnapshots},
+		{"--memory-max-config-revisions", c.MaxConfigRevisions},
+		{"--memory-max-discovery-runs", c.MaxDiscoveryRuns},
+	}
+	for _, chk := range checks {
+		if chk.val < -1 {
+			return fmt.Errorf("invalid %s %d: must be >= -1 (0=default, -1=unlimited)", chk.flag, chk.val)
+		}
+	}
+	return nil
+}
+
+func (c *memoryStoreFlags) options(disableOutputCodec bool, memLimitBytes int64) (memory.Options, bool, error) {
+	if err := c.validate(); err != nil {
+		return memory.Options{}, false, err
+	}
+	opts := memory.Options{DisableOutputCodec: disableOutputCodec}
+	autoScale := true
+	if c != nil {
+		autoScale = c.AutoScale
+		opts.MaxPerfdataPoints = c.MaxPerfdataPoints
+		opts.MaxHourlyBuckets = c.MaxHourlyBuckets
+		opts.MaxHistoryRows = c.MaxHistoryRows
+		opts.MaxNotificationRows = c.MaxNotificationRows
+		opts.MaxAuditRows = c.MaxAuditRows
+		opts.MaxOutboxRows = c.MaxOutboxRows
+		opts.MaxSnapshots = c.MaxSnapshots
+		opts.MaxConfigRevisions = c.MaxConfigRevisions
+		opts.MaxDiscoveryRuns = c.MaxDiscoveryRuns
+	}
+	if !autoScale {
+		memLimitBytes = 0
+	}
+	resolved, scaled := opts.WithDefaultsForMemoryLimit(memLimitBytes)
+	return resolved, scaled, nil
 }
 
 type dbRoleDefaults struct {

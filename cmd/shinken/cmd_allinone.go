@@ -19,6 +19,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", "./configs/demo"), "config directory")
 	stateDir := fs.String("state-dir", envStr("SHINKEN_STATE_DIR", ""), "directory recording the alerts sent while the database is unreachable (default <config-dir>/.shinken)")
 	dbCfg := addDBFlags(fs, true)
+	memCfg := addMemoryStoreFlags(fs)
 	rpcSec, apiCfg := addRPCAndAPIFlags(fs)
 	arbURLsRaw := fs.String("arbiter-urls", envStr("SHINKEN_ARBITER_URLS", ""), "comma-separated primary+spare arbiter RPC URLs")
 	modCfg := addBrokerModuleFlags(fs)
@@ -78,10 +79,17 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	if _, err := dbCfg.openOptions(dbRoleAllInOne, !*outputMut); err != nil {
 		return err
 	}
+	if err := memCfg.validate(); err != nil {
+		return err
+	}
 	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
 		return err
 	}
-	applyRuntimeMemLimit(logger)
+	memLimitRes := applyRuntimeMemLimit(logger)
+	memOpts, memAutoScaled, err := memCfg.options(!*outputMut, memLimitRes.MemoryLimitBytes)
+	if err != nil {
+		return err
+	}
 	var notifierNetPolicy *netguard.Policy
 	if notifierConfigured {
 		notifierNetPolicy = &notifierPolicy
@@ -91,12 +99,13 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	st, err := openStoreWithCodecOption(ctx, *dbCfg, dbRoleAllInOne, !*outputMut, logger)
+	st, err := openStoreWithCodecOption(ctx, *dbCfg, memOpts, memAutoScaled, dbRoleAllInOne, !*outputMut, logger)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
+	retPolicy := retCfg.PolicyForStore(strings.TrimSpace(dbCfg.DatabaseURL) != "")
 	nscaEnc := resolveNSCAEncryption(nscaCfg.Encryption, nscaCfg.Password)
 	aio, err := cluster.NewAllInOne(cluster.AllInOneOptions{
 		ConfigDir:                  *cfgDir,
@@ -121,7 +130,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		EnabledModules:             enabledModules,
 		ModuleConfigs:              moduleConfigs,
 		ReadOnlyConfig:             *readOnlyCfg,
-		RetentionPolicy:            retCfg.PolicyForStore(strings.TrimSpace(dbCfg.DatabaseURL) != ""),
+		RetentionPolicy:            retPolicy,
 		RetentionInterval:          retCfg.Interval,
 		Version:                    version,
 		RPCBasePort:                *rpcBase,
@@ -148,7 +157,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		aio.Close() //nolint:contextcheck // singleton lease already released above with shutdownCtx; Close releases local resources
 	}()
 
-	apiSrv := apiCfg.buildServer(aio.Broker, st, trustedProxies, packReg, logger)
+	apiSrv := apiCfg.buildServer(aio.Broker, st, trustedProxies, packReg, retPolicy, logger)
 	defer apiSrv.Close()
 	if err := apiCfg.seedAdmin(ctx, apiSrv, st, logger); err != nil {
 		return err

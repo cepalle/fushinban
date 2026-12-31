@@ -971,3 +971,47 @@ func TestWave2_H13_MaintenancePruneCommentsDays(t *testing.T) {
 		t.Fatalf("unexpected comments after comments_days=30 prune: %+v", remaining)
 	}
 }
+
+func TestAPI_MaintenancePruneUsesConfiguredRetentionPolicy(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	defer st.Close()
+	now := time.Now().UTC()
+
+	// Entry aged 10 days: kept by DefaultRetentionPolicy (90d), pruned by DefaultMemoryRetentionPolicy (7d).
+	if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectHost, HostName: "h1", State: "DOWN", Output: "old-mem",
+		OccurredAt: now.Add(-10 * 24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectHost, HostName: "h1", State: "UP", Output: "fresh",
+		OccurredAt: now.Add(-2 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{
+		Store:           st,
+		RetentionPolicy: store.DefaultMemoryRetentionPolicy(),
+		JWTSecret:       strings.Repeat("d", 32),
+		OIDC:            &OIDCConfig{},
+	})
+	defer srv.Close()
+	adminTok, _, _ := seedTestUsers(t, srv, st)
+	h := srv.Handler()
+
+	// Empty body should apply the server's configured DefaultMemoryRetentionPolicy (7d history).
+	rec := doAPIReq(h, http.MethodPost, "/api/v1/admin/maintenance/prune", adminTok, map[string]any{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("prune failed: %d %s", rec.Code, rec.Body.String())
+	}
+	hist, err := st.ListStateHistory(ctx, store.HistoryFilter{HostName: "h1", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hist) != 1 || hist[0].Output != "fresh" {
+		t.Fatalf("expected 10d-old history pruned by configured memory policy, got %+v", hist)
+	}
+}

@@ -623,3 +623,140 @@ func TestMemoryStore_PrunesExpiredActiveDowntimesAndExpiringAcks(t *testing.T) {
 		t.Fatalf("expected expired active ack pruned and non-expiring active ack kept, got %+v err=%v", acks, err)
 	}
 }
+
+func TestMemoryStore_WithDefaultsForMemoryLimit(t *testing.T) {
+	// At 0, >= 1 GiB, or math.MaxInt64 (unlimited), defaults remain unscaled.
+	for _, limit := range []int64{0, -1, 1 << 30, 4 << 30, math.MaxInt64} {
+		opts, scaled := (memory.Options{}).WithDefaultsForMemoryLimit(limit)
+		if scaled {
+			t.Fatalf("limit=%d: expected scaled=false, got true (%+v)", limit, opts)
+		}
+		if opts.MaxPerfdataPoints != memory.DefaultMaxPerfdataPoints ||
+			opts.MaxHourlyBuckets != memory.DefaultMaxHourlyBuckets ||
+			opts.MaxHistoryRows != memory.DefaultMaxHistoryRows ||
+			opts.MaxOutboxRows != memory.DefaultMaxOutboxRows {
+			t.Fatalf("limit=%d: unexpected unscaled defaults: %+v", limit, opts)
+		}
+	}
+
+	// At 256 MiB (1/4 of 1 GiB), unset defaults scale proportionally to ~25%.
+	opts256, scaled := (memory.Options{}).WithDefaultsForMemoryLimit(256 << 20)
+	if !scaled {
+		t.Fatal("expected scaled=true at 256 MiB")
+	}
+	if opts256.MaxPerfdataPoints != 125_000 || opts256.MaxHourlyBuckets != 62_500 ||
+		opts256.MaxHistoryRows != 12_500 || opts256.MaxNotificationRows != 12_500 ||
+		opts256.MaxAuditRows != 12_500 || opts256.MaxOutboxRows != 5_000 ||
+		opts256.MaxSnapshots != 8 || opts256.MaxConfigRevisions != 50 || opts256.MaxDiscoveryRuns != 13 {
+		t.Fatalf("unexpected 256 MiB scaled defaults: %+v", opts256)
+	}
+
+	// Tiny limits enforce non-zero safe floors.
+	optsTiny, scaled := (memory.Options{}).WithDefaultsForMemoryLimit(1 << 20)
+	if !scaled {
+		t.Fatal("expected scaled=true at 1 MiB")
+	}
+	if optsTiny.MaxPerfdataPoints <= 0 || optsTiny.MaxHourlyBuckets <= 0 ||
+		optsTiny.MaxHistoryRows <= 0 || optsTiny.MaxOutboxRows <= 0 ||
+		optsTiny.MaxSnapshots <= 0 || optsTiny.MaxConfigRevisions <= 0 || optsTiny.MaxDiscoveryRuns <= 0 {
+		t.Fatalf("expected positive floor caps at tiny limit, got %+v", optsTiny)
+	}
+
+	// Explicit positive and unlimited (-1) overrides are preserved untouched while unset fields scale.
+	custom := memory.Options{
+		MaxPerfdataPoints: 42_000,
+		MaxHistoryRows:    -1,
+	}
+	resolved, scaled := custom.WithDefaultsForMemoryLimit(256 << 20)
+	if !scaled {
+		t.Fatal("expected scaled=true when some fields remain unset")
+	}
+	if resolved.MaxPerfdataPoints != 42_000 || resolved.MaxHistoryRows != -1 {
+		t.Fatalf("explicit overrides were mutated: %+v", resolved)
+	}
+	if resolved.MaxHourlyBuckets != 62_500 || resolved.MaxOutboxRows != 5_000 {
+		t.Fatalf("expected unset fields to scale at 256 MiB, got %+v", resolved)
+	}
+
+	// When all caps are explicitly set, scaled reports false.
+	allExplicit := memory.Options{
+		MaxPerfdataPoints:   100,
+		MaxHourlyBuckets:    100,
+		MaxHistoryRows:      100,
+		MaxNotificationRows: 100,
+		MaxAuditRows:        100,
+		MaxOutboxRows:       100,
+		MaxSnapshots:        10,
+		MaxConfigRevisions:  10,
+		MaxDiscoveryRuns:    10,
+	}
+	_, scaled = allExplicit.WithDefaultsForMemoryLimit(256 << 20)
+	if scaled {
+		t.Fatal("expected scaled=false when every cap is explicitly set")
+	}
+}
+
+func TestMemoryStore_MetricCatalogPrunedOnCapEviction(t *testing.T) {
+	ctx := context.Background()
+	st := memory.NewWithOptions(memory.Options{
+		DisableOutputCodec: true,
+		MaxPerfdataPoints:  5,
+		MaxHourlyBuckets:   2,
+	})
+	defer st.Close()
+
+	// Insert a closed-hour metric that gets rolled up into perfdataHourly.
+	closedHour := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
+	if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
+		{Time: closedHour.Add(time.Minute), HostName: "h1", ServiceDesc: "S", Metric: "rolled_a", Value: 1},
+		{Time: closedHour.Add(2 * time.Minute), HostName: "h1", ServiceDesc: "S", Metric: "rolled_b", Value: 2},
+		{Time: closedHour.Add(time.Hour + time.Minute), HostName: "h1", ServiceDesc: "S", Metric: "rolled_c", Value: 3},
+	}); err != nil {
+		t.Fatalf("InsertPerfdata rolled: %v", err)
+	}
+
+	// Run retention to roll up closed hours; MaxHourlyBuckets=2 keeps the 2 newest buckets (rolled_b, rolled_c)
+	// and drops rolled_a's hourly bucket (while raw points still exist in perfSeries).
+	pol := store.DefaultMemoryRetentionPolicy()
+	if _, err := st.RunRetentionMaintenance(ctx, pol); err != nil {
+		t.Fatalf("RunRetentionMaintenance: %v", err)
+	}
+
+	// Now flood distinct high-cardinality metrics in the current hour to evict all older raw points.
+	now := time.Now().UTC()
+	flood := make([]domain.PerfdataPoint, 20)
+	for i := range flood {
+		flood[i] = domain.PerfdataPoint{
+			Time:        now.Add(time.Duration(i) * time.Millisecond),
+			HostName:    "h1",
+			ServiceDesc: "S",
+			Metric:      fmt.Sprintf("ephem_%02d", i),
+			Value:       float64(i),
+		}
+	}
+	if err := st.InsertPerfdata(ctx, flood); err != nil {
+		t.Fatalf("InsertPerfdata flood: %v", err)
+	}
+
+	metrics, err := st.ListPerfdataMetrics(ctx, "h1", "S")
+	if err != nil {
+		t.Fatalf("ListPerfdataMetrics: %v", err)
+	}
+	// Surviving metrics: 5 newest ephem_15..ephem_19 (from perfSeries) + 2 retained hourly metrics (rolled_b, rolled_c).
+	// Evicted ephem_00..ephem_14 and rolled_a (evicted from both raw and hourly) must be absent.
+	got := make(map[string]bool, len(metrics))
+	for _, m := range metrics {
+		got[m] = true
+	}
+	if len(metrics) != 7 {
+		t.Fatalf("expected 7 surviving metrics (5 raw + 2 hourly), got %d: %v", len(metrics), metrics)
+	}
+	for _, want := range []string{"ephem_15", "ephem_16", "ephem_17", "ephem_18", "ephem_19", "rolled_b", "rolled_c"} {
+		if !got[want] {
+			t.Fatalf("expected metric %q in catalog, got %v", want, metrics)
+		}
+	}
+	if got["ephem_00"] || got["rolled_a"] {
+		t.Fatalf("evicted metrics leaked in catalog: %v", metrics)
+	}
+}
