@@ -1868,9 +1868,13 @@ func TestScheduler_OutputMutualizationAndMacros(t *testing.T) {
 
 	// 2. Macro resolution returns exact materialized Output and LongOutput.
 	s.mu.Lock()
-	hLine, _, hFound := s.resolveCommandLocked("notify_host", new(s.hostCfg["web-00"]), s.hosts["web-00"], nil, nil, "ops", "PROBLEM", "", "", clk.Now())
-	sLine, _, sFound := s.resolveCommandLocked("notify_svc", new(s.hostCfg["web-00"]), s.hosts["web-00"], new(s.svcCfg[domain.ServiceKey{HostName: "web-00", Description: "APP"}]), s.svcs[domain.ServiceKey{HostName: "web-00", Description: "APP"}], "ops", "PROBLEM", "", "", clk.Now())
+	ops, problem := s.contacts["ops"], &message{typ: domain.NotificationProblem}
+	aboutHost := s.commandSubjectLocked(makeCheckKey(domain.ObjectHost, "web-00", ""), clk.Now())
+	aboutSvc := s.commandSubjectLocked(makeCheckKey(domain.ObjectService, "web-00", "APP"), clk.Now())
+	hCmd, hFound, _ := s.resolveCommandLocked("notify_host", &aboutHost, &ops, problem, clk.Now())
+	sCmd, sFound, _ := s.resolveCommandLocked("notify_svc", &aboutSvc, &ops, problem, clk.Now())
 	s.mu.Unlock()
+	hLine, sLine := hCmd.line, sCmd.line
 	if !hFound || hLine != "builtin://notify_log "+shortOut+"|"+hostLong0 {
 		t.Fatalf("host macro mismatch: found=%v gotLen=%d wantLen=%d", hFound, len(hLine), len("builtin://notify_log "+shortOut+"|"+hostLong0))
 	}

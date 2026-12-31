@@ -54,6 +54,8 @@ func fillStatus(t *testing.T, status any) {
 			} else {
 				f.Set(reflect.ValueOf([]string{name + "-a", name + "-b"}))
 			}
+		case reflect.Array:
+			f.Set(reflect.ValueOf(domain.StateTimes{11, 12, 13, 14}))
 		case reflect.Map:
 			f.Set(reflect.ValueOf(map[string]string{"_KEY": name}))
 		default:

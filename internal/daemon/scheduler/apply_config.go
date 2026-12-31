@@ -465,6 +465,7 @@ func (d *Daemon) swapCompiledCatalogLocked(c *precompiledSlice) {
 	d.contacts = c.contacts
 	d.contactGrps = c.contactGrps
 	d.contactGrpPtrs = c.contactGrpPtrs
+	d.contactSums = contactSummaries{}
 	d.hostGroups = c.hostGroups
 	d.svcGroups = c.svcGroups
 	d.notificationWays = c.notificationWays

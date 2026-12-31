@@ -46,7 +46,8 @@ INSERT INTO host_states (
 	active_modulations, scheduler_name, updated_at,
 	scheduler_epoch, brok_seq,
 	last_state, event_id, last_event_id, problem_id, last_problem_id,
-	check_type, ack_type, ack_author, ack_comment, modified_attributes
+	check_type, ack_type, ack_author, ack_comment, modified_attributes,
+	state_times, check_source, notification_id
 ) VALUES (
 	$1,$2,
 	$3,$4,$5,$6,
@@ -62,7 +63,8 @@ INSERT INTO host_states (
 	$39,$40,$41,
 	$42,$43,
 	$45,$46,$47,$48,$49,
-	$50,$51,$52,$53,$54
+	$50,$51,$52,$53,$54,
+	$55,$56,$57
 )
 ON CONFLICT (name) DO UPDATE SET
 	realm=EXCLUDED.realm,
@@ -95,6 +97,8 @@ ON CONFLICT (name) DO UPDATE SET
 	check_type=EXCLUDED.check_type, ack_type=EXCLUDED.ack_type,
 	ack_author=EXCLUDED.ack_author, ack_comment=EXCLUDED.ack_comment,
 	modified_attributes=EXCLUDED.modified_attributes,
+	state_times=EXCLUDED.state_times, check_source=EXCLUDED.check_source,
+	notification_id=EXCLUDED.notification_id,
 	is_problem=EXCLUDED.is_problem, is_impact=EXCLUDED.is_impact,
 	source_problems=CASE WHEN host_states.source_problems IS DISTINCT FROM EXCLUDED.source_problems THEN EXCLUDED.source_problems ELSE host_states.source_problems END,
 	impacts=CASE WHEN host_states.impacts IS DISTINCT FROM EXCLUDED.impacts THEN EXCLUDED.impacts ELSE host_states.impacts END,
@@ -158,7 +162,7 @@ WHERE host_metadata.alias IS DISTINCT FROM EXCLUDED.alias
    OR host_metadata.custom_vars IS DISTINCT FROM EXCLUDED.custom_vars
 `
 
-// hostHotArgs builds the 54-column parameter slice for hostHotUpsertSQL (pre-encoding outside tx).
+// hostHotArgs builds the 57-column parameter slice for hostHotUpsertSQL (pre-encoding outside tx).
 func hostHotArgs(ctx context.Context, codecStore *Store, h domain.HostStatus, epoch, brokSeq int64, pre *preEncodedLongOutput) ([]any, error) {
 	updated := h.UpdatedAt
 	if updated.IsZero() {
@@ -186,6 +190,7 @@ func hostHotArgs(ctx context.Context, codecStore *Store, h domain.HostStatus, ep
 		epoch, brokSeq, isUnchanged,
 		int(h.LastState), int64(h.EventID), int64(h.LastEventID), int64(h.ProblemID), int64(h.LastProblemID),
 		h.CheckType, h.AckType, pg(h.AckAuthor), pg(h.AckComment), int64(h.ModifiedAttributes),
+		h.StateTimes[:], pg(h.CheckSource), int64(h.NotificationID),
 	}, nil
 }
 
@@ -224,6 +229,7 @@ const hostSelectCols = `
 	hs.scheduler_name, COALESCE(hm.custom_vars, '{}'::jsonb), hs.updated_at,
 	hs.last_state, hs.event_id, hs.last_event_id, hs.problem_id, hs.last_problem_id,
 	hs.check_type, hs.ack_type, hs.ack_author, hs.ack_comment, hs.modified_attributes,
+	hs.state_times, hs.check_source, hs.notification_id,
 	COALESCE(hm.display_name, '')
 `
 
@@ -247,6 +253,7 @@ const hostListSelectCols = `
 	hs.scheduler_name, COALESCE(hm.custom_vars, '{}'::jsonb), hs.updated_at,
 	hs.last_state, hs.event_id, hs.last_event_id, hs.problem_id, hs.last_problem_id,
 	hs.check_type, hs.ack_type, hs.ack_author, hs.ack_comment, hs.modified_attributes,
+	hs.state_times, hs.check_source, hs.notification_id,
 	COALESCE(hm.display_name, '')
 `
 
@@ -270,6 +277,7 @@ func scanHostRaw(row pgx.Row) (rawHostRow, error) {
 	var rh rawHostRow
 	var hgroups, parents, perf, hist, sources, impacts, activeMods, cv []byte
 	var state, stType, lastHard, lastState, bi, effBI int
+	var stateTimes []int64
 	err := row.Scan(
 		&rh.host.Name, &rh.host.Alias, &rh.host.Address, &rh.host.Realm, &hgroups, &parents,
 		&state, &stType, &rh.host.Attempt, &rh.host.MaxAttempts,
@@ -287,6 +295,7 @@ func scanHostRaw(row pgx.Row) (rawHostRow, error) {
 		&rh.host.SchedulerName, &cv, &rh.host.UpdatedAt,
 		&lastState, &rh.host.EventID, &rh.host.LastEventID, &rh.host.ProblemID, &rh.host.LastProblemID,
 		&rh.host.CheckType, &rh.host.AckType, &rh.host.AckAuthor, &rh.host.AckComment, &rh.host.ModifiedAttributes,
+		&stateTimes, &rh.host.CheckSource, &rh.host.NotificationID,
 		&rh.host.DisplayName,
 	)
 	if err != nil {
@@ -294,6 +303,7 @@ func scanHostRaw(row pgx.Row) (rawHostRow, error) {
 	}
 	rh.host.State = domain.HostState(state)
 	rh.host.StateType = domain.StateType(stType)
+	copy(rh.host.StateTimes[:], stateTimes)
 	rh.host.LastHardState = domain.HostState(lastHard)
 	rh.host.LastState = domain.HostState(lastState)
 	rh.host.BusinessImpact = domain.BusinessImpact(bi)

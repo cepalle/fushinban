@@ -81,6 +81,7 @@ type serviceBlockTemplate struct {
 	labels             []string
 	ignoresHost        bool
 	mergeHostContacts  bool
+	refusesContacts    bool
 	hasCheckTimeout    bool
 	options            domain.ObjectOptions
 }
@@ -107,6 +108,7 @@ func (b *objectBuilder) buildServices() {
 	b.serviceOrigins = nil
 	b.linkServiceParents()
 	b.expandNestedServiceGroups()
+	b.applyServiceGroupContacts()
 }
 
 // serviceOrigin tells which definition gave a service, when another one asks for the same.
@@ -325,7 +327,7 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		coords2D:           getStr(blk, "2d_coords"),
 		pollerTag:          getStr(blk, "poller_tag"),
 		reactionnerTag:     getStr(blk, "reactionner_tag"),
-		obsessOver:         getBool(blk, "obsess_over_service", getBool(blk, "obsess_over", false, svcErr), svcErr),
+		obsessOver:         getBool(blk, "obsess_over_service", getBool(blk, "obsess_over", true, svcErr), svcErr),
 		processPerfData:    processPerfData(blk, svcErr),
 		retainStatusInfo:   getBoolPtr(blk, "retain_status_information", svcErr),
 		retainNonStatus:    getBoolPtr(blk, "retain_nonstatus_information", svcErr),
@@ -334,6 +336,7 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		labels:             getList(blk, "labels"),
 		ignoresHost:        !getBool(blk, "host_dependency_enabled", true, svcErr),
 		mergeHostContacts:  getBool(blk, "merge_host_contacts", false, svcErr),
+		refusesContacts:    blk.refusesContacts,
 		hasCheckTimeout:    getStr(blk, "check_timeout") != "",
 		options:            b.objectOptions(blk, []string{"w", "c", "u"}, svcErr),
 	}
@@ -493,7 +496,7 @@ func (b *objectBuilder) inheritFromHost(svc *domain.Service, tpl *serviceBlockTe
 	case tpl.mergeHostContacts:
 		svc.Contacts = mergeUniqueLists(svc.Contacts, host.Contacts)
 		svc.ContactGroups = mergeUniqueLists(svc.ContactGroups, host.ContactGroups)
-	default:
+	case !tpl.refusesContacts:
 		if len(svc.Contacts) == 0 {
 			svc.Contacts = cloneStringSlice(host.Contacts)
 		}

@@ -313,6 +313,7 @@ func TestResolve_Nagios34StandardAndOnDemandMacros(t *testing.T) {
 		HostStatus: &domain.HostStatus{
 			Name:            "web-01",
 			State:           domain.HostUp,
+			LastState:       domain.HostDown,
 			LastHardState:   domain.HostDown,
 			LastCheck:       &hostLastCheck,
 			LastStateChange: &hostLastChange,
@@ -326,6 +327,7 @@ func TestResolve_Nagios34StandardAndOnDemandMacros(t *testing.T) {
 		ServiceStatus: &domain.ServiceStatus{
 			Description:     "HTTP",
 			State:           domain.ServiceOK,
+			LastState:       domain.ServiceCritical,
 			LastHardState:   domain.ServiceCritical,
 			LastCheck:       &svcLastCheck,
 			LastStateChange: &svcLastChange,

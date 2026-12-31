@@ -107,7 +107,7 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, fx *effects) (doma
 	}
 	subject := d.commandSubjectLocked(key, fx.now)
 	activeMods = mergeUniqueStrings(activeMods, subject.modulations)
-	line, args, found, err := d.resolveCommandStrictLocked(command, subject.host, subject.hostStatus, subject.service, subject.serviceStatus, "", "", "", "", fx.now)
+	resolved, found, err := d.resolveCommandLocked(command, &subject, nil, &message{}, fx.now)
 	if err != nil {
 		fx.warn("cannot resolve the arguments of a check command, trying again later", "object", key.String(), "command", command, "err", err)
 	}
@@ -127,9 +127,9 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, fx *effects) (doma
 		ObjectType:  key.objectType,
 		HostName:    key.hostName,
 		ServiceDesc: key.svcDesc,
-		CommandLine: line,
-		CommandArgs: args,
-		Env:         d.envMacrosLocked(&subject, nil, message{}, fx.now),
+		CommandLine: resolved.line,
+		CommandArgs: resolved.args,
+		Env:         resolved.env,
 		Timeout:     cmp.Or(max(cfg.checkTimeout, 0), max(timeout, 0)),
 		ScheduledAt: item.dueAt,
 		Realm:       cfg.realm,

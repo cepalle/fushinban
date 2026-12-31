@@ -254,7 +254,14 @@ func TestJournalWritesTheLinesOfNagios(t *testing.T) {
 		{domain.BrokNotification, domain.NotificationLogEntry{HostName: "db", NotificationType: domain.NotificationDowntimeStart, State: "UP", ContactName: "bob", CommandName: "mail", Output: "x"},
 			"HOST NOTIFICATION: bob;db;DOWNTIMESTART (UP);mail;x"},
 		{domain.BrokNotification, domain.NotificationLogEntry{HostName: "db", NotificationType: domain.NotificationEventHandler, State: "DOWN", CommandName: "restart"},
-			"HOST EVENT HANDLER: db;DOWN;SOFT;1;restart"},
+			"HOST EVENT HANDLER: db;DOWN;HARD;1;restart"}, // recorded by an older version
+		{domain.BrokNotification, domain.NotificationLogEntry{HostName: "db", NotificationType: domain.NotificationEventHandler, State: "DOWN", CommandName: "restart",
+			AlertDetails: domain.AlertDetails{Command: "restart!now", StateType: domain.StateSoft, Attempt: 2, Global: true}},
+			"GLOBAL HOST EVENT HANDLER: db;DOWN;SOFT;2;restart!now"},
+		{domain.BrokNotification, domain.NotificationLogEntry{HostName: "db", NotificationType: domain.NotificationCustom, State: "DOWN", ContactName: "bob", CommandName: "mail", Output: "sent",
+			AlertDetails: domain.AlertDetails{Command: "mail!x", PluginOutput: "no answer", Author: "alice", Comment: "look; now", Attempt: 1}},
+			"HOST NOTIFICATION: bob;db;CUSTOM (DOWN);mail;no answer;alice;look; now"},
+		{domain.BrokStateHistory, domain.StateHistoryEntry{HostName: "db", State: "UP", StateType: domain.StateHard, Attempt: 1, First: true}, ""},
 		{domain.BrokDowntime, domain.Downtime{HostName: "db", ServiceDesc: "SQL", Active: true, StartedAt: &started},
 			"SERVICE DOWNTIME ALERT: db;SQL;STARTED; Service has entered a period of scheduled downtime"},
 		{domain.BrokDowntime, domain.Downtime{HostName: "db", StartedAt: &started},
@@ -296,10 +303,6 @@ func TestJournalNoticesChanges(t *testing.T) {
 	if got := texts(j.Entries(brok(t, domain.BrokServiceStatus, status))); !slices.Equal(got, want) {
 		t.Fatalf("got %q\nwant %q", got, want)
 	}
-	handler := domain.NotificationLogEntry{HostName: "db", ServiceDesc: "SQL", NotificationType: domain.NotificationEventHandler, State: "WARNING", CommandName: "restart"}
-	if got := texts(j.Entries(brok(t, domain.BrokNotification, handler))); got[0] != "[1800000000] SERVICE EVENT HANDLER: db;SQL;WARNING;HARD;3;restart" {
-		t.Fatalf("event handler: %q", got)
-	}
 }
 
 func TestJournalReportsABroadcastCommandOnce(t *testing.T) {
@@ -333,5 +336,16 @@ func TestWantedFollowsTheDirectives(t *testing.T) {
 		if got := tc.entry.Wanted(&gs); got != tc.want {
 			t.Errorf("%+v wanted: %v, want %v", tc.entry, got, tc.want)
 		}
+	}
+}
+
+func TestStatesOfObjectsNeverChecked(t *testing.T) {
+	host := domain.HostStatus{Name: "db", State: domain.HostPending, Output: "waiting"}
+	if got, want := HostState("INITIAL", &host), "INITIAL HOST STATE: db;UP;HARD;1;"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	service := domain.ServiceStatus{HostName: "db", Description: "SQL", State: domain.ServicePending, Output: "waiting"}
+	if got, want := ServiceState("CURRENT", &service), "CURRENT SERVICE STATE: db;SQL;OK;HARD;1;"; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }

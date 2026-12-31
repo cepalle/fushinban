@@ -11,7 +11,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/fsm"
 	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/macro"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/trigger"
 )
@@ -167,7 +166,8 @@ func (d *Daemon) evaluateResultLocked(key checkKey, cfg *objectConfig, res *doma
 	ctx := d.buildFSMEvalContextLocked(fx.now, d.resolveResultModsLocked(cfg.resultModulations), d.resolveBIModsLocked(cfg.biModulations))
 	ctx.AckSticky = *st.acknowledged && d.hasStickyAckLocked(key)
 	if cfg.businessRule {
-		ctx.PassiveHostChecksAreSoft, ctx.TranslatePassiveHostChecks = false, false
+		// The rule waited for its own objects to be certain.
+		ctx.Certain, ctx.TranslatePassiveHostChecks = true, false
 	}
 	var outcome fsm.CheckOutcome
 	if key.isHost() {
@@ -198,7 +198,7 @@ func (d *Daemon) evaluateResultLocked(key checkKey, cfg *objectConfig, res *doma
 		fx.publish(domain.BrokStateHistory, *outcome.HistoryEntry)
 	}
 	if outcome.EventHandlerDue && (!*st.inDowntime || !isOn(d.globalSettings.NoEventHandlersDuringDowntimes)) {
-		d.runEventHandlersLocked(key, cfg.handlerCommand, fx)
+		d.runEventHandlersLocked(key, cfg, fx)
 	}
 	d.snapshotLocked(key, cfg, &st, fx)
 	changed := st.code != before || outcome.StateChanged
@@ -253,20 +253,28 @@ func (d *Daemon) applyCheckResultLocked(res domain.CheckResult, pre *precomputed
 	}
 	d.runTriggersLocked(key, &cfg, &res)
 
+	// Event handlers and notifications may tell where the result comes from.
+	*st.checkType = 0
+	source := res.PollerName
+	if res.Passive {
+		*st.checkType, source = 1, ""
+	}
+	if *st.checkSource != source {
+		*st.checkSource = strings.Clone(source)
+	}
 	d.evaluateResultLocked(key, &cfg, &res, pre, fx)
 	*st.activeModulations = mergeUniqueStrings(checkMods, *st.activeModulations)
-	*st.checkType = 0
-	if res.Passive {
-		*st.checkType = 1
-	}
 	d.obsessLocked(key, &cfg, fx)
 
 	st, _ = d.statusLocked(key)
 	if st.problem && !key.isHost() && !cfg.businessRule {
 		d.scheduleOnDemandHostCheckLocked(key.hostName, fx.now)
 	}
-	if len(res.Perfdata) > 0 && d.program.PerformanceData && (cfg.processPerfdata == nil || *cfg.processPerfdata) {
-		appendPerfdataPending(&fx.pending, key.hostName, key.svcDesc, res.Perfdata, res.CheckTime)
+	if d.program.PerformanceData && (cfg.processPerfdata == nil || *cfg.processPerfdata) {
+		if len(res.Perfdata) > 0 {
+			appendPerfdataPending(&fx.pending, key.hostName, key.svcDesc, res.Perfdata, res.CheckTime)
+		}
+		d.exportPerfdataLocked(key, &cfg, st.perfdata(), fx)
 	}
 	if !res.Passive && *st.activeChecks && cfg.command != "" {
 		d.scheduleLocked(key, cfg.route, fx.now.Add(d.checkIntervalLocked(&cfg, &st, fx.now)), false)
@@ -466,201 +474,4 @@ func (d *Daemon) applyBIModulationLocked(configured domain.BusinessImpact, names
 	}
 	*impact, *active = want, mods
 	return true
-}
-
-type lockedOnDemandLookup struct {
-	d *Daemon
-}
-
-func (l lockedOnDemandLookup) LookupHost(name string) (*domain.Host, *domain.HostStatus) {
-	st := l.d.materializedHostCopyLocked(l.d.hosts[name], true, true)
-	if h, ok := l.d.hostCfg[name]; ok {
-		return &h, st
-	}
-	return nil, st
-}
-
-func (l lockedOnDemandLookup) LookupService(host, desc string) (*domain.Service, *domain.ServiceStatus) {
-	key := domain.ServiceKey{HostName: host, Description: desc}
-	st := l.d.materializedSvcCopyLocked(l.d.svcs[key], true, true)
-	if s, ok := l.d.svcCfg[key]; ok {
-		return &s, st
-	}
-	return nil, st
-}
-
-func (l lockedOnDemandLookup) LookupHostGroup(name string) (*domain.HostGroup, []*domain.HostStatus) {
-	hg, ok := l.d.hostGroups[name]
-	if !ok {
-		return nil, nil
-	}
-	statuses := make([]*domain.HostStatus, 0, len(hg.Members))
-	for _, m := range hg.Members {
-		if st := l.d.hosts[m]; st != nil {
-			statuses = append(statuses, st)
-		}
-	}
-	return &hg, statuses
-}
-
-func (l lockedOnDemandLookup) LookupServiceGroup(name string) (*domain.ServiceGroup, []*domain.ServiceStatus) {
-	sg, ok := l.d.svcGroups[name]
-	if !ok {
-		return nil, nil
-	}
-	statuses := make([]*domain.ServiceStatus, 0, len(sg.Members))
-	for _, m := range sg.Members {
-		if st := l.d.svcs[m]; st != nil {
-			statuses = append(statuses, st)
-		}
-	}
-	return &sg, statuses
-}
-
-func (l lockedOnDemandLookup) GetSummary() *macro.SummaryStats {
-	return l.d.summaryStatsLocked()
-}
-
-func commandOutputNeeds(cmdLine string) (needHostOut, needHostLong, needSvcOut, needSvcLong bool) {
-	if !strings.ContainsRune(cmdLine, '$') {
-		return false, false, false, false
-	}
-	upper := strings.ToUpper(cmdLine)
-	if !strings.Contains(upper, "OUTPUT") {
-		return false, false, false, false
-	}
-	needHostOut = strings.Contains(upper, "$HOSTOUTPUT$") || strings.Contains(upper, "$HOSTOUTPUT:")
-	needHostLong = strings.Contains(upper, "$LONGHOSTOUTPUT$") || strings.Contains(upper, "$LONGHOSTOUTPUT:")
-	needSvcOut = strings.Contains(upper, "$SERVICEOUTPUT$") || strings.Contains(upper, "$SERVICEOUTPUT:")
-	needSvcLong = strings.Contains(upper, "$LONGSERVICEOUTPUT$") || strings.Contains(upper, "$LONGSERVICEOUTPUT:")
-	if !needHostOut && !needHostLong && !needSvcOut && !needSvcLong {
-		// Unknown macro containing OUTPUT: materialize conservatively.
-		return true, true, true, true
-	}
-	return needHostOut, needHostLong, needSvcOut, needSvcLong
-}
-
-func formatCommandLineFromArgs(args []string) string {
-	return strings.Join(args, " ")
-}
-
-// resolveCommandStrictLocked resolves macros and tokenizes argv strictly.
-// When macro.ResolveArgs fails, it fails closed (returns resolveErr != nil) rather
-// than falling back to unsafe CommandLine re-splitting.
-func (d *Daemon) resolveCommandStrictLocked(
-	spec string,
-	host *domain.Host,
-	hostSt *domain.HostStatus,
-	svc *domain.Service,
-	svcSt *domain.ServiceStatus,
-	contactName, notifType, notifComment, notifAuthor string,
-	now time.Time,
-) (cmdLine string, cmdArgs []string, found bool, resolveErr error) {
-	cmdName, args := macro.SplitCommandCall(spec)
-	cmd, ok := d.commands[cmdName]
-	if !ok {
-		return "", nil, false, nil
-	}
-	var contact *domain.Contact
-	if contactName != "" {
-		if c, exists := d.contacts[contactName]; exists {
-			contact = &c
-		}
-	}
-	cc := d.compiledCmds[cmdName]
-	var needHOut, needHLong, needSOut, needSLong bool
-	if cc != nil {
-		needs := cc.OutputNeeds()
-		needHOut, needHLong, needSOut, needSLong = needs.HostOutput, needs.HostLongOutput, needs.ServiceOutput, needs.ServiceLongOutput
-	} else {
-		needHOut, needHLong, needSOut, needSLong = commandOutputNeeds(cmd.CommandLine)
-	}
-	matHost := d.materializedHostCopyLocked(hostSt, needHOut, needHLong)
-	matSvc := d.materializedSvcCopyLocked(svcSt, needSOut, needSLong)
-	if illegal := d.globalSettings.IllegalMacroOutputChars; illegal != "" {
-		if matHost != nil {
-			cp := *matHost
-			cp.Output = macro.StripIllegalChars(cp.Output, illegal)
-			cp.LongOutput = macro.StripIllegalChars(cp.LongOutput, illegal)
-			matHost = &cp
-		}
-		if matSvc != nil {
-			cp := *matSvc
-			cp.Output = macro.StripIllegalChars(cp.Output, illegal)
-			cp.LongOutput = macro.StripIllegalChars(cp.LongOutput, illegal)
-			matSvc = &cp
-		}
-	}
-	var ackAuthorName, ackAuthorAlias, notifAuthorName, notifAuthorAlias string
-	if hostSt != nil && hostSt.AckAuthor != "" {
-		ackAuthorName = hostSt.AckAuthor
-		if ac, okA := d.contacts[hostSt.AckAuthor]; okA {
-			ackAuthorAlias = ac.Alias
-		}
-	} else if svcSt != nil && svcSt.AckAuthor != "" {
-		ackAuthorName = svcSt.AckAuthor
-		if ac, okA := d.contacts[svcSt.AckAuthor]; okA {
-			ackAuthorAlias = ac.Alias
-		}
-	}
-	if notifAuthor != "" {
-		notifAuthorName = notifAuthor
-		if nc, okN := d.contacts[notifAuthor]; okN {
-			notifAuthorAlias = nc.Alias
-		}
-	}
-	gsCopy := d.globalSettings
-	mctx := macro.Context{
-		Host:                    host,
-		HostStatus:              matHost,
-		Service:                 svc,
-		ServiceStatus:           matSvc,
-		Contact:                 contact,
-		OnDemand:                lockedOnDemandLookup{d: d},
-		GlobalSettings:          &gsCopy,
-		TimePeriods:             d.periods,
-		Location:                d.location,
-		DateFormat:              gsCopy.DateFormat,
-		KeepUnknownMacros:       gsCopy.KeepUnknownMacros,
-		ProgramStartTime:        d.startedAt,
-		EventStartTime:          d.activatedAt,
-		NotificationType:        notifType,
-		NotificationComment:     d.sanitizeMacroOutputLocked(notifComment),
-		NotificationAuthor:      notifAuthor,
-		NotificationAuthorName:  notifAuthorName,
-		NotificationAuthorAlias: notifAuthorAlias,
-		AckAuthorName:           ackAuthorName,
-		AckAuthorAlias:          ackAuthorAlias,
-		Args:                    args,
-		UserMacros:              d.userMacros,
-		Now:                     now,
-	}
-	if cc != nil {
-		cmdArgs = cc.ResolveArgs(&mctx)
-	} else {
-		var err error
-		cmdArgs, err = macro.ResolveArgs(cmd.CommandLine, mctx)
-		if err != nil {
-			d.statErrors.Add(1)
-			return "", nil, true, err
-		}
-	}
-	cmdLine = formatCommandLineFromArgs(cmdArgs)
-	return cmdLine, cmdArgs, true, nil
-}
-
-func (d *Daemon) resolveCommandLocked(
-	spec string,
-	host *domain.Host,
-	hostSt *domain.HostStatus,
-	svc *domain.Service,
-	svcSt *domain.ServiceStatus,
-	contactName, notifType, notifComment, notifAuthor string,
-	now time.Time,
-) (string, []string, bool) {
-	cmdLine, cmdArgs, found, err := d.resolveCommandStrictLocked(spec, host, hostSt, svc, svcSt, contactName, notifType, notifComment, notifAuthor, now)
-	if !found || err != nil {
-		return "", nil, false
-	}
-	return cmdLine, cmdArgs, true
 }

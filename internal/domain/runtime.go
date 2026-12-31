@@ -20,6 +20,10 @@ type PerfMetric struct {
 	CritRaw string   `json:"crit_raw,omitempty"`
 }
 
+// StateTimes tells, for each state, when an object was last seen in it (Unix seconds, 0 for
+// never): OK or UP, WARNING or DOWN, CRITICAL or UNREACHABLE, UNKNOWN.
+type StateTimes [4]int64
+
 // HostStatus captures live runtime state for a monitored host.
 type HostStatus struct {
 	Name                    string            `json:"name"`
@@ -45,15 +49,18 @@ type HostStatus struct {
 	LastHardStateChange     *time.Time        `json:"last_hard_state_change,omitempty"`
 	LastHardState           HostState         `json:"last_hard_state"`
 	LastState               HostState         `json:"last_state,omitempty"`
+	StateTimes              StateTimes        `json:"state_times,omitzero"`
 	EventID                 uint64            `json:"event_id,omitempty"`
 	LastEventID             uint64            `json:"last_event_id,omitempty"`
 	ProblemID               uint64            `json:"problem_id,omitempty"`
 	LastProblemID           uint64            `json:"last_problem_id,omitempty"`
 	CheckType               int               `json:"check_type,omitempty"`
+	CheckSource             string            `json:"check_source,omitempty"`
 	AckType                 int               `json:"ack_type,omitempty"`
 	ModifiedAttributes      uint64            `json:"modified_attributes,omitempty"`
 	LastNotification        *time.Time        `json:"last_notification,omitempty"`
 	NotificationNumber      int               `json:"notification_number"`
+	NotificationID          uint64            `json:"notification_id,omitempty"`
 	ProblemStartedAt        *time.Time        `json:"problem_started_at,omitempty"`
 	Flapping                bool              `json:"flapping"`
 	PercentStateChange      float64           `json:"percent_state_change"`
@@ -132,15 +139,18 @@ type ServiceStatus struct {
 	LastHardStateChange     *time.Time        `json:"last_hard_state_change,omitempty"`
 	LastHardState           ServiceState      `json:"last_hard_state"`
 	LastState               ServiceState      `json:"last_state,omitempty"`
+	StateTimes              StateTimes        `json:"state_times,omitzero"`
 	EventID                 uint64            `json:"event_id,omitempty"`
 	LastEventID             uint64            `json:"last_event_id,omitempty"`
 	ProblemID               uint64            `json:"problem_id,omitempty"`
 	LastProblemID           uint64            `json:"last_problem_id,omitempty"`
 	CheckType               int               `json:"check_type,omitempty"`
+	CheckSource             string            `json:"check_source,omitempty"`
 	AckType                 int               `json:"ack_type,omitempty"`
 	ModifiedAttributes      uint64            `json:"modified_attributes,omitempty"`
 	LastNotification        *time.Time        `json:"last_notification,omitempty"`
 	NotificationNumber      int               `json:"notification_number"`
+	NotificationID          uint64            `json:"notification_id,omitempty"`
 	ProblemStartedAt        *time.Time        `json:"problem_started_at,omitempty"`
 	Flapping                bool              `json:"flapping"`
 	PercentStateChange      float64           `json:"percent_state_change"`
@@ -260,9 +270,28 @@ type NotificationRequest struct {
 	CreatedAt        time.Time         `json:"created_at"`
 	Realm            string            `json:"realm"`
 	Scheduler        string            `json:"scheduler"`
+	// Command is the command as configured, and StateType and CheckAttempt describe the state of
+	// the object, for the log. Global marks an event handler of every object.
+	Command      string    `json:"command,omitempty"`
+	StateType    StateType `json:"state_type,omitempty"`
+	CheckAttempt int       `json:"check_attempt,omitempty"`
+	Global       bool      `json:"global,omitempty"`
 	// Attempt numbers the hand-overs of this alert, from 1. The result carries it back, so a
 	// late report about one attempt is never mistaken for the outcome of the next.
 	Attempt int `json:"attempt,omitempty"`
+}
+
+// Details returns what the log says of the alert.
+func (r *NotificationRequest) Details() AlertDetails {
+	return AlertDetails{
+		Command:      r.Command,
+		PluginOutput: r.Output,
+		Author:       r.Author,
+		Comment:      r.Comment,
+		StateType:    r.StateType,
+		Attempt:      r.CheckAttempt,
+		Global:       r.Global,
+	}
 }
 
 // NotificationResult captures delivery outcome from a Reactionner.
@@ -287,6 +316,19 @@ type NotificationResult struct {
 	Attempt int  `json:"attempt,omitempty"`
 }
 
+// AlertDetails is what the log says of an alert besides its delivery.
+type AlertDetails struct {
+	// Command is the command as configured, with its arguments: "notify!urgent".
+	Command      string    `json:"command,omitempty"`
+	PluginOutput string    `json:"plugin_output,omitempty"`
+	Author       string    `json:"author,omitempty"`
+	Comment      string    `json:"comment,omitempty"`
+	StateType    StateType `json:"state_type,omitempty"`
+	Attempt      int       `json:"attempt,omitempty"` // of the check
+	// Global tells an event handler of every object from the one of the object itself.
+	Global bool `json:"global,omitempty"`
+}
+
 // NotificationLogEntry records a dispatched alert.
 type NotificationLogEntry struct {
 	ID               int64            `json:"id"`
@@ -297,9 +339,10 @@ type NotificationLogEntry struct {
 	State            string           `json:"state"`
 	ContactName      string           `json:"contact_name"`
 	CommandName      string           `json:"command_name"`
-	Output           string           `json:"output"`
+	Output           string           `json:"output"` // what the command said
 	Success          bool             `json:"success"`
 	OccurredAt       time.Time        `json:"occurred_at"`
+	AlertDetails
 }
 
 // ContactDowntime silences notifications for a specific contact during a window.
@@ -403,6 +446,8 @@ type StateHistoryEntry struct {
 	Attempt     int        `json:"attempt"`
 	Output      string     `json:"output"`
 	OccurredAt  time.Time  `json:"occurred_at"`
+	// First is for the first check of an object, when all is well: it raised no alert.
+	First bool `json:"first,omitempty"`
 }
 
 // PerfdataPoint represents a single stored time-series sample.
@@ -448,6 +493,7 @@ const (
 	BrokContactDowntime BrokType = "contact_downtime"
 	BrokRuntimeOverride BrokType = "runtime_override"
 	BrokExternalCommand BrokType = "external_command"
+	BrokPerfdataLine    BrokType = "perfdata_line"
 )
 
 // Known reports whether this version knows what to do with the event.
@@ -455,10 +501,17 @@ func (t BrokType) Known() bool {
 	switch t {
 	case BrokInitialSync, BrokHostStatus, BrokServiceStatus, BrokStateHistory, BrokPerfdata, BrokDowntime,
 		BrokAcknowledgement, BrokComment, BrokCommentDelete, BrokNotification, BrokDaemonStatus,
-		BrokConfigSnapshot, BrokContactDowntime, BrokRuntimeOverride, BrokExternalCommand:
+		BrokConfigSnapshot, BrokContactDowntime, BrokRuntimeOverride, BrokExternalCommand, BrokPerfdataLine:
 		return true
 	}
 	return false
+}
+
+// PerfdataLine is a line for the file of host_perfdata_file or service_perfdata_file.
+type PerfdataLine struct {
+	ObjectType ObjectType `json:"object_type"`
+	HostName   string     `json:"host_name"`
+	Line       string     `json:"line"`
 }
 
 // Brok long-output sidecar encoding modes.

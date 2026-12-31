@@ -345,9 +345,10 @@ func copyHostState(dst, src *domain.HostStatus) {
 	dst.LastHardState = src.LastHardState
 	dst.LastHardStateChange = domain.CloneTimePtr(src.LastHardStateChange)
 	dst.EventID, dst.LastEventID = src.EventID, src.LastEventID
+	dst.StateTimes, dst.CheckSource = src.StateTimes, src.CheckSource
 	dst.ProblemID, dst.LastProblemID = src.ProblemID, src.LastProblemID
 	dst.LastNotification = domain.CloneTimePtr(src.LastNotification)
-	dst.NotificationNumber = src.NotificationNumber
+	dst.NotificationNumber, dst.NotificationID = src.NotificationNumber, src.NotificationID
 	dst.ProblemStartedAt = domain.CloneTimePtr(src.ProblemStartedAt)
 	dst.Flapping = src.Flapping
 	dst.PercentStateChange = src.PercentStateChange
@@ -373,9 +374,10 @@ func copyServiceState(dst, src *domain.ServiceStatus) {
 	dst.LastHardState = src.LastHardState
 	dst.LastHardStateChange = domain.CloneTimePtr(src.LastHardStateChange)
 	dst.EventID, dst.LastEventID = src.EventID, src.LastEventID
+	dst.StateTimes, dst.CheckSource = src.StateTimes, src.CheckSource
 	dst.ProblemID, dst.LastProblemID = src.ProblemID, src.LastProblemID
 	dst.LastNotification = domain.CloneTimePtr(src.LastNotification)
-	dst.NotificationNumber = src.NotificationNumber
+	dst.NotificationNumber, dst.NotificationID = src.NotificationNumber, src.NotificationID
 	dst.ProblemStartedAt = domain.CloneTimePtr(src.ProblemStartedAt)
 	dst.Flapping = src.Flapping
 	dst.PercentStateChange = src.PercentStateChange

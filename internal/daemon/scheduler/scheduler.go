@@ -94,6 +94,7 @@ type configCatalog struct {
 	contacts         map[string]domain.Contact
 	contactGrps      map[string]domain.ContactGroup
 	contactGrpPtrs   map[string]*domain.ContactGroup
+	contactSums      contactSummaries
 	hostGroups       map[string]domain.HostGroup
 	svcGroups        map[string]domain.ServiceGroup
 	notificationWays map[string]domain.NotificationWay
@@ -166,6 +167,7 @@ type checkEngine struct {
 // Daemon.mu; register has its own leaf locks and never acquires Daemon.mu.
 type alertCoord struct {
 	alerts alertQueue
+	follow followUps
 
 	// alone is set by the Arbiter when no other Scheduler can exist for these hosts.
 	alone bool
@@ -382,6 +384,7 @@ func New(opts Options) (*Daemon, error) {
 		},
 		alertCoord: alertCoord{
 			alerts:       newAlertQueue(opts.MaxActionQueue),
+			follow:       followUps{queue: newAlertQueue(opts.MaxActionQueue)},
 			actionWakeCh: make(chan struct{}),
 		},
 		outputStore: outputStore{
@@ -514,6 +517,7 @@ func (d *Daemon) DrainForShutdown(ctx context.Context, timeout time.Duration) {
 	d.activeAtomic.Store(false)
 	d.checkQueue, d.maintenanceChecks = newCheckQueue(), newCheckQueue()
 	d.alerts.clearWaiting()
+	d.follow.queue.clearWaiting()
 	prevCommit := d.lastBrokDone
 	d.notifyCheckWaitersLocked()
 	d.notifyActionWaitersLocked()
@@ -782,6 +786,7 @@ func (d *Daemon) demoteLocked() {
 
 	d.checkQueue, d.maintenanceChecks = newCheckQueue(), newCheckQueue()
 	d.alerts.clearWaiting()
+	d.follow.queue.clearWaiting()
 	d.lastOutboxSweep = time.Time{}
 	d.owned = ownership{}
 	d.disowned = false
@@ -821,6 +826,7 @@ func (d *Daemon) shrinkHighChurnLocked() {
 	d.shrinkLocked()
 	d.maintenanceChecks.shrinkLocked()
 	d.alerts.shrink()
+	d.follow.queue.shrink()
 	if len(d.downtimes) == 0 && d.downtimesPeak > shrinkThreshold {
 		d.downtimes = make(map[string]domain.Downtime)
 		d.downtimesPeak = 0

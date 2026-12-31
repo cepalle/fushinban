@@ -3396,6 +3396,18 @@ components:
           format: int64
         check_type:
           type: integer
+        check_source:
+          type: string
+          description: the Poller that ran the last check
+        notification_id:
+          type: integer
+          format: int64
+        state_times:
+          type: array
+          description: when the object was last in each of its states, by code, in seconds since 1970
+          items:
+            type: integer
+            format: int64
         ack_type:
           type: integer
         modified_attributes:
@@ -3592,6 +3604,18 @@ components:
           format: int64
         check_type:
           type: integer
+        check_source:
+          type: string
+          description: the Poller that ran the last check
+        notification_id:
+          type: integer
+          format: int64
+        state_times:
+          type: array
+          description: when the object was last in each of its states, by code, in seconds since 1970
+          items:
+            type: integer
+            format: int64
         ack_type:
           type: integer
         modified_attributes:
@@ -4017,6 +4041,9 @@ components:
         occurred_at:
           type: string
           format: date-time
+        first:
+          type: boolean
+          description: the first check of the object, when all is well; it raises no alert
 
     NotificationLogEntry:
       type: object
@@ -4056,6 +4083,24 @@ components:
         occurred_at:
           type: string
           format: date-time
+        command:
+          type: string
+          description: the command as configured, with its arguments
+        plugin_output:
+          type: string
+          description: what the check said
+        author:
+          type: string
+        comment:
+          type: string
+        state_type:
+          $ref: "#/components/schemas/StateType"
+        attempt:
+          type: integer
+          description: the attempt of the check
+        global:
+          type: boolean
+          description: a global event handler, run for every object
 
     AuditEntry:
       type: object

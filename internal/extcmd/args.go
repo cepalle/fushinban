@@ -158,6 +158,7 @@ var (
 	eventHandlerArg   = arg{name: "event_handler_command", rest: true, set: text("", valueField).set}
 	checkCommandArg   = arg{name: "check_command", rest: true, filled: true, set: text("", valueField).set}
 	checkPeriodArg    = target("check_timeperiod", valueField)
+	handlerPeriodArg  = target("event_handler_timeperiod", valueField)
 	notifPeriodArg    = target("notification_timeperiod", valueField)
 	hostStatusArg     = exitCode("status_code", 2)
 	serviceStatusArg  = exitCode("return_code", 3)

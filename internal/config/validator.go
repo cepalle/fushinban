@@ -289,6 +289,7 @@ func validateObjectOptions(cfg *CompiledConfig, o *domain.ObjectOptions, states 
 		}
 	}
 	checkPeriod("maintenance_period", o.MaintenancePeriod)
+	checkPeriod("event_handler_period", o.EventHandlerPeriod)
 	if m := o.MaintenanceCheck; m != nil {
 		checkPeriod("maintenance_check_period", m.Period)
 		if name := commandNameOf(m.Command); cfg.Commands[name].Name == "" {
@@ -547,6 +548,23 @@ func validateTimePeriods(cfg *CompiledConfig, addErr func(obj, msg string)) {
 }
 
 func validateCommandsAndRules(cfg *CompiledConfig, addErr, addWarn func(obj, msg string)) {
+	gs := &cfg.GlobalSettings
+	for _, c := range [][2]string{
+		{"global_host_event_handler", gs.GlobalHostEventHandler},
+		{"global_service_event_handler", gs.GlobalServiceEventHandler},
+		{"ocsp_command", gs.OCSPCommand},
+		{"ochp_command", gs.OCHPCommand},
+		{"host_perfdata_command", gs.HostPerfdata.Command},
+		{"host_perfdata_file_processing_command", gs.HostPerfdata.ProcessingCommand},
+		{"service_perfdata_command", gs.ServicePerfdata.Command},
+		{"service_perfdata_file_processing_command", gs.ServicePerfdata.ProcessingCommand},
+	} {
+		if name := commandNameOf(c[1]); name != "" {
+			if _, ok := cfg.Commands[name]; !ok {
+				addWarn("global", fmt.Sprintf("%s names an unknown command: %q", c[0], name))
+			}
+		}
+	}
 	for name, cmd := range cfg.Commands {
 		if _, err := macro.SplitCommandLine(cmd.CommandLine); err != nil {
 			addErr("command:"+name, fmt.Sprintf("invalid command_line syntax: %v", err))
@@ -657,7 +675,20 @@ func validateCommandsAndRules(cfg *CompiledConfig, addErr, addWarn func(obj, msg
 }
 
 func validateGroupsAndRealms(cfg *CompiledConfig, addErr func(obj, msg string)) {
+	checkContacts := func(obj string, contacts, groups []string) {
+		for _, c := range contacts {
+			if _, ok := cfg.Contacts[c]; !ok {
+				addErr(obj, fmt.Sprintf("unknown contact %q", c))
+			}
+		}
+		for _, cg := range groups {
+			if _, ok := cfg.ContactGrp[cg]; !ok {
+				addErr(obj, fmt.Sprintf("unknown contact_group %q", cg))
+			}
+		}
+	}
 	for hgName, hg := range cfg.HostGrp {
+		checkContacts("hostgroup:"+hgName, hg.Contacts, hg.ContactGroups)
 		for _, m := range hg.Members {
 			if _, ok := cfg.Hosts[m]; !ok {
 				addErr("hostgroup:"+hgName, fmt.Sprintf("unknown member host %q", m))
@@ -675,6 +706,7 @@ func validateGroupsAndRealms(cfg *CompiledConfig, addErr func(obj, msg string)) 
 		addErr("hostgroups", fmt.Sprintf("circular hostgroup_members hierarchy: %s", strings.Join(cycle, " -> ")))
 	}
 	for sgName, sg := range cfg.ServiceGrp {
+		checkContacts("servicegroup:"+sgName, sg.Contacts, sg.ContactGroups)
 		for _, m := range sg.Members {
 			if _, ok := cfg.Services[m]; !ok {
 				addErr("servicegroup:"+sgName, fmt.Sprintf("unknown member service %s", m.String()))

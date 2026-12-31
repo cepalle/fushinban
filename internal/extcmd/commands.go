@@ -16,13 +16,11 @@ var commands = buildCommands()
 // refused lists the commands that exist in Nagios and are not carried out here, with the reason
 // given to whoever sends them. Accepting them silently would be worse.
 var refused = map[string]string{
-	"RESTART_PROGRAM":                      "restart the daemons with the service manager",
-	"RESTART_PROCESS":                      "restart the daemons with the service manager",
-	"SHUTDOWN_PROGRAM":                     "stop the daemons with the service manager",
-	"SHUTDOWN_PROCESS":                     "stop the daemons with the service manager",
-	"READ_STATE_INFORMATION":               "the state lives in the Broker store, there is no retention file to read again",
-	"CHANGE_HOST_EVENT_HANDLER_TIMEPERIOD": "event handlers have no time period",
-	"CHANGE_SVC_EVENT_HANDLER_TIMEPERIOD":  "event handlers have no time period",
+	"RESTART_PROGRAM":        "restart the daemons with the service manager",
+	"RESTART_PROCESS":        "restart the daemons with the service manager",
+	"SHUTDOWN_PROGRAM":       "stop the daemons with the service manager",
+	"SHUTDOWN_PROCESS":       "stop the daemons with the service manager",
+	"READ_STATE_INFORMATION": "the state lives in the Broker store, there is no retention file to read again",
 }
 
 // toggle is a pair of verbs switching something on and off.
@@ -224,6 +222,7 @@ func buildCommands() map[string]*spec {
 		{"CHANGE_HOST_EVENT_HANDLER", "CHANGE_SVC_EVENT_HANDLER", domain.AttrEventHandler, eventHandlerArg},
 		{"CHANGE_HOST_CHECK_COMMAND", "CHANGE_SVC_CHECK_COMMAND", domain.AttrCheckCommand, checkCommandArg},
 		{"CHANGE_HOST_CHECK_TIMEPERIOD", "CHANGE_SVC_CHECK_TIMEPERIOD", domain.AttrCheckPeriod, checkPeriodArg},
+		{"CHANGE_HOST_EVENT_HANDLER_TIMEPERIOD", "CHANGE_SVC_EVENT_HANDLER_TIMEPERIOD", domain.AttrEventHandlerPeriod, handlerPeriodArg},
 		{"CHANGE_HOST_NOTIFICATION_TIMEPERIOD", "CHANGE_SVC_NOTIFICATION_TIMEPERIOD", domain.AttrNotificationPeriod, notifPeriodArg},
 		{"CHANGE_HOST_NOTIFICATION_OPTIONS", "CHANGE_SVC_NOTIFICATION_OPTIONS", domain.AttrNotificationOptions, optionListArg},
 	} {

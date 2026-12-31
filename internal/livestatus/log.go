@@ -53,6 +53,9 @@ func queryLogTable(ctx context.Context, st QueryStore, q parsedQuery, redactView
 		records = append(records, stateLogRecord(&states[i]))
 	}
 	for i := range notifications {
+		if redactViewer {
+			notifications[i].Command = "" // its arguments may hold passwords
+		}
 		records = append(records, notificationLogRecord(&notifications[i]))
 	}
 	for i := range downtimes {
@@ -121,12 +124,13 @@ func stateLogRecord(e *domain.StateHistoryEntry) map[string]any {
 func notificationLogRecord(n *domain.NotificationLogEntry) map[string]any {
 	class, kind, message := logClassNotification, "NOTIFICATION", ""
 	if n.NotificationType == domain.NotificationEventHandler {
-		class, kind, message = logClassAlert, "EVENT HANDLER", nagfmt.EventHandler(n, domain.StateHard, 1)
+		class, kind, message = logClassAlert, "EVENT HANDLER", nagfmt.EventHandler(n)
 	} else {
 		message = nagfmt.Notification(n)
 	}
-	rec := newLogRecord(n.ID, n.OccurredAt, class, kind, n.ObjectType, n.HostName, n.ServiceDesc, n.Output, message)
-	rec["state"], rec["state_type"] = n.State, domain.StateHard.String()
+	rec := newLogRecord(n.ID, n.OccurredAt, class, kind, n.ObjectType, n.HostName, n.ServiceDesc, cmp.Or(n.PluginOutput, n.Output), message)
+	stateType, attempt := nagfmt.AlertState(n)
+	rec["state"], rec["state_type"], rec["attempt"] = n.State, stateType.String(), attempt
 	rec["contact_name"], rec["command_name"] = n.ContactName, n.CommandName
 	return rec
 }

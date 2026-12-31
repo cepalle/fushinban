@@ -271,6 +271,7 @@ func (b *objectBuilder) buildHostGroup(blk *RawBlock) {
 		b.addErr("hostgroup:"+name, blk, fmt.Sprintf("duplicate hostgroup %q", name))
 		return
 	}
+	who := groupContacts(blk)
 	b.cfg.HostGrp[name] = domain.HostGroup{
 		Name:             name,
 		Alias:            defaultStr(getStr(blk, "alias"), name),
@@ -279,6 +280,8 @@ func (b *objectBuilder) buildHostGroup(blk *RawBlock) {
 		Notes:            getStr(blk, "notes"),
 		NotesURL:         getStr(blk, "notes_url"),
 		ActionURL:        getStr(blk, "action_url"),
+		Contacts:         who.contacts,
+		ContactGroups:    who.groups,
 	}
 	if realm := getStr(blk, "realm"); realm != "" {
 		b.hostGroupRealms[name] = realm
@@ -304,6 +307,7 @@ func (b *objectBuilder) buildServiceGroup(blk *RawBlock) {
 	for i := 0; i+1 < len(membersRaw); i += 2 {
 		members = append(members, domain.ServiceKey{HostName: membersRaw[i], Description: membersRaw[i+1]})
 	}
+	who := groupContacts(blk)
 	b.cfg.ServiceGrp[name] = domain.ServiceGroup{
 		Name:                name,
 		Alias:               defaultStr(getStr(blk, "alias"), name),
@@ -312,6 +316,8 @@ func (b *objectBuilder) buildServiceGroup(blk *RawBlock) {
 		Notes:               getStr(blk, "notes"),
 		NotesURL:            getStr(blk, "notes_url"),
 		ActionURL:           getStr(blk, "action_url"),
+		Contacts:            who.contacts,
+		ContactGroups:       who.groups,
 	}
 }
 
@@ -624,6 +630,7 @@ func (b *objectBuilder) buildHosts() {
 	b.expandNestedHostGroups()
 	b.linkHostGroupMembers(hostGroupSets)
 	b.applyHostGroupRealms()
+	b.applyHostGroupContacts()
 	b.linkContactGroupMembers()
 	b.expandNestedContactGroups()
 
@@ -721,7 +728,7 @@ func (b *objectBuilder) buildHost(
 		Coords2D:                   getStr(blk, "2d_coords"),
 		PollerTag:                  getStr(blk, "poller_tag"),
 		ReactionnerTag:             getStr(blk, "reactionner_tag"),
-		ObsessOver:                 getBool(blk, "obsess_over_host", getBool(blk, "obsess_over", false, hostErr), hostErr),
+		ObsessOver:                 getBool(blk, "obsess_over_host", getBool(blk, "obsess_over", true, hostErr), hostErr),
 		ProcessPerformanceData:     processPerfData(blk, hostErr),
 		RetainStatusInformation:    getBoolPtr(blk, "retain_status_information", hostErr),
 		RetainNonStatusInformation: getBoolPtr(blk, "retain_nonstatus_information", hostErr),

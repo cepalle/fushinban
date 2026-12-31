@@ -17,6 +17,9 @@ import (
 // ResolveInheritance expands Nagios/Shinken templates (register 0 + use t1,t2),
 // additive "+" list directives, "null" directive cancellations, and detects cycles.
 func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
+	for _, b := range blocks {
+		useMainNames(b)
+	}
 	templates := make(map[string]map[string]*RawBlock)
 	var issues []ValidationIssue
 
@@ -431,8 +434,16 @@ func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, t
 
 	// Remove explicitly cancelled "null" directives and finalize any remaining
 	// leading "+" prefixes on additive directives once all templates are merged.
+	var adds, refuses [2]bool // contacts, contact groups
 	for k, d := range out {
 		val := strings.TrimSpace(d.Value)
+		switch k {
+		case "contacts":
+			adds[0], refuses[0] = strings.HasPrefix(val, "+"), strings.EqualFold(val, "null")
+		case "contact_groups", "contactgroups":
+			adds[1], refuses[1] = strings.HasPrefix(val, "+"), strings.EqualFold(val, "null")
+		default:
+		}
 		if strings.EqualFold(val, "null") {
 			delete(out, k)
 			continue
@@ -448,6 +459,9 @@ func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, t
 		ordered = buildTimePeriodOrdered(tplOrdered, b.Ordered, out)
 	}
 	return &RawBlock{
+		addsContacts:       adds[0],
+		addsContactGroups:  adds[1],
+		refusesContacts:    refuses[0] || refuses[1],
 		Type:               b.Type,
 		File:               b.File,
 		Line:               b.Line,

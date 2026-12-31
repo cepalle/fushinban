@@ -156,7 +156,7 @@ func (d *Daemon) knownReferenceLocked(attr domain.Attribute, value string) bool 
 		name, _ := macro.SplitCommandCall(value)
 		_, ok := d.commands[name]
 		return ok
-	case domain.AttrCheckPeriod, domain.AttrNotificationPeriod, domain.AttrHostNotificationPeriod, domain.AttrServiceNotificationPeriod:
+	case domain.AttrCheckPeriod, domain.AttrEventHandlerPeriod, domain.AttrNotificationPeriod, domain.AttrHostNotificationPeriod, domain.AttrServiceNotificationPeriod:
 		return d.periods.Has(value)
 	default:
 		return true

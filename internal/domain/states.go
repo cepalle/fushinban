@@ -317,6 +317,9 @@ type NotificationKind = string
 const (
 	NotificationKindNotification NotificationKind = "notification"
 	NotificationKindEventHandler NotificationKind = "event_handler"
+	// NotificationKindFollowUp is for the commands run after each check. Nobody waits for their
+	// outcome.
+	NotificationKindFollowUp NotificationKind = "follow_up"
 )
 
 // NotificationType classifies emitted notifications and reactionner events.
@@ -327,6 +330,7 @@ const (
 	NotificationProblem           NotificationType = "PROBLEM"
 	NotificationRecovery          NotificationType = "RECOVERY"
 	NotificationAcknowledgement   NotificationType = "ACKNOWLEDGEMENT"
+	NotificationCustom            NotificationType = "CUSTOM"
 	NotificationFlappingStart     NotificationType = "FLAPPING_START"
 	NotificationFlappingStop      NotificationType = "FLAPPING_STOP"
 	NotificationFlappingDisabled  NotificationType = "FLAPPING_DISABLED"

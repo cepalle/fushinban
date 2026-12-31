@@ -15,7 +15,10 @@ const defaultMaintenanceCheckInterval = 5 * time.Minute
 // objectOptions reads the settings that hosts and services share. snapshotStates are the states in
 // which a snapshot is taken when the definition names none.
 func (b *objectBuilder) objectOptions(blk *RawBlock, snapshotStates []string, onErr func(msg string)) domain.ObjectOptions {
-	out := domain.ObjectOptions{MaintenancePeriod: getStr(blk, "maintenance_period")}
+	out := domain.ObjectOptions{
+		MaintenancePeriod:  getStr(blk, "maintenance_period"),
+		EventHandlerPeriod: getStr(blk, "event_handler_period"),
+	}
 	rule := domain.BusinessRuleOptions{
 		OutputTemplate:     getStr(blk, "business_rule_output_template"),
 		SmartNotifications: getBool(blk, "business_rule_smart_notifications", false, onErr),

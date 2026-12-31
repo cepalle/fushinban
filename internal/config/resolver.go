@@ -3,6 +3,7 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"math"
@@ -164,6 +165,7 @@ func newObjectBuilder(raw *RawConfig, hostTemplates map[string]bool) *objectBuil
 		})
 	}
 	cfg.GlobalSettings = parseGlobalSettings(raw.GlobalSettings, globalErr)
+	cfg.GlobalSettings.Files.MainConfig = raw.mainFile
 	b.flap = commonFlapThresholds{
 		hostLow:     parseGlobalFloat(raw.GlobalSettings, "low_host_flap_threshold", 5, globalErr),
 		hostHigh:    parseGlobalFloat(raw.GlobalSettings, "high_host_flap_threshold", 20, globalErr),
@@ -340,17 +342,18 @@ func parseGlobalSettings(settings map[string]string, onErr func(msg string)) dom
 		return domain.GlobalSettings{}
 	}
 	return domain.GlobalSettings{
-		EnableNotifications:              parseGlobalBool(settings, "enable_notifications", onErr),
-		EnableEventHandlers:              parseGlobalBool(settings, "enable_event_handlers", onErr),
-		EnableFlapDetection:              parseGlobalBool(settings, "enable_flap_detection", onErr),
-		ExecuteHostChecks:                parseGlobalBool(settings, "execute_host_checks", onErr),
-		ExecuteServiceChecks:             parseGlobalBool(settings, "execute_service_checks", onErr),
-		AcceptPassiveHostChecks:          parseGlobalBool(settings, "accept_passive_host_checks", onErr),
-		AcceptPassiveServiceChecks:       parseGlobalBool(settings, "accept_passive_service_checks", onErr),
-		CheckHostFreshness:               parseGlobalBool(settings, "check_host_freshness", onErr),
-		CheckServiceFreshness:            parseGlobalBool(settings, "check_service_freshness", onErr),
-		HostFreshnessCheckInterval:       parseGlobalTimeout(settings, "host_freshness_check_interval", onErr),
-		ServiceFreshnessCheckInterval:    parseGlobalTimeout(settings, "service_freshness_check_interval", onErr),
+		EnableNotifications:        parseGlobalBool(settings, "enable_notifications", onErr),
+		EnableEventHandlers:        parseGlobalBool(settings, "enable_event_handlers", onErr),
+		EnableFlapDetection:        parseGlobalBool(settings, "enable_flap_detection", onErr),
+		ExecuteHostChecks:          parseGlobalBool(settings, "execute_host_checks", onErr),
+		ExecuteServiceChecks:       parseGlobalBool(settings, "execute_service_checks", onErr),
+		AcceptPassiveHostChecks:    parseGlobalBool(settings, "accept_passive_host_checks", onErr),
+		AcceptPassiveServiceChecks: parseGlobalBool(settings, "accept_passive_service_checks", onErr),
+		CheckHostFreshness:         parseGlobalBool(settings, "check_host_freshness", onErr),
+		CheckServiceFreshness:      parseGlobalBool(settings, "check_service_freshness", onErr),
+		HostFreshnessCheckInterval: parseGlobalTimeout(settings, "host_freshness_check_interval", onErr),
+		ServiceFreshnessCheckInterval: cmp.Or(parseGlobalTimeout(settings, "service_freshness_check_interval", onErr),
+			parseGlobalTimeout(settings, "freshness_check_interval", onErr)),
 		AdditionalFreshnessLatency:       parseGlobalTimeout(settings, "additional_freshness_latency", onErr),
 		ProcessPerformanceData:           parseGlobalBool(settings, "process_performance_data", onErr),
 		ObsessOverHosts:                  parseGlobalBool(settings, "obsess_over_hosts", onErr),
@@ -389,12 +392,23 @@ func parseGlobalSettings(settings map[string]string, onErr func(msg string)) dom
 		GlobalServiceEventHandler:        strings.TrimSpace(settings["global_service_event_handler"]),
 		OCSPCommand:                      strings.TrimSpace(settings["ocsp_command"]),
 		OCHPCommand:                      strings.TrimSpace(settings["ochp_command"]),
+		OCSPTimeout:                      parseGlobalTimeout(settings, "ocsp_timeout", onErr),
+		OCHPTimeout:                      parseGlobalTimeout(settings, "ochp_timeout", onErr),
+		PerfdataTimeout:                  parseGlobalTimeout(settings, "perfdata_timeout", onErr),
+		HostPerfdata:                     parsePerfdataExport(settings, "host", onErr),
+		ServicePerfdata:                  parsePerfdataExport(settings, "service", onErr),
+		UseLargeInstallationTweaks:       parseGlobalBool(settings, "use_large_installation_tweaks", onErr),
+		WebsiteURL:                       strings.TrimRight(strings.TrimSpace(settings["website_url"]), "/"),
+		Files:                            mainFiles(settings),
 		LogRotationMethod:                strings.ToLower(strings.TrimSpace(settings["log_rotation_method"])),
 		LogNotifications:                 parseGlobalBool(settings, "log_notifications", onErr),
 		LogServiceRetries:                parseGlobalBool(settings, "log_service_retries", onErr),
 		LogHostRetries:                   parseGlobalBool(settings, "log_host_retries", onErr),
 		LogEventHandlers:                 parseGlobalBool(settings, "log_event_handlers", onErr),
 		LogInitialStates:                 parseGlobalBool(settings, "log_initial_states", onErr),
+		LogCurrentStates:                 parseGlobalBool(settings, "log_current_states", onErr),
+		TimeChangeThreshold:              parseGlobalTimeout(settings, "time_change_threshold", onErr),
+		RetentionSchedulingHorizon:       parseGlobalTimeout(settings, "retention_scheduling_horizon", onErr),
 		LogExternalCommands:              parseGlobalBool(settings, "log_external_commands", onErr),
 		LogPassiveChecks:                 parseGlobalBool(settings, "log_passive_checks", onErr),
 		NoEventHandlersDuringDowntimes:   parseGlobalBool(settings, "no_event_handlers_during_downtimes", onErr),

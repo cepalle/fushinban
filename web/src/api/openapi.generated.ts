@@ -1393,6 +1393,12 @@ export interface components {
             /** Format: int64 */
             last_problem_id?: number;
             check_type?: number;
+            /** @description the Poller that ran the last check */
+            check_source?: string;
+            /** Format: int64 */
+            notification_id?: number;
+            /** @description when the object was last in each of its states, by code, in seconds since 1970 */
+            state_times?: number[];
             ack_type?: number;
             /** Format: int64 */
             modified_attributes?: number;
@@ -1472,6 +1478,12 @@ export interface components {
             /** Format: int64 */
             last_problem_id?: number;
             check_type?: number;
+            /** @description the Poller that ran the last check */
+            check_source?: string;
+            /** Format: int64 */
+            notification_id?: number;
+            /** @description when the object was last in each of its states, by code, in seconds since 1970 */
+            state_times?: number[];
             ack_type?: number;
             /** Format: int64 */
             modified_attributes?: number;
@@ -1629,6 +1641,8 @@ export interface components {
             output: string;
             /** Format: date-time */
             occurred_at: string;
+            /** @description the first check of the object, when all is well; it raises no alert */
+            first?: boolean;
         };
         NotificationLogEntry: {
             /** Format: int64 */
@@ -1644,6 +1658,17 @@ export interface components {
             success: boolean;
             /** Format: date-time */
             occurred_at: string;
+            /** @description the command as configured, with its arguments */
+            command?: string;
+            /** @description what the check said */
+            plugin_output?: string;
+            author?: string;
+            comment?: string;
+            state_type?: components["schemas"]["StateType"];
+            /** @description the attempt of the check */
+            attempt?: number;
+            /** @description a global event handler, run for every object */
+            global?: boolean;
         };
         AuditEntry: {
             /** Format: int64 */

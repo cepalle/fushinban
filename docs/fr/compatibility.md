@@ -46,7 +46,7 @@ Ce que Shinken-Go comprend de Nagios 3/4 et de Shinken 2.x. Les deux sortes de c
 | Domaine | Pris en charge |
 | --- | --- |
 | Plugins | Codes de sortie, données de performance et [seuils](./checks.md#seuils) de Nagios. Vos scripts tournent sans changement |
-| Commandes externes | 165 commandes externes, par `nagios.cmd`, l'API ou Livestatus |
+| Commandes externes | 167 commandes externes, par `nagios.cmd`, l'API ou Livestatus |
 | Livestatus | 18 tables, dont `statehist` et `log` |
 | NRPE | v2, v3 et v4 |
 | NSCA | v2 et v3 |

@@ -122,6 +122,8 @@ func (h *Host) Setting(attr Attribute) (Setting, bool) {
 		return textSetting(&h.CheckPeriod), true
 	case AttrEventHandler:
 		return textSetting(&h.EventHandler), true
+	case AttrEventHandlerPeriod:
+		return textSetting(&h.EventHandlerPeriod), true
 	case AttrNotificationPeriod:
 		return textSetting(&h.NotificationPeriod), true
 	case AttrNotificationOptions:
@@ -153,6 +155,8 @@ func (s *Service) Setting(attr Attribute) (Setting, bool) {
 		return textSetting(&s.CheckPeriod), true
 	case AttrEventHandler:
 		return textSetting(&s.EventHandler), true
+	case AttrEventHandlerPeriod:
+		return textSetting(&s.EventHandlerPeriod), true
 	case AttrNotificationPeriod:
 		return textSetting(&s.NotificationPeriod), true
 	case AttrNotificationOptions:

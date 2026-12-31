@@ -100,7 +100,7 @@ define snmptrap {
 
 ## External commands
 
-165 external commands are supported: acknowledge, plan a maintenance, force a check, send a result, and so on. Send them to the command file, through Livestatus, or with the API:
+167 external commands are supported: acknowledge, plan a maintenance, force a check, send a result, and so on. Send them to the command file, through Livestatus, or with the API:
 
 ```bash
 curl -X POST https://monitoring.example.com/api/v1/commands/raw \

@@ -62,6 +62,7 @@ type objectConfig struct {
 	triggers            []string
 	businessImpact      domain.BusinessImpact
 	handlerCommand      string
+	handlerPeriod       string
 	contacts            []string
 	contactGroups       []string
 	importance          int
@@ -98,6 +99,7 @@ func (d *Daemon) configLocked(key checkKey) (objectConfig, bool) {
 			resultModulations:   h.ResultModulations,
 			biModulations:       h.BIModulations,
 			handlerCommand:      h.EventHandler,
+			handlerPeriod:       h.EventHandlerPeriod,
 			triggers:            h.Triggers,
 			businessImpact:      h.BusinessImpact,
 			contacts:            h.Contacts,
@@ -138,6 +140,7 @@ func (d *Daemon) configLocked(key checkKey) (objectConfig, bool) {
 		resultModulations:   s.ResultModulations,
 		biModulations:       s.BIModulations,
 		handlerCommand:      s.EventHandler,
+		handlerPeriod:       s.EventHandlerPeriod,
 		triggers:            s.Triggers,
 		businessImpact:      s.BusinessImpact,
 		contacts:            s.Contacts,
@@ -193,11 +196,13 @@ type liveStatus struct {
 	inDowntime         *bool
 	downtimeDepth      *int
 	notificationNumber *int
+	notificationID     *uint64
 	lastNotification   **time.Time
 	problemStartedAt   **time.Time
 	modifiedAttributes *uint64
 	activeModulations  *[]string
 	checkType          *int
+	checkSource        *string
 	nextCheck          **time.Time
 	eventID            *uint64
 	lastEventID        *uint64
@@ -247,11 +252,13 @@ func hostLiveStatus(h *domain.HostStatus) liveStatus {
 		inDowntime:          &h.InDowntime,
 		downtimeDepth:       &h.DowntimeDepth,
 		notificationNumber:  &h.NotificationNumber,
+		notificationID:      &h.NotificationID,
 		lastNotification:    &h.LastNotification,
 		problemStartedAt:    &h.ProblemStartedAt,
 		modifiedAttributes:  &h.ModifiedAttributes,
 		activeModulations:   &h.ActiveModulations,
 		checkType:           &h.CheckType,
+		checkSource:         &h.CheckSource,
 		nextCheck:           &h.NextCheck,
 		eventID:             &h.EventID,
 		lastEventID:         &h.LastEventID,
@@ -289,17 +296,34 @@ func serviceLiveStatus(s *domain.ServiceStatus) liveStatus {
 		inDowntime:          &s.InDowntime,
 		downtimeDepth:       &s.DowntimeDepth,
 		notificationNumber:  &s.NotificationNumber,
+		notificationID:      &s.NotificationID,
 		lastNotification:    &s.LastNotification,
 		problemStartedAt:    &s.ProblemStartedAt,
 		modifiedAttributes:  &s.ModifiedAttributes,
 		activeModulations:   &s.ActiveModulations,
 		checkType:           &s.CheckType,
+		checkSource:         &s.CheckSource,
 		nextCheck:           &s.NextCheck,
 		eventID:             &s.EventID,
 		lastEventID:         &s.LastEventID,
 		problemID:           &s.ProblemID,
 		lastProblemID:       &s.LastProblemID,
 	}
+}
+
+// stateType tells whether the state is certain.
+func (st *liveStatus) stateType() domain.StateType {
+	if st.soft {
+		return domain.StateSoft
+	}
+	return domain.StateHard
+}
+
+func (st *liveStatus) perfdata() string {
+	if st.host != nil {
+		return st.host.PerfdataRaw
+	}
+	return st.svc.PerfdataRaw
 }
 
 // flags returns the on/off flags in the order of objectFlags.

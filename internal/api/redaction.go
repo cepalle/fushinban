@@ -178,6 +178,10 @@ func redactNotificationsForRole(items []domain.NotificationLogEntry, role string
 		if item.CommandName != "" {
 			item.CommandName = redactSecretString(item.CommandName)
 		}
+		// Its arguments may hold passwords, as those of check_command.
+		item.Command = ""
+		item.PluginOutput = redact.SecretOutputString(item.PluginOutput)
+		item.Comment = redact.SecretOutputString(item.Comment)
 		return item
 	})
 }
@@ -221,7 +225,7 @@ func redactCommentsForRole(items []domain.Comment, role string) []domain.Comment
 // redactStreamValue mutates freshly json.Unmarshal'd stream event payloads in place.
 func redactStreamValue(key string, v any) any {
 	lk := strings.ToLower(strings.TrimSpace(key))
-	if lk == "check_command" || lk == "event_handler" {
+	if lk == "check_command" || lk == "event_handler" || lk == "command" {
 		if s, ok := v.(string); ok && s != "" {
 			return "[REDACTED]"
 		}
@@ -264,7 +268,7 @@ func redactStreamValue(key string, v any) any {
 // redactStreamValueForOperator mutates freshly json.Unmarshal'd stream event payloads in place.
 func redactStreamValueForOperator(key string, v any) any {
 	lk := strings.ToLower(strings.TrimSpace(key))
-	if lk == "check_command" || lk == "event_handler" {
+	if lk == "check_command" || lk == "event_handler" || lk == "command" {
 		if s, ok := v.(string); ok && s != "" {
 			return redactSecretString(s)
 		}

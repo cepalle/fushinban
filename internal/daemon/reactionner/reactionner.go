@@ -254,6 +254,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 // returnUnsent gives an alert back to its Scheduler, which hands it to another Reactionner.
 func (d *Daemon) returnUnsent(j actionJob, flusher *schedulerActionHub) {
+	if j.act.Kind == domain.NotificationKindFollowUp {
+		return
+	}
 	res := domain.NotificationResult{
 		RequestID:        j.act.ID,
 		Kind:             j.act.Kind,
@@ -277,6 +280,16 @@ func (d *Daemon) returnUnsent(j actionJob, flusher *schedulerActionHub) {
 
 func (d *Daemon) executeAction(execCtx context.Context, j actionJob, flusher *schedulerActionHub) {
 	res := d.sendAction(execCtx, j.act)
+	if j.act.Kind == domain.NotificationKindFollowUp {
+		if res.Success {
+			d.sent.Add(1)
+		} else if execCtx.Err() == nil {
+			d.errors.Add(1)
+			d.logger.Warn("a command that follows checks failed", "command", j.act.CommandName,
+				"host", j.act.HostName, "service", j.act.ServiceDesc, "err", res.Error, "output", res.Output)
+		}
+		return
+	}
 	if execCtx.Err() != nil && !res.NotSent {
 		// Cut short by the shutdown drain timeout: it may or may not have left. The Scheduler
 		// gets no answer and reports the alert as unconfirmed.
@@ -341,6 +354,10 @@ func (d *Daemon) leaseFrom(ctx context.Context, schedURL string, most int) []act
 	flusher := d.flusher.Load()
 	jobs := make([]actionJob, 0, len(resp.Actions))
 	for _, act := range resp.Actions {
+		if act.Kind == domain.NotificationKindFollowUp { // handed over once, nothing to remember
+			jobs = append(jobs, actionJob{schedURL: schedURL, act: act})
+			continue
+		}
 		isNew, previous := d.ledger.receive(act.ID)
 		if !isNew {
 			if previous != nil && flusher != nil {

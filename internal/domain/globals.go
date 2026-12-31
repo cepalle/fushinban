@@ -57,16 +57,64 @@ type GlobalSettings struct {
 	GlobalServiceEventHandler        string         `json:"global_service_event_handler,omitempty"`
 	OCSPCommand                      string         `json:"ocsp_command,omitempty"`
 	OCHPCommand                      string         `json:"ochp_command,omitempty"`
+	OCSPTimeout                      time.Duration  `json:"ocsp_timeout,omitempty"`
+	OCHPTimeout                      time.Duration  `json:"ochp_timeout,omitempty"`
+	PerfdataTimeout                  time.Duration  `json:"perfdata_timeout,omitempty"`
+	HostPerfdata                     PerfdataExport `json:"host_perfdata,omitzero"`
+	ServicePerfdata                  PerfdataExport `json:"service_perfdata,omitzero"`
 	LogRotationMethod                string         `json:"log_rotation_method,omitempty"`
 	LogNotifications                 *bool          `json:"log_notifications,omitempty"`
 	LogServiceRetries                *bool          `json:"log_service_retries,omitempty"`
 	LogHostRetries                   *bool          `json:"log_host_retries,omitempty"`
 	LogEventHandlers                 *bool          `json:"log_event_handlers,omitempty"`
 	LogInitialStates                 *bool          `json:"log_initial_states,omitempty"`
+	LogCurrentStates                 *bool          `json:"log_current_states,omitempty"`
+	TimeChangeThreshold              time.Duration  `json:"time_change_threshold,omitempty"`
+	RetentionSchedulingHorizon       time.Duration  `json:"retention_scheduling_horizon,omitempty"`
 	LogExternalCommands              *bool          `json:"log_external_commands,omitempty"`
 	LogPassiveChecks                 *bool          `json:"log_passive_checks,omitempty"`
 	NoEventHandlersDuringDowntimes   *bool          `json:"no_event_handlers_during_downtimes,omitempty"`
 	TimeoutExitStatus                *int           `json:"timeout_exit_status,omitempty"`
+	UseLargeInstallationTweaks       *bool          `json:"use_large_installation_tweaks,omitempty"`
+	WebsiteURL                       string         `json:"website_url,omitempty"`
+	Files                            MainFiles      `json:"files,omitzero"`
+}
+
+// PerfdataExport tells what to do with the performance data of hosts, or of services, besides
+// storing it.
+type PerfdataExport struct {
+	// Command runs after each check.
+	Command string `json:"command,omitempty"`
+	// File gets a line made from Template after each check.
+	File     string `json:"file,omitempty"`
+	Template string `json:"template,omitempty"`
+	// Mode is "a" to append to the file, "w" to begin with an empty one, "p" for a named pipe.
+	Mode string `json:"mode,omitempty"`
+	// ProcessingCommand runs every ProcessingInterval, while the file is closed.
+	ProcessingCommand  string        `json:"processing_command,omitempty"`
+	ProcessingInterval time.Duration `json:"processing_interval,omitempty"`
+	// SkipEmpty leaves out the checks without performance data.
+	SkipEmpty bool `json:"skip_empty,omitempty"`
+}
+
+// MainFiles are the files that nagios.cfg names, "" for those it does not.
+type MainFiles struct {
+	// InUse is set when these files are to be read and written, as Nagios does. Otherwise only
+	// macros tell about them.
+	InUse          bool   `json:"in_use,omitempty"`
+	MainConfig     string `json:"main_config,omitempty"`
+	Resource       string `json:"resource,omitempty"`
+	ObjectCache    string `json:"object_cache,omitempty"`
+	Precached      string `json:"precached,omitempty"`
+	Status         string `json:"status,omitempty"`
+	Retention      string `json:"retention,omitempty"`
+	Log            string `json:"log,omitempty"`
+	LogArchiveDir  string `json:"log_archive_dir,omitempty"`
+	Command        string `json:"command,omitempty"`
+	CheckResultDir string `json:"check_result_dir,omitempty"`
+	Temp           string `json:"temp,omitempty"`
+	TempDir        string `json:"temp_dir,omitempty"`
+	QuerySocket    string `json:"query_socket,omitempty"`
 }
 
 // Clone returns a deep copy of GlobalSettings.
@@ -108,9 +156,11 @@ func (g GlobalSettings) Clone() GlobalSettings {
 	cp.LogHostRetries = CloneBoolPtr(g.LogHostRetries)
 	cp.LogEventHandlers = CloneBoolPtr(g.LogEventHandlers)
 	cp.LogInitialStates = CloneBoolPtr(g.LogInitialStates)
+	cp.LogCurrentStates = CloneBoolPtr(g.LogCurrentStates)
 	cp.LogExternalCommands = CloneBoolPtr(g.LogExternalCommands)
 	cp.LogPassiveChecks = CloneBoolPtr(g.LogPassiveChecks)
 	cp.NoEventHandlersDuringDowntimes = CloneBoolPtr(g.NoEventHandlersDuringDowntimes)
 	cp.TimeoutExitStatus = CloneIntPtr(g.TimeoutExitStatus)
+	cp.UseLargeInstallationTweaks = CloneBoolPtr(g.UseLargeInstallationTweaks)
 	return cp
 }
