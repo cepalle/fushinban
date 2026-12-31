@@ -71,7 +71,7 @@ Avec les [durées par défaut](./storage.md#combien-de-temps-les-données-sont-g
 Les limites par défaut grandissent avec la mémoire que chaque démon peut utiliser :
 
 1. la valeur de `GOMEMLIMIT`, si vous la réglez ;
-2. sinon 85 % de la limite de mémoire de son conteneur ;
+2. sinon 85 % de la limite de mémoire de son conteneur, ou de son service systemd (`MemoryMax`) ;
 3. sinon un quart de la mémoire de la machine, car les autres démons et la base en ont besoin aussi.
 
 Une machine de 512 Go donne donc 128 Go comme base à chaque démon. Chacun l'écrit dans son journal au démarrage : `default limits follow this machine`. C'est un plafond : un démon ne prend que la mémoire dont il a besoin.
@@ -103,7 +103,7 @@ Les chiffres valent pour un démon qui peut utiliser 1 Gio. Ceux marqués d'une 
 | Limite | Ce qui se passe | Que faire |
 | --- | --- | --- |
 | Des résultats plus rapides que la base pendant longtemps | Le Scheduler [garde les résultats](#quand-la-base-sarrête), puis perd les mesures les plus anciennes. Les états et les alertes restent justes | Donnez un disque plus rapide à la base. Surveillez les [événements](./high-availability.md#surveiller-shinken-go) |
-| 100 000 lignes par requête Livestatus * | La requête est refusée | Filtrez les requêtes, sur un groupe par exemple |
+| 100 000 lignes par requête Livestatus * | La requête est refusée | Donnez plus de mémoire au Broker, ou filtrez les requêtes, sur un groupe par exemple |
 | 2 000 000 définitions, 200 000 fichiers, 256 Mio par fichier * | La configuration est refusée | Utilisez des modèles et des groupes plutôt que des définitions générées |
 | 256 adresses par découverte | L'analyse est refusée | Analysez plusieurs réseaux plus petits |
 

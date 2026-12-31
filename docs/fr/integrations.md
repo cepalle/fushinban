@@ -28,7 +28,7 @@ OutputFormat: json
 - Pour écouter ailleurs que sur la boucle locale, listez les réseaux autorisés dans `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, ou exigez des certificats clients avec `SHINKEN_LIVESTATUS_TLS_CA`.
 - `AuthUser` limite la réponse à ce dont un contact s'occupe.
 - `WaitTrigger`, `WaitCondition`, `StatsGroupBy` et les formats `json`, `python`, `python3`, `csv` et `wrapped_json` sont pris en charge.
-- Une requête qui lirait plus de 100 000 lignes est refusée. Au-delà de ce nombre de services, ajoutez un filtre, par exemple sur un groupe. Voyez les [limites](./scaling.md#limites-connues).
+- Une requête qui lirait trop de lignes est refusée : 100 000 pour un Broker qui peut utiliser 1 Gio, et plus en proportion. Si cela arrive, donnez plus de mémoire au Broker, ou ajoutez un filtre, par exemple sur un groupe. Voyez les [limites](./scaling.md#limites-connues).
 
 ## Résultats passifs
 

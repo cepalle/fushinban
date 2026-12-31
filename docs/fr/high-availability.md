@@ -23,6 +23,8 @@ La fiabilité de PostgreSQL dépend de vous, avec un réplica ou un service gér
 | Un Scheduler | Ses hôtes passent à la réserve, ou aux autres Schedulers | Le repreneur envoie celles qui n'étaient pas parties | Fonctionne |
 | Un Poller, un Reactionner ou un Broker | Les autres prennent le relais | Les autres prennent le relais | Fonctionne, sur un autre Broker |
 
+Pendant l'arrêt de la base, les Schedulers gardent les résultats en mémoire. La durée dépend de leur serveur : voyez [quand la base s'arrête](./scaling.md#quand-la-base-sarrête).
+
 Des tests automatiques arrêtent chaque élément, avec une vraie base, et vérifient qu'aucune alerte n'est envoyée deux fois.
 
 ### Les alertes non confirmées

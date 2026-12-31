@@ -71,7 +71,7 @@ With the [default durations](./storage.md#how-long-data-is-kept) and one measure
 The default limits grow with the memory each daemon may use:
 
 1. the value of `GOMEMLIMIT`, when you set it;
-2. otherwise 85% of the memory limit of its container;
+2. otherwise 85% of the memory limit of its container, or of its systemd service (`MemoryMax`);
 3. otherwise a quarter of the memory of the machine, because the other daemons and the database need some too.
 
 A machine with 512 GB therefore gives 128 GB to each daemon as a basis. Each one writes it in its log when it starts: `default limits follow this machine`. This is a ceiling: a daemon only takes the memory it needs.
@@ -103,7 +103,7 @@ The figures are for a daemon that may use 1 GiB. Those marked with a star grow i
 | Limit | What happens | What to do |
 | --- | --- | --- |
 | Results faster than the database for a long time | The Scheduler [keeps the results](#when-the-database-stops), then loses the oldest measurements. States and alerts stay right | Give the database a faster disk. Watch the [events](./high-availability.md#watch-shinken-go) |
-| 100,000 rows per Livestatus query * | The query is refused | Filter the queries, on a group for example |
+| 100,000 rows per Livestatus query * | The query is refused | Give the Broker more memory, or filter the queries, on a group for example |
 | 2,000,000 definitions, 200,000 files, 256 MiB per file * | The configuration is refused | Use templates and groups instead of generated definitions |
 | 256 addresses per discovery | The scan is refused | Scan several smaller networks |
 
