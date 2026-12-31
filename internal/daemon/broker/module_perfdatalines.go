@@ -188,7 +188,7 @@ func newPerfdataRunner(allowExternal bool, pluginDir string, files ...string) *p
 			return 3, "mv: expected a file and its new name"
 		}
 		for _, file := range files {
-			if file == "" || filepath.Clean(args[0]) != filepath.Clean(file) {
+			if file == "" || !sameFile(args[0], file) {
 				continue
 			}
 			if err := fsutil.MoveFile(args[0], args[1]); err != nil {
@@ -199,4 +199,15 @@ func newPerfdataRunner(allowExternal bool, pluginDir string, files ...string) *p
 		return 3, "mv: " + args[0] + " is not a performance data file"
 	})
 	return r
+}
+
+// sameFile reports whether two paths lead to the same file, that a link or a short name of Windows
+// may give two names to.
+func sameFile(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }

@@ -410,3 +410,33 @@ func TestSyslogDoesNotWaitForEachLine(t *testing.T) {
 		t.Fatalf("it took %s", took)
 	}
 }
+
+// The macros of the command and the configuration may name the file in two ways.
+func TestPerfdataFileMovedThroughLink(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, name := range []string{"var/perf.dat", "var/other.dat"} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("web t=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(dir, "var"), link); err != nil {
+		t.Skipf("no symbolic link here: %v", err)
+	}
+	r := newPerfdataRunner(false, "", filepath.Join(dir, "var", "perf.dat"))
+	moved := filepath.Join(dir, "moved")
+	if res := r.ExecuteArgs(t.Context(), []string{"/bin/mv", filepath.Join(link, "other.dat"), moved}, time.Second); res.ExitCode == 0 {
+		t.Error("only the performance data files may be moved")
+	}
+	if res := r.ExecuteArgs(t.Context(), []string{"/bin/mv", filepath.Join(link, "perf.dat"), moved}, time.Second); res.ExitCode != 0 {
+		t.Errorf("the file is not moved: %s", res.Output)
+	}
+	if _, err := os.Stat(moved); err != nil {
+		t.Error(err)
+	}
+}
