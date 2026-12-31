@@ -640,6 +640,7 @@ type compiledDiscoveryRule struct {
 	rule        domain.DiscoveryRule
 	bannerLower string
 	bannerRe    *regexp.Regexp
+	portsRe     *regexp.Regexp
 }
 
 func compileDiscoveryRules(rules []domain.DiscoveryRule) []compiledDiscoveryRule {
@@ -650,7 +651,7 @@ func compileDiscoveryRules(rules []domain.DiscoveryRule) []compiledDiscoveryRule
 	for _, rule := range rules {
 		wantBanner := strings.TrimSpace(rule.MatchesBanner)
 		wantOS := strings.TrimSpace(rule.OS)
-		if len(rule.MatchesPorts) == 0 && wantBanner == "" && wantOS == "" && rule.IsUp == nil && strings.TrimSpace(rule.CreationType) == "" {
+		if len(rule.MatchesPorts) == 0 && rule.PortsPattern == "" && rule.NotOS == "" && wantBanner == "" && wantOS == "" && rule.IsUp == nil && strings.TrimSpace(rule.CreationType) == "" {
 			continue
 		}
 		cr := compiledDiscoveryRule{
@@ -661,6 +662,13 @@ func compileDiscoveryRules(rules []domain.DiscoveryRule) []compiledDiscoveryRule
 			if re, err := regexp.Compile("(?i)" + wantBanner); err == nil {
 				cr.bannerRe = re
 			}
+		}
+		if rule.PortsPattern != "" {
+			re, err := regexp.Compile(rule.PortsPattern)
+			if err != nil {
+				continue // refused by the configuration
+			}
+			cr.portsRe = re
 		}
 		compiled = append(compiled, cr)
 	}
@@ -726,6 +734,12 @@ func applyCompiledRules(res *domain.DiscoveryHostResult, banner string, rules []
 			if detectedOS == "" || !strings.Contains(detectedOS, wantOS) {
 				continue
 			}
+		}
+		if not := strings.ToLower(strings.TrimSpace(rule.NotOS)); not != "" && strings.Contains(detectedOS, not) {
+			continue
+		}
+		if cr.portsRe != nil && !slices.ContainsFunc(res.OpenPorts, func(p int) bool { return cr.portsRe.MatchString(strconv.Itoa(p)) }) {
+			continue
 		}
 		if len(rule.MatchesPorts) > 0 {
 			portMatched := false

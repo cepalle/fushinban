@@ -83,7 +83,7 @@ func TestDuplicateForeachFormsOfShinken(t *testing.T) {
 		"[1-5/0]":                         {{Key: "[1-5/0]"}},
 		"[1-999999999]":                   {{Key: "[1-999999999]"}},
 	} {
-		if got := parseDuplicateForeach(raw); !reflect.DeepEqual(got, want) {
+		if got := parseDuplicateForeach(raw, ""); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s:\n got %+v\nwant %+v", raw, got, want)
 		}
 	}

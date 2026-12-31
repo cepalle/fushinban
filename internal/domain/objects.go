@@ -78,6 +78,8 @@ type Contact struct {
 	NotificationWays            []string          `json:"notification_ways,omitempty"`
 	ContactGroups               []string          `json:"contact_groups,omitempty"`
 	CustomVars                  map[string]string `json:"custom_vars,omitempty"`
+	// MinBusinessImpact is that of NotificationWay, for what the contact receives without any.
+	MinBusinessImpact BusinessImpact `json:"min_business_impact,omitempty"`
 }
 
 // NotificationWay defines a Shinken per-channel notification routing policy for contacts.
@@ -178,6 +180,12 @@ type Host struct {
 	RetainStatusInformation    *bool             `json:"retain_status_information,omitempty"`
 	RetainNonStatusInformation *bool             `json:"retain_nonstatus_information,omitempty"`
 	CustomVars                 map[string]string `json:"custom_vars,omitempty"`
+	BPRule                     string            `json:"bp_rule,omitempty"`
+	// Labels are what the "l:" selector of business rules looks for.
+	Labels []string `json:"labels,omitempty"`
+	// Templates are the templates of the host that a "t:" selector looks for.
+	Templates []string `json:"templates,omitempty"`
+	ObjectOptions
 }
 
 // Service defines the immutable compiled configuration of a monitored service.
@@ -236,6 +244,37 @@ type Service struct {
 	RetainStatusInformation    *bool             `json:"retain_status_information,omitempty"`
 	RetainNonStatusInformation *bool             `json:"retain_nonstatus_information,omitempty"`
 	CustomVars                 map[string]string `json:"custom_vars,omitempty"`
+	Labels                     []string          `json:"labels,omitempty"`
+	// IgnoresHost is set by host_dependency_enabled 0: the state of the host changes nothing for
+	// the service.
+	IgnoresHost bool `json:"ignores_host,omitempty"`
+	ObjectOptions
+}
+
+// ObjectOptions are settings of hosts and services that few of them use.
+type ObjectOptions struct {
+	// MaintenancePeriod is when the object is in downtime.
+	MaintenancePeriod   string               `json:"maintenance_period,omitempty"`
+	BusinessRuleOptions *BusinessRuleOptions `json:"business_rule_options,omitempty"`
+	Snapshot            *Snapshot            `json:"snapshot,omitempty"`
+}
+
+// BusinessRuleOptions complete the rule of an object.
+type BusinessRuleOptions struct {
+	// OutputTemplate is the text shown for the object, in place of the explanation of the rule.
+	OutputTemplate string `json:"output_template,omitempty"`
+	// SmartNotifications holds back the problems whose causes are all acknowledged.
+	SmartNotifications bool `json:"smart_notifications,omitempty"`
+	// DowntimeAsAck makes SmartNotifications count a cause in downtime as acknowledged.
+	DowntimeAsAck bool `json:"downtime_as_ack,omitempty"`
+}
+
+// Snapshot is the command that records the environment of an object in trouble.
+type Snapshot struct {
+	Command  string        `json:"command"`
+	Period   string        `json:"period,omitempty"`
+	Criteria []string      `json:"criteria,omitempty"`
+	Interval time.Duration `json:"interval"`
 }
 
 func (s Service) Key() ServiceKey {
@@ -274,6 +313,23 @@ type HostEscalation struct {
 	EscalationOptions    []string      `json:"escalation_options,omitempty"`
 	Contacts             []string      `json:"contacts,omitempty"`
 	ContactGroups        []string      `json:"contact_groups,omitempty"`
+	EscalationTime
+}
+
+// EscalationTime is what escalations of hosts and services have in common that Nagios does not know:
+// they may depend on how long a problem has lasted, and no more on the number of notifications.
+type EscalationTime struct {
+	// Name is that of the escalation object it comes from.
+	Name                  string        `json:"name,omitempty"`
+	FirstNotificationTime time.Duration `json:"first_notification_time,omitempty"`
+	LastNotificationTime  time.Duration `json:"last_notification_time,omitempty"` // 0 for no end
+	// KeepsInterval leaves the time between two notifications to the host or service.
+	KeepsInterval bool `json:"keeps_interval,omitempty"`
+}
+
+// TimeBased reports whether the duration of the problem decides.
+func (e *EscalationTime) TimeBased() bool {
+	return e.FirstNotificationTime > 0 || e.LastNotificationTime > 0
 }
 
 // ServiceEscalation escalates service notifications for matching notification numbers.
@@ -287,6 +343,7 @@ type ServiceEscalation struct {
 	EscalationOptions    []string      `json:"escalation_options,omitempty"`
 	Contacts             []string      `json:"contacts,omitempty"`
 	ContactGroups        []string      `json:"contact_groups,omitempty"`
+	EscalationTime
 }
 
 // Realm represents a Shinken scheduling/isolation domain.
@@ -347,8 +404,10 @@ type MacroModulation struct {
 
 // DiscoveryRule maps observed open ports / HTTP banners to host templates and services.
 type DiscoveryRule struct {
-	Name          string   `json:"name"`
-	MatchesPorts  []int    `json:"matches_ports,omitempty"`
+	Name         string `json:"name"`
+	MatchesPorts []int  `json:"matches_ports,omitempty"`
+	// PortsPattern is a regular expression that one of the open ports must match, instead of MatchesPorts.
+	PortsPattern  string   `json:"ports_pattern,omitempty"`
 	MatchesBanner string   `json:"matches_banner,omitempty"`
 	HostTemplate  string   `json:"host_template,omitempty"`
 	AddHostGroups []string `json:"add_host_groups,omitempty"`
@@ -356,6 +415,7 @@ type DiscoveryRule struct {
 	Realm         string   `json:"realm,omitempty"`
 	CreationType  string   `json:"creation_type,omitempty"`
 	OS            string   `json:"os,omitempty"`
+	NotOS         string   `json:"not_os,omitempty"`
 	IsUp          *bool    `json:"isup,omitempty"`
 	UseTemplates  []string `json:"use_templates,omitempty"`
 }

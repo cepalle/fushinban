@@ -46,6 +46,7 @@ type CompiledConfig struct {
 	DiscoveryRules         []domain.DiscoveryRule
 	HostTemplates          map[string]bool
 	HostInheritedTemplates map[string]map[string]bool
+	businessRules          map[domain.ServiceKey]BusinessRule // see BusinessRules
 }
 
 // Counts returns object counts for UI/CLI summaries.
@@ -116,7 +117,7 @@ func compileRaw(raw *RawConfig, releaseRaw bool) (*CompiledConfig, ValidationRes
 	{
 		hostTemplates := extractHostTemplates(raw.Blocks)
 		resolvedBlocks, issues := ResolveInheritance(raw.Blocks)
-		inhIssues = issues
+		inhIssues = append(issues, checkDirectives(raw.Blocks)...)
 		if releaseRaw {
 			raw.Blocks = nil
 		}
@@ -513,7 +514,10 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		if x := slices.Compare(a.Contacts, b.Contacts); x != 0 {
 			return x
 		}
-		return slices.Compare(a.ContactGroups, b.ContactGroups)
+		if x := slices.Compare(a.ContactGroups, b.ContactGroups); x != 0 {
+			return x
+		}
+		return compareEscalationTimes(&a.EscalationTime, &b.EscalationTime)
 	}); err != nil {
 		return "", err
 	}
@@ -542,7 +546,10 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		if x := slices.Compare(a.Contacts, b.Contacts); x != 0 {
 			return x
 		}
-		return slices.Compare(a.ContactGroups, b.ContactGroups)
+		if x := slices.Compare(a.ContactGroups, b.ContactGroups); x != 0 {
+			return x
+		}
+		return compareEscalationTimes(&a.EscalationTime, &b.EscalationTime)
 	}); err != nil {
 		return "", err
 	}
@@ -591,6 +598,9 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		if x := slices.Compare(a.MatchesPorts, b.MatchesPorts); x != 0 {
 			return x
 		}
+		if x := cmp.Or(cmp.Compare(a.PortsPattern, b.PortsPattern), cmp.Compare(a.NotOS, b.NotOS)); x != 0 {
+			return x
+		}
 		if x := cmp.Compare(a.MatchesBanner, b.MatchesBanner); x != 0 {
 			return x
 		}
@@ -616,6 +626,15 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 	}
 	sum := h.Sum(nil)
 	return hex.EncodeToString(sum), nil
+}
+
+func compareEscalationTimes(a, b *domain.EscalationTime) int {
+	return cmp.Or(
+		cmp.Compare(a.Name, b.Name),
+		cmp.Compare(a.FirstNotificationTime, b.FirstNotificationTime),
+		cmp.Compare(a.LastNotificationTime, b.LastNotificationTime),
+		compareBools(a.KeepsInterval, b.KeepsInterval),
+	)
 }
 
 func compareBools(a, b bool) int {

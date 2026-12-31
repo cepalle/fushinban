@@ -264,7 +264,23 @@ func (h Host) Clone() Host {
 	cp.RetainStatusInformation = CloneBoolPtr(h.RetainStatusInformation)
 	cp.RetainNonStatusInformation = CloneBoolPtr(h.RetainNonStatusInformation)
 	cp.CustomVars = CloneStringMap(h.CustomVars)
+	cp.Labels = CloneStrings(h.Labels)
+	cp.ObjectOptions = h.ObjectOptions.clone()
+	cp.Templates = CloneStrings(h.Templates)
 	return cp
+}
+
+func (o ObjectOptions) clone() ObjectOptions {
+	if o.BusinessRuleOptions != nil {
+		rule := *o.BusinessRuleOptions
+		o.BusinessRuleOptions = &rule
+	}
+	if o.Snapshot != nil {
+		snap := *o.Snapshot
+		snap.Criteria = CloneStrings(snap.Criteria)
+		o.Snapshot = &snap
+	}
+	return o
 }
 
 // Clone returns a deep copy of Service with all slices and maps independently allocated.
@@ -286,6 +302,8 @@ func (s Service) Clone() Service {
 	cp.RetainStatusInformation = CloneBoolPtr(s.RetainStatusInformation)
 	cp.RetainNonStatusInformation = CloneBoolPtr(s.RetainNonStatusInformation)
 	cp.CustomVars = CloneStringMap(s.CustomVars)
+	cp.Labels = CloneStrings(s.Labels)
+	cp.ObjectOptions = s.ObjectOptions.clone()
 	return cp
 }
 

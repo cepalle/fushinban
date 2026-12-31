@@ -365,7 +365,7 @@ func TestUnknownVsWarningSeverityConsistency(t *testing.T) {
 		{"2 of: h,ok, h,warn, h,unk", domain.ServiceWarning},
 		{"2 of: h,ok, h,unk, h,crit", domain.ServiceUnknown},
 		{"!h,unk", domain.ServiceUnknown},
-		{"!h,warn", domain.ServiceOK},
+		{"!h,warn", domain.ServiceWarning},
 	}
 	for _, tc := range cases {
 		ast, err := Parse(tc.expr)

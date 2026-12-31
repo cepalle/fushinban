@@ -144,7 +144,7 @@ func renderNormalizedBlock(
 			continue
 		}
 
-		if b.Type == "service" && lk == "check_command" && strings.HasPrefix(strings.ToLower(v), "bp_rule!") {
+		if (b.Type == "host" || b.Type == "service") && lk == "check_command" && strings.HasPrefix(strings.ToLower(v), "bp_rule!") {
 			expr := strings.TrimSpace(v[len("bp_rule!"):])
 			report.Conversions = append(report.Conversions, MigrationItem{
 				Severity: "converted",
@@ -220,7 +220,8 @@ func renderNormalizedBlock(
 		case "stalking_options":
 			mergeListEntry("stalking_options", v)
 			continue
-		case "check_interval", "retry_interval", "notification_interval", "first_notification_delay":
+		case "check_interval", "retry_interval", "notification_interval", "first_notification_delay",
+			"snapshot_interval", "first_notification_time", "last_notification_time":
 			nv := scaleIntervalValue(v, intervalScale)
 			setEntry(lk, nv)
 			continue
@@ -303,8 +304,11 @@ func renderNormalizedBlock(
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "define %s {\n", b.Type)
 	for _, e := range entries {
-		pad := max(maxKey-len(e.key)+1, 1)
-		fmt.Fprintf(&sb, "    %s%s%s\n", e.key, strings.Repeat(" ", pad), e.val)
+		pad := strings.Repeat(" ", max(maxKey-len(e.key)+1, 1))
+		// A directive that is repeated has a line for each value.
+		for line := range strings.SplitSeq(e.val, "\n") {
+			fmt.Fprintf(&sb, "    %s\n", strings.TrimRight(e.key+pad+line, " "))
+		}
 	}
 	sb.WriteString("}\n")
 	return sb.String()

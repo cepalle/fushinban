@@ -252,6 +252,12 @@ func TestMigrate_CanonicalAndTemplateFileBucketsMatchObjectSpecs(t *testing.T) {
 	last_notification 2
 	escalation_period 24x7
 }`,
+		"escalation": `define escalation {
+	escalation_name late
+	first_notification_time 60
+	last_notification_time 0
+	contacts base-contact
+}`,
 		"hostextinfo": `define hostextinfo {
 	host_name base-host-1
 	notes ext-host-note

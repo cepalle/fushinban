@@ -468,6 +468,16 @@ define service {
 	last_notification 2
 	escalation_period 24x7
 }`,
+		"escalation": `define escalation {
+	escalation_name late
+	first_notification_time 60
+	escalation_period 24x7
+}
+define host {
+	host_name escalated-host
+	max_check_attempts 1
+	escalations late
+}`,
 		"hostextinfo": `define hostextinfo {
 	host_name base-host-1
 	notes ext-host-note

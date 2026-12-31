@@ -65,6 +65,8 @@ type GlobalSettings struct {
 	LogInitialStates                 *bool          `json:"log_initial_states,omitempty"`
 	LogExternalCommands              *bool          `json:"log_external_commands,omitempty"`
 	LogPassiveChecks                 *bool          `json:"log_passive_checks,omitempty"`
+	NoEventHandlersDuringDowntimes   *bool          `json:"no_event_handlers_during_downtimes,omitempty"`
+	TimeoutExitStatus                *int           `json:"timeout_exit_status,omitempty"`
 }
 
 // Clone returns a deep copy of GlobalSettings.
@@ -108,5 +110,7 @@ func (g GlobalSettings) Clone() GlobalSettings {
 	cp.LogInitialStates = CloneBoolPtr(g.LogInitialStates)
 	cp.LogExternalCommands = CloneBoolPtr(g.LogExternalCommands)
 	cp.LogPassiveChecks = CloneBoolPtr(g.LogPassiveChecks)
+	cp.NoEventHandlersDuringDowntimes = CloneBoolPtr(g.NoEventHandlersDuringDowntimes)
+	cp.TimeoutExitStatus = CloneIntPtr(g.TimeoutExitStatus)
 	return cp
 }

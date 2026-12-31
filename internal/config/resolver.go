@@ -45,12 +45,38 @@ type objectBuilder struct {
 	sdepBlocks     []*RawBlock
 	hescBlocks     []*RawBlock
 	sescBlocks     []*RawBlock
+	escBlocks      []*RawBlock
 	hostExtBlocks  []*RawBlock
 	svcExtBlocks   []*RawBlock
 
 	seenDiscoveryRules map[string]bool
 	seenSatellites     map[string]bool
 	targetIdx          *hostTargetIndex
+
+	flap commonFlapThresholds
+	// commandDefaults are what objects take from their check_command.
+	commandDefaults map[string]commandDefaults
+	// serviceRules are what hosts ask for their services.
+	serviceRules map[string]*hostServiceRules
+	// hostEscalations and serviceEscalations are the escalations that objects name.
+	hostEscalations    map[string][]string
+	serviceEscalations map[domain.ServiceKey][]string
+	// serviceOrigins tells which definition gave each service.
+	serviceOrigins map[domain.ServiceKey]*serviceOrigin
+	// serviceMasters holds the service_dependencies directives.
+	serviceMasters map[domain.ServiceKey][]string
+	// ruleOptions are the notification options that business rules give to their objects.
+	ruleOptions map[domain.ServiceKey]ruleNotificationOptions
+	// hostGroupRealms are the realms that host groups give to their members.
+	hostGroupRealms map[string]string
+}
+
+// commonFlapThresholds are the flap thresholds of the objects that have none.
+type commonFlapThresholds struct{ hostLow, hostHigh, serviceLow, serviceHigh float64 }
+
+type commandDefaults struct {
+	pollerTag string
+	timeout   time.Duration
 }
 
 func extractHostTemplates(blocks []*RawBlock) map[string]bool {
@@ -102,6 +128,13 @@ func newObjectBuilder(raw *RawConfig, hostTemplates map[string]bool) *objectBuil
 		intervalUnit:       time.Second,
 		seenDiscoveryRules: make(map[string]bool),
 		seenSatellites:     make(map[string]bool),
+		commandDefaults:    make(map[string]commandDefaults),
+		serviceRules:       make(map[string]*hostServiceRules),
+		hostEscalations:    make(map[string][]string),
+		serviceEscalations: make(map[domain.ServiceKey][]string),
+		serviceMasters:     make(map[domain.ServiceKey][]string),
+		ruleOptions:        make(map[domain.ServiceKey]ruleNotificationOptions),
+		hostGroupRealms:    make(map[string]string),
 	}
 
 	if raw.IntervalLength > 0 {
@@ -131,10 +164,17 @@ func newObjectBuilder(raw *RawConfig, hostTemplates map[string]bool) *objectBuil
 		})
 	}
 	cfg.GlobalSettings = parseGlobalSettings(raw.GlobalSettings, globalErr)
+	b.flap = commonFlapThresholds{
+		hostLow:     parseGlobalFloat(raw.GlobalSettings, "low_host_flap_threshold", 5, globalErr),
+		hostHigh:    parseGlobalFloat(raw.GlobalSettings, "high_host_flap_threshold", 20, globalErr),
+		serviceLow:  parseGlobalFloat(raw.GlobalSettings, "low_service_flap_threshold", 5, globalErr),
+		serviceHigh: parseGlobalFloat(raw.GlobalSettings, "high_service_flap_threshold", 20, globalErr),
+	}
 	for _, msg := range globalSettingsWithoutEffect(raw.GlobalSettings, globalErr) {
 		b.warns = append(b.warns, ValidationIssue{Severity: "warning", Object: "global", Message: msg})
 	}
 
+	b.warns = append(b.warns, checkGlobalDirectives(raw.GlobalSettings)...)
 	return b
 }
 
@@ -230,6 +270,23 @@ func parseGlobalIntVal(settings map[string]string, key string, onErr func(msg st
 		return *p
 	}
 	return 0
+}
+
+// parseGlobalFloat reads a percentage. Like Nagios, 0 means the usual value.
+func parseGlobalFloat(settings map[string]string, key string, fallback float64, onErr func(msg string)) float64 {
+	raw := strings.TrimSpace(settings[key])
+	if raw == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(f) || f < 0 || f > 100 {
+		onErr(fmt.Sprintf("invalid percentage for global directive %s: %q", key, raw))
+		return fallback
+	}
+	if f == 0 {
+		return fallback
+	}
+	return f
 }
 
 func parseGlobalServiceState(settings map[string]string, key string, onErr func(msg string)) string {
@@ -340,6 +397,8 @@ func parseGlobalSettings(settings map[string]string, onErr func(msg string)) dom
 		LogInitialStates:                 parseGlobalBool(settings, "log_initial_states", onErr),
 		LogExternalCommands:              parseGlobalBool(settings, "log_external_commands", onErr),
 		LogPassiveChecks:                 parseGlobalBool(settings, "log_passive_checks", onErr),
+		NoEventHandlersDuringDowntimes:   parseGlobalBool(settings, "no_event_handlers_during_downtimes", onErr),
+		TimeoutExitStatus:                parseGlobalInt(settings, "timeout_exit_status", onErr),
 	}
 }
 
@@ -383,6 +442,9 @@ func (b *objectBuilder) build(blocks []*RawBlock) (*CompiledConfig, []Validation
 	// Pass 3: Services (target expansion, duplicate_foreach, bp_rule, servicegroup linking).
 	b.buildServices()
 	b.svcBlocks = nil
+	b.reportUnusedOverrides()
+	b.buildBusinessRules()
+	b.addInternalCommands()
 
 	// Pass 3.5: Non-destructive hostextinfo / serviceextinfo metadata overlays.
 	b.applyExtInfo()
@@ -395,6 +457,7 @@ func (b *objectBuilder) build(blocks []*RawBlock) (*CompiledConfig, []Validation
 	b.sdepBlocks = nil
 	b.hescBlocks = nil
 	b.sescBlocks = nil
+	b.escBlocks = nil
 	b.targetIdx = nil
 
 	return b.cfg, b.issues, b.warns
@@ -458,6 +521,28 @@ func getBool(b *RawBlock, key string, fallback bool, onErr func(msg string)) boo
 		}
 		return fallback
 	}
+}
+
+// getRawList splits a list whose empty items mean something.
+func getRawList(b *RawBlock, key string) []string {
+	v := getStr(b, key)
+	if v == "" {
+		return nil
+	}
+	items := strings.Split(v, ",")
+	for i := range items {
+		items[i] = strings.TrimSpace(items[i])
+	}
+	return items
+}
+
+// getAnyList merges the lists of a directive that has several names.
+func getAnyList(b *RawBlock, keys ...string) []string {
+	out := getList(b, keys[0])
+	for _, k := range keys[1:] {
+		out = mergeUniqueLists(out, getList(b, k))
+	}
+	return out
 }
 
 func parseIntDir(b *RawBlock, key string, fallback int, onErr func(msg string)) int {

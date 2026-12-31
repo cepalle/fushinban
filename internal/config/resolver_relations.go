@@ -21,7 +21,7 @@ func (b *objectBuilder) applyExtInfo() {
 
 func (b *objectBuilder) applyHostExtInfo() {
 	for _, blk := range b.hostExtBlocks {
-		targets := b.targetIdx.expand(getList(blk, "host_name"), mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups")))
+		targets := b.expandTargets(blk.Type, blk)
 		if len(targets) == 0 {
 			b.addErr("hostextinfo", blk, "hostextinfo matches no hosts")
 			continue
@@ -71,7 +71,7 @@ func (b *objectBuilder) applyServiceExtInfo() {
 			b.addErr("serviceextinfo", blk, "missing service_description")
 			continue
 		}
-		targets := b.targetIdx.expand(getList(blk, "host_name"), mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups")))
+		targets := b.expandTargets(blk.Type, blk)
 		if len(targets) == 0 {
 			b.addErr("serviceextinfo:"+desc, blk, "serviceextinfo matches no hosts")
 			continue
@@ -146,6 +146,8 @@ func (b *objectBuilder) buildRelations() {
 	b.buildServiceDependencies()
 	b.buildHostEscalations()
 	b.buildServiceEscalations()
+	b.buildServiceMasters()
+	b.buildNamedEscalations()
 }
 
 // failureCriteria reads when a dependency holds back the "execution" of checks or the
@@ -156,8 +158,8 @@ func failureCriteria(blk *RawBlock, what string) []string {
 
 func (b *objectBuilder) buildHostDependencies() {
 	for _, blk := range b.hdepBlocks {
-		masters := b.targetIdx.expand(getList(blk, "host_name"), mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups")))
-		dependents := b.targetIdx.expand(getList(blk, "dependent_host_name"), mergeUniqueLists(getList(blk, "dependent_hostgroup_name"), getList(blk, "dependent_hostgroups")))
+		masters := b.expandTargets(blk.Type, blk)
+		dependents := b.expandHosts(blk.Type, blk, "dependent_host_name", "dependent_hostgroup_name", "dependent_hostgroups")
 		if len(masters) == 0 || len(dependents) == 0 {
 			b.addWarn("hostdependency", blk, "hostdependency matches no master or dependent hosts")
 			continue
@@ -223,7 +225,7 @@ func (b *objectBuilder) buildServiceDependencies() {
 			masterKeys = b.expandServiceGroupKeys(masterGroups)
 		}
 		if len(msPatterns) > 0 {
-			masters := b.targetIdx.expand(getList(blk, "host_name"), mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups")))
+			masters := b.expandTargets(blk.Type, blk)
 			if len(masters) == 0 && len(masterKeys) == 0 {
 				b.addWarn("servicedependency", blk, "servicedependency matches no master hosts")
 				continue
@@ -248,7 +250,7 @@ func (b *objectBuilder) buildServiceDependencies() {
 		}
 		var dependents []string
 		if !sameHost && len(dsPatterns) > 0 && (len(depHostNames) > 0 || len(depHostGroups) > 0) {
-			dependents = b.targetIdx.expand(depHostNames, depHostGroups)
+			dependents = b.expandHosts(blk.Type, blk, "dependent_host_name", "dependent_hostgroup_name", "dependent_hostgroups")
 			if len(dependents) == 0 && len(staticDepKeys) == 0 {
 				b.addWarn("servicedependency", blk, "servicedependency matches no dependent hosts")
 				continue
@@ -452,34 +454,19 @@ func expandServiceDescriptionsWithMatcher(hostName string, patterns []string, ge
 
 func (b *objectBuilder) buildHostEscalations() {
 	for _, blk := range b.hescBlocks {
-		targets := b.targetIdx.expand(getList(blk, "host_name"), mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups")))
+		targets := b.expandTargets(blk.Type, blk)
 		if len(targets) == 0 {
 			b.addWarn("hostescalation", blk, "hostescalation matches no hosts")
 			continue
 		}
 		hescErr := func(msg string) { b.addErr("hostescalation", blk, msg) }
-		firstN := parseIntDir(blk, "first_notification", 1, hescErr)
-		lastN := parseIntDir(blk, "last_notification", 0, hescErr)
-		notifInt := parseDurationDirAny(blk, []string{"notification_interval"}, 30*time.Minute, b.intervalUnit, hescErr)
-		escPeriod := getStr(blk, "escalation_period")
-		escOpts := getList(blk, "escalation_options")
-		contacts := getList(blk, "contacts")
-		cgroups := mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups"))
+		terms := b.readEscalation(blk, 30*time.Minute, hescErr)
 		for _, h := range targets {
 			if len(b.cfg.HostEscs) >= maxRelationEdges() {
 				b.addErr("hostescalation", blk, fmt.Sprintf("hostescalation expansion exceeds limit of %d entries", maxRelationEdges()))
 				return
 			}
-			b.cfg.HostEscs = append(b.cfg.HostEscs, domain.HostEscalation{
-				HostName:             h,
-				FirstNotification:    firstN,
-				LastNotification:     lastN,
-				NotificationInterval: notifInt,
-				EscalationPeriod:     escPeriod,
-				EscalationOptions:    cloneStringSlice(escOpts),
-				Contacts:             cloneStringSlice(contacts),
-				ContactGroups:        cloneStringSlice(cgroups),
-			})
+			b.cfg.HostEscs = append(b.cfg.HostEscs, terms.forHost(h))
 		}
 	}
 }
@@ -508,7 +495,7 @@ func (b *objectBuilder) buildServiceEscalations() {
 			keys = b.expandServiceGroupKeys(svcGroups)
 		}
 		if len(sdPatterns) > 0 {
-			targets := b.targetIdx.expand(getList(blk, "host_name"), mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups")))
+			targets := b.expandTargets(blk.Type, blk)
 			if len(targets) == 0 && len(keys) == 0 {
 				b.addWarn("serviceescalation:"+rawSD, blk, "serviceescalation matches no hosts")
 				continue
@@ -524,13 +511,7 @@ func (b *objectBuilder) buildServiceEscalations() {
 			continue
 		}
 		sescErr := func(msg string) { b.addErr("serviceescalation:"+rawSD, blk, msg) }
-		firstN := parseIntDir(blk, "first_notification", 1, sescErr)
-		lastN := parseIntDir(blk, "last_notification", 0, sescErr)
-		notifInt := parseDurationDirAny(blk, []string{"notification_interval"}, 30*time.Minute, b.intervalUnit, sescErr)
-		escPeriod := getStr(blk, "escalation_period")
-		escOpts := getList(blk, "escalation_options")
-		contacts := getList(blk, "contacts")
-		cgroups := mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups"))
+		terms := b.readEscalation(blk, 30*time.Minute, sescErr)
 		seen := make(map[domain.ServiceKey]struct{}, len(keys))
 		for _, k := range keys {
 			if _, dup := seen[k]; dup {
@@ -541,17 +522,7 @@ func (b *objectBuilder) buildServiceEscalations() {
 				b.addErr("serviceescalation:"+rawSD, blk, fmt.Sprintf("serviceescalation expansion exceeds limit of %d entries", maxRelationEdges()))
 				return
 			}
-			b.cfg.ServiceEscs = append(b.cfg.ServiceEscs, domain.ServiceEscalation{
-				HostName:             k.HostName,
-				ServiceDescription:   k.Description,
-				FirstNotification:    firstN,
-				LastNotification:     lastN,
-				NotificationInterval: notifInt,
-				EscalationPeriod:     escPeriod,
-				EscalationOptions:    cloneStringSlice(escOpts),
-				Contacts:             cloneStringSlice(contacts),
-				ContactGroups:        cloneStringSlice(cgroups),
-			})
+			b.cfg.ServiceEscs = append(b.cfg.ServiceEscs, terms.forService(k))
 		}
 	}
 }

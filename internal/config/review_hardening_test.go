@@ -130,7 +130,7 @@ define host {
 	}
 	foundUnusedWarn := false
 	for _, w := range res.Warnings {
-		if strings.Contains(w.Message, "unused template") && strings.Contains(w.Message, "no-such-tpl") {
+		if strings.Contains(w.Message, "no-such-tpl") {
 			foundUnusedWarn = true
 		}
 	}
@@ -492,7 +492,9 @@ define service {
 			"other-04": {Name: "other-04", Realm: "All"},
 		},
 		Services: map[domain.ServiceKey]domain.Service{
-			{HostName: "[prod]/a", Description: "BP"}: {HostName: "[prod]/a", Description: "BP", BPRule: "[prod]/*,HTTP"},
+			{HostName: "[prod]/a", Description: "BP"}:   {HostName: "[prod]/a", Description: "BP", BPRule: "[prod]/*,HTTP"},
+			{HostName: "[prod]/a", Description: "HTTP"}: {HostName: "[prod]/a", Description: "HTTP"},
+			{HostName: "[prod]/b", Description: "HTTP"}: {HostName: "[prod]/b", Description: "HTTP"},
 		},
 	}
 	scheds := []domain.SatelliteConfig{

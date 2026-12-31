@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/macro"
 	"github.com/cepalle/shinken-go/internal/trigger"
@@ -80,6 +79,7 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 	validateTimePeriods(cfg, addErr)
 	validateCommandsAndRules(cfg, addErr, addWarn)
 	validateDependencies(cfg, addErr, addWarn)
+	validateBusinessRules(cfg, addErr, addWarn)
 	validateGroupsAndRealms(cfg, addErr)
 	validateEscalations(cfg, addErr)
 	validateIllegalObjectNames(cfg, addErr)
@@ -131,7 +131,9 @@ func validateIllegalObjectNames(cfg *CompiledConfig, addErr func(obj, msg string
 
 func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIssue, addErr, addWarn func(obj, msg string)) {
 	validateHost := func(name string, h domain.Host, pushErr, pushWarn func(obj, msg string)) {
-		if h.CheckCommand != "" {
+		if h.BPRule != "" {
+			// see validateBusinessRules
+		} else if h.CheckCommand != "" {
 			cmdName := commandNameOf(h.CheckCommand)
 			if _, ok := cfg.Commands[cmdName]; !ok {
 				pushErr("host:"+name, fmt.Sprintf("unknown check_command %q", cmdName))
@@ -149,6 +151,7 @@ func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIs
 				pushErr("host:"+name, fmt.Sprintf("unknown notification_period %q", h.NotificationPeriod))
 			}
 		}
+		validateObjectOptions(cfg, &h.ObjectOptions, validHostStateOpts, func() string { return "host:" + name }, pushErr)
 		for _, p := range h.Parents {
 			if p == name {
 				pushErr("host:"+name, "host cannot list itself as a parent")
@@ -279,6 +282,22 @@ func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIs
 	}
 }
 
+func validateObjectOptions(cfg *CompiledConfig, o *domain.ObjectOptions, states map[string]bool, getObj func() string, pushErr func(obj, msg string)) {
+	checkPeriod := func(directive, name string) {
+		if _, ok := cfg.TimePeriod[name]; name != "" && !ok {
+			pushErr(getObj(), fmt.Sprintf("unknown %s %q", directive, name))
+		}
+	}
+	checkPeriod("maintenance_period", o.MaintenancePeriod)
+	if s := o.Snapshot; s != nil {
+		checkPeriod("snapshot_period", s.Period)
+		if name := commandNameOf(s.Command); cfg.Commands[name].Name == "" {
+			pushErr(getObj(), fmt.Sprintf("unknown snapshot_command %q", name))
+		}
+		validateOptionLetters(s.Criteria, states, "snapshot_criteria", getObj, pushErr)
+	}
+}
+
 func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIssue, addErr, addWarn func(obj, msg string)) {
 	validateService := func(key domain.ServiceKey, s domain.Service, pushErr, pushWarn func(obj, msg string)) {
 		obj := ""
@@ -292,9 +311,7 @@ func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]Validatio
 			pushErr(getObj(), fmt.Sprintf("unknown host %q", s.HostName))
 		}
 		if s.BPRule != "" {
-			if _, err := bprule.Parse(s.BPRule); err != nil {
-				pushErr(getObj(), fmt.Sprintf("invalid bp_rule %q: %v", s.BPRule, err))
-			}
+			// see validateBusinessRules
 		} else if s.CheckCommand != "" {
 			cmdName := commandNameOf(s.CheckCommand)
 			if _, ok := cfg.Commands[cmdName]; !ok {
@@ -313,6 +330,7 @@ func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]Validatio
 				pushErr(getObj(), fmt.Sprintf("unknown notification_period %q", s.NotificationPeriod))
 			}
 		}
+		validateObjectOptions(cfg, &s.ObjectOptions, validServiceStateOpts, getObj, pushErr)
 		for _, c := range s.Contacts {
 			if _, ok := cfg.Contacts[c]; !ok {
 				pushErr(getObj(), fmt.Sprintf("unknown contact %q", c))
@@ -736,9 +754,6 @@ func validateDependencies(cfg *CompiledConfig, addErr, addWarn func(obj, msg str
 	if cycle := detectServiceDepCycle(cfg.ServiceDeps); len(cycle) > 0 {
 		addErr("servicedependencies", fmt.Sprintf("circular servicedependency: %s", strings.Join(cycle, " -> ")))
 	}
-	if cycle := detectBPRuleCycle(cfg.Services); len(cycle) > 0 {
-		addErr("bp_rules", fmt.Sprintf("circular bp_rule dependency: %s", strings.Join(cycle, " -> ")))
-	}
 	if cycle := detectServiceParentCycle(cfg.Services); len(cycle) > 0 {
 		addErr("services", fmt.Sprintf("circular service parent relationship: %s", strings.Join(cycle, " -> ")))
 	}
@@ -928,118 +943,6 @@ func detectServiceDepCycle(deps []domain.ServiceDependency) []string {
 	}
 	for k := range adj {
 		sort.Strings(adj[k])
-	}
-	return detectStringGraphCycle(adj)
-}
-
-func detectBPRuleCycle(services map[domain.ServiceKey]domain.Service) []string {
-	var bpServices []domain.ServiceKey
-	for k, s := range services {
-		if strings.TrimSpace(s.BPRule) != "" {
-			bpServices = append(bpServices, k)
-		}
-	}
-	if len(bpServices) == 0 {
-		return nil
-	}
-	adj := make(map[string][]string, len(bpServices))
-	var byHost map[string][]string
-	getByHost := func() map[string][]string {
-		if byHost == nil {
-			byHost = make(map[string][]string)
-			for k := range services {
-				byHost[k.HostName] = append(byHost[k.HostName], k.Description)
-			}
-			for h := range byHost {
-				sort.Strings(byHost[h])
-			}
-		}
-		return byHost
-	}
-	var allHosts []string
-	getAllHosts := func() []string {
-		if allHosts == nil {
-			allHosts = make([]string, 0, len(getByHost()))
-			for h := range getByHost() {
-				allHosts = append(allHosts, h)
-			}
-			sort.Strings(allHosts)
-		}
-		return allHosts
-	}
-
-	var collectRefs func(node bprule.Node, out map[string]struct{})
-	collectRefs = func(node bprule.Node, out map[string]struct{}) {
-		switch n := node.(type) {
-		case bprule.RefNode:
-			if n.ServicePattern == "" {
-				return
-			}
-			hasWildHost := strings.ContainsAny(n.HostPattern, "*?")
-			hasWildSvc := strings.ContainsAny(n.ServicePattern, "*?")
-			if !hasWildHost && !hasWildSvc {
-				key := domain.ServiceKey{HostName: n.HostPattern, Description: n.ServicePattern}
-				if _, ok := services[key]; ok {
-					out[key.String()] = struct{}{}
-				}
-				return
-			}
-			var hosts []string
-			if hasWildHost {
-				for _, h := range getAllHosts() {
-					if bprule.MatchGlob(n.HostPattern, h) {
-						hosts = append(hosts, h)
-					}
-				}
-			} else {
-				hosts = []string{n.HostPattern}
-			}
-			bh := getByHost()
-			for _, h := range hosts {
-				for _, desc := range bh[h] {
-					if !hasWildSvc {
-						if desc == n.ServicePattern {
-							out[domain.ServiceKey{HostName: h, Description: desc}.String()] = struct{}{}
-						}
-					} else if bprule.MatchGlob(n.ServicePattern, desc) {
-						out[domain.ServiceKey{HostName: h, Description: desc}.String()] = struct{}{}
-					}
-				}
-			}
-		case bprule.NotNode:
-			collectRefs(n.Inner, out)
-		case bprule.AndNode:
-			for _, it := range n.Items {
-				collectRefs(it, out)
-			}
-		case bprule.OrNode:
-			for _, it := range n.Items {
-				collectRefs(it, out)
-			}
-		case bprule.ThresholdNode:
-			for _, it := range n.Items {
-				collectRefs(it, out)
-			}
-		}
-	}
-
-	for _, k := range bpServices {
-		node, err := bprule.Parse(services[k].BPRule)
-		if err != nil {
-			continue // syntax error already reported
-		}
-		refs := make(map[string]struct{})
-		collectRefs(node, refs)
-		if len(refs) == 0 {
-			continue
-		}
-		from := k.String()
-		list := make([]string, 0, len(refs))
-		for r := range refs {
-			list = append(list, r)
-		}
-		sort.Strings(list)
-		adj[from] = list
 	}
 	return detectStringGraphCycle(adj)
 }
