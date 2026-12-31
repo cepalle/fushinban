@@ -690,6 +690,31 @@ func detectSourceFormat(raw *config.RawConfig) string {
 	return "nagios"
 }
 
+func isDatabaseModule(modType string) bool {
+	for _, kind := range []string{"retention", "pickle", "sqlite", "mongodb", "ndodb", "merlin", "couchdb", "redis", "memcache"} {
+		if strings.Contains(modType, kind) {
+			return true
+		}
+	}
+	return false
+}
+
+// databaseFor tells which SHINKEN_DATABASE_URL replaces a module that kept data.
+func databaseFor(modType string) string {
+	switch {
+	case strings.Contains(modType, "mongodb"):
+		return "MongoDB, as a replica set (SHINKEN_DATABASE_URL=mongodb://...)"
+	case strings.Contains(modType, "oracle"):
+		return "Oracle (SHINKEN_DATABASE_URL=oracle://...)"
+	case strings.Contains(modType, "mysql"), strings.Contains(modType, "merlin"), strings.Contains(modType, "ndodb"):
+		return "MySQL or MariaDB (SHINKEN_DATABASE_URL=mysql://... or mariadb://...)"
+	case strings.Contains(modType, "sqlite"):
+		return "SQLite, for all-in-one only (SHINKEN_DATABASE_URL=sqlite:/path/to/file), or any other database"
+	default:
+		return "the database (SHINKEN_DATABASE_URL): PostgreSQL, MySQL, MariaDB, MongoDB, Oracle, or SQLite for all-in-one"
+	}
+}
+
 func handleLegacyModule(b *config.RawBlock, report *MigrationReport) {
 	name := defaultStr(getStr(b, "module_name"), "unnamed-module")
 	modType := strings.ToLower(defaultStr(getStr(b, "module_type"), name))
@@ -701,8 +726,8 @@ func handleLegacyModule(b *config.RawBlock, report *MigrationReport) {
 		mapped = "Built-in Broker Livestatus (HTTP POST /api/v1/livestatus + TCP :6557)"
 	case strings.Contains(modType, "webui") || strings.Contains(lowerName, "webui") || strings.Contains(lowerName, "thruk"):
 		mapped = "Built-in React 19 + TypeScript NOC Console (web :8085)"
-	case strings.Contains(modType, "retention") || strings.Contains(modType, "pickle") || strings.Contains(modType, "sqlite") || strings.Contains(modType, "mongodb"):
-		mapped = "Built-in PostgreSQL 16 state & Scheduler retention hydration (SHINKEN_DATABASE_URL)"
+	case isDatabaseModule(modType):
+		mapped = "State, history and retention in " + databaseFor(modType)
 	case strings.Contains(modType, "nsca") || strings.Contains(lowerName, "nsca"):
 		mapped = "Built-in Receiver binary NSCA v3 server (--nsca-addr :5667)"
 	case strings.Contains(modType, "named_pipe") || strings.Contains(modType, "named-pipe") || strings.Contains(lowerName, "commandfile"):
@@ -724,9 +749,9 @@ func handleLegacyModule(b *config.RawBlock, report *MigrationReport) {
 	case strings.Contains(modType, "influx"):
 		mapped = "Built-in Broker module `influxdb` (enable via SHINKEN_BROKER_MODULES=influxdb)"
 	case strings.Contains(modType, "npcd") || strings.Contains(modType, "pnp"):
-		mapped = "Built-in PostgreSQL perfdata_points + hourly rollups (perfdata_hourly) + Prometheus /metrics"
+		mapped = "Built-in measurements and hourly averages in the database + Prometheus /metrics"
 	case strings.Contains(modType, "log"):
-		mapped = "Built-in structured slog + PostgreSQL state_history & audit_log"
+		mapped = "Built-in structured slog + history and audit log in the database"
 	case strings.Contains(modType, "ldap") || strings.Contains(modType, "active_directory") || strings.Contains(modType, "auth"):
 		mapped = "Built-in JWT/RBAC Users CRUD + OIDC/OAuth2 SSO (SHINKEN_OIDC_*)"
 	}
