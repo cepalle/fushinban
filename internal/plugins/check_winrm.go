@@ -136,9 +136,13 @@ func winrmFaultText(fault *winrmNode) string {
 	return ""
 }
 
+// wqlQuotes writes the quotes of a query as they are. Windows cuts it at the first one written as a
+// character reference.
+var wqlQuotes = strings.NewReplacer("&#39;", "'", "&#34;", `"`)
+
 // query runs a WQL query and returns its rows.
 func (c *winrmClient) query(ctx context.Context, wql string) ([]winrmRow, error) {
-	root, err := c.request(ctx, winrmEnumerate, `<n:Enumerate><w:OptimizeEnumeration/><w:MaxElements>200</w:MaxElements><w:Filter Dialect="http://schemas.microsoft.com/wbem/wsman/1/WQL">`+xmlText(wql)+`</w:Filter></n:Enumerate>`)
+	root, err := c.request(ctx, winrmEnumerate, `<n:Enumerate><w:OptimizeEnumeration/><w:MaxElements>200</w:MaxElements><w:Filter Dialect="http://schemas.microsoft.com/wbem/wsman/1/WQL">`+wqlQuotes.Replace(xmlText(wql))+`</w:Filter></n:Enumerate>`)
 	var rows []winrmRow
 	for {
 		if err != nil {

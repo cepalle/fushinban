@@ -275,7 +275,8 @@ func fakeWinRM(rows map[string][]string) http.HandlerFunc {
 			return
 		}
 		for class, items := range rows {
-			if !strings.Contains(body, "FROM "+class) {
+			// Windows does not understand a query whose quotes are character references.
+			if !strings.Contains(body, "FROM "+class) || strings.Contains(body, "&#") {
 				continue
 			}
 			content := ""
@@ -427,6 +428,7 @@ func TestCheckWinRM_Live(t *testing.T) {
 		{"--mode services --name WinRM", 0, "1 services checked"},
 		{"--mode uptime", 0, "started "},
 		{"--mode query --query 'SELECT Name, ProcessId FROM Win32_Service'", 0, " results"},
+		{`--mode query --query "SELECT Name FROM Win32_Service WHERE Name='WinRM' AND ProcessId > 0 AND ProcessId < 4000000000"`, 0, "1 results"},
 		{"--mode query --query 'SELECT * FROM Win32_NoSuchClass'", 2, "WINDOWS CRITICAL"},
 	})
 }
