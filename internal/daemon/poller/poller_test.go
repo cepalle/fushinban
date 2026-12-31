@@ -135,14 +135,14 @@ func TestPoller_LeaseExecuteSubmitAndStats(t *testing.T) {
 	defer schedUS.Close()
 
 	p, err := New(Options{
-		Name:    "poller-eu",
-		Realm:   "Europe",
-		Address: "127.0.0.1",
-		Port:    7771,
-		Token:   tok,
-		Workers: 4,
-		Runner:  plugins.NewHybridRunner(),
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Name:       "poller-eu",
+		Realm:      "Europe",
+		Address:    "127.0.0.1",
+		Port:       7771,
+		Token:      tok,
+		MaxPlugins: 4,
+		Runner:     plugins.NewHybridRunner(),
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		t.Fatalf("poller.New: %v", err)
@@ -301,7 +301,7 @@ func TestPoller_PerSchedulerFlushIsolation(t *testing.T) {
 	p, err := New(Options{
 		Name:         "poller-iso",
 		Token:        tok,
-		Workers:      4,
+		MaxPlugins:   4,
 		DrainTimeout: 300 * time.Millisecond,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -420,7 +420,7 @@ func TestPoller_GracefulDrain_CompletesInFlightAndDiscardsQueued(t *testing.T) {
 			var out []domain.CheckRequest
 			if !leased {
 				leased = true
-				// 1 worker -> chk-1 runs immediately, chk-2 sits queued in jobs.
+				// One slot: chk-1 runs immediately, chk-2 waits for it.
 				out = []domain.CheckRequest{
 					{ID: "chk-1", ObjectType: domain.ObjectHost, HostName: "h1", CommandLine: "dummy", Timeout: 5 * time.Second},
 					{ID: "chk-2", ObjectType: domain.ObjectHost, HostName: "h2", CommandLine: "dummy", Timeout: 5 * time.Second},
@@ -447,7 +447,7 @@ func TestPoller_GracefulDrain_CompletesInFlightAndDiscardsQueued(t *testing.T) {
 	p, err := New(Options{
 		Name:         "poller-drain",
 		Token:        tok,
-		Workers:      1,
+		MaxPlugins:   1,
 		DrainTimeout: 2 * time.Second,
 		Runner:       runner,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -487,7 +487,7 @@ func TestPoller_GracefulDrain_CompletesInFlightAndDiscardsQueued(t *testing.T) {
 		t.Fatal("timed out waiting for chk-1 to start")
 	}
 
-	// Trigger SIGTERM shutdown while chk-1 is running and chk-2 is queued in jobs.
+	// Trigger SIGTERM shutdown while chk-1 is running and chk-2 waits.
 	cancel()
 	time.Sleep(60 * time.Millisecond)
 	// Allow chk-1 to complete cleanly within DrainTimeout.
@@ -553,7 +553,7 @@ func TestPoller_GracefulDrain_NeverSubmitsAbortedProbeOnTimeout(t *testing.T) {
 	p, err := New(Options{
 		Name:         "poller-abort",
 		Token:        tok,
-		Workers:      2,
+		MaxPlugins:   2,
 		DrainTimeout: 120 * time.Millisecond,
 		Runner:       runner,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -607,107 +607,6 @@ func TestPoller_GracefulDrain_NeverSubmitsAbortedProbeOnTimeout(t *testing.T) {
 	info := p.Info()
 	if info.Stats.ChecksInFlight != 0 || info.Stats.ChecksExecuted != 0 {
 		t.Fatalf("unexpected stats after aborted drain: %+v", info.Stats)
-	}
-}
-
-func TestPoller_FairRotatingSlotDivision(t *testing.T) {
-	// Unit verification of distributeSlots invariant across edge cases.
-	for _, tc := range []struct {
-		freeSlots, workers, n int
-	}{
-		{freeSlots: 1, workers: 8, n: 4},
-		{freeSlots: 2, workers: 8, n: 5},
-		{freeSlots: 7, workers: 8, n: 3},
-		{freeSlots: 100, workers: 16, n: 2},
-	} {
-		totals := make([]int, tc.n)
-		for tick := uint64(0); tick < uint64(tc.n); tick++ {
-			q := distributeSlots(tc.freeSlots, tc.workers, tc.n, tick)
-			sum := 0
-			for i, v := range q {
-				if v < 0 || v > tc.workers {
-					t.Fatalf("invalid quota %d for %+v", v, tc)
-				}
-				sum += v
-				totals[i] += v
-			}
-			if sum > tc.freeSlots {
-				t.Fatalf("over-leased: sum=%d > freeSlots=%d for %+v (quotas=%v)", sum, tc.freeSlots, tc, q)
-			}
-		}
-		// Over exactly n ticks, every scheduler must receive identical total capacity.
-		for i := 1; i < tc.n; i++ {
-			if totals[i] != totals[0] {
-				t.Fatalf("unfair rotation across %d ticks for %+v: totals=%v", tc.n, tc, totals)
-			}
-		}
-	}
-
-	// End-to-end pollOnce verification across 3 schedulers with freeSlots=2 (< len(targets)).
-	const tok = "poller-slot-tok"
-	var (
-		mu        sync.Mutex
-		tickSum   int
-		hitCounts = make([]int, 3)
-	)
-	servers := make([]*httptest.Server, 3)
-	endpoints := make([]rpc.PeerEndpoint, 3)
-	for i := range servers {
-		idx := i
-		servers[i] = httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			var req rpc.LeaseChecksRequest
-			_ = rpc.DecodeJSON(r, &req)
-			mu.Lock()
-			tickSum += req.Max
-			hitCounts[idx] += req.Max
-			mu.Unlock()
-			rpc.WriteJSON(w, http.StatusOK, rpc.LeaseChecksResponse{})
-		})))
-		defer servers[i].Close()
-		h, p := hostPortOf(t, servers[i])
-		endpoints[i] = rpc.PeerEndpoint{
-			Name: "sched-" + strconv.Itoa(i), Role: domain.RoleScheduler, Realm: "All", Address: h, Port: p, Active: true,
-		}
-	}
-
-	d, err := New(Options{
-		Name:    "poller-slots",
-		Token:   tok,
-		Workers: 4,
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	if err != nil {
-		t.Fatalf("poller.New: %v", err)
-	}
-	d.mu.Lock()
-	d.active = true
-	d.schedulers = endpoints
-	d.mu.Unlock()
-
-	// Channel capacity 4 with 2 occupied -> freeSlots == 2 across 3 schedulers.
-	jobs := make(chan job, 4)
-	jobs <- job{schedURL: "dummy"}
-	jobs <- job{schedURL: "dummy"}
-
-	for tick := range 3 {
-		mu.Lock()
-		tickSum = 0
-		mu.Unlock()
-		d.pollOnce(context.Background(), jobs)
-		mu.Lock()
-		if tickSum != 2 {
-			mu.Unlock()
-			t.Fatalf("tick %d: expected total leased max == 2 (<= freeSlots), got %d", tick, tickSum)
-		}
-		mu.Unlock()
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	for _, c := range hitCounts {
-		if c != 2 {
-			t.Fatalf("expected fair rotation (each scheduler gets 2 total across 3 ticks), got %v", hitCounts)
-		}
 	}
 }
 
@@ -972,10 +871,10 @@ func TestPoller_DecoupledPollingBlackholedScheduler(t *testing.T) {
 	defer schedHealthy.Close()
 
 	d, err := New(Options{
-		Name:    "poller-decoupled",
-		Token:   tok,
-		Workers: 4,
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Name:       "poller-decoupled",
+		Token:      tok,
+		MaxPlugins: 4,
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		t.Fatalf("poller.New: %v", err)

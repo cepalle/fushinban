@@ -70,8 +70,8 @@ spec:
             - {{ printf "$(POD_NAME).%s-poller-headless" $fullname | quote }}
             - --port
             - {{ .Values.poller.port | quote }}
-            - --workers
-            - {{ .Values.poller.workers | quote }}
+            - --max-plugins
+            - {{ .Values.poller.maxPlugins | default .Values.poller.workers | default 0 | quote }}
           ports:
             - name: rpc
               containerPort: {{ .Values.poller.port }}

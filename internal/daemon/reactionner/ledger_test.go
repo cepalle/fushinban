@@ -73,7 +73,7 @@ func TestReactionner_SameAlertOfferedAgainIsSentOnce(t *testing.T) {
 
 	notif := &blockingNotifier{started: make(chan string, 16), release: make(chan struct{})}
 	close(notif.release)
-	d, err := New(Options{Name: "r", Token: tok, Workers: 4, Notifier: notif, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	d, err := New(Options{Name: "r", Token: tok, MaxAlerts: 4, Notifier: notif, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}

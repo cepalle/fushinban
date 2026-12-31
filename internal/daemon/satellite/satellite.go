@@ -14,8 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/sync/errgroup"
-
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
@@ -153,8 +151,8 @@ func UpdateMaxEpoch(target *atomic.Int64, candidate int64) int64 {
 
 // DistributeSlots splits freeSlots across n targets so sum(quotas) <= freeSlots,
 // distributing the remainder starting at a rotating round-robin offset so all
-// schedulers get fair turns when freeSlots < n.
-func DistributeSlots(freeSlots, workers, n int, offset uint64) []int {
+// schedulers get fair turns when freeSlots < n. No target gets more than most.
+func DistributeSlots(freeSlots, most, n int, offset uint64) []int {
 	if freeSlots <= 0 || n <= 0 {
 		return nil
 	}
@@ -168,8 +166,8 @@ func DistributeSlots(freeSlots, workers, n int, offset uint64) []int {
 		if i < rem {
 			q++
 		}
-		if workers > 0 && q > workers {
-			q = workers
+		if most > 0 && q > most {
+			q = most
 		}
 		quotas[idx] = q
 	}
@@ -227,243 +225,6 @@ func EpochsForSchedulerURL(leaderEpoch int64, schedulers []rpc.PeerEndpoint, sch
 	return leaderEpoch, schedEpoch
 }
 
-// PollState tracks in-flight asynchronous lease RPC reservations per scheduler URL.
-type PollState struct {
-	mu       sync.Mutex
-	inFlight map[string]int
-	reserved int
-	wg       sync.WaitGroup
-}
-
-// NewPollState initializes a PollState tracker.
-func NewPollState() *PollState {
-	return &PollState{inFlight: make(map[string]int)}
-}
-
-// Dispatch launches bounded non-blocking lease RPCs per idle active scheduler so
-// a single blackholed Scheduler cannot stall healthy peers.
-func (ps *PollState) Dispatch(
-	ctx context.Context,
-	freeSlots int,
-	workers int,
-	targets []string,
-	cursor *atomic.Uint64,
-	pollFn func(ctx context.Context, schedURL string, maxLease int),
-) {
-	if ctx.Err() != nil || len(targets) == 0 {
-		return
-	}
-	ps.mu.Lock()
-	idleTargets := make([]string, 0, len(targets))
-	for _, u := range targets {
-		if ps.inFlight[u] == 0 {
-			idleTargets = append(idleTargets, u)
-		}
-	}
-	available := freeSlots - ps.reserved
-	if available <= 0 || len(idleTargets) == 0 {
-		ps.mu.Unlock()
-		return
-	}
-	quotas := DistributeSlots(available, workers, len(idleTargets), cursor.Add(1)-1)
-	for i, u := range idleTargets {
-		maxLease := quotas[i]
-		if maxLease <= 0 {
-			continue
-		}
-		schedURL := u
-		ps.inFlight[schedURL] = maxLease
-		ps.reserved += maxLease
-		ps.wg.Go(func() {
-			defer func() {
-				ps.mu.Lock()
-				ps.reserved -= maxLease
-				delete(ps.inFlight, schedURL)
-				ps.mu.Unlock()
-			}()
-			pollFn(ctx, schedURL, maxLease)
-		})
-	}
-	ps.mu.Unlock()
-}
-
-// Wait blocks until all in-flight asynchronous lease RPCs finish.
-func (ps *PollState) Wait() {
-	ps.wg.Wait()
-}
-
-// PollOnce performs a bounded parallel lease sweep across targets.
-func PollOnce(
-	ctx context.Context,
-	freeSlots int,
-	workers int,
-	targets []string,
-	cursor *atomic.Uint64,
-	logger *slog.Logger,
-	waitErrMsg string,
-	pollFn func(ctx context.Context, schedURL string, maxLease int),
-) {
-	if ctx.Err() != nil || freeSlots <= 0 || len(targets) == 0 {
-		return
-	}
-	quotas := DistributeSlots(freeSlots, workers, len(targets), cursor.Add(1)-1)
-	var g errgroup.Group
-	g.SetLimit(16)
-	for i, u := range targets {
-		maxLease := quotas[i]
-		if maxLease <= 0 {
-			continue
-		}
-		schedURL := u
-		g.Go(func() error {
-			pollFn(ctx, schedURL, maxLease)
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil && logger != nil {
-		logger.Warn(waitErrMsg, "err", err)
-	}
-}
-
-// RunWorkerPool runs workers consuming jobs until ctx is canceled, then drains
-// unstarted queued items into discardFn, waits up to drainTimeout for in-flight work before
-// canceling execCtx, and finally flushes results with a bounded grace window.
-func RunWorkerPool[J any](
-	ctx context.Context,
-	jobs chan J,
-	workers int,
-	pollPeriod time.Duration,
-	drainTimeout time.Duration,
-	tickFn func(ctx context.Context, jobs chan J, ps *PollState),
-	execFn func(execCtx context.Context, job J),
-	discardFn func(job J),
-	closeFlusher func(),
-	cancelFlush func(),
-	cancelExec func(),
-) {
-	refillCh := make(chan struct{}, 1)
-	halfWorkers := workers / 2
-	var jobsConsumed atomic.Uint64
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for {
-				if ctx.Err() != nil {
-					return
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case j, ok := <-jobs:
-					if !ok {
-						return
-					}
-					// Re-check ctx because select chooses pseudo-randomly when
-					// both ctx.Done() and jobs are ready simultaneously.
-					if ctx.Err() != nil {
-						discardFn(j)
-						return
-					}
-					jobsConsumed.Add(1)
-					execFn(ctx, j)
-					if len(jobs) <= halfWorkers {
-						select {
-						case refillCh <- struct{}{}:
-						default:
-						}
-					}
-				}
-			}
-		})
-	}
-
-	ps := NewPollState()
-	backoff := NewAdaptivePollBackoff(pollPeriod, 0)
-	timer := time.NewTimer(backoff.Current())
-	defer timer.Stop()
-
-	resetTimer := func(d time.Duration) {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-		timer.Reset(d)
-	}
-
-	const minRefillGap = 20 * time.Millisecond
-	var (
-		lastTick     time.Time
-		lastConsumed uint64
-	)
-
-loop:
-	for {
-		select {
-		case <-ctx.Done():
-			break loop
-		case <-timer.C:
-			consumed := jobsConsumed.Load()
-			hadWork := consumed != lastConsumed || len(jobs) > 0
-			lastConsumed = consumed
-			if hadWork {
-				backoff.Reset()
-			} else {
-				backoff.RecordIdle()
-			}
-			lastTick = time.Now()
-			tickFn(ctx, jobs, ps)
-			timer.Reset(backoff.Current())
-		case <-refillCh:
-			lastConsumed = jobsConsumed.Load()
-			backoff.Reset()
-			now := time.Now()
-			if early := minRefillGap - now.Sub(lastTick); early > 0 {
-				resetTimer(early) // quick jobs must not wait for the next regular tick
-				continue
-			}
-			lastTick = now
-			tickFn(ctx, jobs, ps)
-			resetTimer(backoff.Current())
-		}
-	}
-
-	ps.Wait()
-
-	// Discard any unstarted queued jobs so shutdown never starts fresh work.
-drainJobs:
-	for {
-		select {
-		case j := <-jobs:
-			discardFn(j)
-		default:
-			break drainJobs
-		}
-	}
-	close(jobs)
-
-	workersDone := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(workersDone)
-	}()
-
-	drainTimer := time.NewTimer(drainTimeout)
-	select {
-	case <-workersDone:
-		drainTimer.Stop()
-	case <-drainTimer.C:
-		cancelExec()
-		<-workersDone
-	}
-
-	flushGrace := max(min(drainTimeout, maxFlushGrace), minFlushGrace)
-	flushTimer := time.AfterFunc(flushGrace, cancelFlush)
-	closeFlusher()
-	flushTimer.Stop()
-}
-
 // ResultHubConfig parameterizes a generic per-scheduler micro-batching ResultHub.
 type ResultHubConfig[T any] struct {
 	RunCtx         context.Context
@@ -495,7 +256,7 @@ type ResultHubConfig[T any] struct {
 
 // ResultHub manages independent bounded queues and flush goroutines per
 // scheduler URL so a slow or degraded scheduler never head-of-line blocks
-// healthy peers or wedges worker goroutines.
+// healthy peers or wedges the jobs.
 type ResultHub[T any] struct {
 	cfg        ResultHubConfig[T]
 	oneShotSem chan struct{}

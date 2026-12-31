@@ -92,8 +92,8 @@ Sauf `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` et `SHINKEN_MEMLIMIT_RATIO`, chaq
 | `SHINKEN_ARBITER_URLS` | Adresses des Arbiters, pour le Broker | |
 | `SHINKEN_ARBITER_URL` | La même chose avec un seul Arbiter | |
 | `SHINKEN_BROKER_REALM_FILTER` | Le Broker n'enregistre que son propre royaume | `false` |
-| `SHINKEN_POLLER_WORKERS` | [Contrôles exécutés en même temps](./scaling.md#les-workers-des-pollers) | Selon les processeurs et la mémoire |
-| `SHINKEN_REACTIONNER_WORKERS` | Alertes envoyées en même temps | `16` |
+| `SHINKEN_MAX_PLUGINS` | [Plugins externes exécutés en même temps](./scaling.md#les-contrôles-exécutés-en-même-temps). Son ancien nom, `SHINKEN_POLLER_WORKERS`, fonctionne encore | Selon les processeurs et la mémoire |
+| `SHINKEN_MAX_ALERTS` | Alertes envoyées en même temps. Son ancien nom, `SHINKEN_REACTIONNER_WORKERS`, fonctionne encore | `16` |
 | `SHINKEN_TAGS` | `poller_tag` ou `reactionner_tag` servi par le démon | |
 | `SHINKEN_POLLER_TAGS`, `SHINKEN_REACTIONNER_TAGS` | La même chose, pour `all-in-one` | |
 | `SHINKEN_RPC_BASE_PORT` | Premier port interne de `all-in-one` | `17770` |

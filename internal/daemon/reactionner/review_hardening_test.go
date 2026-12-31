@@ -102,8 +102,7 @@ func TestReactionner_OutboundRoleTokenGzipAndWaitMs(t *testing.T) {
 	d.schedulers = []rpc.PeerEndpoint{ep}
 	d.mu.Unlock()
 
-	jobs := make(chan actionJob, 8)
-	d.pollOnce(context.Background(), jobs)
+	d.leaseFrom(context.Background(), sched.URL, 8)
 
 	// Send a large action result (>1 KiB) to verify GzipRequests: true compresses the body.
 	hub := newSchedulerActionHub(d, context.Background(), context.Background(), actionQueueCapacity)
@@ -134,7 +133,7 @@ func TestReactionner_OutboundRoleTokenGzipAndWaitMs(t *testing.T) {
 	dFast.active = true
 	dFast.schedulers = []rpc.PeerEndpoint{ep}
 	dFast.mu.Unlock()
-	dFast.pollOnce(context.Background(), jobs)
+	dFast.leaseFrom(context.Background(), sched.URL, 8)
 
 	mu.Lock()
 	defer mu.Unlock()

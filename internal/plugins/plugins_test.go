@@ -893,3 +893,30 @@ func TestCheckNRPE_RealTCPAndTLSMockServer(t *testing.T) {
 		t.Fatalf("NRPE TLS CRITICAL unexpected: %+v", resTLSCrit)
 	}
 }
+
+func TestIsExternal(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "check_http"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	with := NewHybridRunner(WithAllowedPluginDir(dir))
+	without := NewHybridRunner()
+	for _, tc := range []struct {
+		runner *HybridRunner
+		req    domain.CheckRequest
+		want   bool
+	}{
+		{with, domain.CheckRequest{CommandArgs: []string{"builtin://check_http", "-H", "a"}}, false},
+		{with, domain.CheckRequest{CommandArgs: []string{"check_http"}}, false},
+		{with, domain.CheckRequest{CommandLine: filepath.ToSlash(dir) + "/check_http -H a"}, true}, // replaces the built-in check
+		{with, domain.CheckRequest{CommandArgs: []string{filepath.Join(dir, "check_tcp")}}, false}, // not there: built-in
+		{with, domain.CheckRequest{CommandArgs: []string{filepath.Join(dir, "check_mine")}}, true},
+		{with, domain.CheckRequest{CommandArgs: []string{"check_mine"}}, true},
+		{with, domain.CheckRequest{}, false},
+		{without, domain.CheckRequest{CommandArgs: []string{"check_mine"}}, false}, // refused at once
+	} {
+		if got := tc.runner.IsExternal(tc.req); got != tc.want {
+			t.Errorf("IsExternal(%q %q) = %v", tc.req.CommandLine, tc.req.CommandArgs, got)
+		}
+	}
+}

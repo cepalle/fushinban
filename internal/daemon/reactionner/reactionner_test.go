@@ -302,7 +302,7 @@ func TestReactionner_PerSchedulerFlushIsolation(t *testing.T) {
 	d, err := New(Options{
 		Name:         "reactionner-iso",
 		Token:        tok,
-		Workers:      4,
+		MaxAlerts:    4,
 		DrainTimeout: 300 * time.Millisecond,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -442,7 +442,7 @@ func TestReactionner_GracefulDrain_CompletesInFlightAndDiscardsQueued(t *testing
 	d, err := New(Options{
 		Name:         "reactionner-drain",
 		Token:        tok,
-		Workers:      1,
+		MaxAlerts:    1,
 		DrainTimeout: 2 * time.Second,
 		Notifier:     notif,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -548,7 +548,7 @@ func TestReactionner_GracefulDrain_NeverSubmitsAbortedNotificationOnTimeout(t *t
 	d, err := New(Options{
 		Name:         "reactionner-abort",
 		Token:        tok,
-		Workers:      2,
+		MaxAlerts:    2,
 		DrainTimeout: 120 * time.Millisecond,
 		Notifier:     notif,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -602,73 +602,6 @@ func TestReactionner_GracefulDrain_NeverSubmitsAbortedNotificationOnTimeout(t *t
 	info := d.Info()
 	if info.Stats.ActionsSent != 0 || info.Stats.Errors != 0 {
 		t.Fatalf("expected zero sent/errors for shutdown-aborted notification, got %+v", info.Stats)
-	}
-}
-
-func TestReactionner_FairRotatingSlotDivision(t *testing.T) {
-	const tok = "react-slot-tok"
-	var (
-		mu        sync.Mutex
-		tickSum   int
-		hitCounts = make([]int, 3)
-	)
-	servers := make([]*httptest.Server, 3)
-	endpoints := make([]rpc.PeerEndpoint, 3)
-	for i := range servers {
-		idx := i
-		servers[i] = httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			var req rpc.LeaseActionsRequest
-			_ = rpc.DecodeJSON(r, &req)
-			mu.Lock()
-			tickSum += req.Max
-			hitCounts[idx] += req.Max
-			mu.Unlock()
-			rpc.WriteJSON(w, http.StatusOK, rpc.LeaseActionsResponse{})
-		})))
-		defer servers[i].Close()
-		h, p := hostPortOf(t, servers[i])
-		endpoints[i] = rpc.PeerEndpoint{
-			Name: "sched-" + strconv.Itoa(i), Role: domain.RoleScheduler, Realm: "All", Address: h, Port: p, Active: true,
-		}
-	}
-
-	d, err := New(Options{
-		Name:    "reactionner-slots",
-		Token:   tok,
-		Workers: 4,
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	if err != nil {
-		t.Fatalf("reactionner.New: %v", err)
-	}
-	d.mu.Lock()
-	d.active = true
-	d.schedulers = endpoints
-	d.mu.Unlock()
-
-	jobs := make(chan actionJob, 4)
-	jobs <- actionJob{schedURL: "dummy"}
-	jobs <- actionJob{schedURL: "dummy"}
-
-	for tick := range 3 {
-		mu.Lock()
-		tickSum = 0
-		mu.Unlock()
-		d.pollOnce(context.Background(), jobs)
-		mu.Lock()
-		if tickSum != 2 {
-			mu.Unlock()
-			t.Fatalf("tick %d: expected total leased max == 2 (<= freeSlots), got %d", tick, tickSum)
-		}
-		mu.Unlock()
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	for _, c := range hitCounts {
-		if c != 2 {
-			t.Fatalf("expected fair rotation across 3 ticks, got %v", hitCounts)
-		}
 	}
 }
 
@@ -914,10 +847,10 @@ func TestReactionner_DecoupledPollingBlackholedScheduler(t *testing.T) {
 	defer schedHealthy.Close()
 
 	d, err := New(Options{
-		Name:    "react-decoupled",
-		Token:   tok,
-		Workers: 4,
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Name:      "react-decoupled",
+		Token:     tok,
+		MaxAlerts: 4,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		t.Fatalf("reactionner.New: %v", err)

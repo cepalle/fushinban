@@ -118,7 +118,7 @@ func New(opts Options) (*Daemon, error) {
 		opts.Version = "1.0.0"
 	}
 	if opts.MaxConcurrentForwards <= 0 {
-		opts.MaxConcurrentForwards = max(defaultMaxConcurrentForwards, memlimit.Workers())
+		opts.MaxConcurrentForwards = max(defaultMaxConcurrentForwards, memlimit.Plugins())
 	}
 	logger := opts.Logger.With("daemon", opts.Name, "role", "receiver")
 

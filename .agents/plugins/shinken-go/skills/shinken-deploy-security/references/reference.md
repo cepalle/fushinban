@@ -94,8 +94,8 @@ Except for `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` and `SHINKEN_MEMLIMIT_RATIO
 | `SHINKEN_ARBITER_URLS` | Addresses of the Arbiters, for the Broker | |
 | `SHINKEN_ARBITER_URL` | The same with a single Arbiter | |
 | `SHINKEN_BROKER_REALM_FILTER` | The Broker only stores its own realm | `false` |
-| `SHINKEN_POLLER_WORKERS` | [Checks run at the same time](https://cepalle.github.io/shinken-go/docs/scaling/#workers-of-the-pollers) | From the processors and the memory |
-| `SHINKEN_REACTIONNER_WORKERS` | Alerts sent at the same time | `16` |
+| `SHINKEN_MAX_PLUGINS` | [External plugins run at the same time](https://cepalle.github.io/shinken-go/docs/scaling/#checks-run-at-the-same-time). Its former name, `SHINKEN_POLLER_WORKERS`, still works | From the processors and the memory |
+| `SHINKEN_MAX_ALERTS` | Alerts sent at the same time. Its former name, `SHINKEN_REACTIONNER_WORKERS`, still works | `16` |
 | `SHINKEN_TAGS` | `poller_tag` or `reactionner_tag` served by the daemon | |
 | `SHINKEN_POLLER_TAGS`, `SHINKEN_REACTIONNER_TAGS` | The same, for `all-in-one` | |
 | `SHINKEN_RPC_BASE_PORT` | First internal port of `all-in-one` | `17770` |

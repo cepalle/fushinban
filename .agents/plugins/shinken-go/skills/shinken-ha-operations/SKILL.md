@@ -12,7 +12,7 @@ description: >-
 | Need | Read |
 | --- | --- |
 | Failover, what stops when a part is down, metrics to watch | [high-availability.md](./references/high-availability.md) |
-| How many services, workers, Schedulers, disk space, known limits | [scaling.md](./references/scaling.md) |
+| How many services, checks at the same time, Schedulers, disk space, known limits | [scaling.md](./references/scaling.md) |
 | Database, retention, backup | [storage.md](./references/storage.md) |
 | Livestatus, NSCA, external commands, Prometheus, API | [integrations.md](./references/integrations.md) |
 
@@ -29,7 +29,7 @@ Observe before you change anything:
 | The Web Console shows old data | Results wait for the database | `shinken_ingest_lag_seconds` |
 | No alert leaves | The database is down, and separate roles hold them. They leave when it is back | `shinken_alerts_held` |
 | An alert is *unconfirmed* | The process stopped while sending. It is not sent again on purpose | `shinken_alerts_unconfirmed_total` |
-| Checks are late | Too few workers, or slow plugins | [Slow checks](./references/scaling.md#slow-checks) |
+| Checks are late | Too many external plugins for the Pollers, or slow ones | [Slow checks](./references/scaling.md#slow-checks) |
 | Holes in the charts | Bursts of results | [Known limits](./references/scaling.md#known-limits) |
 | No check starts, `request body too large` | Too many services for one Scheduler | [Several Schedulers](./references/scaling.md#several-schedulers) |
 | A stopped Scheduler is not replaced | No Arbiter is running, or no spare is in its realm | `GET /api/v1/topology` |

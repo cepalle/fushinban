@@ -17,9 +17,13 @@ const (
 	// daemons and the database often run beside it.
 	hostShare = 4
 
-	minWorkers     = 16
-	workersPerCPU  = 16
-	bytesPerWorker = 64 << 20 // an external plugin is a program of its own
+	minPlugins     = 16
+	pluginsPerCPU  = 16
+	bytesPerPlugin = 64 << 20 // an external plugin is a program of its own
+
+	minChecks     = 64
+	checksPerCPU  = 512
+	bytesPerCheck = 1 << 20 // the longest answer a built-in check keeps
 )
 
 var (
@@ -64,12 +68,26 @@ func scale[T int | int64](limit T, budget int64) T {
 	return max(limit, T(scaled))
 }
 
-// Workers returns how many checks may run at the same time by default. Most of them wait for the
-// network, so there are many per processor, as long as the memory allows as many plugins.
-func Workers() int {
-	return workers(runtime.GOMAXPROCS(0), Budget())
+// Plugins returns how many external plugins may run at the same time by default. Most of them wait
+// for the network, so there are many per processor, as long as the memory allows as many programs.
+func Plugins() int {
+	return plugins(runtime.GOMAXPROCS(0), Budget())
 }
 
-func workers(cpus int, budget int64) int {
-	return max(minWorkers, min(cpus*workersPerCPU, int(min(budget/bytesPerWorker, math.MaxInt32))))
+func plugins(cpus int, budget int64) int {
+	return share(cpus, budget, minPlugins, pluginsPerCPU, bytesPerPlugin)
+}
+
+// Checks returns how many built-in checks may run at the same time. They only cost a goroutine and
+// a connection while they wait, but too many starting at once would delay each other.
+func Checks() int {
+	return checks(runtime.GOMAXPROCS(0), Budget())
+}
+
+func checks(cpus int, budget int64) int {
+	return share(cpus, budget, minChecks, checksPerCPU, bytesPerCheck)
+}
+
+func share(cpus int, budget int64, least, perCPU int, bytesPer int64) int {
+	return max(least, min(cpus*perCPU, int(min(budget/bytesPer, math.MaxInt32))))
 }

@@ -25,6 +25,9 @@ const (
 	actionQueueCapacity  = 256
 	defaultDrainTimeout  = satellite.DefaultDrainTimeout
 	pollTickPeriod       = 250 * time.Millisecond
+
+	// DefaultMaxAlerts does not follow the machine: it protects the mail server.
+	DefaultMaxAlerts = 16
 )
 
 type argsNotifier interface {
@@ -42,7 +45,7 @@ type Options struct {
 	TLS          rpc.TLSConfig
 	AuthOptions  rpc.AuthOptions
 	Version      string
-	Workers      int
+	MaxAlerts    int // alerts sent at the same time, 0 for DefaultMaxAlerts
 	PollInterval time.Duration
 	DrainTimeout time.Duration
 	Notifier     plugins.Notifier
@@ -51,8 +54,8 @@ type Options struct {
 }
 
 // Daemon implements the Shinken Reactionner role: leases notification actions
-// and event handlers concurrently from active Schedulers, dispatches them across
-// a bounded worker pool, and returns results via per-scheduler independent flush queues.
+// and event handlers concurrently from active Schedulers, sends a bounded number
+// of them at the same time, and returns results via per-scheduler independent flush queues.
 type Daemon struct {
 	opts      Options
 	clk       clock.Clock
@@ -73,9 +76,8 @@ type Daemon struct {
 	pruneMu        sync.Mutex
 	prunedGen      uint64
 
-	pollCursor atomic.Uint64
-	sent       atomic.Int64
-	errors     atomic.Int64
+	sent   atomic.Int64
+	errors atomic.Int64
 
 	instanceID    string
 	ledger        *ledger
@@ -95,8 +97,8 @@ func New(opts Options) (*Daemon, error) {
 	if opts.Version == "" {
 		opts.Version = "1.0.0"
 	}
-	if opts.Workers <= 0 {
-		opts.Workers = 16
+	if opts.MaxAlerts <= 0 {
+		opts.MaxAlerts = DefaultMaxAlerts
 	}
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = pollTickPeriod
@@ -227,26 +229,26 @@ func (d *Daemon) Run(ctx context.Context) error {
 	flushCtx, flushCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer flushCancel()
 
-	jobs := make(chan actionJob, d.opts.Workers*2)
-	flusher := newSchedulerActionHub(d, ctx, flushCtx, max(actionQueueCapacity, d.opts.Workers*2))
+	flusher := newSchedulerActionHub(d, ctx, flushCtx, max(actionQueueCapacity, d.opts.MaxAlerts*satellite.JobsPerSlot))
 	d.flusher.Store(flusher)
 	defer d.flusher.Store(nil)
 
-	satellite.RunWorkerPool(
-		ctx,
-		jobs,
-		d.opts.Workers,
-		d.opts.PollInterval,
-		d.opts.DrainTimeout,
-		d.dispatchPollTick,
-		func(_ context.Context, j actionJob) {
-			d.executeAction(execCtx, j, flusher)
+	satellite.NewPool(satellite.PoolConfig[actionJob]{
+		Slots:        d.opts.MaxAlerts,
+		TakesSlot:    func(actionJob) bool { return true },
+		PollPeriod:   d.opts.PollInterval,
+		DrainTimeout: d.opts.DrainTimeout,
+		Targets: func() []string {
+			d.ledger.maybeSweep()
+			return d.activePollTargets()
 		},
-		func(j actionJob) { d.returnUnsent(j, flusher) },
-		flusher.closeAndWait,
-		flushCancel,
-		execCancel,
-	)
+		Lease:        d.leaseFrom,
+		Run:          func(j actionJob) { d.executeAction(execCtx, j, flusher) },
+		Discard:      func(j actionJob) { d.returnUnsent(j, flusher) },
+		CancelRun:    execCancel,
+		CloseFlusher: flusher.closeAndWait,
+		CancelFlush:  flushCancel,
+	}).Run(ctx)
 	return nil
 }
 
@@ -313,17 +315,7 @@ func (d *Daemon) activePollTargets() []string {
 	return satellite.ActivePollTargets(active, scheds, d.opts.Realm)
 }
 
-// dispatchPollTick launches bounded non-blocking lease RPCs per idle active
-// scheduler so a single blackholed Scheduler cannot stall healthy peers.
-func (d *Daemon) dispatchPollTick(ctx context.Context, jobs chan actionJob, ps *satellite.PollState) {
-	d.ledger.maybeSweep()
-	targets := d.activePollTargets()
-	ps.Dispatch(ctx, cap(jobs)-len(jobs), d.opts.Workers, targets, &d.pollCursor, func(pCtx context.Context, schedURL string, maxLease int) {
-		d.pollScheduler(pCtx, jobs, schedURL, maxLease)
-	})
-}
-
-func (d *Daemon) pollScheduler(ctx context.Context, jobs chan actionJob, schedURL string, maxLease int) {
+func (d *Daemon) leaseFrom(ctx context.Context, schedURL string, most int) []actionJob {
 	le, se := d.epochsForSchedulerURL(schedURL)
 	waitDur := satellite.LongPollWait(d.opts.PollInterval)
 	// Alerts are ours as soon as the Scheduler answers: a shutdown must not cut the answer
@@ -335,7 +327,7 @@ func (d *Daemon) pollScheduler(ctx context.Context, jobs chan actionJob, schedUR
 		InstanceID:      d.instanceID,
 		Realm:           d.opts.Realm,
 		Tags:            d.opts.Tags,
-		Max:             maxLease,
+		Max:             most,
 		WaitMs:          int(waitDur.Milliseconds()),
 		LeaderEpoch:     le,
 		SchedulerEpoch:  se,
@@ -344,9 +336,10 @@ func (d *Daemon) pollScheduler(ctx context.Context, jobs chan actionJob, schedUR
 		if ctx.Err() == nil {
 			d.errors.Add(1)
 		}
-		return
+		return nil
 	}
 	flusher := d.flusher.Load()
+	jobs := make([]actionJob, 0, len(resp.Actions))
 	for _, act := range resp.Actions {
 		isNew, previous := d.ledger.receive(act.ID)
 		if !isNew {
@@ -355,25 +348,9 @@ func (d *Daemon) pollScheduler(ctx context.Context, jobs chan actionJob, schedUR
 			}
 			continue
 		}
-		job := actionJob{schedURL: schedURL, act: act}
-		if ctx.Err() == nil {
-			select {
-			case jobs <- job:
-				continue
-			case <-ctx.Done():
-			}
-		}
-		if flusher != nil {
-			d.returnUnsent(job, flusher)
-		}
+		jobs = append(jobs, actionJob{schedURL: schedURL, act: act})
 	}
-}
-
-func (d *Daemon) pollOnce(ctx context.Context, jobs chan actionJob) {
-	targets := d.activePollTargets()
-	satellite.PollOnce(ctx, cap(jobs)-len(jobs), d.opts.Workers, targets, &d.pollCursor, d.logger, "lease actions wait error", func(pCtx context.Context, schedURL string, maxLease int) {
-		d.pollScheduler(pCtx, jobs, schedURL, maxLease)
-	})
+	return jobs
 }
 
 func (d *Daemon) Info() domain.DaemonInfo {

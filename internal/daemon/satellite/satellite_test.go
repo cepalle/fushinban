@@ -13,7 +13,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -73,116 +72,6 @@ func TestWriteDecodeError(t *testing.T) {
 		}
 		if body["error"] != "bad json" {
 			t.Fatalf("unexpected error body: %+v", body)
-		}
-	})
-}
-
-func TestRunWorkerPool_DrainsQueuedAndCancelsOnTimeout(t *testing.T) {
-	t.Run("executes jobs and closes flusher cleanly", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		jobs := make(chan int, 8)
-		var executed atomic.Int64
-		var closed atomic.Bool
-		var execCanceled atomic.Bool
-		var flushCanceled atomic.Bool
-		done := make(chan struct{})
-
-		go func() {
-			defer close(done)
-			RunWorkerPool(
-				ctx,
-				jobs,
-				2,
-				5*time.Millisecond,
-				200*time.Millisecond,
-				func(_ context.Context, ch chan int, _ *PollState) {
-					select {
-					case ch <- 1:
-					default:
-					}
-				},
-				func(_ context.Context, _ int) {
-					executed.Add(1)
-					cancel()
-				},
-				func(int) {},
-				func() { closed.Store(true) },
-				func() { flushCanceled.Store(true) },
-				func() { execCanceled.Store(true) },
-			)
-		}()
-
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("RunWorkerPool did not shut down in time")
-		}
-		if executed.Load() == 0 {
-			t.Fatal("expected at least one job executed")
-		}
-		if !closed.Load() {
-			t.Fatal("expected closeFlusher called")
-		}
-		if execCanceled.Load() {
-			t.Fatal("did not expect cancelExec when workers exited before drain timeout")
-		}
-		if flushCanceled.Load() {
-			t.Fatal("did not expect cancelFlush before closeFlusher completed")
-		}
-	})
-
-	t.Run("cancels stuck worker after drain timeout", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		execCtx, execCancel := context.WithCancel(context.Background())
-		defer execCancel()
-
-		jobs := make(chan int, 4)
-		started := make(chan struct{})
-		var closed atomic.Bool
-		done := make(chan struct{})
-
-		go func() {
-			defer close(done)
-			RunWorkerPool(
-				ctx,
-				jobs,
-				1,
-				5*time.Millisecond,
-				30*time.Millisecond,
-				func(_ context.Context, ch chan int, _ *PollState) {
-					select {
-					case ch <- 1:
-					default:
-					}
-				},
-				func(_ context.Context, _ int) {
-					close(started)
-					<-execCtx.Done()
-				},
-				func(int) {},
-				func() { closed.Store(true) },
-				func() {},
-				execCancel,
-			)
-		}()
-
-		select {
-		case <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatal("worker did not start")
-		}
-		cancel()
-
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("RunWorkerPool did not cancel stuck worker")
-		}
-		if execCtx.Err() == nil {
-			t.Fatal("expected execCtx canceled after drain timeout")
-		}
-		if !closed.Load() {
-			t.Fatal("expected closeFlusher called")
 		}
 	})
 }
@@ -547,27 +436,6 @@ func TestResultHub_JitteredRetryBackoffsAndOneShotRetries(t *testing.T) {
 		mu.Unlock()
 		if len(gotDelays) != 4 || gotDelays[0] != 2*time.Millisecond || gotDelays[3] != 8*time.Millisecond {
 			t.Fatalf("unexpected custom backoff sequence: %v", gotDelays)
-		}
-	})
-}
-
-func TestRunWorkerPoolAsksForMoreAsSoonAsQuickJobsEnd(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const workers = 10
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-		defer cancel()
-		var executed atomic.Int64
-		RunWorkerPool(ctx, make(chan int, 2*workers), workers, 200*time.Millisecond, time.Second,
-			func(_ context.Context, jobs chan int, _ *PollState) {
-				for range workers {
-					jobs <- 1
-				}
-			},
-			func(context.Context, int) { executed.Add(1) },
-			func(int) {}, func() {}, func() {}, func() {})
-		// Regular ticks alone, every 200 ms, would give 100 of them.
-		if got := executed.Load(); got < 500 {
-			t.Errorf("%d jobs in 2 s", got)
 		}
 	})
 }

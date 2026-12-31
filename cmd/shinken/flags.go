@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/api"
+	"github.com/cepalle/shinken-go/internal/daemon/reactionner"
 	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/nsca"
@@ -126,7 +127,16 @@ func applyRuntimeMemLimit(logger *slog.Logger) {
 	logger.Info("default limits follow this machine", "memory_mib", memlimit.Budget()>>20, "processors", runtime.GOMAXPROCS(0))
 }
 
-const pollerWorkersUsage = "how many checks run at the same time (0=from the processors and the memory)"
+// addMaxPluginsFlag also accepts the former name of the option, so that an upgrade keeps the value.
+func addMaxPluginsFlag(fs *flag.FlagSet) *int {
+	most := fs.Int("max-plugins", envInt("SHINKEN_MAX_PLUGINS", envInt("SHINKEN_POLLER_WORKERS", 0)), "external plugins run at the same time (0=from the processors and the memory)")
+	fs.IntVar(most, "workers", *most, "former name of --max-plugins")
+	return most
+}
+
+func addMaxAlertsFlag(fs *flag.FlagSet) *int {
+	return fs.Int("max-alerts", envInt("SHINKEN_MAX_ALERTS", envInt("SHINKEN_REACTIONNER_WORKERS", reactionner.DefaultMaxAlerts)), "alerts sent at the same time")
+}
 
 type lateEventsFlag struct{ mib int }
 

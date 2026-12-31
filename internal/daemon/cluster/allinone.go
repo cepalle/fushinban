@@ -67,7 +67,8 @@ type AllInOneOptions struct {
 	Outbox                     store.NotificationOutboxStore
 	Version                    string
 	RPCBasePort                int // 0 selects ephemeral free ports automatically
-	Workers                    int // of the Poller and the Reactionner, 0 for their defaults
+	MaxPlugins                 int // see poller.Options
+	MaxAlerts                  int // see reactionner.Options
 	LateEventsBytes            int64
 	PollerTags                 []string
 	ReactionnerTags            []string
@@ -398,7 +399,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		TLS:         opts.TLS,
 		AuthOptions: opts.AuthOptions,
 		Version:     opts.Version,
-		Workers:     opts.Workers,
+		MaxPlugins:  opts.MaxPlugins,
 		Tags:        append([]string(nil), opts.PollerTags...),
 		Runner:      runner,
 		Logger:      opts.Logger,
@@ -417,7 +418,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		TLS:         opts.TLS,
 		AuthOptions: opts.AuthOptions,
 		Version:     opts.Version,
-		Workers:     opts.Workers,
+		MaxAlerts:   opts.MaxAlerts,
 		Tags:        append([]string(nil), opts.ReactionnerTags...),
 		Notifier:    notifier,
 		Logger:      opts.Logger,

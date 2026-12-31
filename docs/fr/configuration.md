@@ -192,7 +192,7 @@ shinken check-config --config-dir /etc/shinken
 shinken check-config -s --config-dir /etc/shinken
 ```
 
-La commande ne fait que lire les fichiers. Elle se termine par `Configuration OK — zero errors.` et le code de sortie `0`, ou liste les erreurs. Lisez aussi ses avertissements : ils citent les directives sans effet, et les groupes trop gros pour un seul Scheduler. `-s` ajoute le nombre de contrôles par minute, d'où l'on tire le [nombre de workers](./scaling.md#les-workers-des-pollers).
+La commande ne fait que lire les fichiers. Elle se termine par `Configuration OK — zero errors.` et le code de sortie `0`, ou liste les erreurs. Lisez aussi ses avertissements : ils citent les directives sans effet, et les groupes trop gros pour un seul Scheduler. `-s` ajoute le nombre de contrôles par minute, qui aide à [dimensionner votre installation](./scaling.md#dimensionner-votre-installation).
 
 ## Modifier un système en marche
 

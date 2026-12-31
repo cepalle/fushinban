@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -450,6 +451,44 @@ func (r *HybridRunner) initResult(req domain.CheckRequest, start time.Time) doma
 	}
 }
 
+// builtinLocked returns the built-in check a command names, nil if it names a program. A program of
+// the plugin directory replaces the built-in check of the same name when mayReplace is true.
+func (r *HybridRunner) builtinLocked(cmdName string) (fn BuiltinEnvFunc, mayReplace bool) {
+	lookup := strings.ToLower(cmdName)
+	if after, ok := strings.CutPrefix(lookup, "builtin://"); ok {
+		return r.builtins[after], false
+	}
+	if strings.ContainsAny(cmdName, `/\`) || filepath.IsAbs(cmdName) {
+		fn = r.builtins[strings.ToLower(filepath.Base(cmdName))]
+		return fn, fn != nil && r.allowExternal && r.allowedDir != ""
+	}
+	return r.builtins[lookup], false
+}
+
+// IsExternal reports whether a check starts a program, instead of running in this process. It only
+// serves to count them: Execute verifies the program before it starts it.
+func (r *HybridRunner) IsExternal(req domain.CheckRequest) bool {
+	argv := req.CommandArgs
+	if len(argv) == 0 {
+		argv, _ = macro.SplitCommandLine(req.CommandLine) //nolint:errcheck // Execute reports it
+	}
+	if len(argv) == 0 {
+		return false
+	}
+	r.mu.RLock()
+	fn, mayReplace := r.builtinLocked(argv[0])
+	allowExternal, path := r.allowExternal, argv[0]
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(r.allowedDir, path)
+	}
+	r.mu.RUnlock()
+	if mayReplace {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+	return fn == nil && allowExternal
+}
+
 func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckRequest, tokens []string) domain.CheckResult {
 	r.mu.RLock()
 	env := r.env
@@ -461,25 +500,9 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 	cachedEnv := r.cachedEnv
 	cmdName := tokens[0]
 	args := tokens[1:]
-	lookup := strings.ToLower(cmdName)
-	var (
-		builtinFn      BuiltinEnvFunc
-		isBuiltin      bool
-		checkDirBypass bool
-	)
-	if after, ok := strings.CutPrefix(lookup, "builtin://"); ok {
-		lookup = after
-		builtinFn, isBuiltin = r.builtins[lookup]
-	} else if strings.ContainsAny(cmdName, `/\`) || filepath.IsAbs(cmdName) {
-		base := strings.ToLower(filepath.Base(cmdName))
-		if fn, ok := r.builtins[base]; ok {
-			builtinFn, isBuiltin = fn, true
-			checkDirBypass = allowExternal && allowedDir != ""
-		}
-	} else {
-		builtinFn, isBuiltin = r.builtins[lookup]
-	}
+	builtinFn, checkDirBypass := r.builtinLocked(cmdName)
 	r.mu.RUnlock()
+	isBuiltin := builtinFn != nil
 
 	if checkDirBypass {
 		if _, err := confineToDir(allowedDir, cmdName); err == nil {

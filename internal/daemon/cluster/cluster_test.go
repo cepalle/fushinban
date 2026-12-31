@@ -185,7 +185,7 @@ define service {
 		ConfigDir:            tmp,
 		Token:                "test-secret",
 		LivestatusAddr:       "127.0.0.1:0",
-		Workers:              4,
+		MaxPlugins:           4,
 		SuppressImpactAlerts: true,
 		Store:                st,
 		Logger:               logger,
@@ -410,12 +410,12 @@ define host {
 
 	st := newMemoryStore(t)
 	aio, err := NewAllInOne(AllInOneOptions{
-		ConfigDir: tmp,
-		Token:     "mtls-tok",
-		TLS:       generateClusterTestTLS(t),
-		Workers:   2,
-		Store:     st,
-		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ConfigDir:  tmp,
+		Token:      "mtls-tok",
+		TLS:        generateClusterTestTLS(t),
+		MaxPlugins: 2,
+		Store:      st,
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		t.Fatalf("NewAllInOne mTLS: %v", err)
@@ -483,11 +483,11 @@ define host {
 
 	st := newMemoryStore(t)
 	aio, err := NewAllInOne(AllInOneOptions{
-		ConfigDir: tmp,
-		Token:     "shut-tok",
-		Workers:   2,
-		Store:     st,
-		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ConfigDir:  tmp,
+		Token:      "shut-tok",
+		MaxPlugins: 2,
+		Store:      st,
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		t.Fatalf("NewAllInOne: %v", err)
@@ -571,9 +571,9 @@ define host {
 				string(domain.RoleReceiver):    "tok-receiver",
 			},
 		},
-		Workers: 2,
-		Store:   st,
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		MaxPlugins: 2,
+		Store:      st,
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		t.Fatalf("NewAllInOne with per-role tokens: %v", err)

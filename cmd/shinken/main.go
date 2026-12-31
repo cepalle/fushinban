@@ -137,7 +137,7 @@ Subcommands:
   all-in-one         Run all 6 daemons + HTTP API + TCP Livestatus in one process (real loopback RPC)
   arbiter            Run Arbiter daemon (config compiler, dispatch, failover, hot reload)
   scheduler          Run Scheduler daemon (scheduling queues, FSM, bp_rule, impact graph)
-  poller             Run Poller daemon (concurrent check execution workers)
+  poller             Run Poller daemon (runs the checks)
   reactionner        Run Reactionner daemon (alert notification & event handler dispatcher)
   receiver           Run Receiver daemon (passive check & command ingestion)
   broker             Run Broker daemon (brok persistence, SSE stream, HTTP API, TCP Livestatus)
