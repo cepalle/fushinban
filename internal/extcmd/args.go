@@ -75,6 +75,7 @@ var (
 	expiresArg    = unixTime("timestamp", func(c *domain.ExternalCommand) **time.Time { return &c.ExpiresAt })
 	delayArg      = unixTime("notification_time", func(c *domain.ExternalCommand) **time.Time { return &c.DelayUntil })
 	checkTimeArg  = optional(unixTime("check_time", func(c *domain.ExternalCommand) **time.Time { return &c.StartTime }))
+	signalTimeArg = optional(unixTime("when", func(c *domain.ExternalCommand) **time.Time { return &c.StartTime }))
 	notifyArg     = flag("notify", func(c *domain.ExternalCommand) *bool { return &c.Notify })
 	persistentArg = flag("persistent", func(c *domain.ExternalCommand) *bool { return &c.Persistent })
 	deleteArg     = flag("delete", func(c *domain.ExternalCommand) *bool { return &c.Forced })

@@ -80,9 +80,9 @@ func TestQueryHandler(t *testing.T) {
 	}
 	for query, want := range map[string]string{
 		"@core loadctl jobs_max=2": "403: Forbidden", // that is the business of the Pollers
-		"@core restart":            "404: Not Found",
-		"@wproc register name=x":   "404: Not Found",
-		"@nerd subscribe nope":     "400: Bad Request",
+		"@core restart":            "404: Not found",
+		"@wproc register name=x":   "404: Not found",
+		"@nerd subscribe nope":     "400: Bad request",
 	} {
 		c := newQueryClient(t, brk)
 		c.send(query)

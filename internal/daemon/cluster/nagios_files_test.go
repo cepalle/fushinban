@@ -91,11 +91,11 @@ host_perfdata_file_processing_command=keep!host
 
 	st := memory.New()
 	defer st.Close()
-	aio, err := NewAllInOne(AllInOneOptions{ConfigDir: dir, Token: "files-token", Store: st, Logger: quietLogger(), NagiosFiles: true})
+	ctx, cancel := context.WithCancel(t.Context())
+	aio, err := NewAllInOne(AllInOneOptions{ConfigDir: dir, Token: "files-token", Store: st, Logger: quietLogger(), NagiosFiles: true, Stop: cancel})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { defer close(done); _ = aio.Run(ctx) }()
 	stop := func() { cancel(); <-done }
@@ -148,14 +148,18 @@ host_perfdata_file_processing_command=keep!host
 			return err == nil && s.State == domain.ServiceCritical && s.Output == output
 		}
 	}
-	f, err := os.OpenFile(command, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-	if err != nil {
-		t.Fatal(err)
+	send := func(line string) {
+		t.Helper()
+		f, err := os.OpenFile(command, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.WriteString("[1] " + line + "\n")
+		if err != nil || f.Close() != nil {
+			t.Fatal(err)
+		}
 	}
-	_, err = f.WriteString("[1] PROCESS_SERVICE_CHECK_RESULT;web;Load;2;from the command file\n")
-	if err != nil || f.Close() != nil {
-		t.Fatal(err)
-	}
+	send("PROCESS_SERVICE_CHECK_RESULT;web;Load;2;from the command file")
 	wait("the command is carried out", service("from the command file"))
 	write("var/results/cabc", "start_time=1.0\nhost_name=web\nservice_description=Load\nreturn_code=2\noutput=from a file\\n\n")
 	write("var/results/cabc.ok", "")
@@ -163,12 +167,15 @@ host_perfdata_file_processing_command=keep!host
 	wait("the log follows", has("nagios.log", "PASSIVE SERVICE CHECK: web;Load;2;from the command file", "SERVICE ALERT: web;Load;CRITICAL"))
 
 	write("nagios.cfg", main("other.dat"))
-	if _, err := aio.Arbiter.Reload(ctx); err != nil {
-		t.Fatal(err)
-	}
+	send("RESTART_PROGRAM")
 	wait("the new path is in use", has("other.dat", "host_name=web"))
 
-	stop()
+	send("SHUTDOWN_PROGRAM")
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("SHUTDOWN_PROGRAM did not stop the program")
+	}
 	if !has("retention.dat", "host_name=web")() {
 		t.Error("the retention file is not written at the end")
 	}

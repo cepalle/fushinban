@@ -160,6 +160,9 @@ type checkEngine struct {
 	// the register answered.
 	blind       map[checkKey]bool
 	checkWakeCh chan struct{}
+	// lastTick is when the clock was last looked at, and lastSmoothing when checks were spread.
+	lastTick      time.Time
+	lastSmoothing time.Time
 }
 
 // alertCoord owns notification queuing, distributed alert fencing ownership, degraded hydration
@@ -648,6 +651,7 @@ func (d *Daemon) tick() {
 	if d.register != nil {
 		d.register.record(ops)
 	}
+	d.noteClockLocked(fx)
 	if d.active {
 		arbiterLog = d.noteArbiterSilenceLocked(fx.now)
 		prevQueued := d.checkHeapCountLocked() + d.maintenanceChecks.checkHeapCountLocked()
@@ -663,6 +667,7 @@ func (d *Daemon) tick() {
 		d.checkNotificationTimersLocked(fx)
 		d.refreshBIModulationsLocked(fx)
 		d.refreshRuleMacrosLocked(fx)
+		d.smoothScheduleLocked(fx.now)
 		unserved = d.findUnservedTagsLocked(fx.now)
 	}
 	d.shrinkHighChurnLocked()

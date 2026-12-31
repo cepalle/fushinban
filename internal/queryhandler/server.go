@@ -183,12 +183,18 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) {
 		_ = conn.SetReadDeadline(time.Time{})
 		once, answer := s.query(ctx, c, raw)
 		if answer >= 100 {
-			c.Reply(fmt.Sprintf("%d: %s", answer, http.StatusText(answer)))
+			c.Reply(fmt.Sprintf("%d: %s", answer, statusText(answer)))
 		}
 		if once || answer >= 300 || answer < 0 {
 			return
 		}
 	}
+}
+
+// statusText words an answer as Nagios does, with a single capital letter.
+func statusText(code int) string {
+	first, rest, _ := strings.Cut(http.StatusText(code), " ")
+	return strings.TrimSpace(first + " " + strings.ToLower(rest))
 }
 
 // readQuery returns the next query, without what ends it.

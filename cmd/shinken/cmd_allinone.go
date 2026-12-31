@@ -145,6 +145,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		CommandFile:                *cmdFile,
 		CheckResultPath:            *checkResultPath,
 		NagiosFiles:                *nagiosFiles,
+		Stop:                       cancel,
 		Workers:                    workers,
 		QuerySocketServed:          strings.TrimSpace(*querySocket) != "",
 		ArbiterURLs:                splitCSV(*arbURLsRaw),

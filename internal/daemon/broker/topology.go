@@ -188,6 +188,13 @@ func (d *Daemon) SendCommand(ctx context.Context, cmd domain.ExternalCommand) er
 	if cmd.Timestamp.IsZero() {
 		cmd.Timestamp = d.clk.Now() // the same for every Scheduler
 	}
+	if cmd.ForArbiter() {
+		return satellite.SendProgramCommand(d.logger, func() error {
+			return satellite.BroadcastCommand(ctx, d.activeSchedulerURLs(), cmd, d.postCommandToScheduler)
+		}, func() error {
+			return d.withArbiter(ctx, func(url string) error { return d.client.SendCommand(ctx, url, cmd) })
+		})
+	}
 	if cmd.Everywhere() {
 		return satellite.BroadcastCommand(ctx, d.activeSchedulerURLs(), cmd, d.postCommandToScheduler)
 	}

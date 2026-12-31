@@ -61,6 +61,8 @@ type Options struct {
 	// NagiosFiles has the Broker and the Receiver use the files that nagios.cfg names: status.dat,
 	// objects.cache, the log, the command file...
 	NagiosFiles bool
+	// Stop ends the whole program for SHUTDOWN_PROGRAM, nil when the daemons are separate programs.
+	Stop func()
 }
 
 // compiledSnapshot holds an immutable, pre-sorted view of the compiled configuration

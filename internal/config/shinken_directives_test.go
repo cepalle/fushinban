@@ -567,7 +567,7 @@ define broker {
 		t.Fatalf("errors: %+v", res.Errors)
 	}
 	for object, directives := range map[string][]string{
-		"global":    {"auto_reschedule_checks", "enable_predictive_host_dependency_checks", "max_concurrent_checks", "escape_html_tags"},
+		"global":    {"max_concurrent_checks", "escape_html_tags"},
 		"poller:p1": {"min_workers", "max_workers", "processes_by_worker", "passive"},
 		"broker:b1": {"manage_arbiters", "max_check_age"},
 	} {
@@ -580,7 +580,7 @@ define broker {
 		}
 	}
 	for _, w := range res.Warnings {
-		for _, silent := range []string{"data_timeout", "log_long_plugin_output", "enable_predictive_service_dependency_checks"} {
+		for _, silent := range []string{"data_timeout", "log_long_plugin_output", "enable_predictive_host_dependency_checks", "enable_predictive_service_dependency_checks", "auto_reschedule_checks"} {
 			if strings.HasPrefix(w.Message, silent) || (w.Object == "broker:b1" && strings.HasPrefix(w.Message, "passive")) {
 				t.Errorf("unexpected warning: %+v", w)
 			}

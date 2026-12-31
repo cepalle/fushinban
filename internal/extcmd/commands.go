@@ -13,16 +13,6 @@ import (
 // names: past it, a command is a verb, a scope and arguments.
 var commands = buildCommands()
 
-// refused lists the commands that exist in Nagios and are not carried out here, with the reason
-// given to whoever sends them. Accepting them silently would be worse.
-var refused = map[string]string{
-	"RESTART_PROGRAM":        "restart the daemons with the service manager",
-	"RESTART_PROCESS":        "restart the daemons with the service manager",
-	"SHUTDOWN_PROGRAM":       "stop the daemons with the service manager",
-	"SHUTDOWN_PROCESS":       "stop the daemons with the service manager",
-	"READ_STATE_INFORMATION": "the state lives in the Broker store, there is no retention file to read again",
-}
-
 // toggle is a pair of verbs switching something on and off.
 type toggle struct{ on, off domain.ExternalCommandKind }
 
@@ -244,6 +234,12 @@ func buildCommands() map[string]*spec {
 	// Housekeeping.
 	add("PROCESS_FILE", plain(domain.CmdProcessFile), fileArg, deleteArg)
 	add("SAVE_STATE_INFORMATION", on(domain.CmdSaveStateInformation, domain.ScopeProgram, both))
+	add("READ_STATE_INFORMATION", on(domain.CmdReadStateInformation, domain.ScopeProgram, both))
+	restart, shutdown := on(domain.CmdRestartProgram, domain.ScopeProgram, both), on(domain.CmdShutdownProgram, domain.ScopeProgram, both)
+	add("RESTART_PROGRAM", restart, signalTimeArg)
+	add("RESTART_PROCESS", restart, signalTimeArg)
+	add("SHUTDOWN_PROGRAM", shutdown, signalTimeArg)
+	add("SHUTDOWN_PROCESS", shutdown, signalTimeArg)
 	return table
 }
 

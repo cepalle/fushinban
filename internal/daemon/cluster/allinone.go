@@ -62,6 +62,7 @@ type AllInOneOptions struct {
 	CommandFile                string
 	CheckResultPath            string
 	NagiosFiles                bool                  // see arbiter.Options
+	Stop                       func()                // see arbiter.Options
 	QuerySocketServed          bool                  // see broker.Options
 	Workers                    *queryhandler.Workers // see poller.Options
 	ArbiterURLs                []string
@@ -334,6 +335,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Satellites:        sats,
 		ReadOnlyConfig:    opts.ReadOnlyConfig,
 		NagiosFiles:       opts.NagiosFiles,
+		Stop:              opts.Stop,
 		SingleInstance:    true,
 		Store:             opts.Store,
 		Logger:            opts.Logger,

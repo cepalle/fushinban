@@ -270,14 +270,13 @@ func (d *Daemon) applyCheckResultLocked(res domain.CheckResult, pre *precomputed
 	if *st.checkSource != source {
 		*st.checkSource = strings.Clone(source)
 	}
+	wasProblem := st.problem
 	d.evaluateResultLocked(key, &cfg, &res, pre, fx)
 	*st.activeModulations = mergeUniqueStrings(checkMods, *st.activeModulations)
 	d.obsessLocked(key, &cfg, fx)
 
 	st, _ = d.statusLocked(key)
-	if st.problem && !key.isHost() && !cfg.businessRule {
-		d.scheduleOnDemandHostCheckLocked(key.hostName, fx.now)
-	}
+	d.checkRelatedLocked(key, &cfg, &st, wasProblem, fx.now)
 	if d.program.PerformanceData && (cfg.processPerfdata == nil || *cfg.processPerfdata) {
 		if len(res.Perfdata) > 0 {
 			appendPerfdataPending(&fx.pending, key.hostName, key.svcDesc, res.Perfdata, res.CheckTime)

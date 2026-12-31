@@ -76,9 +76,9 @@ func TestQueries(t *testing.T) {
 
 	for query, want := range map[string]string{
 		"#core state\x00": "fine\x00",
-		"@core what\x00":  "400: Bad Request\x00",
+		"@core what\x00":  "400: Bad request\x00",
 		"@nope\x00":       "404: nope: No such handler\x00",
-		"core state\x00":  "400: Bad Request\x00",
+		"core state\x00":  "400: Bad request\x00",
 		"@echo " + strings.Repeat("x", maxQueryBytes) + "\x00": "413: Query too large\x00",
 	} {
 		c, in := dial(t, s)

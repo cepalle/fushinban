@@ -95,7 +95,7 @@ func collectCommandErrorLeaves(err error, out *[]error) {
 
 func (s *Server) writeCommandError(w http.ResponseWriter, r *http.Request, msg string, err error) {
 	switch {
-	case errors.Is(err, errOutOfScope):
+	case errors.Is(err, errOutOfScope), errors.Is(err, errAdminCommand):
 		writeProblemReq(w, r, http.StatusForbidden, "forbidden", err.Error())
 		return
 	case errors.Is(err, errBrokerNotConfigured):

@@ -156,7 +156,8 @@ func (s *Scope) AllowsCommand(cmd domain.ExternalCommand) bool {
 	switch cmd.Kind {
 	case domain.CmdScheduleContactDowntime:
 		return cmd.ContactName != "" && cmd.ContactName == s.contact
-	case domain.CmdCancelContactDowntime, domain.CmdSaveStateInformation, domain.CmdProcessFile:
+	case domain.CmdCancelContactDowntime, domain.CmdSaveStateInformation, domain.CmdReadStateInformation,
+		domain.CmdRestartProgram, domain.CmdShutdownProgram, domain.CmdProcessFile:
 		return false // they ignore the host they may name
 	default:
 	}

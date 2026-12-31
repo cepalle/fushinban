@@ -50,6 +50,9 @@ const (
 	CmdChangeAttribute          ExternalCommandKind = "CHANGE_ATTRIBUTE" // Attribute takes Value
 	CmdChangeModifiedAttributes ExternalCommandKind = "CHANGE_MODIFIED_ATTRIBUTES"
 	CmdSaveStateInformation     ExternalCommandKind = "SAVE_STATE_INFORMATION"
+	CmdReadStateInformation     ExternalCommandKind = "READ_STATE_INFORMATION"
+	CmdRestartProgram           ExternalCommandKind = "RESTART_PROGRAM"
+	CmdShutdownProgram          ExternalCommandKind = "SHUTDOWN_PROGRAM"
 	CmdProcessFile              ExternalCommandKind = "PROCESS_FILE"
 
 	// Kinds that carry their own scope. They stay on the wire for existing clients;
@@ -205,7 +208,7 @@ func (c ExternalCommand) Everywhere() bool {
 	switch c.Kind {
 	case CmdCancelDowntime, CmdCancelDowntimes, CmdDeleteComment:
 		return strings.TrimSpace(c.HostName) == ""
-	case CmdCancelContactDowntime, CmdSaveStateInformation:
+	case CmdCancelContactDowntime, CmdSaveStateInformation, CmdReadStateInformation, CmdRestartProgram, CmdShutdownProgram:
 		return true
 	default:
 	}
@@ -215,6 +218,12 @@ func (c ExternalCommand) Everywhere() bool {
 	case ScopeObject, ScopeHost, ScopeHostTree, ScopeHostChildren:
 	}
 	return false
+}
+
+// ForArbiter reports whether the Arbiter carries out the command, about the program itself. The
+// Schedulers only record it. It takes an administrator to send one.
+func (c ExternalCommand) ForArbiter() bool {
+	return c.Kind == CmdRestartProgram || c.Kind == CmdShutdownProgram
 }
 
 // Flexible reports whether the downtime asked for starts with a problem rather than at StartTime.

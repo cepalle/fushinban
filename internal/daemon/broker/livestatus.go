@@ -47,6 +47,9 @@ func (d *Daemon) LivestatusCommandExecutor() livestatus.CommandExecutor {
 		if err != nil {
 			return err
 		}
+		if cmd.ForArbiter() && !strings.EqualFold(strings.TrimSpace(role), "admin") {
+			return &livestatus.QueryError{Code: 403, Message: "forbidden: " + string(cmd.Kind) + " requires the admin role"}
+		}
 		return d.SendCommand(ctx, cmd)
 	}
 }

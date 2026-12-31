@@ -35,9 +35,6 @@ func ParseExternalCommandWithTime(line string, defaultAuthor string, now time.Ti
 	if name == "" {
 		return domain.ExternalCommand{}, fmt.Errorf("missing command name")
 	}
-	if reason, ok := refused[name]; ok {
-		return domain.ExternalCommand{}, fmt.Errorf("unsupported external command %q: %s", name, reason)
-	}
 	spec, ok := commands[name]
 	if !ok {
 		return domain.ExternalCommand{}, fmt.Errorf("unsupported external command %q", name)

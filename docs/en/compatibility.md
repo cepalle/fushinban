@@ -46,7 +46,7 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 | Area | Supported |
 | --- | --- |
 | Plugins | Exit codes, performance data and [thresholds](./checks.md#thresholds) of Nagios. Your own scripts run unchanged |
-| External commands | 167 external commands, through `nagios.cmd`, the API or Livestatus |
+| External commands | 172 external commands, through `nagios.cmd`, the API or Livestatus |
 | Livestatus | 18 tables, including `statehist` and `log` |
 | NRPE | v2, v3 and v4 |
 | NSCA | v2 and v3 |

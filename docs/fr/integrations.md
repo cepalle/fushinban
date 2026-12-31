@@ -100,7 +100,7 @@ define snmptrap {
 
 ## Commandes externes
 
-167 commandes externes sont prises en charge : acquitter, planifier une maintenance, forcer un contrôle, envoyer un résultat, etc. Envoyez-les au fichier de commandes, par Livestatus, ou avec l'API :
+172 commandes externes sont prises en charge : acquitter, planifier une maintenance, forcer un contrôle, envoyer un résultat, etc. Envoyez-les au fichier de commandes, par Livestatus, ou avec l'API :
 
 ```bash
 curl -X POST https://monitoring.example.com/api/v1/commands/raw \

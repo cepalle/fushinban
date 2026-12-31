@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -98,6 +99,7 @@ type Daemon struct {
 	schedulerEpoch atomic.Int64
 	schedulers     []rpc.PeerEndpoint
 	hostRoutes     map[string]string
+	arbiters       []string      // the active one first
 	maxResultAge   time.Duration // zero keeps files whatever their age
 	files          watchedFiles
 	filesChanged   chan struct{}
@@ -934,6 +936,33 @@ func (d *Daemon) sendCommandWithEpochs(ctx context.Context, targetURL string, cm
 	return d.client.SendCommandRequest(ctx, strings.TrimRight(targetURL, "/"), req)
 }
 
+func arbiterURLs(peers *rpc.PeerDirectory) []string {
+	var out []string
+	if peers.ArbiterURL != "" {
+		out = append(out, strings.TrimRight(peers.ArbiterURL, "/"))
+	}
+	for _, a := range peers.Arbiters {
+		if url := a.BaseURL(); url != "" && !slices.Contains(out, url) {
+			out = append(out, url)
+		}
+	}
+	return out
+}
+
+// sendToArbiter tries the next Arbiter when one is not the active one, or does not answer.
+func (d *Daemon) sendToArbiter(ctx context.Context, cmd domain.ExternalCommand) error {
+	d.mu.RLock()
+	urls := d.arbiters
+	d.mu.RUnlock()
+	err := errors.New("no arbiter is known")
+	for _, url := range urls {
+		if err = d.client.SendCommand(ctx, url, cmd); err == nil || !isRetryableRouteErr(err) {
+			return err
+		}
+	}
+	return err
+}
+
 // ForwardCommand routes an ExternalCommand to the Scheduler owning cmd.HostName,
 // or to all active Schedulers when its targets are not tied to one host.
 // On HTTP 421, 503, or 409, alternate active Schedulers are probed (evicting the
@@ -946,6 +975,17 @@ func (d *Daemon) forwardCommand(ctx context.Context, cmd domain.ExternalCommand,
 	if cmd.Kind == domain.CmdProcessFile {
 		d.errors.Add(1)
 		return domain.ErrProcessFileSource
+	}
+	if cmd.ForArbiter() {
+		err := satellite.SendProgramCommand(d.logger, func() error {
+			return satellite.BroadcastCommand(ctx, d.activeSchedulerURLs(), cmd, func(ctx context.Context, url string, cmd domain.ExternalCommand) error {
+				return d.sendCommandWithEpochs(ctx, url, cmd, leaderEpoch, schedEpoch)
+			})
+		}, func() error { return d.sendToArbiter(ctx, cmd) })
+		if err != nil {
+			d.errors.Add(1)
+		}
+		return err
 	}
 	if cmd.Everywhere() {
 		err := satellite.BroadcastCommand(ctx, d.activeSchedulerURLs(), cmd, func(ctx context.Context, url string, cmd domain.ExternalCommand) error {
@@ -1137,6 +1177,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		d.maxResultAge = defaultMaxCheckResultFileAge
 	}
 	d.setFilesLocked(req.Files)
+	d.arbiters = arbiterURLs(&req.Peers)
 	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
 	if req.Peers.HostRoutes != nil {
 		d.hostRoutes = req.Peers.HostRoutes

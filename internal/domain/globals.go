@@ -28,6 +28,7 @@ type GlobalSettings struct {
 	ServiceCheckTimeoutState         string         `json:"service_check_timeout_state,omitempty"`
 	NotificationTimeout              time.Duration  `json:"notification_timeout,omitempty"`
 	EventHandlerTimeout              time.Duration  `json:"event_handler_timeout,omitempty"`
+	CachedServiceCheckHorizon        time.Duration  `json:"cached_service_check_horizon,omitempty"`
 	CachedHostCheckHorizon           time.Duration  `json:"cached_host_check_horizon,omitempty"`
 	HostDownDisableServiceChecks     *bool          `json:"host_down_disable_service_checks,omitempty"`
 	ServiceSkipCheckDependencyStatus *int           `json:"service_skip_check_dependency_status,omitempty"`
@@ -71,13 +72,21 @@ type GlobalSettings struct {
 	LogCurrentStates                 *bool          `json:"log_current_states,omitempty"`
 	TimeChangeThreshold              time.Duration  `json:"time_change_threshold,omitempty"`
 	RetentionSchedulingHorizon       time.Duration  `json:"retention_scheduling_horizon,omitempty"`
-	LogExternalCommands              *bool          `json:"log_external_commands,omitempty"`
-	LogPassiveChecks                 *bool          `json:"log_passive_checks,omitempty"`
-	NoEventHandlersDuringDowntimes   *bool          `json:"no_event_handlers_during_downtimes,omitempty"`
-	TimeoutExitStatus                *int           `json:"timeout_exit_status,omitempty"`
-	UseLargeInstallationTweaks       *bool          `json:"use_large_installation_tweaks,omitempty"`
-	WebsiteURL                       string         `json:"website_url,omitempty"`
-	Files                            MainFiles      `json:"files,omitzero"`
+	// PredictiveHostDependencyChecks and PredictiveServiceDependencyChecks have the objects that
+	// one depends on checked before its contacts are notified. Not set means yes.
+	PredictiveHostDependencyChecks    *bool `json:"predictive_host_dependency_checks,omitempty"`
+	PredictiveServiceDependencyChecks *bool `json:"predictive_service_dependency_checks,omitempty"`
+	// AutoRescheduleInterval is how often the checks due within AutoRescheduleWindow are spread
+	// evenly over it, 0 for never.
+	AutoRescheduleInterval         time.Duration `json:"auto_reschedule_interval,omitempty"`
+	AutoRescheduleWindow           time.Duration `json:"auto_reschedule_window,omitempty"`
+	LogExternalCommands            *bool         `json:"log_external_commands,omitempty"`
+	LogPassiveChecks               *bool         `json:"log_passive_checks,omitempty"`
+	NoEventHandlersDuringDowntimes *bool         `json:"no_event_handlers_during_downtimes,omitempty"`
+	TimeoutExitStatus              *int          `json:"timeout_exit_status,omitempty"`
+	UseLargeInstallationTweaks     *bool         `json:"use_large_installation_tweaks,omitempty"`
+	WebsiteURL                     string        `json:"website_url,omitempty"`
+	Files                          MainFiles     `json:"files,omitzero"`
 }
 
 // PerfdataExport tells what to do with the performance data of hosts, or of services, besides
@@ -186,6 +195,8 @@ func (g GlobalSettings) Clone() GlobalSettings {
 	cp.LogCurrentStates = CloneBoolPtr(g.LogCurrentStates)
 	cp.LogExternalCommands = CloneBoolPtr(g.LogExternalCommands)
 	cp.LogPassiveChecks = CloneBoolPtr(g.LogPassiveChecks)
+	cp.PredictiveHostDependencyChecks = CloneBoolPtr(g.PredictiveHostDependencyChecks)
+	cp.PredictiveServiceDependencyChecks = CloneBoolPtr(g.PredictiveServiceDependencyChecks)
 	cp.NoEventHandlersDuringDowntimes = CloneBoolPtr(g.NoEventHandlersDuringDowntimes)
 	cp.TimeoutExitStatus = CloneIntPtr(g.TimeoutExitStatus)
 	cp.UseLargeInstallationTweaks = CloneBoolPtr(g.UseLargeInstallationTweaks)
