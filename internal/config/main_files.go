@@ -41,6 +41,9 @@ func mainFiles(settings map[string]string, onErr func(msg string)) domain.MainFi
 		Lock:           get("lock_file"),
 		StatusInterval: parseGlobalTimeout(settings, "status_update_interval", onErr),
 	}
+	if on := parseGlobalBool(settings, "use_syslog", onErr); on != nil {
+		out.Syslog = *on
+	}
 	if keep := parseGlobalBool(settings, "retain_state_information", onErr); keep != nil && !*keep {
 		out.NoRetention = true
 	}

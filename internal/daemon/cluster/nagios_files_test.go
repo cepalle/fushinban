@@ -4,6 +4,7 @@ package cluster
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -154,7 +155,7 @@ host_perfdata_file_processing_command=keep!host
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = f.WriteString("[1] " + line + "\n")
+		_, err = fmt.Fprintf(f, "[%d] %s\n", time.Now().Unix(), line)
 		if err != nil || f.Close() != nil {
 			t.Fatal(err)
 		}

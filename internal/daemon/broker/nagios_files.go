@@ -100,6 +100,9 @@ func (d *Daemon) startNagiosFilesLocked() {
 		}
 		d.startNagiosFileLocked(f.path, f.mod, f.cfg)
 	}
+	if socket := localSyslogSocket(); files.Syslog && socket != "" {
+		d.startNagiosFileLocked(socket, newLocalSyslog(socket), nil)
+	}
 	if err := d.writeLockFileLocked(files.Lock); err != nil {
 		d.nagiosFileFailedLocked(files.Lock, err)
 	}

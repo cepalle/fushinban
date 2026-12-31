@@ -12,6 +12,9 @@ import (
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
+// stopDelay leaves the time to answer.
+const stopDelay = time.Second
+
 var errSeparateDaemons = errors.New("the daemons are separate programs: stop them with the service manager")
 
 // handleCommand carries out the external commands about the program itself. RESTART_PROGRAM reads
@@ -33,8 +36,10 @@ func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 	case cmd.Kind == domain.CmdShutdownProgram && d.opts.Stop != nil:
+		// Whoever sent the command must hear that it was received: otherwise it would send it
+		// again when the program is back.
 		run = func(context.Context) error {
-			d.opts.Stop()
+			time.AfterFunc(stopDelay, d.opts.Stop)
 			return nil
 		}
 	case cmd.Kind == domain.CmdShutdownProgram:
@@ -42,6 +47,11 @@ func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "not a command for the arbiter"})
+		return
+	}
+	if cmd.Kind == domain.CmdShutdownProgram && !cmd.Timestamp.IsZero() && cmd.Timestamp.Before(d.startedAt.Truncate(time.Second)) {
+		d.logger.Warn("ignoring a command sent before this program started", "command", cmd.Kind, "sent", cmd.Timestamp)
+		rpc.WriteOK(w)
 		return
 	}
 	d.logger.Info("external command", "command", cmd.Kind, "author", cmd.Author, "when", cmd.StartTime)

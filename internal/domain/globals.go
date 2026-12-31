@@ -129,6 +129,8 @@ type MainFiles struct {
 	StatusInterval time.Duration `json:"status_interval,omitempty"`
 	// RetentionInterval is the same for the retention file: 0 writes it only at the end.
 	RetentionInterval time.Duration `json:"retention_interval,omitempty"`
+	// Syslog is set when the log also goes to the syslog of the computer.
+	Syslog bool `json:"syslog,omitempty"`
 	// NoRetention is set when the retention file is not wanted.
 	NoRetention bool `json:"no_retention,omitempty"`
 }
