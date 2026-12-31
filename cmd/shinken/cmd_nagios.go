@@ -186,7 +186,7 @@ func startNagiosDaemon(mainFile, dir string, stdout io.Writer) error {
 		}
 		logDir = filepath.Dir(path)
 	}
-	out, err := os.OpenFile(filepath.Join(logDir, "shinken-go.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+	out, err := os.OpenFile(filepath.Join(logDir, "shinken-go.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}

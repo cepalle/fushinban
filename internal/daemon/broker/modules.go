@@ -114,7 +114,7 @@ func (r *moduleRunner) run(ctx context.Context, logger *slog.Logger, errCounter 
 	for {
 		select {
 		case <-ctx.Done():
-			r.finish(logger, errCounter)
+			r.finish(logger, errCounter) //nolint:contextcheck // what is left is written after the end
 			return
 		case item := <-r.queue:
 			r.queuedBytes.Add(-item.bytes)

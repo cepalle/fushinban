@@ -126,7 +126,9 @@ func (w *Workers) serve(c *Conn, options string) int {
 		case "name":
 			wk.name = value
 		case "pid":
-			wk.pid, _ = strconv.Atoi(value)
+			if n, err := strconv.Atoi(value); err == nil {
+				wk.pid = n
+			}
 		case "max_jobs":
 			if n, err := strconv.Atoi(value); err == nil && n > 0 {
 				wk.maxJobs = n
@@ -309,7 +311,7 @@ func readAnswer(res *domain.CheckResult, answer map[string]string, timeout time.
 	if seconds, err := strconv.ParseFloat(answer["runtime"], 64); err == nil && seconds >= 0 {
 		res.ExecutionTimeMs = seconds * 1000
 	}
-	if code, _ := strconv.Atoi(answer["error_code"]); code == timerExpired {
+	if code, err := strconv.Atoi(answer["error_code"]); err == nil && code == timerExpired {
 		res.ExitCode, res.TimedOut = 2, true
 		res.Output, res.Error = fmt.Sprintf("CRITICAL - plugin timed out after %s", timeout), "timeout"
 		return

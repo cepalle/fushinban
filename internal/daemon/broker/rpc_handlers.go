@@ -127,11 +127,11 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	d.mu.Unlock()
 
 	if len(req.Modules) > 0 {
-		if err := d.EnableModules(req.Modules); err != nil {
+		if err := d.EnableModules(req.Modules); err != nil { //nolint:contextcheck // modules live as long as the Broker
 			d.logger.Warn("some pushed broker modules failed to enable", "modules", req.Modules, "err", err)
 		}
 	}
-	d.useNagiosFiles(req.Files)
+	d.useNagiosFiles(req.Files) //nolint:contextcheck // modules live as long as the Broker
 	d.signalSchedulersChanged()
 	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

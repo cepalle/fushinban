@@ -113,7 +113,11 @@ curl -X POST https://monitoring.example.com/api/v1/commands/raw \
 | Interface | Address |
 | --- | --- |
 | JSON CGIs | `/cgi-bin/statusjson.cgi`, `/cgi-bin/objectjson.cgi`, `/cgi-bin/archivejson.cgi`, also under `/nagios`. `?query=help` lists the queries |
-| Query Handler | `--query-socket`, with `@echo`, `@core`, `@wproc` and `@nerd` |
+| Query Handler | `--query-socket`, with `@echo`, `@help`, `@core`, `@wproc` and `@nerd` |
+
+On the Query Handler, `@nerd subscribe servicechecks` gives each check as it ends; `hostchecks` and `opathchecks` exist too. A worker of Nagios can register with `@wproc register`: it then runs checks that start a program, for the Poller of the same process. With separate daemons, give the Poller its own `--query-socket`. A worker that names its `plugin` only gets those.
+
+The files that `nagios.cfg` names can also be [used as Nagios does](./compatibility.md#files-of-nagioscfg).
 
 ## Files for other tools
 

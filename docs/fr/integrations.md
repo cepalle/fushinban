@@ -113,7 +113,11 @@ curl -X POST https://monitoring.example.com/api/v1/commands/raw \
 | Interface | Adresse |
 | --- | --- |
 | CGI JSON | `/cgi-bin/statusjson.cgi`, `/cgi-bin/objectjson.cgi`, `/cgi-bin/archivejson.cgi`, aussi sous `/nagios`. `?query=help` liste les requêtes |
-| Query Handler | `--query-socket`, avec `@echo`, `@core`, `@wproc` et `@nerd` |
+| Query Handler | `--query-socket`, avec `@echo`, `@help`, `@core`, `@wproc` et `@nerd` |
+
+Sur le Query Handler, `@nerd subscribe servicechecks` donne chaque contrôle dès qu'il finit ; `hostchecks` et `opathchecks` existent aussi. Un worker de Nagios peut s'inscrire avec `@wproc register` : il exécute alors des contrôles qui lancent un programme, pour le Poller du même processus. Avec des démons séparés, donnez au Poller son propre `--query-socket`. Un worker qui nomme ses `plugin` ne reçoit que ceux-là.
+
+Les fichiers que `nagios.cfg` désigne peuvent aussi être [utilisés comme le fait Nagios](./compatibility.md#fichiers-de-nagioscfg).
 
 ## Fichiers pour d'autres outils
 

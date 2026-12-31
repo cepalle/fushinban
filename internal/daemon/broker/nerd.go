@@ -90,7 +90,7 @@ func (n *nerd) change(ctx context.Context, d *Daemon, c *queryhandler.Conn, chan
 		return nil
 	}
 	if first {
-		if err := d.registerModule(&nerdModule{nerd: n}, nil); err != nil {
+		if err := d.registerModule(&nerdModule{nerd: n}, nil); err != nil { //nolint:contextcheck // modules live as long as the Broker
 			return err
 		}
 	}

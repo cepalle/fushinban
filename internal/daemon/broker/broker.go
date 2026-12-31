@@ -434,7 +434,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 				return
 			case <-topoTicker.C:
 				d.pollTopology(ctx)
-				d.retryNagiosFiles()
+				d.retryNagiosFiles() //nolint:contextcheck // modules live as long as the Broker
 			}
 		}
 	})

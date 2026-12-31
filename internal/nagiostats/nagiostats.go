@@ -89,8 +89,17 @@ func Read(r io.Reader, now time.Time) (*Stats, error) {
 	return s, lines.Err()
 }
 
+// parse reads a number, 0 for what is not one.
+func parse(value string) float64 {
+	n, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
 func (s *Stats) end(block string, fields map[string]string) {
-	number := func(key string) int { n, _ := strconv.Atoi(fields[key]); return n }
+	number := func(key string) int { return int(parse(fields[key])) }
 	date := func(key string) time.Time { return time.Unix(int64(number(key)), 0) }
 	switch block {
 	case "info":
@@ -104,7 +113,7 @@ func (s *Stats) end(block string, fields map[string]string) {
 			}
 			var last [3]int
 			for i, part := range strings.SplitN(value, ",", 3) {
-				last[i], _ = strconv.Atoi(part)
+				last[i] = int(parse(part))
 			}
 			s.recent[name] = last
 		}
@@ -116,7 +125,7 @@ func (s *Stats) end(block string, fields map[string]string) {
 }
 
 func (o *objects) add(fields map[string]string, now time.Time) {
-	number := func(key string) float64 { n, _ := strconv.ParseFloat(fields[key], 64); return n }
+	number := func(key string) float64 { return parse(fields[key]) }
 	count := func(n *int, key string) {
 		if number(key) > 0 {
 			*n++
@@ -249,10 +258,10 @@ func (s *Stats) MRTG(w io.Writer, variables []string, delimiter string) error {
 		if !ok {
 			value = name
 		}
-		out.WriteString(value + delimiter)
+		fmt.Fprint(out, value, delimiter)
 	}
 	if delimiter != "\n" {
-		out.WriteString("\n")
+		fmt.Fprintln(out)
 	}
 	return out.Flush()
 }

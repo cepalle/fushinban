@@ -114,8 +114,7 @@ func (m *perfdataLinesModule) HandleBroks(_ context.Context, broks []domain.Brok
 		}
 	}
 	if m.file.Mode == "p" {
-		// Files that have no deadline are never full.
-		_ = m.out.SetWriteDeadline(time.Now().Add(pipePatience))
+		_ = m.out.SetWriteDeadline(time.Now().Add(pipePatience)) //nolint:errcheck // files that have no deadline are never full
 	}
 	_, err := m.out.WriteString(text.String())
 	if errors.Is(err, os.ErrDeadlineExceeded) {

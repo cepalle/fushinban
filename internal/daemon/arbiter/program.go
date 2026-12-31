@@ -57,7 +57,7 @@ func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {
 	d.logger.Info("external command", "command", cmd.Kind, "author", cmd.Author, "when", cmd.StartTime)
 	if cmd.StartTime != nil {
 		if wait := cmd.StartTime.Sub(d.clk.Now()); wait > 0 {
-			time.AfterFunc(wait, func() {
+			time.AfterFunc(wait, func() { //nolint:contextcheck // long after the request is over
 				if err := run(context.Background()); err != nil {
 					d.logger.Error("a command planned for now failed", "command", cmd.Kind, "err", err)
 				}

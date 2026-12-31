@@ -17,6 +17,7 @@ Commands, API and environment variables. `shinken <command> --help` always gives
 | `shinken discover` | [Scan a network](https://cepalle.github.io/shinken-go/docs/extend/#discovery) |
 | `shinken migrate` | Create or upgrade the tables of the database |
 | `shinken objects-cache` | Write an `objects.cache` file |
+| `shinken nagios`, `shinken nagiostats` | [Take the place](https://cepalle.github.io/shinken-go/docs/compatibility/#programs-of-nagios) of the programs of Nagios |
 | `shinken status-dat` | Explain how to write a `status.dat` file |
 | `shinken version` | Show the version |
 
@@ -178,6 +179,7 @@ Except for `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` and `SHINKEN_MEMLIMIT_RATIO
 | `SHINKEN_COMMAND_FILE` | Path of `nagios.cmd` | |
 | `SHINKEN_CHECK_RESULT_PATH` | Result directory of Nagios 4 | |
 | `SHINKEN_QUERY_SOCKET` | Query Handler of Nagios 4 | |
+| `SHINKEN_NAGIOS_FILES` | [Read and write the files that `nagios.cfg` names](https://cepalle.github.io/shinken-go/docs/compatibility/#files-of-nagioscfg) | `false` |
 | `SHINKEN_ALLOW_EXTERNAL_PLUGINS`, `SHINKEN_PLUGIN_DIR` | [Your own plugins](https://cepalle.github.io/shinken-go/docs/checks/#your-own-plugins) | `false` |
 | `SHINKEN_CREDENTIALS_DIR` | Directory of the cloud key files | |
 

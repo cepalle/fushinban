@@ -57,7 +57,7 @@ type Conn struct {
 
 // Reply sends an answer, which a null byte ends.
 func (c *Conn) Reply(text string) int {
-	_ = c.Send(append([]byte(text), 0))
+	_ = c.Send(append([]byte(text), 0)) //nolint:errcheck // a client that left learns nothing
 	return Answered
 }
 
@@ -96,7 +96,7 @@ func echo(_ context.Context, c *Conn, query string) int {
 	if query == "" || query == "help" {
 		return c.Reply("Query handler that simply echoes back what you send it.")
 	}
-	_ = c.Send([]byte(query))
+	_ = c.Send([]byte(query)) //nolint:errcheck // a client that left learns nothing
 	return Answered
 }
 
@@ -156,7 +156,7 @@ func (s *Server) ListenAndServe(ctx context.Context, path string) error {
 			})
 		default:
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-			_, _ = io.WriteString(conn, "503: Server full")
+			_, _ = io.WriteString(conn, "503: Server full") //nolint:errcheck // a client that left learns nothing
 			_ = conn.Close()
 		}
 	}
