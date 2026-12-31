@@ -6,12 +6,14 @@ package receiver
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -112,5 +114,103 @@ func TestReceiver_POSIXFIFOWatcherStreamsAndReopensOnEOF(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("receiver FIFO watcher shutdown timed out")
+	}
+}
+
+// As with Nagios, the command file is there as soon as the Receiver works, several programs can
+// write to it at the same time, and nobody waits for a reader once the Receiver has stopped.
+func TestReceiverMakesItsCommandFile(t *testing.T) {
+	const token = "made-fifo-token"
+	got := make(chan string, 200)
+	sched := httptest.NewServer(rpc.AuthMiddleware(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var cmd domain.ExternalCommand
+		_ = rpc.DecodeJSON(r, &cmd)
+		got <- cmd.Output
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer sched.Close()
+	path := filepath.Join(t.TempDir(), "nagios.cmd")
+	d, err := New(Options{Name: "r", Token: token, CommandFile: path, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recv := httptest.NewServer(d.Handler())
+	defer recv.Close()
+	host, port := hostPortOf(t, sched)
+	client, err := rpc.NewClientWithOptions(rpc.ClientOptions{Token: token, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.PushConfig(t.Context(), recv.URL, rpc.PushConfigRequest{ConfigHash: "1", Active: true, Peers: rpc.PeerDirectory{
+		Schedulers: []rpc.PeerEndpoint{{Name: "s", Role: domain.RoleScheduler, Address: host, Port: port, Active: true}},
+		HostRoutes: map[string]string{"h": sched.URL},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+
+	isFIFO := func() bool {
+		info, err := os.Lstat(path)
+		return err == nil && info.Mode()&os.ModeNamedPipe != 0
+	}
+	waitUntil(t, "the command file exists", isFIFO)
+	command := func(output string) string { return "PROCESS_HOST_CHECK_RESULT;h;0;" + output + "\n" }
+	receive := func(n int) map[string]bool {
+		t.Helper()
+		outputs := map[string]bool{}
+		for range n {
+			select {
+			case o := <-got:
+				outputs[o] = true
+			case <-time.After(10 * time.Second):
+				t.Fatalf("got %d commands of %d", len(outputs), n)
+			}
+		}
+		return outputs
+	}
+	const writers = 50
+	for i := range writers {
+		go func() {
+			// What `echo ... > nagios.cmd` does.
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC|os.O_CREATE, 0o600)
+			if err == nil {
+				_, _ = io.WriteString(f, command(strconv.Itoa(i)))
+				_ = f.Close()
+			}
+		}()
+	}
+	if n := len(receive(writers)); n != writers {
+		t.Fatalf("got %d different commands, want %d", n, writers)
+	}
+
+	// Another program puts its own file there.
+	own := path + ".new"
+	if err := os.WriteFile(own, []byte(command("moved")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(own, path); err != nil {
+		t.Fatal(err)
+	}
+	if !receive(1)["moved"] {
+		t.Fatal("the file put in place of the FIFO was not read")
+	}
+	waitUntil(t, "the FIFO is back", isFIFO)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the FIFO is still there: %v", err)
+	}
+}
+
+func waitUntil(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("not yet: %s", what)
+		}
 	}
 }

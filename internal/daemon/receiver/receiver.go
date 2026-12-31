@@ -5,6 +5,7 @@ package receiver
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -42,6 +43,7 @@ const (
 	defaultMaxConcurrentForwards       = 64
 	fifoIdleRetryDelay                 = 50 * time.Millisecond
 	fifoSpillRetryInterval             = 500 * time.Millisecond
+	fifoReplacedInterval               = time.Second
 	maxRawCommandBytes           int64 = 4 << 20
 	maxRawCommandLines                 = 500
 	maxSpoolLineBytes                  = 1 << 20
@@ -278,8 +280,16 @@ func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) error {
 	d.logger.Info("receiver command file watcher started", "path", filePath)
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
+	var made os.FileInfo
+	defer func() {
+		// Without a reader, whoever writes to the FIFO would wait forever.
+		if now, err := os.Lstat(filePath); err == nil && made != nil && os.SameFile(made, now) {
+			_ = os.Remove(filePath)
+		}
+	}()
 
 	// Process immediately on startup (handles existing FIFO or leftover .processing files).
+	made = cmp.Or(d.ensureCommandFIFO(filePath), made)
 	d.pollCommandFile(ctx, filePath)
 
 	for {
@@ -287,9 +297,31 @@ func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+			made = cmp.Or(d.ensureCommandFIFO(filePath), made)
 			d.pollCommandFile(ctx, filePath)
 		}
 	}
+}
+
+// ensureCommandFIFO creates the command file when there is none, and returns what it created.
+// Several programs can then write commands at the same time without losing any. Where it cannot,
+// the command file is the regular file that programs write.
+func (d *Daemon) ensureCommandFIFO(filePath string) os.FileInfo {
+	if !d.isActive() {
+		return nil
+	}
+	if _, err := os.Lstat(filePath); !errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err := makeFIFO(filePath); err != nil {
+		d.logger.Debug("the command file is a regular file", "path", filePath, "err", err)
+		return nil
+	}
+	info, err := os.Lstat(filePath)
+	if err != nil {
+		return nil
+	}
+	return info
 }
 
 func (d *Daemon) retryProcessingFiles(ctx context.Context, filePath string) {
@@ -410,10 +442,22 @@ func (d *Daemon) streamCommandFIFO(ctx context.Context, filePath string) {
 		bridgeDone := make(chan struct{})
 		go func() {
 			defer close(bridgeDone)
-			select {
-			case <-ctx.Done():
-				closeFile()
-			case <-readDone:
+			ticker := time.NewTicker(fifoReplacedInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					closeFile()
+					return
+				case <-readDone:
+					return
+				case <-ticker.C:
+					// A program may put its own file in place of the FIFO.
+					if now, err := os.Stat(filePath); err != nil || !os.SameFile(info, now) {
+						closeFile()
+						return
+					}
+				}
 			}
 		}()
 
@@ -425,7 +469,7 @@ func (d *Daemon) streamCommandFIFO(ctx context.Context, filePath string) {
 		if ctx.Err() != nil {
 			return
 		}
-		if scanErr != nil {
+		if scanErr != nil && !errors.Is(scanErr, os.ErrClosed) && !errors.Is(scanErr, os.ErrDeadlineExceeded) {
 			d.logger.Warn("command FIFO read error", "path", filePath, "err", scanErr)
 		}
 		if !readAny || scanErr != nil {
