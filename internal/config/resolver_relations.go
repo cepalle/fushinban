@@ -12,8 +12,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
-const maxRelationExpansion = 200000
-
 // applyExtInfo runs Pass 3.5: merges hostextinfo and serviceextinfo blocks
 // onto compiled hosts and services without overwriting explicitly set fields.
 func (b *objectBuilder) applyExtInfo() {
@@ -164,8 +162,8 @@ func (b *objectBuilder) buildHostDependencies() {
 			b.addWarn("hostdependency", blk, "hostdependency matches no master or dependent hosts")
 			continue
 		}
-		if len(masters) > maxRelationExpansion || len(dependents) > maxRelationExpansion || len(masters) > maxRelationExpansion/len(dependents) {
-			b.addErr("hostdependency", blk, fmt.Sprintf("hostdependency expansion exceeds limit of %d edges", maxRelationExpansion))
+		if len(masters) > maxRelationEdges() || len(dependents) > maxRelationEdges() || len(masters) > maxRelationEdges()/len(dependents) {
+			b.addErr("hostdependency", blk, fmt.Sprintf("hostdependency expansion exceeds limit of %d edges", maxRelationEdges()))
 			continue
 		}
 		execCrit := failureCriteria(blk, "execution")
@@ -177,8 +175,8 @@ func (b *objectBuilder) buildHostDependencies() {
 				if m == d {
 					continue
 				}
-				if len(b.cfg.HostDeps) >= maxRelationExpansion {
-					b.addErr("hostdependency", blk, fmt.Sprintf("hostdependency expansion exceeds limit of %d edges", maxRelationExpansion))
+				if len(b.cfg.HostDeps) >= maxRelationEdges() {
+					b.addErr("hostdependency", blk, fmt.Sprintf("hostdependency expansion exceeds limit of %d edges", maxRelationEdges()))
 					return
 				}
 				b.cfg.HostDeps = append(b.cfg.HostDeps, domain.HostDependency{
@@ -257,9 +255,9 @@ func (b *objectBuilder) buildServiceDependencies() {
 			}
 		}
 
-		rem := maxRelationExpansion - len(b.cfg.ServiceDeps)
+		rem := maxRelationEdges() - len(b.cfg.ServiceDeps)
 		if rem <= 0 {
-			b.addErr("servicedependency", blk, fmt.Sprintf("servicedependency expansion exceeds limit of %d edges", maxRelationExpansion))
+			b.addErr("servicedependency", blk, fmt.Sprintf("servicedependency expansion exceeds limit of %d edges", maxRelationEdges()))
 			return
 		}
 
@@ -283,8 +281,8 @@ func (b *objectBuilder) buildServiceDependencies() {
 				if mk == dk {
 					continue
 				}
-				if len(b.cfg.ServiceDeps) >= maxRelationExpansion {
-					b.addErr("servicedependency", blk, fmt.Sprintf("servicedependency expansion exceeds limit of %d edges", maxRelationExpansion))
+				if len(b.cfg.ServiceDeps) >= maxRelationEdges() {
+					b.addErr("servicedependency", blk, fmt.Sprintf("servicedependency expansion exceeds limit of %d edges", maxRelationEdges()))
 					return
 				}
 				b.cfg.ServiceDeps = append(b.cfg.ServiceDeps, domain.ServiceDependency{
@@ -468,8 +466,8 @@ func (b *objectBuilder) buildHostEscalations() {
 		contacts := getList(blk, "contacts")
 		cgroups := mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups"))
 		for _, h := range targets {
-			if len(b.cfg.HostEscs) >= maxRelationExpansion {
-				b.addErr("hostescalation", blk, fmt.Sprintf("hostescalation expansion exceeds limit of %d entries", maxRelationExpansion))
+			if len(b.cfg.HostEscs) >= maxRelationEdges() {
+				b.addErr("hostescalation", blk, fmt.Sprintf("hostescalation expansion exceeds limit of %d entries", maxRelationEdges()))
 				return
 			}
 			b.cfg.HostEscs = append(b.cfg.HostEscs, domain.HostEscalation{
@@ -539,8 +537,8 @@ func (b *objectBuilder) buildServiceEscalations() {
 				continue
 			}
 			seen[k] = struct{}{}
-			if len(b.cfg.ServiceEscs) >= maxRelationExpansion {
-				b.addErr("serviceescalation:"+rawSD, blk, fmt.Sprintf("serviceescalation expansion exceeds limit of %d entries", maxRelationExpansion))
+			if len(b.cfg.ServiceEscs) >= maxRelationEdges() {
+				b.addErr("serviceescalation:"+rawSD, blk, fmt.Sprintf("serviceescalation expansion exceeds limit of %d entries", maxRelationEdges()))
 				return
 			}
 			b.cfg.ServiceEscs = append(b.cfg.ServiceEscs, domain.ServiceEscalation{

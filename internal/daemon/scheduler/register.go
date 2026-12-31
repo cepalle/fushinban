@@ -12,6 +12,7 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -20,7 +21,8 @@ const (
 	registerClaimTimeout = 2 * time.Second
 	registerRetryDelay   = 5 * time.Second
 	registerStopTimeout  = 3 * time.Second
-	// maxQueuedRegisterOps bounds the TOTAL in-memory pending register ops during a long DB outage.
+	// maxQueuedRegisterOps bounds the TOTAL in-memory pending register ops during a long DB outage,
+	// for a process of 1 GiB.
 	maxQueuedRegisterOps = 65536
 	maxRegisterOpTries   = 50
 )
@@ -102,7 +104,7 @@ func newAlertRegister(outbox store.NotificationOutboxStore, ownerID string, clk 
 		clk:     clk,
 		logger:  logger,
 		bgCtx:   context.Background(),
-		maxOps:  maxQueuedRegisterOps,
+		maxOps:  memlimit.Scale(maxQueuedRegisterOps),
 		wake:    make(chan struct{}, 1),
 	}
 }
@@ -111,7 +113,7 @@ func (r *alertRegister) effectiveMaxOps() int {
 	if r.maxOps > 0 {
 		return r.maxOps
 	}
-	return maxQueuedRegisterOps
+	return memlimit.Scale(maxQueuedRegisterOps)
 }
 
 // available reports whether the register answered last time, or is due for another try.

@@ -625,8 +625,8 @@ func TestMemoryStore_PrunesExpiredActiveDowntimesAndExpiringAcks(t *testing.T) {
 }
 
 func TestMemoryStore_WithDefaultsForMemoryLimit(t *testing.T) {
-	// At 0, >= 1 GiB, or math.MaxInt64 (unlimited), defaults remain unscaled.
-	for _, limit := range []int64{0, -1, 1 << 30, 4 << 30, math.MaxInt64} {
+	// At 1 GiB, or when the limit is unknown, defaults remain unscaled.
+	for _, limit := range []int64{0, -1, 1 << 30, math.MaxInt64} {
 		opts, scaled := (memory.Options{}).WithDefaultsForMemoryLimit(limit)
 		if scaled {
 			t.Fatalf("limit=%d: expected scaled=false, got true (%+v)", limit, opts)
@@ -637,6 +637,13 @@ func TestMemoryStore_WithDefaultsForMemoryLimit(t *testing.T) {
 			opts.MaxOutboxRows != memory.DefaultMaxOutboxRows {
 			t.Fatalf("limit=%d: unexpected unscaled defaults: %+v", limit, opts)
 		}
+	}
+
+	// Above, what fills up with the number of services grows, and the rest stays.
+	opts4G, scaled := (memory.Options{}).WithDefaultsForMemoryLimit(4 << 30)
+	if !scaled || opts4G.MaxPerfdataPoints != 4*memory.DefaultMaxPerfdataPoints || opts4G.MaxOutboxRows != 4*memory.DefaultMaxOutboxRows ||
+		opts4G.MaxSnapshots != memory.DefaultMaxSnapshots || opts4G.MaxConfigRevisions != memory.DefaultMaxConfigRevisions {
+		t.Fatalf("unexpected 4 GiB defaults: scaled=%v %+v", scaled, opts4G)
 	}
 
 	// At 256 MiB (1/4 of 1 GiB), unset defaults scale proportionally to ~25%.

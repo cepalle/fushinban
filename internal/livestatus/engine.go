@@ -16,6 +16,7 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/catalog"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -28,20 +29,28 @@ const (
 	maxQueryColumns = 64
 	// maxQuerySize caps raw query size across both HTTP and TCP execution paths.
 	maxQuerySize = 64 * 1024
-	// maxScanRows caps total rows scanned per query to bound memory/CPU use.
-	maxScanRows = 100_000
-	// maxLogFetchRows is how many events, the latest, the `log` table goes through by default.
-	maxLogFetchRows = 5000
-	// maxResponseBytes caps serialized Livestatus responses (32 MiB); overflow returns 413.
-	maxResponseBytes = 32 << 20
 )
+
+// These limits follow the memory of the Broker. The figures are for 1 GiB.
+
+// maxScanRows caps total rows scanned per query to bound memory/CPU use.
+func maxScanRows() int { return memlimit.Scale(100_000) }
+
+// maxLogFetchRows is how many events, the latest, the `log` table goes through by default.
+func maxLogFetchRows() int { return memlimit.Scale(5000) }
+
+// maxResponseBytes caps serialized Livestatus responses; overflow returns 413.
+func maxResponseBytes() int { return memlimit.Scale(32 << 20) }
 
 var (
 	errResponseTooLarge = errors.New("livestatus response exceeds maximum allowed size")
-	errTooManyRows      = &QueryError{
-		Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows),
-	}
 )
+
+func errTooManyRows(limit int) error {
+	return &QueryError{
+		Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", limit),
+	}
+}
 
 var loadedAt = time.Now()
 
@@ -133,6 +142,7 @@ type recordCollector struct {
 	scope           *catalog.Scope
 	catalog         func() (*catalog.Catalog, error)
 	maxLogRows      int
+	maxRows         int
 }
 
 // contactColumns fills the contacts and contact_groups columns, when a query uses them.
@@ -168,8 +178,8 @@ func (c *recordCollector) append(rec map[string]any) (stop bool, err error) {
 		return false, err
 	}
 	c.scanned++
-	if c.scanned > maxScanRows {
-		return false, errTooManyRows
+	if c.scanned > c.maxRows {
+		return false, errTooManyRows(c.maxRows)
 	}
 	if !c.rootFilter.match(rec) {
 		return false, nil
@@ -265,7 +275,7 @@ func queryHostsTable(ctx context.Context, st QueryStore, q parsedQuery, redactVi
 	if col.earlyLimit > 0 && exactPushdown {
 		hf.Limit = col.earlyLimit
 	} else if hf.Limit == 0 {
-		hf.Limit = maxScanRows + 1
+		hf.Limit = col.maxRows + 1
 	}
 	hf.AllowedHosts = col.scope.Hosts()
 	hosts, err := st.ListHosts(ctx, hf)
@@ -312,7 +322,7 @@ func queryServicesTable(ctx context.Context, st QueryStore, q parsedQuery, redac
 	if col.earlyLimit > 0 && exactPushdown {
 		sf.Limit = col.earlyLimit
 	} else if sf.Limit == 0 {
-		sf.Limit = maxScanRows + 1
+		sf.Limit = col.maxRows + 1
 	}
 	sf.AllowedHosts, sf.AllowedServices = col.scope.Hosts(), col.scope.Services()
 	svcs, err := st.ListServices(ctx, sf)
@@ -354,23 +364,23 @@ func queryHostGroupsTable(ctx context.Context, st QueryStore, q parsedQuery, col
 		"num_hosts_up", "num_hosts_down", "num_hosts_unreach", "num_hosts_pending",
 		"worst_host_state",
 	}
-	hosts, err := st.ListHosts(ctx, store.HostFilter{AllowedHosts: col.scope.Hosts(), Limit: maxScanRows + 1, OmitLongOutput: true})
+	hosts, err := st.ListHosts(ctx, store.HostFilter{AllowedHosts: col.scope.Hosts(), Limit: col.maxRows + 1, OmitLongOutput: true})
 	if err != nil {
 		return nil, err
 	}
-	if len(hosts) > maxScanRows {
-		return nil, &QueryError{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows)}
+	if len(hosts) > col.maxRows {
+		return nil, errTooManyRows(col.maxRows)
 	}
 	var svcs []domain.ServiceStatus
 	if hostgroupNeedsServices(q) {
 		svcs, err = st.ListServices(ctx, store.ServiceFilter{
-			AllowedHosts: col.scope.Hosts(), AllowedServices: col.scope.Services(), Limit: maxScanRows + 1, OmitLongOutput: true,
+			AllowedHosts: col.scope.Hosts(), AllowedServices: col.scope.Services(), Limit: col.maxRows + 1, OmitLongOutput: true,
 		})
 		if err != nil {
 			return nil, err
 		}
-		if len(svcs) > maxScanRows {
-			return nil, &QueryError{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows)}
+		if len(svcs) > col.maxRows {
+			return nil, errTooManyRows(col.maxRows)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -386,13 +396,13 @@ func queryServiceGroupsTable(ctx context.Context, st QueryStore, col *recordColl
 		"num_services_unknown", "num_services_pending", "worst_service_state",
 	}
 	svcs, err := st.ListServices(ctx, store.ServiceFilter{
-		AllowedHosts: col.scope.Hosts(), AllowedServices: col.scope.Services(), Limit: maxScanRows + 1, OmitLongOutput: true,
+		AllowedHosts: col.scope.Hosts(), AllowedServices: col.scope.Services(), Limit: col.maxRows + 1, OmitLongOutput: true,
 	})
 	if err != nil {
 		return nil, err
 	}
-	if len(svcs) > maxScanRows {
-		return nil, &QueryError{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows)}
+	if len(svcs) > col.maxRows {
+		return nil, errTooManyRows(col.maxRows)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -675,7 +685,7 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 	}
 	maxLogs := opts.MaxLogRows
 	if maxLogs <= 0 {
-		maxLogs = maxLogFetchRows
+		maxLogs = maxLogFetchRows()
 	}
 	col := &recordCollector{
 		ctx:            ctx,
@@ -686,6 +696,7 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 		statsGroups:    make(map[string]*statsGroupAcc),
 		statsGroupKeys: make(map[string][]any),
 		maxLogRows:     maxLogs,
+		maxRows:        maxScanRows(),
 		scope:          catalog.Everything(),
 		catalog: sync.OnceValues(func() (*catalog.Catalog, error) {
 			if cp, ok := st.(CatalogProvider); ok {
@@ -801,12 +812,12 @@ func (lb *limitedBuffer) WriteString(s string) (int, error) {
 }
 
 func formatResponseParts(res Result, format string) (int, []byte) {
-	return formatResponsePartsWithLimit(res, format, maxResponseBytes)
+	return formatResponsePartsWithLimit(res, format, maxResponseBytes())
 }
 
 func formatResponsePartsWithLimit(res Result, format string, limit int) (int, []byte) {
 	if limit <= 0 {
-		limit = maxResponseBytes
+		limit = maxResponseBytes()
 	}
 	statusCode := res.StatusCode
 	if statusCode == 0 {
@@ -1019,7 +1030,7 @@ func formatResponsePartsWithLimit(res Result, format string, limit int) (int, []
 
 // FormatResponse serializes a Result as JSON or CSV, optionally prepending the
 // exact 16-byte Nagios/MK-Livestatus fixed16 header: fmt.Sprintf("%3d %11d\n", statusCode, len(body)).
-// Responses exceeding maxResponseBytes (32 MiB) return Livestatus status 413.
+// Responses exceeding maxResponseBytes return Livestatus status 413.
 func FormatResponse(res Result, format string, fixed16 bool) []byte {
 	statusCode, body := formatResponseParts(res, format)
 	return wrapFixed16(statusCode, body, fixed16)

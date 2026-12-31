@@ -18,6 +18,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/daemon/reactionner"
 	"github.com/cepalle/shinken-go/internal/daemon/receiver"
 	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -128,6 +129,7 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7768), "advertised port")
 	heartbeatLeaseTTL := fs.Duration("heartbeat-lease-ttl", envDuration("SHINKEN_HEARTBEAT_LEASE_TTL", 0), "arbiter heartbeat lease TTL before passive step-down (0=daemon default)")
 	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization and Zstd sidecars")
+	lateEvents := addLateEventsFlag(fs)
 	dbCfg := addDBFlags(fs, false)
 	rpcSec := addRPCSecurityFlags(fs)
 	pprofCfg := addPprofFlags(fs)
@@ -144,6 +146,10 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	}
 	slog.SetDefault(logger)
 
+	lateEventsBytes, err := lateEvents.bytes()
+	if err != nil {
+		return err
+	}
 	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
 	if err != nil {
 		return err
@@ -182,6 +188,7 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 		HeartbeatLeaseTTL:          *heartbeatLeaseTTL,
 		Outbox:                     pgStore,
 		SuppressImpactAlerts:       true,
+		MaxBrokBytes:               lateEventsBytes,
 		DisableOutputMutualization: !*outputMut,
 		Logger:                     logger,
 	})
@@ -215,7 +222,7 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7771"), "RPC listen address")
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "poller-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7771), "advertised port")
-	workers := fs.Int("workers", envInt("SHINKEN_POLLER_WORKERS", 16), "worker count")
+	workers := fs.Int("workers", envInt("SHINKEN_POLLER_WORKERS", 0), pollerWorkersUsage)
 	tags := fs.String("tags", envStr("SHINKEN_TAGS", ""), "comma-separated poller_tag values (empty=untagged checks, Any=all)")
 	drainTimeout := fs.Duration("drain-timeout", envDuration("SHINKEN_DRAIN_TIMEOUT", 0), "graceful shutdown drain timeout (0=daemon default)")
 	rpcSec := addRPCSecurityFlags(fs)
@@ -485,8 +492,8 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
 		return err
 	}
-	memLimitRes := applyRuntimeMemLimit(logger)
-	memOpts, memAutoScaled, err := memCfg.options(!*outputMut, memLimitRes.MemoryLimitBytes)
+	applyRuntimeMemLimit(logger)
+	memOpts, memAutoScaled, err := memCfg.options(!*outputMut, memlimit.Budget())
 	if err != nil {
 		return err
 	}

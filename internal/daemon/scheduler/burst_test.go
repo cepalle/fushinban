@@ -3,7 +3,6 @@
 package scheduler
 
 import (
-	"math"
 	"testing"
 	"time"
 
@@ -40,11 +39,11 @@ func TestEventsWaitForALateBroker(t *testing.T) {
 	for range 5 {
 		appendBroks(&s.brokLog, 1)
 	}
-	if s.brokCount > keptBroks || s.brokCount < keptBroks/2 {
-		t.Errorf("%d events kept", s.brokCount)
+	if s.broks.n > keptBroks || s.broks.n < keptBroks/2 {
+		t.Errorf("%d events kept", s.broks.n)
 	}
-	if len(s.brokRing) > 4*keptBroks {
-		t.Errorf("a buffer of %d events remains", len(s.brokRing))
+	if got := len(s.broks.blocks) * brokBlock; got > keptBroks+2*brokBlock {
+		t.Errorf("a buffer of %d events remains", got)
 	}
 	if got := s.FetchBroks(s.LastBrokSeq()-10, 100); got.Reset || len(got.Broks) != 10 {
 		t.Errorf("recent events are gone: %d read, reset=%v", len(got.Broks), got.Reset)
@@ -54,8 +53,8 @@ func TestEventsWaitForALateBroker(t *testing.T) {
 func TestLateEventsStayWithinTheirLimits(t *testing.T) {
 	b := newBrokLog(3*keptBroks, 0, time.Now())
 	appendBroks(&b, 4*keptBroks)
-	if b.brokCount != 3*keptBroks {
-		t.Errorf("%d events for a limit of %d", b.brokCount, 3*keptBroks)
+	if b.broks.n != 3*keptBroks {
+		t.Errorf("%d events for a limit of %d", b.broks.n, 3*keptBroks)
 	}
 	b = newBrokLog(0, 1<<20, time.Now())
 	appendBroks(&b, keptBroks)
@@ -65,14 +64,96 @@ func TestLateEventsStayWithinTheirLimits(t *testing.T) {
 }
 
 func TestLateEventsTakeAPartOfTheMemory(t *testing.T) {
-	for limit, want := range map[int64]int64{
-		math.MaxInt64: 512 << 20,
-		1 << 30:       256 << 20,
-		100 << 20:     64 << 20,
+	for budget, want := range map[int64]int64{
+		128 << 30: 32 << 30,
+		1 << 30:   256 << 20,
+		100 << 20: 64 << 20,
 	} {
-		if got := brokBytesWithin(limit); got != want {
-			t.Errorf("limit of %d: got %d, want %d", limit, got, want)
+		if got := lateBrokBytes(budget); got != want {
+			t.Errorf("budget of %d: got %d, want %d", budget, got, want)
 		}
+	}
+}
+
+// drain reads all the events after the given one, as a Broker does. It returns the numbers of the
+// measurements, and how many snapshots came.
+func drain(t *testing.T, s *Daemon, after uint64) (seqs []uint64, snapshots int) {
+	t.Helper()
+	s.lastBrokDone = nil // appendBroks numbers events without it
+	for range 1000 {
+		resp := s.FetchBroks(after, 2000)
+		if len(resp.Broks) == 0 {
+			return seqs, snapshots
+		}
+		for _, b := range resp.Broks {
+			switch b.Type {
+			case domain.BrokPerfdata:
+				seqs = append(seqs, b.Seq)
+			case domain.BrokInitialSync:
+				snapshots++
+			default:
+			}
+		}
+		after = resp.Broks[len(resp.Broks)-1].Seq
+	}
+	t.Fatal("the Broker never catches up")
+	return nil, 0
+}
+
+func TestALateBrokerLosesNothingWhenTheConfigurationChanges(t *testing.T) {
+	const n = 7500
+	slice := &domain.RealmConfigSlice{Realm: "All", Hosts: []domain.Host{{Name: "web", Realm: "All"}}}
+	s, _ := newLoadedScheduler(t, time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC), slice, nil)
+	first := s.LastBrokSeq()
+	appendBroks(&s.brokLog, n)
+	s.brokMu.Lock()
+	s.brokSeq++
+	s.syncResetSeq = s.brokSeq
+	s.brokMu.Unlock()
+	appendBroks(&s.brokLog, n)
+
+	if seqs, snapshots := drain(t, s, first); len(seqs) != 2*n || snapshots != 1 {
+		t.Errorf("%d measurements read out of %d, and %d snapshots", len(seqs), 2*n, snapshots)
+	}
+}
+
+func TestOnlyTheOldestEventsAreLostWhenTheBufferIsFull(t *testing.T) {
+	const kept = 9000
+	slice := &domain.RealmConfigSlice{Realm: "All", Hosts: []domain.Host{{Name: "web", Realm: "All"}}}
+	s, _ := newLoadedScheduler(t, time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC), slice, nil)
+	first := s.LastBrokSeq()
+	s.maxBroks = kept
+	appendBroks(&s.brokLog, 3*kept)
+
+	seqs, snapshots := drain(t, s, first+1)
+	if len(seqs) != kept || seqs[0] != s.LastBrokSeq()-kept+1 || snapshots != 1 {
+		t.Errorf("%d measurements read out of %d, and %d snapshots", len(seqs), kept, snapshots)
+	}
+}
+
+func TestBrokQueue(t *testing.T) {
+	var q brokQueue
+	next, want := uint64(1), uint64(1)
+	for round := range 50 {
+		for range 700 + round {
+			q.push(domain.Brok{Seq: next})
+			next++
+		}
+		for range 650 {
+			if got := q.pop().Seq; got != want {
+				t.Fatalf("got event %d, want %d", got, want)
+			}
+			want++
+		}
+		if i := q.after(want + 3); q.at(i).Seq != want+4 {
+			t.Fatalf("event %d found instead of %d", q.at(i).Seq, want+4)
+		}
+	}
+	for q.n > 0 {
+		q.pop()
+	}
+	if len(q.blocks) > 1 {
+		t.Errorf("%d blocks remain for no event", len(q.blocks))
 	}
 }
 

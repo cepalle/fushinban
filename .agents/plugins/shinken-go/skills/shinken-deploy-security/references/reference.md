@@ -94,7 +94,7 @@ Except for `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` and `SHINKEN_MEMLIMIT_RATIO
 | `SHINKEN_ARBITER_URLS` | Addresses of the Arbiters, for the Broker | |
 | `SHINKEN_ARBITER_URL` | The same with a single Arbiter | |
 | `SHINKEN_BROKER_REALM_FILTER` | The Broker only stores its own realm | `false` |
-| `SHINKEN_POLLER_WORKERS` | [Checks run at the same time](https://cepalle.github.io/shinken-go/docs/scaling/#workers-of-the-pollers) | `16` |
+| `SHINKEN_POLLER_WORKERS` | [Checks run at the same time](https://cepalle.github.io/shinken-go/docs/scaling/#workers-of-the-pollers) | From the processors and the memory |
 | `SHINKEN_REACTIONNER_WORKERS` | Alerts sent at the same time | `16` |
 | `SHINKEN_TAGS` | `poller_tag` or `reactionner_tag` served by the daemon | |
 | `SHINKEN_POLLER_TAGS`, `SHINKEN_REACTIONNER_TAGS` | The same, for `all-in-one` | |
@@ -200,12 +200,13 @@ These limits apply only when `SHINKEN_DATABASE_URL` is empty. `-1` removes a lim
 | `SHINKEN_MEMORY_MAX_SNAPSHOTS` | `32` |
 | `SHINKEN_MEMORY_MAX_CONFIG_REVISIONS` | `200` |
 | `SHINKEN_MEMORY_MAX_DISCOVERY_RUNS` | `50` |
-| `SHINKEN_MEMORY_AUTO_SCALE` | `true`: smaller limits when less than 1 GiB is available |
+| `SHINKEN_MEMORY_AUTO_SCALE` | `true`: these limits are for 1 GiB, and follow the memory available |
 
 ### Memory and diagnostics
 
 | Variable | Use | Default |
 | --- | --- | --- |
+| `SHINKEN_LATE_EVENTS_MEMORY` | Memory of a Scheduler for the results [the database has not received](https://cepalle.github.io/shinken-go/docs/scaling/#when-the-database-stops), in MiB | A quarter of what it may use |
 | `SHINKEN_AUTO_MEMLIMIT` | Follow the memory limit of the container | `true` |
 | `SHINKEN_MEMLIMIT_RATIO` | Part of this limit that may be used | `0.85` |
 | `SHINKEN_PPROF_ADDR` | Address of the Go profiler | |

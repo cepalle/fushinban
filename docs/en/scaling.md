@@ -40,12 +40,12 @@ A worker runs one check at a time, and starts 50 per second at most.
 
 | Checks per minute | Checks of 0.1 s or less | Checks of 1 s |
 | --- | --- | --- |
-| 5,000 | 16 (the default) | 100 |
+| 5,000 | 16 | 100 |
 | 20,000 | 40 | 400 |
 | 60,000 | 120 | 1,200 |
 | 100,000 | 200 | 2,000 |
 
-Set `--workers`, `SHINKEN_POLLER_WORKERS`, or `poller.workers` with Helm, and divide the total between the Pollers. With the default of 16 workers, a Poller runs 9,600 checks of 0.1 s per minute.
+By default, a Poller has 16 workers per processor, as long as it may use 64 MiB of memory for each, and never less than 16. To choose, set `--workers`, `SHINKEN_POLLER_WORKERS`, or `poller.workers` with Helm, and divide the total between the Pollers.
 
 ### Several Schedulers
 
@@ -66,14 +66,40 @@ At startup, a Scheduler spreads the first checks at 2,000 per second, so 250,000
 
 With the [default durations](./storage.md#how-long-data-is-kept) and one measurement per check, both targets need about 240 GB. A check that returns five measurements takes five times more.
 
+## Limits that follow the machine
+
+The default limits grow with the memory each daemon may use:
+
+1. the value of `GOMEMLIMIT`, when you set it;
+2. otherwise 85% of the memory limit of its container;
+3. otherwise a quarter of the memory of the machine, because the other daemons and the database need some too.
+
+A machine with 512 GB therefore gives 128 GB to each daemon as a basis. Each one writes it in its log when it starts: `default limits follow this machine`. This is a ceiling: a daemon only takes the memory it needs.
+
+### When the database stops
+
+The Schedulers keep the results until the database is back, in a quarter of the memory they may use. A check takes about 1.5 KB. For 250,000 services checked every 5 minutes by a single Scheduler:
+
+| Memory of the machine | Kept for the results | Outage covered |
+| --- | --- | --- |
+| 32 GB | 2 GB | About 25 minutes |
+| 128 GB | 8 GB | About 1 hour 40 minutes |
+| 512 GB | 32 GB | About 6 hours 30 minutes |
+
+With several Schedulers, each on its own machine, the duration is multiplied by their number. Beyond it, only the oldest measurements are lost. When the database is back, the Web Console catches up from the oldest result to the newest. To change this share, set `SHINKEN_LATE_EVENTS_MEMORY`, in MiB. These results are lost if the Scheduler itself stops.
+
 ## Known limits
+
+The figures are for a daemon that may use 1 GiB. Those marked with a star grow in proportion: with 8 GiB, they are eight times higher.
 
 | Limit | What happens | What to do |
 | --- | --- | --- |
-| Results faster than the database for a long time | A Scheduler keeps up to 512 MiB of events for the Broker, or a quarter of its memory limit. Beyond that, the oldest measurements are lost. States and alerts stay right | Give the database a faster disk. Watch the [events](./high-availability.md#watch-shinken-go) |
-| 100,000 rows per Livestatus query | The query is refused | Filter the queries, on a group for example |
-| 2,000,000 definitions, 200,000 files, 256 MiB per file | The configuration is refused | Use templates and groups instead of generated definitions |
+| Results faster than the database for a long time | The Scheduler [keeps the results](#when-the-database-stops), then loses the oldest measurements. States and alerts stay right | Give the database a faster disk. Watch the [events](./high-availability.md#watch-shinken-go) |
+| 100,000 rows per Livestatus query * | The query is refused | Filter the queries, on a group for example |
+| 2,000,000 definitions, 200,000 files, 256 MiB per file * | The configuration is refused | Use templates and groups instead of generated definitions |
 | 256 addresses per discovery | The scan is refused | Scan several smaller networks |
+
+Two defaults do not follow the machine, because they protect others: the connections to the database (`SHINKEN_DB_MAX_CONNS`) and the alerts sent at the same time to your mail server (`SHINKEN_REACTIONNER_WORKERS`).
 
 ## Slow checks
 

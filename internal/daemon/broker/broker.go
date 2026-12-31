@@ -18,6 +18,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -230,7 +231,7 @@ func New(opts Options) (*Daemon, error) {
 		schedLocks:       make(map[string]*sync.Mutex),
 		schedCh:          make(chan struct{}, 1),
 		subscribers:      make(map[chan StreamEvent]struct{}),
-		busQueue:         make(chan StreamEvent, eventBusQueueCap),
+		busQueue:         make(chan StreamEvent, memlimit.Scale(eventBusQueueCap)),
 		modCtx:           modCtx,
 		modCancel:        modCancel,
 		moduleFactories:  make(map[string]func() BrokerModule),

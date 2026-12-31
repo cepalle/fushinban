@@ -232,13 +232,13 @@ func TestScheduler_PruneCompactedOutputsPrunesOutMetaAndDictSyncWarnAt(t *testin
 	}
 }
 
-func TestScheduler_LazyGrowingBrokRingWraparoundAndFetch(t *testing.T) {
+func TestScheduler_EventsAreReadInOrderOnceTheBufferIsFull(t *testing.T) {
 	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	clk := clock.NewFake(now)
 	s, err := New(Options{
 		Name:         "sched-ring-grow",
 		Clock:        clk,
-		MaxBroks:     1000, // non-power-of-2 ceiling: 256 -> 512 -> 1000
+		MaxBroks:     1000,
 		MaxBrokBytes: 64 << 20,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -247,62 +247,25 @@ func TestScheduler_LazyGrowingBrokRingWraparoundAndFetch(t *testing.T) {
 	}
 	defer s.Close()
 
-	// Lazy allocation: New() must not allocate brokRing upfront.
-	s.brokMu.Lock()
-	if s.brokRing != nil {
-		s.brokMu.Unlock()
-		t.Fatalf("expected lazy nil brokRing at New(), got len=%d", len(s.brokRing))
-	}
-	s.brokMu.Unlock()
-
 	s.mu.Lock()
 	s.active = true
 	s.activeAtomic.Store(true)
 	s.mu.Unlock()
 
-	// First append allocates initialBrokRingCap (256).
-	firstSeq := s.emitDirectBrok(domain.BrokHostStatus, now, map[string]int{"i": 0})
-	s.brokMu.Lock()
-	if len(s.brokRing) != initialBrokRingCap {
-		got := len(s.brokRing)
-		s.brokMu.Unlock()
-		t.Fatalf("expected initial brokRing len=%d, got %d", initialBrokRingCap, got)
-	}
-	s.brokMu.Unlock()
-
-	// Force wraparound BEFORE growth by temporarily tightening maxBrokBytes so brokHead > 0.
-	s.brokMu.Lock()
-	s.maxBrokBytes = 2000
-	s.brokMu.Unlock()
-	for i := 1; i <= 300; i++ {
-		s.emitDirectBrok(domain.BrokHostStatus, now, map[string]int{"i": i})
-	}
-	s.brokMu.Lock()
-	wrappedHead := s.brokHead
-	if wrappedHead == 0 {
-		s.brokMu.Unlock()
-		t.Fatal("expected non-zero brokHead after byte-budget wraparound")
-	}
-	// Relax byte budget and push enough broks to trigger 256 -> 512 -> 1000 growth AND subsequent cap eviction.
-	s.maxBrokBytes = 64 << 20
-	s.brokMu.Unlock()
-
 	var lastSeq uint64
-	for i := 301; i <= 1500; i++ {
+	for i := 1; i <= 1500; i++ {
 		lastSeq = s.emitDirectBrok(domain.BrokHostStatus, now, map[string]int{"i": i})
 	}
 
 	s.brokMu.Lock()
-	ringLen := len(s.brokRing)
-	ringCount := s.brokCount
+	count := s.broks.n
 	baseSeq := s.brokBaseSeq
 	s.brokMu.Unlock()
-
-	if ringLen != 1000 || ringCount != 1000 {
-		t.Fatalf("expected grown capped brokRing len=1000 count=1000, got len=%d count=%d", ringLen, ringCount)
+	if count != 1000 {
+		t.Fatalf("%d events kept for a limit of 1000", count)
 	}
 	if baseSeq != lastSeq-1000 {
-		t.Fatalf("expected brokBaseSeq=%d, got %d (firstSeq=%d lastSeq=%d)", lastSeq-1000, baseSeq, firstSeq, lastSeq)
+		t.Fatalf("expected brokBaseSeq=%d, got %d", lastSeq-1000, baseSeq)
 	}
 
 	// FetchBroks from brokBaseSeq must return all 1000 broks in strictly ascending sequence order.

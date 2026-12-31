@@ -31,7 +31,12 @@ func TestStripComment_EscapedBackslashRuns(t *testing.T) {
 }
 
 func TestParser_LimitsFileSizeAndBlockCount(t *testing.T) {
-	oversized := strings.Repeat("a", maxConfigFileBytes+1)
+	bytesLimit, blocksLimit := maxConfigFileBytes, maxConfigBlocks
+	t.Cleanup(func() { maxConfigFileBytes, maxConfigBlocks = bytesLimit, blocksLimit })
+	maxConfigFileBytes = func() int { return 1 << 20 }
+	maxConfigBlocks = func() int { return 1000 }
+
+	oversized := strings.Repeat("a", 1<<20+1)
 	if _, err := ParseText("big.cfg", oversized); err == nil {
 		t.Fatal("expected ParseText to reject oversized content")
 	}
@@ -40,9 +45,11 @@ func TestParser_LimitsFileSizeAndBlockCount(t *testing.T) {
 	}
 
 	var sb strings.Builder
-	sb.Grow((maxConfigBlocks + 1) * 18)
-	for range maxConfigBlocks + 1 {
+	for range 1001 {
 		sb.WriteString("define host { }\n")
+	}
+	if _, err := ParseText("blocks.cfg", sb.String()[:1000*len("define host { }\n")]); err != nil {
+		t.Fatalf("1000 blocks are allowed: %v", err)
 	}
 	if _, err := ParseText("blocks.cfg", sb.String()); err == nil {
 		t.Fatal("expected ParseText to reject block count exceeding maxConfigBlocks")

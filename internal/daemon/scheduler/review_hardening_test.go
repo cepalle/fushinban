@@ -596,10 +596,10 @@ func TestH8_BrokRingExcludesInitialSyncAndEnforcesByteBudget(t *testing.T) {
 	if err := s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "c1", Active: true, Slice: slice}); err != nil {
 		t.Fatal(err)
 	}
-	// BrokInitialSync must NOT be stored inside brokRing.
+	// BrokInitialSync must NOT be stored inside the buffer.
 	s.brokMu.Lock()
-	if s.brokCount != 0 {
-		t.Fatalf("expected brokRing count=0 after ApplyConfig (no pinned BrokInitialSync), got %d", s.brokCount)
+	if s.broks.n != 0 {
+		t.Fatalf("expected buffer count=0 after ApplyConfig (no pinned BrokInitialSync), got %d", s.broks.n)
 	}
 	s.brokMu.Unlock()
 
@@ -633,10 +633,10 @@ func TestH8_BrokRingExcludesInitialSyncAndEnforcesByteBudget(t *testing.T) {
 	}
 	s.brokMu.Lock()
 	ringBytes := s.brokBytes
-	ringCount := s.brokCount
+	ringCount := s.broks.n
 	s.brokMu.Unlock()
 	if ringBytes > 2048 {
-		t.Fatalf("expected brokRing bytes <= 2048, got %d (count=%d)", ringBytes, ringCount)
+		t.Fatalf("expected buffer bytes <= 2048, got %d (count=%d)", ringBytes, ringCount)
 	}
 }
 

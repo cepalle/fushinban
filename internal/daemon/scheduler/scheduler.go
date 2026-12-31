@@ -19,6 +19,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
 	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -294,7 +295,7 @@ func New(opts Options) (*Daemon, error) {
 		opts.Version = "1.0.0"
 	}
 	if opts.MaxActionQueue <= 0 {
-		opts.MaxActionQueue = defaultMaxActionQueue
+		opts.MaxActionQueue = memlimit.Scale(defaultMaxActionQueue)
 	}
 	if opts.MaxNotificationAttempts <= 0 {
 		opts.MaxNotificationAttempts = defaultMaxNotificationTries

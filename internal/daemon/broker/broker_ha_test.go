@@ -871,9 +871,9 @@ func TestBroker_EventBusAsyncCoalescingAndFiltering(t *testing.T) {
 		t.Fatalf("PushConfig: %v", err)
 	}
 
-	// Test 1: pollBroks without Run must NOT block even with > 1024 events.
+	// Test 1: pollBroks without Run must NOT block even when the queue is full.
 	brkDirect := mustNew(t, Options{Name: "broker-direct", Token: tok, Store: memory.New(), Logger: discard})
-	for range 1200 {
+	for range cap(brkDirect.busQueue) + 100 {
 		brkDirect.publish(StreamEvent{Type: string(domain.BrokHostStatus), Source: "sched-1", Timestamp: now})
 	}
 	if brkDirect.busDropped.Load() == 0 {

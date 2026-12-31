@@ -13,15 +13,17 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/cepalle/shinken-go/internal/memlimit"
 )
 
 // The compiled configuration of a large site takes hundreds of megabytes as JSON, but it repeats
 // itself so much that gzip divides it by fifty. What travels is therefore compressed, and neither
 // side ever holds the whole text: it is encoded and decoded as it flows.
 
-// maxConfigBytes caps a configuration once decompressed. It is about ten times what 250,000
-// services need. What travels stays under LargeMaxRPCBodyBytes.
-const maxConfigBytes int64 = 2 << 30
+// maxConfigBytes caps a configuration once decompressed. It is at least ten times what 250,000
+// services need, and grows with the memory. What travels stays under LargeBodyLimit.
+func maxConfigBytes() int64 { return max(2<<30, memlimit.Budget()) }
 
 var (
 	// Both keep the format of encoding/json, which older daemons speak.
@@ -32,7 +34,7 @@ var (
 // DecodeConfig decodes the configuration an Arbiter pushes. Unlike DecodeJSONWithLimit, it
 // accepts much more once decompressed than what may travel.
 func DecodeConfig(w http.ResponseWriter, r *http.Request, dst *PushConfigRequest) error {
-	return decodeConfig(w, r, dst, LargeMaxRPCBodyBytes, maxConfigBytes)
+	return decodeConfig(w, r, dst, LargeBodyLimit(), maxConfigBytes())
 }
 
 func decodeConfig(w http.ResponseWriter, r *http.Request, dst *PushConfigRequest, maxBody, maxDecoded int64) error {
@@ -102,13 +104,13 @@ type compressedBody struct{ data []byte }
 func (b *compressedBody) readFrom(resp *http.Response) error {
 	var out bytes.Buffer
 	if isGzip(resp.Header) {
-		if _, err := io.Copy(&out, http.MaxBytesReader(nil, resp.Body, LargeMaxRPCBodyBytes)); err != nil {
+		if _, err := io.Copy(&out, http.MaxBytesReader(nil, resp.Body, LargeBodyLimit())); err != nil {
 			return err
 		}
 	} else {
 		gz := acquireGzipWriter(&out)
 		defer releaseGzipWriter(gz)
-		if _, err := io.Copy(gz, http.MaxBytesReader(nil, resp.Body, maxConfigBytes)); err != nil {
+		if _, err := io.Copy(gz, http.MaxBytesReader(nil, resp.Body, maxConfigBytes())); err != nil {
 			return err
 		}
 		if err := gz.Close(); err != nil {
@@ -125,7 +127,8 @@ func ReadCompressed(data []byte) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid gzip payload: %w", err)
 	}
-	return &compressedReader{Reader: &boundedReader{r: gz, remaining: maxConfigBytes, limit: maxConfigBytes}, release: func() { releaseGzipReader(gz) }}, nil
+	limit := maxConfigBytes()
+	return &compressedReader{Reader: &boundedReader{r: gz, remaining: limit, limit: limit}, release: func() { releaseGzipReader(gz) }}, nil
 }
 
 type compressedReader struct {

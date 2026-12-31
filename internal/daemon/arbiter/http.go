@@ -94,7 +94,7 @@ func (d *Daemon) handleGetFiles(w http.ResponseWriter, r *http.Request) {
 
 func (d *Daemon) handlePutFile(w http.ResponseWriter, r *http.Request) {
 	var req rpc.SaveConfigFileRequest
-	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeMaxRPCBodyBytes); err != nil {
+	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeBodyLimit()); err != nil {
 		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

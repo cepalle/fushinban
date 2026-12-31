@@ -40,12 +40,12 @@ Un worker exécute un contrôle à la fois, et en commence 50 par seconde au plu
 
 | Contrôles par minute | Contrôles de 0,1 s ou moins | Contrôles de 1 s |
 | --- | --- | --- |
-| 5 000 | 16 (la valeur par défaut) | 100 |
+| 5 000 | 16 | 100 |
 | 20 000 | 40 | 400 |
 | 60 000 | 120 | 1 200 |
 | 100 000 | 200 | 2 000 |
 
-Réglez `--workers`, `SHINKEN_POLLER_WORKERS`, ou `poller.workers` avec Helm, et divisez le total entre les Pollers. Avec les 16 workers par défaut, un Poller exécute 9 600 contrôles de 0,1 s par minute.
+Par défaut, un Poller a 16 workers par processeur, tant qu'il peut utiliser 64 Mio de mémoire pour chacun, et jamais moins de 16. Pour choisir, réglez `--workers`, `SHINKEN_POLLER_WORKERS`, ou `poller.workers` avec Helm, et divisez le total entre les Pollers.
 
 ### Plusieurs Schedulers
 
@@ -66,14 +66,40 @@ Au démarrage, un Scheduler étale les premiers contrôles à raison de 2 000 pa
 
 Avec les [durées par défaut](./storage.md#combien-de-temps-les-données-sont-gardées) et une mesure par contrôle, les deux objectifs demandent environ 240 Go. Un contrôle qui renvoie cinq mesures prend cinq fois plus de place.
 
+## Les limites qui suivent la machine
+
+Les limites par défaut grandissent avec la mémoire que chaque démon peut utiliser :
+
+1. la valeur de `GOMEMLIMIT`, si vous la réglez ;
+2. sinon 85 % de la limite de mémoire de son conteneur ;
+3. sinon un quart de la mémoire de la machine, car les autres démons et la base en ont besoin aussi.
+
+Une machine de 512 Go donne donc 128 Go comme base à chaque démon. Chacun l'écrit dans son journal au démarrage : `default limits follow this machine`. C'est un plafond : un démon ne prend que la mémoire dont il a besoin.
+
+### Quand la base s'arrête
+
+Les Schedulers gardent les résultats jusqu'au retour de la base, dans un quart de la mémoire qu'ils peuvent utiliser. Un contrôle prend environ 1,5 Ko. Pour 250 000 services contrôlés toutes les 5 minutes par un seul Scheduler :
+
+| Mémoire de la machine | Gardée pour les résultats | Panne couverte |
+| --- | --- | --- |
+| 32 Go | 2 Go | Environ 25 minutes |
+| 128 Go | 8 Go | Environ 1 heure 40 |
+| 512 Go | 32 Go | Environ 6 heures 30 |
+
+Avec plusieurs Schedulers, chacun sur sa machine, la durée est multipliée par leur nombre. Au-delà, seules les mesures les plus anciennes se perdent. Au retour de la base, la Console web rattrape son retard du plus ancien résultat au plus récent. Pour changer cette part, réglez `SHINKEN_LATE_EVENTS_MEMORY`, en Mio. Ces résultats se perdent si le Scheduler lui-même s'arrête.
+
 ## Limites connues
+
+Les chiffres valent pour un démon qui peut utiliser 1 Gio. Ceux marqués d'une étoile grandissent en proportion : avec 8 Gio, ils sont huit fois plus hauts.
 
 | Limite | Ce qui se passe | Que faire |
 | --- | --- | --- |
-| Des résultats plus rapides que la base pendant longtemps | Un Scheduler garde jusqu'à 512 Mio d'événements pour le Broker, ou un quart de sa limite de mémoire. Au-delà, les mesures les plus anciennes se perdent. Les états et les alertes restent justes | Donnez un disque plus rapide à la base. Surveillez les [événements](./high-availability.md#surveiller-shinken-go) |
-| 100 000 lignes par requête Livestatus | La requête est refusée | Filtrez les requêtes, sur un groupe par exemple |
-| 2 000 000 définitions, 200 000 fichiers, 256 Mio par fichier | La configuration est refusée | Utilisez des modèles et des groupes plutôt que des définitions générées |
+| Des résultats plus rapides que la base pendant longtemps | Le Scheduler [garde les résultats](#quand-la-base-sarrête), puis perd les mesures les plus anciennes. Les états et les alertes restent justes | Donnez un disque plus rapide à la base. Surveillez les [événements](./high-availability.md#surveiller-shinken-go) |
+| 100 000 lignes par requête Livestatus * | La requête est refusée | Filtrez les requêtes, sur un groupe par exemple |
+| 2 000 000 définitions, 200 000 fichiers, 256 Mio par fichier * | La configuration est refusée | Utilisez des modèles et des groupes plutôt que des définitions générées |
 | 256 adresses par découverte | L'analyse est refusée | Analysez plusieurs réseaux plus petits |
+
+Deux valeurs par défaut ne suivent pas la machine, parce qu'elles protègent les autres : les connexions à la base (`SHINKEN_DB_MAX_CONNS`) et les alertes envoyées en même temps à votre serveur de courrier (`SHINKEN_REACTIONNER_WORKERS`).
 
 ## Des contrôles en retard
 

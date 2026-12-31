@@ -101,8 +101,8 @@ func queryStateHistTable(ctx context.Context, st QueryStore, q parsedQuery, reda
 	objects := make(map[domain.ServiceKey][]domain.StateHistoryEntry)
 	count := 0
 	add := func(e *domain.StateHistoryEntry) error {
-		if count++; count > maxScanRows {
-			return errTooManyRows
+		if count++; count > col.maxRows {
+			return errTooManyRows(col.maxRows)
 		}
 		key := domain.ServiceKey{HostName: e.HostName, Description: e.ServiceDesc}
 		objects[key] = append(objects[key], *e)

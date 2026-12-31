@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/cepalle/shinken-go/internal/discovery"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/packs"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -279,7 +280,7 @@ func NewServer(opts Options) *Server {
 	}
 	maxSSEGlob := opts.MaxSSEGlobal
 	if maxSSEGlob <= 0 {
-		maxSSEGlob = defaultMaxSSEGlobal
+		maxSSEGlob = memlimit.Scale(defaultMaxSSEGlobal)
 	}
 	maxScans := opts.MaxConcurrentScans
 	if maxScans <= 0 {
