@@ -19,8 +19,8 @@ import (
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/livestatus"
 	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/store/database"
 	"github.com/cepalle/shinken-go/internal/store/memory"
-	"github.com/cepalle/shinken-go/internal/store/postgres"
 )
 
 // daemonDrainTimeout bounds Phase 2 shutdown waiting on daemon loops.
@@ -386,8 +386,8 @@ func serveDaemonWithContext(
 
 // --- Store & Outbox Adapter Helpers ---
 
-func openStoreWithCodecOption(ctx context.Context, cfg dbFlags, memOpts memory.Options, memAutoScaled bool, role dbRoleDefaults, disableOutputCodec bool, logger *slog.Logger) (store.Store, error) {
-	pgOpts, err := cfg.openOptions(role, disableOutputCodec)
+func openStoreWithCodecOption(ctx context.Context, cfg dbFlags, memOpts memory.Options, memAutoScaled bool, role dbRoleDefaults, shared, disableOutputCodec bool, logger *slog.Logger) (store.Store, error) {
+	dbOpts, err := cfg.openOptions(role, disableOutputCodec)
 	if err != nil {
 		return nil, err
 	}
@@ -409,38 +409,40 @@ func openStoreWithCodecOption(ctx context.Context, cfg dbFlags, memOpts memory.O
 		)
 		return st, nil
 	}
-	return openPostgresWithRetryOpts(ctx, cfg.DatabaseURL, pgOpts, logger)
+	return openDatabase(ctx, cfg.DatabaseURL, dbOpts, shared, logger)
 }
 
-func openPostgresWithRetry(ctx context.Context, dbURL string, autoMigrate bool, logger *slog.Logger) (*postgres.Store, error) {
-	return openPostgresWithRetryOpts(ctx, dbURL, postgres.OpenOptions{AutoMigrate: autoMigrate}, logger)
-}
-
-func openPostgresWithRetryOpts(ctx context.Context, dbURL string, opts postgres.OpenOptions, logger *slog.Logger) (*postgres.Store, error) {
-	var lastErr error
-	for attempt := range 15 {
-		st, err := postgres.OpenWithOptions(ctx, dbURL, opts)
+// openDatabase waits for the database that a URL names. Daemons that run apart need one that they
+// can share.
+func openDatabase(ctx context.Context, dbURL string, opts database.Options, shared bool, logger *slog.Logger) (store.Store, error) {
+	db, err := database.Of(dbURL)
+	if err != nil {
+		return nil, err
+	}
+	if shared && !db.Shared {
+		return nil, fmt.Errorf("%s is a file for a single process, and separate daemons must share their database, or alerts could be sent twice: "+
+			"run \"shinken all-in-one\", or use one of %s", db.Name, strings.Join(database.SharedNames(), ", "))
+	}
+	for attempt := 1; ; attempt++ {
+		st, err := db.Open(ctx, dbURL, opts)
 		if err == nil {
-			manageParts := opts.ManagePartitions == nil || *opts.ManagePartitions
-			logger.Info("connected to PostgreSQL",
-				"auto_migrate", opts.AutoMigrate,
-				"max_conns", opts.MaxConns,
-				"min_conns", opts.MinConns,
-				"manage_partitions", manageParts,
-				"pgbouncer_tx_pool", opts.PgBouncerTransactionPool,
-			)
+			logger.Info("connected to "+db.Name, "auto_migrate", opts.AutoMigrate, "max_conns", opts.MaxConns)
 			return st, nil
 		}
-		lastErr = err
-		logger.Warn("waiting for PostgreSQL", "attempt", attempt+1, "err", err)
+		// PostgreSQL does not tell the errors that waiting can solve from the others.
+		if attempt == databaseAttempts || (db.Name != "PostgreSQL" && !store.IsRetryable(err)) {
+			return nil, err
+		}
+		logger.Warn("waiting for "+db.Name, "attempt", attempt, "err", err)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-time.After(time.Second):
 		}
 	}
-	return nil, lastErr
 }
+
+const databaseAttempts = 15
 
 func listenTCP(ctx context.Context, addr string) (net.Listener, error) {
 	return (&net.ListenConfig{}).Listen(ctx, "tcp", addr)

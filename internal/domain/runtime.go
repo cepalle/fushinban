@@ -315,7 +315,7 @@ type ContactDowntime struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
-// RetentionStats summarizes PostgreSQL storage counts and retention maintenance runs.
+// RetentionStats summarizes storage counts and retention maintenance runs.
 type RetentionStats struct {
 	PerfdataRows         int64      `json:"perfdata_rows"`
 	HourlyRollupRows     int64      `json:"hourly_rollup_rows"`

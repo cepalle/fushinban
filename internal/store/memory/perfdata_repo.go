@@ -51,6 +51,10 @@ func (s *Store) insertPerfdataLocked(points []domain.PerfdataPoint, brokSource s
 			return err
 		}
 	}
+	if s.opts.Sink != nil {
+		s.opts.Sink.Perfdata(points, Origin{Source: brokSource, Epoch: epoch, Seq: seq})
+		return nil
+	}
 	for idx, p := range points {
 		p.Time = p.Time.UTC()
 		if brokSource != "" && seq > 0 {
@@ -668,6 +672,54 @@ func (s *Store) staleOverrides(cutoff time.Time) []domain.RuntimeOverride {
 	return out
 }
 
+// hourlyAgg sums up the points of one metric during one hour.
+type hourlyAgg struct {
+	sum     float64
+	minVal  float64
+	maxVal  float64
+	samples int
+	uom     string
+	warn    float64
+	crit    float64
+	flags   uint8
+}
+
+func (g hourlyAgg) with(sp storedPerfPoint) hourlyAgg {
+	if g.samples == 0 {
+		return hourlyAgg{
+			sum: sp.value, minVal: sp.value, maxVal: sp.value, samples: 1, uom: sp.uom,
+			warn: sp.warn, crit: sp.crit, flags: sp.flags & (perfHasWarn | perfHasCrit),
+		}
+	}
+	g.sum += sp.value
+	g.minVal = min(g.minVal, sp.value)
+	g.maxVal = max(g.maxVal, sp.value)
+	g.samples++
+	g.uom = max(g.uom, sp.uom)
+	if sp.flags&perfHasWarn != 0 && (g.flags&perfHasWarn == 0 || sp.warn > g.warn) {
+		g.warn = sp.warn
+		g.flags |= perfHasWarn
+	}
+	if sp.flags&perfHasCrit != 0 && (g.flags&perfHasCrit == 0 || sp.crit > g.crit) {
+		g.crit = sp.crit
+		g.flags |= perfHasCrit
+	}
+	return g
+}
+
+func (g hourlyAgg) bucket(at time.Time, sk domain.ServiceKey, metric string) hourlyBucket {
+	return hourlyBucket{
+		bucket: at, hostName: sk.HostName, serviceDesc: sk.Description, metric: metric,
+		avgVal: g.sum / float64(g.samples), minVal: g.minVal, maxVal: g.maxVal, samples: g.samples,
+		uom: g.uom, warn: g.warn, crit: g.crit, flags: g.flags,
+	}
+}
+
+// improves tells whether b, computed later, says more than prev about the same hour.
+func (b hourlyBucket) improves(prev hourlyBucket) bool {
+	return b.samples > prev.samples || (b.samples == prev.samples && b.avgVal != prev.avgVal)
+}
+
 func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.RetentionPolicy) (domain.RetentionStats, error) {
 	if err := checkCtx(ctx); err != nil {
 		return domain.RetentionStats{}, err
@@ -706,18 +758,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	}
 
 	if rollupFrom.Before(currentHour) {
-		type hourlyAgg struct {
-			sum     float64
-			minVal  float64
-			maxVal  float64
-			samples int
-			uom     string
-			warn    float64
-			crit    float64
-			flags   uint8
-		}
-		// Aggregate per (sk, metric) series directly into s.perfdataHourly with a single reused
-		// per-series hour map instead of allocating one cluster-wide groups map.
+		// Aggregate series by series with a single reused hour map instead of one cluster-wide map.
 		seriesBuckets := make(map[time.Time]hourlyAgg)
 		for sk, byMetric := range s.perfSeries {
 			for metric, series := range byMetric {
@@ -728,40 +769,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 						continue
 					}
 					bkt := pt.Truncate(time.Hour)
-					g := seriesBuckets[bkt]
-					if g.samples == 0 {
-						g = hourlyAgg{
-							sum:     sp.value,
-							minVal:  sp.value,
-							maxVal:  sp.value,
-							samples: 1,
-							uom:     sp.uom,
-							warn:    sp.warn,
-							crit:    sp.crit,
-							flags:   sp.flags & (perfHasWarn | perfHasCrit),
-						}
-					} else {
-						g.sum += sp.value
-						if sp.value < g.minVal {
-							g.minVal = sp.value
-						}
-						if sp.value > g.maxVal {
-							g.maxVal = sp.value
-						}
-						g.samples++
-						if sp.uom > g.uom {
-							g.uom = sp.uom
-						}
-						if sp.flags&perfHasWarn != 0 && (g.flags&perfHasWarn == 0 || sp.warn > g.warn) {
-							g.warn = sp.warn
-							g.flags |= perfHasWarn
-						}
-						if sp.flags&perfHasCrit != 0 && (g.flags&perfHasCrit == 0 || sp.crit > g.crit) {
-							g.crit = sp.crit
-							g.flags |= perfHasCrit
-						}
-					}
-					seriesBuckets[bkt] = g
+					seriesBuckets[bkt] = seriesBuckets[bkt].with(sp)
 				}
 				for bkt, g := range seriesBuckets {
 					k := hourlyKey{
@@ -770,28 +778,9 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 						serviceDesc: sk.Description,
 						metric:      metric,
 					}
-					nextBucket := hourlyBucket{
-						bucket:      bkt,
-						hostName:    sk.HostName,
-						serviceDesc: sk.Description,
-						metric:      metric,
-						avgVal:      g.sum / float64(g.samples),
-						minVal:      g.minVal,
-						maxVal:      g.maxVal,
-						samples:     g.samples,
-						uom:         g.uom,
-						warn:        g.warn,
-						crit:        g.crit,
-						flags:       g.flags,
-					}
+					nextBucket := g.bucket(bkt, sk, metric)
 					if prev, exists := s.perfdataHourly[k]; exists {
-						if k.bucket.Before(safeUpdateBoundary) {
-							continue
-						}
-						if nextBucket.samples < prev.samples {
-							continue
-						}
-						if prev.samples == nextBucket.samples && prev.avgVal == nextBucket.avgVal {
+						if k.bucket.Before(safeUpdateBoundary) || !nextBucket.improves(prev) {
 							continue
 						}
 					}
@@ -948,6 +937,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	for _, stale := range staleOverrides {
 		if held, ok := s.overrides[stale.Key()]; ok && held.UpdatedAt.Equal(stale.UpdatedAt) {
 			delete(s.overrides, stale.Key())
+			s.changed(KindOverride, overrideRecordKey(stale.Key()))
 			pruned++
 		}
 	}
@@ -959,24 +949,28 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	for id, c := range s.comments {
 		if !c.Persistent && c.CreatedAt.Before(commentsCutoff) {
 			delete(s.comments, id)
+			s.changed(KindComment, id)
 			pruned++
 		}
 	}
 	for id, d := range s.downtimes {
 		if d.EndTime.Before(historyCutoff) && d.ExpiresAt().Before(historyCutoff) {
 			delete(s.downtimes, id)
+			s.changed(KindDowntime, id)
 			pruned++
 		}
 	}
 	for id, cd := range s.contactDowntimes {
 		if cd.EndTime.Before(historyCutoff) {
 			delete(s.contactDowntimes, id)
+			s.changed(KindContactDowntime, id)
 			pruned++
 		}
 	}
 	for id, a := range s.acks {
 		if (!a.Active && a.CreatedAt.Before(historyCutoff)) || (a.ExpiresAt != nil && a.ExpiresAt.Before(historyCutoff)) {
 			delete(s.acks, id)
+			s.changed(KindAcknowledgement, id)
 			pruned++
 		}
 	}
@@ -1085,6 +1079,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 			isNewest := newestByFamily[d.FamilyKey].ID == id
 			if (d.LastUsedAt.Before(dictCutoff) && !isNewest) || d.LastUsedAt.Before(maxAgeCutoff) {
 				delete(s.outputDicts, id)
+				s.changed(KindDictionary, DictionaryKey(id))
 				evictedIDs = append(evictedIDs, id)
 				pruned++
 			}

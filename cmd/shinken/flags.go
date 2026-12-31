@@ -31,8 +31,8 @@ import (
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/store/database"
 	"github.com/cepalle/shinken-go/internal/store/memory"
-	"github.com/cepalle/shinken-go/internal/store/postgres"
 )
 
 func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
@@ -841,6 +841,8 @@ var (
 	dbRoleAllInOne  = dbRoleDefaults{MaxConns: 0, MinConns: 0, ManagePartitions: true}
 )
 
+const databaseURLUsage = "URL of the database: postgres://, mysql://, mariadb://, mongodb://, oracle:// or, for all-in-one, sqlite:/path/to/file"
+
 type dbFlags struct {
 	DatabaseURL              string
 	AutoMigrate              bool
@@ -851,20 +853,20 @@ type dbFlags struct {
 
 func addDBFlags(fs *flag.FlagSet, defaultAutoMigrate bool) *dbFlags {
 	cfg := &dbFlags{}
-	fs.StringVar(&cfg.DatabaseURL, "database-url", envStr("SHINKEN_DATABASE_URL", ""), "PostgreSQL connection string")
-	fs.BoolVar(&cfg.AutoMigrate, "auto-migrate", envBool("SHINKEN_AUTO_MIGRATE", defaultAutoMigrate), "automatically apply embedded PostgreSQL migrations on startup")
-	fs.IntVar(&cfg.MaxConns, "db-max-conns", envInt("SHINKEN_DB_MAX_CONNS", 0), "PostgreSQL connection pool max connections (0=role default or DSN pool_max_conns)")
-	fs.IntVar(&cfg.MinConns, "db-min-conns", envInt("SHINKEN_DB_MIN_CONNS", 0), "PostgreSQL connection pool min warm connections (0=role default or DSN pool_min_conns)")
+	fs.StringVar(&cfg.DatabaseURL, "database-url", envStr("SHINKEN_DATABASE_URL", ""), databaseURLUsage)
+	fs.BoolVar(&cfg.AutoMigrate, "auto-migrate", envBool("SHINKEN_AUTO_MIGRATE", defaultAutoMigrate), "create and update the tables of the database on startup")
+	fs.IntVar(&cfg.MaxConns, "db-max-conns", envInt("SHINKEN_DB_MAX_CONNS", 0), "most connections to the database at once (0=default of the role, or pool_max_conns of a PostgreSQL URL)")
+	fs.IntVar(&cfg.MinConns, "db-min-conns", envInt("SHINKEN_DB_MIN_CONNS", 0), "connections to PostgreSQL kept open (0=default of the role, or pool_min_conns of the URL)")
 	fs.BoolVar(&cfg.PgBouncerTransactionPool, "db-pgbouncer-tx-pool", envBool("SHINKEN_DB_PGBOUNCER_TX_POOL", false), "enable pgx simple protocol mode for PgBouncer transaction pooling")
 	return cfg
 }
 
-func (c *dbFlags) openOptions(defaults dbRoleDefaults, disableOutputCodec bool) (postgres.OpenOptions, error) {
+func (c *dbFlags) openOptions(defaults dbRoleDefaults, disableOutputCodec bool) (database.Options, error) {
 	if c.MaxConns < 0 || c.MaxConns > math.MaxInt32 {
-		return postgres.OpenOptions{}, fmt.Errorf("invalid --db-max-conns %d: must be between 0 and %d", c.MaxConns, math.MaxInt32)
+		return database.Options{}, fmt.Errorf("invalid --db-max-conns %d: must be between 0 and %d", c.MaxConns, math.MaxInt32)
 	}
 	if c.MinConns < 0 || c.MinConns > math.MaxInt32 {
-		return postgres.OpenOptions{}, fmt.Errorf("invalid --db-min-conns %d: must be between 0 and %d", c.MinConns, math.MaxInt32)
+		return database.Options{}, fmt.Errorf("invalid --db-min-conns %d: must be between 0 and %d", c.MinConns, math.MaxInt32)
 	}
 	maxConns := defaults.MaxConns
 	if c.MaxConns > 0 {
@@ -877,7 +879,7 @@ func (c *dbFlags) openOptions(defaults dbRoleDefaults, disableOutputCodec bool) 
 	if maxConns > 0 && minConns > maxConns {
 		minConns = maxConns
 	}
-	return postgres.OpenOptions{
+	return database.Options{
 		AutoMigrate:              c.AutoMigrate,
 		MaxConns:                 maxConns,
 		MinConns:                 minConns,

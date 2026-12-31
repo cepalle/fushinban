@@ -316,7 +316,11 @@ func checkCtx(ctx context.Context) error {
 // Options configures an in-memory Store.
 // Cap fields use generous defaults when == 0; values < 0 disable the cap (unlimited).
 type Options struct {
-	DisableOutputCodec  bool
+	DisableOutputCodec bool
+	// OutputCodec is shared with the caller, who closes it. By default the store has its own.
+	OutputCodec *outputcodec.Codec
+	// Sink makes the store the mirror of a database: see Sink.
+	Sink                Sink
 	MaxPerfdataPoints   int
 	MaxHourlyBuckets    int
 	MaxHistoryRows      int
@@ -400,10 +404,12 @@ func NewWithOptions(opts Options) *Store {
 	var trainCancel context.CancelFunc
 	var trainCh chan outputTrainJob
 	if !opts.DisableOutputCodec {
-		var err error
-		codec, err = outputcodec.NewCodec(outputcodec.CodecOptions{})
-		if err != nil {
-			panic("memory.New: init outputcodec: " + err.Error())
+		if codec = opts.OutputCodec; codec == nil {
+			var err error
+			codec, err = outputcodec.NewCodec(outputcodec.CodecOptions{})
+			if err != nil {
+				panic("memory.New: init outputcodec: " + err.Error())
+			}
 		}
 		trainCtx, trainCancel = context.WithCancel(context.Background())
 		trainCh = make(chan outputTrainJob, outputTrainQueueCap)
@@ -452,7 +458,9 @@ func NewWithOptions(opts Options) *Store {
 		eventSubs:        make(map[uint64]*eventSub),
 	}
 	if s.outputCodec != nil {
-		s.outputCodec.SetLoader(s.GetOutputDictionary)
+		if opts.OutputCodec == nil {
+			s.outputCodec.SetLoader(s.GetOutputDictionary)
+		}
 		s.trainWG.Add(1)
 		go s.runOutputDictTrainer(trainCtx)
 	}
@@ -465,7 +473,7 @@ func (s *Store) Close() {
 		s.trainCancel()
 	}
 	s.trainWG.Wait()
-	if s.outputCodec != nil {
+	if s.outputCodec != nil && s.opts.OutputCodec == nil {
 		s.outputCodec.Close()
 	}
 }
@@ -490,16 +498,6 @@ func nextFenceMark(existing fenceMark, epoch, seq int64) fenceMark {
 		return fenceMark{epoch: epoch, seq: seq}
 	}
 	return fenceMark{epoch: epoch, seq: existing.seq}
-}
-
-func clampHistoryLimit(limit int) int {
-	if limit <= 0 {
-		return 100
-	}
-	if limit > 500 {
-		return 500
-	}
-	return limit
 }
 
 func clampOutboxLimit(limit int) int {

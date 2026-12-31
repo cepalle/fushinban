@@ -161,6 +161,7 @@ func (s *Store) applyInitialSyncWithPrepsLocked(p domain.InitialSyncPayload, hos
 	now := time.Now().UTC()
 	for _, d := range p.Downtimes {
 		s.downtimes[d.ID] = d
+		s.changed(KindDowntime, d.ID)
 	}
 	for _, a := range p.Acknowledgements {
 		if a.CreatedAt.IsZero() {
@@ -172,18 +173,21 @@ func (s *Store) applyInitialSyncWithPrepsLocked(p domain.InitialSyncPayload, hos
 			cp.ExpiresAt = &t
 		}
 		s.acks[a.ID] = cp
+		s.changed(KindAcknowledgement, a.ID)
 	}
 	for _, c := range p.Comments {
 		if c.CreatedAt.IsZero() {
 			c.CreatedAt = now
 		}
 		s.comments[c.ID] = c
+		s.changed(KindComment, c.ID)
 	}
 	for _, cd := range p.ContactDowntimes {
 		if cd.CreatedAt.IsZero() {
 			cd.CreatedAt = now
 		}
 		s.contactDowntimes[cd.ID] = cd
+		s.changed(KindContactDowntime, cd.ID)
 	}
 	for _, o := range p.Overrides {
 		s.upsertOverrideLocked(o)
@@ -835,6 +839,7 @@ func applyDecodedBrok(ctx context.Context, target *lockedBrokTarget, d decodedBr
 		return target.InsertPerfdata(ctx, d.perfdata.Points)
 	case domain.BrokDowntime:
 		target.s.downtimes[d.downtime.ID] = d.downtime
+		target.s.changed(KindDowntime, d.downtime.ID)
 		return nil
 	case domain.BrokAcknowledgement:
 		return target.UpsertAcknowledgement(ctx, d.ack)
@@ -920,6 +925,7 @@ func (t *lockedBrokTarget) UpsertAcknowledgement(_ context.Context, a domain.Ack
 		cp.ExpiresAt = &ts
 	}
 	t.s.acks[a.ID] = cp
+	t.s.changed(KindAcknowledgement, a.ID)
 	return nil
 }
 
@@ -928,12 +934,14 @@ func (t *lockedBrokTarget) UpsertComment(_ context.Context, c domain.Comment) er
 		c.CreatedAt = t.now
 	}
 	t.s.comments[c.ID] = c
+	t.s.changed(KindComment, c.ID)
 	return nil
 }
 
 func (t *lockedBrokTarget) DeleteComment(_ context.Context, id string) error {
 	observeMapPeak(len(t.s.comments), &t.s.peakComments)
 	delete(t.s.comments, id)
+	t.s.changed(KindComment, id)
 	return nil
 }
 
@@ -943,11 +951,19 @@ func (t *lockedBrokTarget) AppendNotification(_ context.Context, entry store.Not
 }
 
 func (t *lockedBrokTarget) UpsertDaemon(_ context.Context, d domain.DaemonInfo) error {
+	if t.s.opts.Sink != nil {
+		t.s.opts.Sink.Daemon(d)
+		return nil
+	}
 	t.s.daemons[d.Name] = d
 	return nil
 }
 
 func (t *lockedBrokTarget) SaveConfigSnapshot(_ context.Context, snap domain.ConfigSnapshot) error {
+	if t.s.opts.Sink != nil {
+		t.s.opts.Sink.Snapshot(snap)
+		return nil
+	}
 	t.s.saveConfigSnapshotLocked(snap, t.now)
 	return nil
 }
@@ -957,5 +973,6 @@ func (t *lockedBrokTarget) UpsertContactDowntime(_ context.Context, d domain.Con
 		d.CreatedAt = t.now
 	}
 	t.s.contactDowntimes[d.ID] = d
+	t.s.changed(KindContactDowntime, d.ID)
 	return nil
 }
