@@ -5,8 +5,10 @@ package enginetest
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -51,9 +53,8 @@ type Pool struct {
 	Create, Empty func(name string) error
 	Drop          func(name string)
 
-	mu      sync.Mutex
-	free    []string
-	created int
+	mu   sync.Mutex
+	free []string
 }
 
 // Borrow returns the name of an empty database, for the time of a test. The databases are dropped
@@ -66,8 +67,7 @@ func (p *Pool) Borrow(t, owner *testing.T) string {
 	if n := len(p.free); n > 0 {
 		name, p.free = p.free[n-1], p.free[:n-1]
 	} else {
-		p.created++
-		name = fmt.Sprintf("shinken_test_%d_%d", time.Now().UnixNano(), p.created)
+		name = "shinken_test_" + strings.ToLower(rand.Text()[:16])
 		if err := p.Create(name); err != nil {
 			t.Fatal(err)
 		}

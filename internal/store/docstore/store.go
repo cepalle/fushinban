@@ -118,7 +118,7 @@ func Open(ctx context.Context, eng Engine, opts Options) (*Store, error) {
 		codec.SetLoader(s.GetOutputDictionary)
 		s.codec = codec
 	}
-	s.bus.init(rand.Text())
+	s.bus.init(rand.Text()) //nolint:contextcheck // lives as long as the store
 	return s, nil
 }
 

@@ -16,6 +16,7 @@ import (
 	oracle "github.com/sijms/go-ora/v2"
 	"github.com/sijms/go-ora/v2/network"
 
+	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/docstore"
 )
 
@@ -43,6 +44,7 @@ var oracleDialect = &dialect{
 	limit:    func(n int) string { return fmt.Sprintf(" FETCH FIRST %d ROWS ONLY", n) },
 	numbered: true,
 	split:    true,
+	deaf:     true,
 	put:      putOracle,
 	deleteSome: func(table, where, order string, limit int) string {
 		return fmt.Sprintf("DELETE FROM %[1]s WHERE k IN (SELECT k FROM %[1]s%[2]s%[3]s FETCH FIRST %[4]d ROWS ONLY)", table, where, order, limit)
@@ -128,9 +130,34 @@ type pinned struct {
 	conn *sql.Conn
 }
 
-// beginOracle starts a transaction that its caller cannot interrupt while it is being committed: the
-// driver would then not be able to tell whether it was.
+// beginOracle starts a transaction, or gives up when ctx ends.
 func beginOracle(ctx context.Context, db *sql.DB) (transaction, error) {
+	type begun struct {
+		tx  transaction
+		err error
+	}
+	done := make(chan begun)
+	go func() {
+		tx, err := beginPinned(ctx, db)
+		select {
+		case done <- begun{tx, err}:
+		case <-ctx.Done():
+			if err == nil {
+				_ = tx.Rollback() //nolint:errcheck // the caller has already left
+			}
+		}
+	}()
+	select {
+	case b := <-done:
+		return b.tx, b.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: no answer in time: %w", store.ErrTransient, ctx.Err())
+	}
+}
+
+// beginPinned starts a transaction that its caller cannot interrupt while it is being committed: the
+// driver would then not be able to tell whether it was.
+func beginPinned(ctx context.Context, db *sql.DB) (transaction, error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, err
@@ -194,7 +221,7 @@ func OpenOracle(rawURL string, maxConns int) (*Engine, error) {
 	}
 	u.Host = net.JoinHostPort(cmp.Or(u.Hostname(), "127.0.0.1"), cmp.Or(u.Port(), "1521"))
 	options := u.Query()
-	for name, value := range map[string]string{"CONNECT TIMEOUT": "10", "TIMEOUT": "120", "PREFETCH_ROWS": "500"} {
+	for name, value := range map[string]string{"CONNECT TIMEOUT": "10", "TIMEOUT": "30", "PREFETCH_ROWS": "500"} {
 		if !options.Has(name) {
 			options.Set(name, value)
 		}

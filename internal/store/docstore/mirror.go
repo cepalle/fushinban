@@ -155,6 +155,8 @@ func readRevision(ctx context.Context, r Reader) (int64, error) {
 }
 
 // state returns the live state, up to date.
+//
+//nolint:contextcheck // some callers have no context
 func (s *Store) state(ctx context.Context) (*memory.Store, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -314,7 +316,7 @@ var errOvertaken = fmt.Errorf("%w: another process changed the live state at the
 // in the meantime.
 func (s *Store) change(ctx context.Context, fn func(*unit, *memory.Store) error, still ...func(*unit) error) error {
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = context.Background() //nolint:contextcheck // for a caller without a context
 	}
 	m := &s.live
 	m.mu.Lock()

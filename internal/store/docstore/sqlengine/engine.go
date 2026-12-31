@@ -58,6 +58,8 @@ type dialect struct {
 	limit func(n int) string
 	// numbered tells that the arguments of a query are written :1, :2 rather than ?.
 	numbered bool
+	// deaf tells that the driver may go on waiting for the database after the end of a context.
+	deaf bool
 	// split tells that large bodies are in a column of their own, called large.
 	split bool
 	// upsert writes n documents, given as key, group and body.
@@ -113,7 +115,7 @@ func (e *Engine) Close() {
 
 // Ping implements docstore.Engine.
 func (e *Engine) Ping(ctx context.Context) error {
-	return e.d.wrap(e.read.PingContext(ctx))
+	return e.d.wrap(e.d.wait(ctx, func() error { return e.read.PingContext(ctx) }))
 }
 
 // Prepare implements docstore.Engine.
@@ -130,8 +132,15 @@ func (e *Engine) Prepare(ctx context.Context, tables []docstore.Table) error {
 
 // Count implements docstore.Engine.
 func (e *Engine) Count(ctx context.Context, t docstore.Table) (int64, error) {
-	n, err := e.d.count(ctx, e.read, tablePrefix+t.Name)
-	return n, e.d.wrap(err)
+	var n int64
+	err := e.d.wait(ctx, func() (err error) {
+		n, err = e.d.count(ctx, e.read, tablePrefix+t.Name)
+		return err
+	})
+	if err != nil {
+		return 0, e.d.wrap(err)
+	}
+	return n, nil
 }
 
 // Update implements docstore.Engine.
@@ -140,14 +149,23 @@ func (e *Engine) Update(ctx context.Context, fn func(docstore.Tx) error) error {
 		tx, err := e.d.begin(ctx, e.write)
 		if err == nil {
 			if err = fn(&sqlTx{reader{d: e.d, q: tx}}); err == nil {
-				err = tx.Commit()
+				err = docstore.Within(ctx, tx.Commit)
 			} else {
-				_ = tx.Rollback()
+				_ = docstore.Within(ctx, tx.Rollback) //nolint:errcheck // the error of fn is the one to report
 			}
 		}
 		// A transaction is only lost when the database says that it cancelled it.
 		return err != nil && e.d.classify(err) == lost, e.d.wrap(err)
 	})
+}
+
+// wait runs a step that talks to the database, until it ends or ctx does. After an error, the step may
+// still be running: what it was to return must not be read.
+func (d *dialect) wait(ctx context.Context, step func() error) error {
+	if d.deaf {
+		return docstore.Within(ctx, step)
+	}
+	return step()
 }
 
 // wrap marks the errors that a new attempt may solve.
@@ -258,9 +276,21 @@ func (r reader) Scan(ctx context.Context, t docstore.Table, rng docstore.Range) 
 }
 
 func (r reader) query(ctx context.Context, query string, args []any, size int) ([]docstore.Doc, error) {
-	rows, err := r.q.QueryContext(ctx, r.d.text(query), args...)
+	var out []docstore.Doc
+	err := r.d.wait(ctx, func() (err error) {
+		out, err = r.read(ctx, query, args, size)
+		return err
+	})
 	if err != nil {
 		return nil, r.d.wrap(err)
+	}
+	return out, nil
+}
+
+func (r reader) read(ctx context.Context, query string, args []any, size int) ([]docstore.Doc, error) {
+	rows, err := r.q.QueryContext(ctx, r.d.text(query), args...)
+	if err != nil {
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	out := make([]docstore.Doc, 0, size)
@@ -273,7 +303,7 @@ func (r reader) query(ctx context.Context, query string, args []any, size int) (
 			columns = columns[:3]
 		}
 		if err := rows.Scan(columns...); err != nil {
-			return nil, r.d.wrap(err)
+			return nil, err
 		}
 		if large != nil {
 			d.Body = large
@@ -281,7 +311,7 @@ func (r reader) query(ctx context.Context, query string, args []any, size int) (
 		d.Key, d.Group = string(key), string(group)
 		out = append(out, d)
 	}
-	return out, r.d.wrap(rows.Err())
+	return out, rows.Err()
 }
 
 // FirstGroup implements docstore.Reader.
@@ -293,33 +323,49 @@ func (r reader) FirstGroup(ctx context.Context, t docstore.Table, from string) (
 		where, args = " WHERE g >= ?", []any{[]byte(from)}
 	}
 	query := "SELECT g FROM " + tablePrefix + t.Name + where + " ORDER BY g" + r.d.limit(1)
-	err := r.q.QueryRowContext(ctx, r.d.text(query), args...).Scan(&group)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := r.d.wait(ctx, func() error { return r.q.QueryRowContext(ctx, r.d.text(query), args...).Scan(&group) })
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
 		return "", nil
+	case err != nil:
+		return "", r.d.wrap(err)
 	}
-	return string(group), r.d.wrap(err)
+	return string(group), nil
 }
 
 type sqlTx struct{ reader }
 
 func (t *sqlTx) exec(ctx context.Context, query string, args []any) (int64, error) {
-	res, err := t.q.ExecContext(ctx, t.d.text(query), args...)
+	var n int64
+	err := t.d.wait(ctx, func() error {
+		res, err := t.q.ExecContext(ctx, t.d.text(query), args...)
+		if err == nil {
+			n, err = res.RowsAffected()
+		}
+		return err
+	})
 	if err != nil {
 		return 0, t.d.wrap(err)
 	}
-	n, err := res.RowsAffected()
-	return n, t.d.wrap(err)
+	return n, nil
 }
 
 // Lock implements docstore.Tx.
 func (t *sqlTx) Lock(ctx context.Context, name string) error {
-	return t.d.wrap(t.d.lock(ctx, t.q, name))
+	return t.d.wrap(t.d.wait(ctx, func() error { return t.d.lock(ctx, t.q, name) }))
 }
 
 // Now implements docstore.Tx.
 func (t *sqlTx) Now(ctx context.Context) (time.Time, error) {
-	now, err := t.d.now(ctx, t.q)
-	return now, t.d.wrap(err)
+	var now time.Time
+	err := t.d.wait(ctx, func() (err error) {
+		now, err = t.d.now(ctx, t.q)
+		return err
+	})
+	if err != nil {
+		return time.Time{}, t.d.wrap(err)
+	}
+	return now, nil
 }
 
 // Put implements docstore.Tx.

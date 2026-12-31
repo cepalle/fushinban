@@ -137,7 +137,7 @@ func beginImmediate(ctx context.Context, db *sql.DB) (transaction, error) {
 
 func (t *immediate) Commit() error {
 	if _, err := t.ExecContext(t.ctx, "COMMIT"); err != nil {
-		_ = t.Rollback()
+		_ = t.Rollback() //nolint:errcheck // the error of the commit is the one to report
 		return err
 	}
 	return t.Close()
@@ -146,7 +146,7 @@ func (t *immediate) Commit() error {
 func (t *immediate) Rollback() error {
 	if _, err := t.ExecContext(t.ctx, "ROLLBACK"); err != nil {
 		// SQLite cancels the transaction by itself after some errors. Do not reuse the connection.
-		_ = t.Raw(func(any) error { return driver.ErrBadConn })
+		_ = t.Raw(func(any) error { return driver.ErrBadConn }) //nolint:errcheck // returns the error it is given
 	}
 	return t.Close()
 }

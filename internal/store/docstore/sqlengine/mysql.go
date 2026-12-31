@@ -122,6 +122,14 @@ func OpenMySQL(rawURL string, maxConns int) (*Engine, error) {
 		cfg.Timeout = 10 * time.Second
 	}
 	cfg.InterpolateParams = true
+	// When a client disappears without a word, the server cancels its transaction, and frees its
+	// locks, after this time rather than hours.
+	if cfg.Params == nil {
+		cfg.Params = make(map[string]string)
+	}
+	if _, set := cfg.Params["wait_timeout"]; !set {
+		cfg.Params["wait_timeout"] = "60"
+	}
 	// After a failover, a server that became read-only must not keep its clients.
 	cfg.RejectReadOnly = true
 	connector, err := mysql.NewConnector(cfg)
@@ -134,6 +142,7 @@ func OpenMySQL(rawURL string, maxConns int) (*Engine, error) {
 	db.SetMaxOpenConns(maxConns)
 	db.SetMaxIdleConns(maxConns)
 	db.SetConnMaxLifetime(3 * time.Minute)
+	db.SetConnMaxIdleTime(30 * time.Second)
 	d := mysqlDialect
 	if u.Scheme == "mariadb" {
 		mariadb := *mysqlDialect

@@ -130,7 +130,7 @@ func (s *Store) pollEvents() {
 		}
 		if lost {
 			lost = false
-			_ = b.local.PublishEvent(b.ctx, store.SyntheticResyncEnvelope("local_reconnect", "listener_reconnected"))
+			_ = b.local.PublishEvent(b.ctx, store.SyntheticResyncEnvelope("local_reconnect", "listener_reconnected")) //nolint:errcheck // in memory, only fails once closed
 		}
 		s.deliver(docs, start, seen)
 		for _, d := range docs {
@@ -158,7 +158,7 @@ func (s *Store) deliver(docs []Doc, start time.Time, seen map[string]time.Time) 
 		if err != nil || e.Sender == s.bus.sender || at.Before(start) {
 			continue
 		}
-		_ = s.bus.local.PublishEvent(s.bus.ctx, e.Payload)
+		_ = s.bus.local.PublishEvent(s.bus.ctx, e.Payload) //nolint:errcheck // in memory, only fails once closed
 	}
 }
 

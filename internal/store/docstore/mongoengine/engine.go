@@ -29,6 +29,9 @@ const (
 	lockCollection  = prefix + "locks"
 	defaultDatabase = "shinken"
 	keysPerQuery    = 1000
+	// finishTimeout is how long MongoDB itself keeps a transaction whose client disappeared.
+	finishTimeout = time.Minute
+	finishWait    = 500 * time.Millisecond
 )
 
 // Engine is a MongoDB database.
@@ -93,7 +96,7 @@ func (e *Engine) MaxWrite() int { return 8 << 20 }
 func (e *Engine) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = e.client.Disconnect(ctx)
+	_ = e.client.Disconnect(ctx) //nolint:errcheck // nothing left to save
 }
 
 // Ping implements docstore.Engine.
@@ -167,21 +170,43 @@ func (e *Engine) Update(ctx context.Context, fn func(docstore.Tx) error) error {
 		if err != nil {
 			return false, wrap(err)
 		}
-		defer session.EndSession(context.WithoutCancel(ctx))
 		if err := session.StartTransaction(); err != nil {
+			session.EndSession(ctx)
 			return false, wrap(err)
 		}
 		tx := &transaction{Engine: e, session: session}
 		defer tx.unlock()
 		if err := fn(tx); err != nil {
-			_ = session.AbortTransaction(context.WithoutCancel(ctx))
+			finish(ctx, session, session.AbortTransaction)
 			// The transaction was not committed, so it can always run again.
 			return hasLabel(err, "TransientTransactionError"), wrap(err)
 		}
-		err = session.CommitTransaction(ctx)
+		if err = session.CommitTransaction(ctx); err == nil {
+			session.EndSession(ctx)
+			return false, nil
+		}
+		// When the first request was lost, this one ends the transaction. It changes nothing otherwise.
+		finish(ctx, session, session.CommitTransaction)
 		// Without this second label, the servers did not agree on the outcome.
 		return hasLabel(err, "TransientTransactionError") && !hasLabel(err, "UnknownTransactionCommitResult"), wrap(err)
 	})
+}
+
+// finish makes sure that the database does not keep a transaction open, along with its locks, after a
+// failure. It only makes the caller wait when the database answers at once: the network may be down.
+func finish(ctx context.Context, session *mongo.Session, step func(context.Context) error) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
+		defer cancel()
+		_ = step(ctx) //nolint:errcheck // beyond, the database gives up by itself
+		session.EndSession(ctx)
+	}()
+	select {
+	case <-done:
+	case <-time.After(finishWait):
+	}
 }
 
 func hasLabel(err error, label string) bool {

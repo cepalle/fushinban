@@ -10,8 +10,11 @@ package docstore
 
 import (
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"time"
+
+	"github.com/cepalle/shinken-go/internal/store"
 )
 
 // Table is a set of documents. Each one has a unique key, may belong to a group, and has a body that
@@ -79,7 +82,8 @@ type Engine interface {
 	Reader
 	// Update runs fn in a transaction, and returns nil only once it is committed and durable. fn may
 	// run again, but only after an attempt that is known not to be committed. When the outcome of
-	// the commit is unknown, Update returns an error and does not try again.
+	// the commit is unknown, Update returns an error and does not try again. When ctx ends, it returns
+	// soon, even if the database went silent: an alert may be waiting for the answer.
 	Update(ctx context.Context, fn func(Tx) error) error
 	// Count returns the number of documents of a table. It may be an estimate when it is large.
 	Count(ctx context.Context, t Table) (int64, error)
@@ -115,5 +119,23 @@ func Retry(ctx context.Context, attempt func() (again bool, err error)) error {
 		case <-time.After(wait/2 + rand.N(wait)): //nolint:gosec // spreads the attempts, nothing secret
 		}
 		wait = min(wait*2, maxRetryWait)
+	}
+}
+
+// Within runs a step that cannot be interrupted, and stops waiting for it when ctx ends. The outcome
+// of the step is then unknown. It is meant for engines.
+func Within(ctx context.Context, step func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- step() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+	select {
+	case err := <-done:
+		return err
+	default:
+		return fmt.Errorf("%w: no answer in time: %w", store.ErrTransient, ctx.Err())
 	}
 }
