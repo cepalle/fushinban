@@ -122,6 +122,7 @@ N'utilisez jamais `--mode status` comme contrôle d'un hôte. Un incident du fou
 | --- | --- |
 | `check_dummy` | Donne toujours le même état : `builtin://check_dummy 2 Broken` |
 | `check_sim` | Mesures simulées, pour une démonstration ou un essai de charge : `--mode`, `--metric`, `--base`, `--amp`, `--warn`, `--crit`, `--uom`, `--phase`, `--msg` |
+| `check_repeat` | Redonne l'état qu'on lui dit : `builtin://check_repeat "$HOSTSTATE$" "$SERVICESTATE$" "$HOSTOUTPUT$" "$SERVICEOUTPUT$"`. C'est la commande `_echo` de Shinken |
 | `check_self` | La mémoire du Poller |
 
 ## Seuils

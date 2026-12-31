@@ -5,6 +5,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"time"
 
@@ -491,6 +492,10 @@ func (d *Daemon) swapCompiledCatalogLocked(c *precompiledSlice) {
 	d.ruleBook = c.rules
 	d.maintenanceObjects = c.maintenance
 	d.depGraph = c.depGraph
+	maps.DeleteFunc(d.lastSnapshots, func(key checkKey, _ time.Time) bool {
+		cfg, _ := d.configLocked(key)
+		return cfg.snapshot == nil
+	})
 }
 
 func (d *Daemon) syncDirtyGraphSetsLocked() {

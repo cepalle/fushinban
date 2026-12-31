@@ -99,6 +99,52 @@ define service {
 }
 ```
 
+A rule can also be given to a host, which is then DOWN when the rule is not OK. Instead of a name, a rule accepts:
+
+| Written | Selects |
+| --- | --- |
+| `web*,HTTP` | A pattern |
+| `g:web-servers`, `g:web-servers,HTTP` | The hosts of a group, or a service on each of them |
+| `*,g:databases` | The services of a service group |
+| `t:linux` | The hosts that use a template |
+| `l:shop` | The objects whose `labels` has this word |
+| `r:^web-[0-9]+$` | A regular expression |
+
+`2 of:`, `50% of:` and `-1 of:` (all but one) say how many must be OK. `3,1,2 of:` gives three numbers: how many OK, how many problems for WARNING, how many CRITICAL for CRITICAL.
+
+```cfg
+define service {
+    host_name                         business-services
+    service_description               Web farm
+    bp_rule                           -1 of: g:web-servers,HTTP
+    business_rule_smart_notifications 1
+    business_rule_output_template     $STATUS$: $($FULLNAME$ is $SHORTSTATUS$ )$
+}
+```
+
+A rule only counts a problem once it is certain, after `max_check_attempts`. It alerts its own contacts, even when the contacts of the failing service were alerted. With `business_rule_smart_notifications`, it stays silent while all the causes are acknowledged. Add `business_rule_downtime_as_ack` to count maintenance windows too.
+
+In `business_rule_output_template`, what is between `$(` and `)$` is repeated for each object that is not OK.
+
+## Services given by templates and groups
+
+A service with `register 0` whose `host_name` is a host template goes to every host that uses the template. `hostgroup_name` accepts `&`, `|`, `!` and parentheses: `linux&!test`.
+
+A host can refuse a service, or change it:
+
+```cfg
+define host {
+    host_name         web-03
+    use               linux,web
+    hostgroups        web-servers
+    service_excludes  Swap
+    service_overrides HTTP,max_check_attempts 5
+    service_overrides r:Disk.*,notification_period workhours
+}
+```
+
+`service_includes` does the opposite of `service_excludes`: the host only keeps the services it names.
+
 ## Time periods
 
 ```cfg
@@ -147,6 +193,56 @@ define contact {
 
 The commands are described in [notifications](./extend.md#notifications). `serviceescalation` and `hostescalation` work as in Nagios.
 
+To alert someone else when a problem lasts, name an escalation in the host or the service:
+
+```cfg
+define escalation {
+    escalation_name         to-manager
+    first_notification_time 1h
+    contacts                manager
+}
+
+define service {
+    host_name           web-01
+    service_description HTTP
+    check_command       check_http
+    escalations         to-manager
+}
+```
+
+Without `notification_interval`, reminders keep the pace of the host or service.
+
+## Planned maintenance
+
+`maintenance_period` puts a host or a service in maintenance during a time period, every time it comes back:
+
+```cfg
+define host {
+    host_name          db-primary
+    maintenance_period sunday-night
+}
+```
+
+The services of a host in maintenance send no alert. If you cancel a maintenance window, it does not come back before the next period.
+
+## Snapshots
+
+`snapshot_command` runs a command when an object is in trouble, for example to record what was running:
+
+```cfg
+define service {
+    host_name           db-primary
+    service_description Load
+    check_command       check_load
+    snapshot_enabled    1
+    snapshot_command    record-processes
+    snapshot_criteria   c
+    snapshot_interval   10m
+}
+```
+
+It runs again at most once per `snapshot_interval`, only in the states of `snapshot_criteria`, and during `snapshot_period` if there is one.
+
 ## Behaviour that changes with the hour
 
 Four kinds of modulation apply during a time period:
@@ -183,7 +279,7 @@ Attach them to a host or a service with `check_modulations`, `result_modulations
 
 ## Links and notes for operators
 
-`notes`, `notes_url`, `action_url` and `icon_image` are shown in the Web Console. Put them on the object, or in `define hostextinfo` and `define serviceextinfo`. Only `http://` and `https://` addresses become links.
+`notes`, `notes_url`, `action_url` and `icon_image` are shown in the Web Console. Put them on the object, or in `define hostextinfo` and `define serviceextinfo`. Only `http://` and `https://` addresses become links. `action_url` can hold several: `URL,ICON,TEXT|URL,ICON,TEXT`.
 
 ## Check before you apply
 

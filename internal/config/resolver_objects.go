@@ -73,7 +73,11 @@ func (b *objectBuilder) buildCoreObjects(blocks []*RawBlock) {
 			b.svcExtBlocks = append(b.svcExtBlocks, blk)
 		default:
 			if spec, ok := LookupObjectSpec(blk.Type); ok && spec.LegacyOnly {
-				b.addWarn(blk.Type, blk, fmt.Sprintf("legacy object type %q is ignored during compilation", blk.Type))
+				object := blk.Type
+				if name := getStr(blk, blk.Type+"_name"); name != "" {
+					object += ":" + name
+				}
+				b.addWarn(object, blk, fmt.Sprintf("legacy object type %q is ignored during compilation", blk.Type))
 			} else {
 				b.addErr(blk.Type, blk, fmt.Sprintf("unknown object type %q", blk.Type))
 			}

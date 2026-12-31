@@ -122,6 +122,7 @@ Never use `--mode status` as the check of a host. An incident of the provider wo
 | --- | --- |
 | `check_dummy` | Always gives the same state: `builtin://check_dummy 2 Broken` |
 | `check_sim` | Simulated measurements, for a demonstration or a load test: `--mode`, `--metric`, `--base`, `--amp`, `--warn`, `--crit`, `--uom`, `--phase`, `--msg` |
+| `check_repeat` | Gives again the state it is told: `builtin://check_repeat "$HOSTSTATE$" "$SERVICESTATE$" "$HOSTOUTPUT$" "$SERVICEOUTPUT$"`. It is the `_echo` command of Shinken |
 | `check_self` | The memory of the Poller |
 
 ## Thresholds

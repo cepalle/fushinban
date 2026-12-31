@@ -37,6 +37,9 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 | Results | Passive checks, `check_freshness`, `is_volatile`, `stalking_options`, flapping |
 | Alerts | Escalations, `notification_options`, `first_notification_delay`, normal and sticky acknowledgements, maintenance windows |
 | Shinken | `bp_rule`, `business_impact`, realms and `manage_sub_realms`, `poller_tag` and `reactionner_tag`, the four modulations |
+| Services of Shinken | Services of host templates, `service_excludes`, `service_includes`, `service_overrides`, `duplicate_foreach`, `definition_order`, expressions of groups |
+| Business rules | On hosts and services, all the selectors, `business_rule_smart_notifications`, `business_rule_downtime_as_ack`, `business_rule_output_template` |
+| Time | `escalation` objects based on time, `maintenance_period`, snapshots (`snapshot_command`) |
 
 ## Plugins and protocols
 
@@ -59,6 +62,7 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 | Python modules of Shinken | Use the [built-in replacement](./migration.md#what-replaces-the-shinken-modules) |
 | LDAP and Active Directory | Use [single sign-on](./security.md#single-sign-on), or an `htpasswd` file |
 | `satellitelinks` over several hops, `passive` satellites | The Arbiter must reach every daemon directly |
+| Checks that open a downtime (`maintenance_check_command`) | Set `maintenance_period`, or call the [API](./integrations.md) |
 | Binary RRD files | Export them with `rrdtool dump` |
 | NRPE without a certificate (ADH) | Use a certificate, or `-n` without encryption |
 
@@ -67,7 +71,10 @@ These directives are accepted so that your files load, but have no effect:
 - `min_workers`, `max_workers`, `processes_by_worker` and `max_concurrent_checks`: a Poller [has no workers](./scaling.md#checks-run-at-the-same-time);
 - `passive`, `manage_arbiters` and `max_check_age` of the daemons;
 - `auto_reschedule_checks`, `enable_predictive_host_dependency_checks` and `enable_predictive_service_dependency_checks`;
-- `log_long_plugin_output` and `escape_html_tags=0`.
+- `log_long_plugin_output` and `escape_html_tags=0`;
+- the directives of Shinken for what works in another way here, such as `time_to_orphanage` or `custom_views`.
+
+`check-config` names each one that your files use, with the reason. It also reports the directives it does not know, which are often typos.
 
 ## What behaves differently
 
