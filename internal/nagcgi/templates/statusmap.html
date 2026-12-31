@@ -1,0 +1,18 @@
+{{define "statusmap"}}{{template "head" .}}{{template "headright" .}}{{with .Data}}{{if not $.NoHeader}}<form method='get' action='statusmap.cgi'>
+{{range .Hidden}}<input type='hidden' name='{{.Name}}' value='{{.Value}}'>
+{{end}}<table class='optBox'>
+<tr><td class='optBoxItem'>Layout Method:<br><select name='layout'>
+{{template "options" .Layouts}}</select></td>
+<td class='optBoxItem'>Scaling factor:<br><input type='text' name='scaling_factor' maxlength='5' size='4' value='{{.ScaleText}}'></td></tr>
+<tr><td class='optBoxItem'>Drawing Layers:<br><select multiple name='layer' size='4'>
+{{template "options" .Layers}}</select></td>
+<td class='optBoxItem'>Layer mode:<br><input type='radio' name='layermode' value='include'{{if .Include}} checked{{end}}>Include<br><input type='radio' name='layermode' value='exclude'{{if not .Include}} checked{{end}}>Exclude</td></tr>
+<tr><td class='optBoxItem'>Suppress popups:<br><input type='checkbox' name='nopopups'{{if .NoPopups}} checked{{end}}></td>
+<td class='optBoxItem'><input type='submit' value='Update'></td></tr>
+</table>
+</form>
+{{end}}{{end}}{{template "headend" .}}{{with .Data}}{{if .Problem}}<div align='center' class='errorMessage'>{{.Problem}}</div>
+{{else}}<map name='statusmap'>
+{{template "areas" .Areas}}</map>
+<div align='center'><img src='{{.Image}}' border='0' name='statusimage' usemap='#statusmap' alt='Network map'></div>
+{{end}}{{end}}{{end}}

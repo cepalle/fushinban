@@ -1,0 +1,84 @@
+{{define "range"}}<div align='center' class='reportRange'>{{.From}} to {{.To}}</div>
+<div align='center' class='reportDuration'>Duration: {{.Duration}}</div>
+{{end}}
+
+{{define "avail"}}{{template "head" .}}{{if not .NoHeader}}{{with .Data}}<div align='center' class='dataTitle'>{{.Subject}}</div>
+{{if .TrendsURL}}<a href='{{.TrendsURL}}'>{{icon "trends.gif" "Trends"}}</a><br>
+{{end}}{{template "range" .Range}}{{with .Only}}<div align='center' class='reportTimePeriod'>Report limited to timeperiod '{{.}}'</div>
+{{end}}{{end}}{{end}}{{template "headright" .}}{{if not .NoHeader}}{{with .Data.Update}}<form method='get' action='avail.cgi'>
+{{range .Hidden}}<input type='hidden' name='{{.Name}}' value='{{.Value}}'>
+{{end}}<table class='optBox'>
+<tr><td class='optBoxItem'>{{if .AskHosts}}First assumed host state:{{end}}</td><td class='optBoxItem'>First assumed service state:</td></tr>
+<tr><td class='optBoxItem'>{{if .AskHosts}}<select name='initialassumedhoststate'>
+{{template "options" .Hosts}}</select>{{end}}</td><td class='optBoxItem'><select name='initialassumedservicestate'>
+{{template "options" .Services}}</select></td></tr>
+<tr><td class='optBoxItem'>Report period:</td><td></td></tr>
+<tr><td class='optBoxItem'><select name='timeperiod'>
+{{template "options" .Period}}</select></td><td class='optBoxItem'><input type='submit' value='Update'></td></tr>
+</table>
+</form>
+{{end}}{{end}}{{template "headend" .}}{{with .Data}}
+<div align='center' class='reportTime'>[ Availability report completed in {{printf "%.1f" .Seconds}} sec ]</div>
+{{if .Breakdown}}<div align='center' class='dataTitle'>{{.Kind}} State Breakdowns:</div>
+<div align='center'>
+<table border='1' class='data'>
+<tr><th class='data'>State</th><th class='data'>Type / Reason</th><th class='data'>Time</th><th class='data'>% Total Time</th><th class='data'>% Known Time</th></tr>
+{{range .Breakdown}}{{if .Total}}<tr class='{{.Class}}'><td class='{{.Class}}'>{{.Reason}}</td><td class='{{.Class}}'>{{.Time}}</td><td class='{{.Class}}'>{{.OfTotal}}</td><td class='{{.Class}}'>{{.OfKnown}}</td></tr>
+{{else}}<tr class='dataEven'>{{if .State}}<td class='{{if .Class}}{{.Class}}{{else}}dataEven{{end}}' rowspan='{{if eq .State "All"}}1{{else}}3{{end}}'>{{.State}}</td>{{end}}<td class='dataEven'>{{.Reason}}</td><td class='dataEven'>{{.Time}}</td><td class='dataEven'>{{.OfTotal}}</td><td class='dataEven'>{{.OfKnown}}</td></tr>
+{{end}}{{end}}</table>
+</div>
+{{end}}{{range .Tables}}<div align='center' class='dataTitle'>{{.Title}}</div>
+<div align='center'>
+<table border='0' class='data'>
+<tr>{{if .Host}}<th class='data'>Host</th>{{end}}{{if .Service}}<th class='data'>Service</th>{{end}}{{range .Columns}}<th class='data'>% Time {{.}}</th>{{end}}<th class='data'>% Time Undetermined</th></tr>
+{{$t := .}}{{range $i, $r := .Rows}}{{$row := row "data" $i}}<tr class='{{$row}}'>{{if $t.Host}}<td class='{{$row}}'>{{if .HostURL}}<a href='{{.HostURL}}'>{{.Host}}</a>{{else}}{{.Host}}{{end}}</td>{{end}}{{if $t.Service}}<td class='{{$row}}'>{{if .ServiceURL}}<a href='{{.ServiceURL}}'>{{.Service}}</a>{{else}}{{.Service}}{{end}}</td>{{end}}{{range .States}}<td class='{{.Class}}'>{{.Text}}</td>{{end}}<td class='{{$row}}'>{{.Undetermined}}</td></tr>
+{{end}}</table>
+</div>
+{{end}}{{if .ShowLog}}<div align='center' class='dataTitle'>{{.Kind}} Log Entries:</div>
+<div align='center'>
+<table border='1' cellspacing='0' cellpadding='3' class='logEntries'>
+<tr><th class='logEntries'>Event Start Time</th><th class='logEntries'>Event End Time</th><th class='logEntries'>Event Duration</th><th class='logEntries'>Event/State Type</th><th class='logEntries'>Event/State Information</th></tr>
+{{range $i, $l := .Log}}{{$row := row "logEntries" $i}}<tr class='{{$row}}'><td class='{{$row}}'>{{.Start}}</td><td class='{{$row}}'>{{.End}}</td><td class='{{$row}}'>{{.Duration}}</td><td class='{{.Class}}'>{{.Type}}</td><td class='{{$row}}'>{{.Information}}</td></tr>
+{{end}}</table>
+</div>
+{{else if .LogURL}}<div align='center' class='infoMessage'><a href='{{.LogURL}}'>[ View log entries ]</a></div>
+{{end}}{{end}}{{end}}
+
+{{define "dates"}}{{range .Dates}}{{$p := .Prefix}}<tr><td align='right' class='reportSelectSubTitle'>{{.Label}}</td><td align='left' class='reportSelectItem'><select name='{{$p}}mon'>
+{{template "options" .Months}}</select>
+<input type='text' size='2' maxlength='2' name='{{$p}}day' value='{{.Day}}'> <input type='text' size='4' maxlength='4' name='{{$p}}year' value='{{.Year}}'>
+<input type='hidden' name='{{$p}}hour' value='{{.Hour}}'><input type='hidden' name='{{$p}}min' value='{{.Minute}}'><input type='hidden' name='{{$p}}sec' value='{{.Second}}'></td></tr>
+{{end}}{{end}}
+
+{{define "periodrows"}}<tr><td align='right' class='reportSelectSubTitle'>Report Period:</td><td align='left' class='optBoxItem'><select name='timeperiod'>
+{{template "options" .Periods}}</select></td></tr>
+<tr><td align='right' class='reportSelectSubTitle'>If Custom Report Period...</td><td></td></tr>
+{{template "dates" .}}{{end}}
+
+{{define "inputrow"}}<tr><td align='right' class='reportSelectSubTitle'>{{.Label}}</td><td align='left' class='reportSelectItem'>{{template "field" .}}</td></tr>
+{{end}}
+
+{{define "reportform"}}{{template "nohead" .}}{{with .Data}}
+<div align='center' class='reportSelectTitle'>{{.Step}}</div>
+<div align='center'>
+<form method='get' action='{{.CGI}}'>
+{{range .Hidden}}<input type='hidden' name='{{.Name}}' value='{{.Value}}'>
+{{end}}<table border='0'>
+{{if .Types}}<tr><td align='right' class='reportSelectSubTitle'>Type:</td><td align='left' class='reportSelectItem'><select name='{{if eq .CGI "avail.cgi"}}report_type{{else}}input{{end}}'>
+{{template "options" .Types}}</select></td></tr>
+<tr><td></td><td align='left' class='dateSelectItem'><input type='submit' value='Continue to Step 2'></td></tr>
+{{else}}<tr><td align='right' class='reportSelectSubTitle'>{{.Label}}</td><td align='left' class='reportSelectItem'><select name='{{.Name}}'>
+{{template "options" .Objects}}</select></td></tr>
+{{if .Next}}<tr><td></td><td align='left' class='dateSelectItem'><input type='submit' value='Continue to Step 3'></td></tr>
+{{else}}{{template "periodrows" .Period}}{{if .TimePeriods}}<tr><td align='right' class='reportSelectSubTitle'>Report time Period:</td><td align='left' class='reportSelectItem'><select name='rpttimeperiod'>
+{{template "options" .TimePeriods}}</select></td></tr>
+{{end}}{{range .Options}}{{template "inputrow" .}}{{end}}{{if .Hosts}}<tr><td align='right' class='reportSelectSubTitle'>First Assumed Host State:</td><td align='left' class='reportSelectItem'><select name='initialassumedhoststate'>
+{{template "options" .Hosts}}</select></td></tr>
+{{end}}{{if .Services}}<tr><td align='right' class='reportSelectSubTitle'>First Assumed Service State:</td><td align='left' class='reportSelectItem'><select name='initialassumedservicestate'>
+{{template "options" .Services}}</select></td></tr>
+{{end}}{{if .CSV}}<tr><td align='right' class='reportSelectSubTitle'>Output in CSV Format:</td><td align='left' class='reportSelectItem'><input type='checkbox' name='csvoutput' value=''></td></tr>
+{{end}}<tr><td></td><td align='left' class='dateSelectItem'><input type='submit' value='Create Report!'></td></tr>
+{{end}}{{end}}</table>
+</form>
+</div>
+{{end}}{{end}}

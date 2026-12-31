@@ -1,0 +1,30 @@
+{{define "configform"}}<form method='get' action='config.cgi'>
+<table border='0'>
+<tr><td align='left' class='reportSelectSubTitle'>Object Type:</td></tr>
+<tr><td align='left' class='reportSelectItem'><select name='type'>
+{{template "options" .Kinds}}</select></td></tr>
+<tr><td align='left' class='reportSelectSubTitle'>Show Only Object Named or Matching:</td></tr>
+<tr><td align='left' class='reportSelectItem'><input type='text' name='expand' value='{{.Expand}}'></td></tr>
+<tr><td class='reportSelectItem'><input type='submit' value='Continue'></td></tr>
+</table>
+</form>
+{{end}}
+
+{{define "configtable"}}<div align='center' class='dataTitle'>{{.Title}}</div>
+<div align='center'>
+<table border='0' class='data'>
+<tr>{{range .Columns}}<th class='data'>{{.}}</th>{{end}}</tr>
+{{range $i, $cells := .Rows}}{{$row := row "data" $i}}<tr class='{{$row}}'>
+{{range $cells}}<td class='{{$row}}'>{{range $j, $l := .}}{{if $j}}, {{end}}{{if .URL}}<a href='{{.URL}}'>{{.Text}}</a>{{else}}{{.Text}}{{end}}{{end}}&nbsp;</td>
+{{end}}</tr>
+{{end}}</table>
+</div>
+{{end}}
+
+{{define "config"}}{{template "head" .}}{{template "headright" .}}{{if and .Data.Title (not .NoHeader)}}{{template "configform" .Data}}{{end}}{{template "headend" .}}{{with .Data}}
+{{if .Title}}{{template "configtable" .}}{{else}}<div align='center'>
+<div class='reportSelectTitle'>Select Type of Config Data You Wish To View</div>
+{{template "configform" .}}</div>
+{{end}}{{end}}{{end}}
+
+{{define "configall"}}{{template "nohead" .}}{{range .Data}}{{template "configtable" .}}{{end}}{{end}}

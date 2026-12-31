@@ -53,6 +53,9 @@ func (s *Server) sendCommand(ctx context.Context, scope *catalog.Scope, actor st
 	return s.dispatchCommand(ctx, cmd)
 }
 
+// rawCommandAction is the action of such commands in the audit log.
+const rawCommandAction = "RAW_EXTERNAL_COMMAND"
+
 // runRawCommand carries out a command written the Nagios way.
 func (s *Server) runRawCommand(ctx context.Context, scope *catalog.Scope, actor, line string) (domain.ExternalCommand, error) {
 	cmd, err := extcmd.ParseExternalCommand(line, actor)
@@ -71,7 +74,7 @@ func (s *Server) runRawCommand(ctx context.Context, scope *catalog.Scope, actor,
 	case cmd.TargetID != "":
 		target = cmd.TargetID
 	}
-	s.audit(ctx, actor, "RAW_EXTERNAL_COMMAND", target, mustJSON(map[string]any{
+	s.audit(ctx, actor, rawCommandAction, target, mustJSON(map[string]any{
 		"parsed_kind": string(cmd.Kind),
 		"command":     redact.SecretOutputString(strings.TrimSpace(line)),
 	}))

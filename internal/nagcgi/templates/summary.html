@@ -1,0 +1,49 @@
+{{define "totaltable"}}<td align='center' valign='top'><div class='dataSubTitle'>{{.Title}}</div>
+<table border='0' class='data'>
+<tr><th class='data'>State</th><th class='data'>Soft Alerts</th><th class='data'>Hard Alerts</th><th class='data'>Total Alerts</th></tr>
+{{range $i, $l := .Lines}}{{$row := row "data" $i}}<tr class='{{$row}}'><td class='{{if .Class}}{{.Class}}{{else}}{{$row}}{{end}}'>{{.State}}</td><td class='{{$row}}'>{{.Soft}}</td><td class='{{$row}}'>{{.Hard}}</td><td class='{{$row}}'>{{.Total}}</td></tr>
+{{end}}</table></td>
+{{end}}
+
+{{define "summary"}}{{template "head" .}}{{if not .NoHeader}}{{with .Data}}<div align='center' class='dataTitle'>{{.Subject}}</div>
+{{template "range" .Range}}{{end}}{{end}}{{template "headright" .}}{{if not .NoHeader}}<table border='0'>
+<tr><td class='optBoxTitle' colspan='2'>Report Options Summary:</td></tr>
+{{range .Data.Options}}<tr><td class='optBoxItem'>{{index . 0}}</td><td class='optBoxValue'>{{index . 1}}</td></tr>
+{{end}}<tr><td class='optBoxItem' colspan='2'><form action='summary.cgi' method='get'><input type='submit' name='btnSubmit' value='Generate New Report'></form></td></tr>
+</table>
+{{end}}{{template "headend" .}}{{with .Data}}
+<div align='center' class='dataSubTitle'>{{.Heading}}</div>
+<div align='center'>
+{{if .Alerts}}<table border='0' class='data'>
+<tr><th class='data'>Time</th><th class='data'>Alert Type</th><th class='data'>Host</th><th class='data'>Service</th><th class='data'>State</th><th class='data'>State Type</th><th class='data'>Information</th></tr>
+{{range $i, $a := .Alerts}}{{$row := row "data" $i}}<tr class='{{$row}}'><td class='{{$row}}'>{{.Time}}</td><td class='{{$row}}'>{{.Type}}</td><td class='{{$row}}'><a href='{{.HostURL}}'>{{.Host}}</a></td><td class='{{$row}}'>{{if .ServiceURL}}<a href='{{.ServiceURL}}'>{{.Service}}</a>{{else}}{{.Service}}{{end}}</td><td class='{{.Class}}'>{{.State}}</td><td class='{{$row}}'>{{.StateType}}</td><td class='{{$row}}'>{{.Information}}</td></tr>
+{{end}}</table>
+{{end}}{{if .Producers}}<table border='0' class='data'>
+<tr><th class='data'>Rank</th><th class='data'>Producer Type</th><th class='data'>Host</th><th class='data'>Service</th><th class='data'>Total Alerts</th></tr>
+{{range $i, $a := .Producers}}{{$row := row "data" $i}}<tr class='{{$row}}'><td class='{{$row}}'>#{{add $i 1}}</td><td class='{{$row}}'>{{.Type}}</td><td class='{{$row}}'><a href='{{.HostURL}}'>{{.Host}}</a></td><td class='{{$row}}'>{{if .ServiceURL}}<a href='{{.ServiceURL}}'>{{.Service}}</a>{{else}}{{.Service}}{{end}}</td><td class='{{$row}}'>{{.Total}}</td></tr>
+{{end}}</table>
+{{end}}{{$d := .}}{{range $i, $t := .Totals}}<table border='0' width='75%' class='{{row "reportData" $i}}'>
+<tr><td class='dataSubTitle' colspan='2'>{{.Title}}</td></tr>
+<tr>{{if not $d.HideHosts}}{{template "totaltable" (dict "Title" "Host Alerts" "Lines" .HostLines)}}{{end}}{{if not $d.HideServices}}{{template "totaltable" (dict "Title" "Service Alerts" "Lines" .ServiceLines)}}{{end}}</tr>
+</table>
+{{end}}</div>
+{{end}}{{end}}
+
+{{define "summaryform"}}{{template "nohead" .}}{{with .Data}}
+<div align='center' class='dateSelectTitle'>Standard Reports:</div>
+<div align='center'><form method='get' action='summary.cgi'>
+<input type='hidden' name='report' value='1'>
+<table border='0'><tr><td class='reportSelectSubTitle'>Report Type:</td><td class='reportSelectItem'><select name='standardreport'>
+{{template "options" .Standard}}</select></td></tr>
+<tr><td></td><td class='dateSelectItem'><input type='submit' value='Create Summary Report!'></td></tr></table>
+</form></div>
+<div align='center' class='dateSelectTitle'>Custom Report Options:</div>
+<div align='center'><form method='get' action='summary.cgi'>
+<input type='hidden' name='report' value='1'>
+<table border='0'><tr><td align='right' class='reportSelectSubTitle'>Report Type:</td><td class='reportSelectItem'><select name='displaytype'>
+{{template "options" .Display}}</select></td></tr>
+{{template "periodrows" .Period}}{{range .Limits}}<tr><td align='right' class='reportSelectSubTitle'>{{.Label}}</td><td class='reportSelectItem'><select name='{{.Name}}'>
+{{template "options" .Objects}}</select></td></tr>
+{{end}}{{range .Lists}}{{template "inputrow" .}}{{end}}<tr><td></td><td class='dateSelectItem'><input type='submit' value='Create Summary Report!'></td></tr></table>
+</form></div>
+{{end}}{{end}}

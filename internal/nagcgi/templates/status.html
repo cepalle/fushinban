@@ -1,0 +1,165 @@
+{{define "statusicons"}}{{range .}}<td align='center' valign='middle'><a href='{{.URL}}'{{with .Target}} target='{{.}}'{{end}}>{{icon .Image .Meaning}}</a></td>
+{{end}}{{end}}
+
+{{define "statusname"}}<table border='0' width='100%' cellpadding='0' cellspacing='0'>
+<tr>
+<td align='left'>
+<table border='0' cellpadding='0' cellspacing='0'>
+<tr>
+<td align='left' valign='middle' class='{{.Class}}'><a href='{{.URL}}'{{with .Title}} title='{{.}}'{{end}}>{{.Name}}</a></td>
+</tr>
+</table>
+</td>
+<td align='right' valign='middle'>
+<table border='0' cellpadding='0' cellspacing='0'>
+<tr>
+{{template "statusicons" .Icons}}{{with .Services}}<td><a href='{{.}}'>{{icon "status2.gif" "View Service Details For This Host"}}</a></td>
+{{end}}</tr>
+</table>
+</td>
+</tr>
+</table>{{end}}
+
+{{define "totals"}}<table border='0' cellspacing='0' cellpadding='0'>
+<tr><td>
+<table class='{{.Class}}'>
+<tr>
+{{range .Each}}<th class='{{$.Class}}'><a class='{{$.Class}}' href='{{.URL}}'>{{.Name}}</a></th>
+{{end}}</tr>
+<tr>
+{{range .Each}}<td class='{{.Class}}'>{{.Count}}</td>
+{{end}}</tr>
+</table>
+</td></tr><tr><td align='center'>
+<table class='{{.Class}}'>
+<tr>
+<th class='{{.Class}}'><a class='{{.Class}}' href='{{.Problems.URL}}'><em>All Problems</em></a></th>
+<th class='{{.Class}}'><a class='{{.Class}}' href='{{.All.URL}}'><em>All Types</em></a></th>
+</tr><tr>
+<td class='{{.Problems.Class}}'>{{.Problems.Count}}</td>
+<td class='{{.All.Class}}'>{{.All.Count}}</td>
+</tr>
+</table>
+</td></tr>
+</table>
+{{end}}
+
+{{define "statushead"}}{{template "head" .}}{{if not .NoHeader}}<div class='hostTotals'>Host Status Totals</div>
+{{template "totals" (dict "Class" "hostTotals" "Each" .Data.Totals.Hosts "Problems" .Data.Totals.HostProblems "All" .Data.Totals.AllHosts)}}{{end}}{{template "headright" .}}{{if not .NoHeader}}<div class='serviceTotals'>Service Status Totals</div>
+{{template "totals" (dict "Class" "serviceTotals" "Each" .Data.Totals.Services "Problems" .Data.Totals.ServiceProblems "All" .Data.Totals.AllServices)}}{{end}}{{template "headend" .}}
+{{with .Data.Sound}}<audio autoplay src='{{.}}'></audio>
+{{end}}{{with .Data.Filters}}<table class='filter'>
+<tr><td valign='top' align='left' class='filterTitle'>Display Filters:</td><td></td></tr>
+{{range .}}<tr><td valign='top' align='left' class='filterName'>{{index . 0}}</td><td valign='top' align='left' class='filterValue'>{{index . 1}}</td></tr>
+{{end}}</table>
+{{end}}<div align='center' class='statusTitle'>{{.Data.Heading}}</div>
+{{end}}
+
+{{define "sorted"}}<tr>
+{{range .Columns}}<th class='{{$.Class}}'>{{.Title}}{{if .Ascending}}&nbsp;<a href='{{.Ascending}}'>{{icon "up.gif" "Sort in ascending order"}}</a><a href='{{.Descending}}'>{{icon "down.gif" "Sort in descending order"}}</a>{{end}}</th>{{end}}
+</tr>
+{{end}}
+
+{{define "pages"}}<div id='pagelimit'>
+<form method='get'>
+{{range .Hidden}}<input type='hidden' name='{{.Name}}' value='{{.Value}}'>
+{{end}}<label for='limit'>Limit Results: </label>
+<select name='limit' id='limit'>
+{{template "options" .Limits}}</select> <input type='submit' value='Apply'>
+{{with .Previous}}<a href='{{.}}'>&lt; Previous</a> {{end}}{{with .On}}<a href='{{.}}'>Next &gt;</a>{{end}}
+</form>
+</div>
+{{end}}
+
+{{define "pagesend"}}<div class='itemTotalsTitle'>Results {{.First}} - {{.Last}} of {{.Total}} Matching {{end}}
+
+{{define "status"}}{{template "statushead" .}}{{$site := .Site}}{{with .Data}}{{template "pages" .Pages}}<table border='0' width='100%' class='status'>
+{{template "sorted" (dict "Class" "status" "Columns" .Columns)}}{{$hosts := .Hosts}}{{range .Rows}}<tr>
+{{if .ShowHost}}<td class='{{.HostClass}}'>{{template "statusname" (dict "Class" .HostClass "URL" .HostURL "Title" .HostTitle "Name" .HostName "Icons" .HostIcons "Services" (hostservices $hosts .HostName))}}</td>
+{{else}}<td></td>
+{{end}}{{if not $hosts}}<td class='{{.ServiceClass}}'>{{template "statusname" (dict "Class" .ServiceClass "URL" .ServiceURL "Title" "" "Name" .Description "Icons" .Icons "Services" "")}}</td>
+{{end}}<td class='{{.Class}}'>{{.Status}}</td>
+<td class='{{.Background}}' nowrap>{{.LastCheck}}</td>
+<td class='{{.Background}}' nowrap>{{.Duration}}</td>
+{{if not $hosts}}<td class='{{.Background}}'>{{.Attempt}}</td>
+{{end}}<td class='{{.Background}}' valign='middle'>{{.Output}}&nbsp;</td>
+</tr>
+{{end}}</table>
+{{template "pagesend" .Pages}}{{if .Hosts}}Hosts{{else}}Services{{end}}</div>
+{{end}}{{end}}
+
+{{define "grouptitle"}}<div class='status'><a href='{{.URL}}'>{{.Alias}}</a> (<a href='{{.AboutURL}}'>{{.Name}}</a>)</div>
+{{end}}
+
+{{define "groupactions"}}<a href='extinfo.cgi?type=1&amp;host={{.Name}}'>{{icon "detail.gif" "View Extended Information For This Host"}}</a>
+{{range .Icons}}{{if .Target}}<a href='{{.URL}}' target='{{.Target}}'>{{icon .Image .Meaning}}</a>
+{{end}}{{end}}<a href='status.cgi?host={{.Name}}'>{{icon "status2.gif" "View Service Details For This Host"}}</a>
+<a href='statusmap.cgi?host={{.Name}}'>{{icon "status3.gif" "Locate Host On Map"}}</a>{{end}}
+
+{{define "statusoverview"}}{{template "statushead" .}}<div align='center'>
+{{range .Data.Groups}}<div class='statusGroup'>
+{{template "grouptitle" .}}<table class='status'>
+<tr>
+<th class='status'>Host</th><th class='status'>Status</th><th class='status'>Services</th><th class='status'>Actions</th>
+</tr>
+{{range .Hosts}}<tr class='{{.Row}}'>
+<td class='{{.Row}}'>
+<table border='0' width='100%' cellpadding='0' cellspacing='0'>
+<tr class='{{.Row}}'>
+<td class='{{.Row}}'><a href='status.cgi?host={{.Name}}&amp;style=detail' title='{{.Title}}'>{{.Name}}</a></td>
+{{range .Icons}}{{if not .Target}}<td align='right'><a href='{{.URL}}'>{{icon .Image .Meaning}}</a></td>
+{{end}}{{end}}</tr>
+</table>
+</td>
+<td class='{{.Class}}'>{{.State}}</td>
+<td class='{{.Row}}'>
+<table border='0' width='100%'>
+{{range .Services}}<tr><td class='{{.Class}}'><a href='{{.URL}}'>{{.Text}}</a></td></tr>
+{{else}}<tr><td>No matching services</td></tr>
+{{end}}</table>
+</td>
+<td valign='middle' class='{{.Row}}'>{{template "groupactions" .}}</td></tr>
+{{else}}<tr><td class='statusOdd' colspan='4'>No matching hosts</td></tr>
+{{end}}</table>
+</div>
+{{else}}<div class='errorMessage'>There doesn't appear to be any group matching the criteria...</div>
+{{end}}</div>
+{{end}}
+
+{{define "grouptotals"}}<table border='0'>
+{{range .}}<tr>
+<td class='{{.Class}}'><a href='{{.URL}}'>{{.Text}}</a>{{if .More}}&nbsp;:{{end}}</td>
+{{if .More}}<td><table border='0'>
+{{range .More}}<tr><td width='100%' class='{{.Class}}'><a href='{{.URL}}'>{{.Text}}</a></td></tr>
+{{end}}</table></td>
+{{end}}</tr>
+{{end}}</table>
+{{end}}
+
+{{define "statussummary"}}{{template "statushead" .}}<div align='center'>
+<table class='status'>
+<tr>
+<th class='status'>{{if .Data.OfHosts}}Host Group{{else}}Service Group{{end}}</th><th class='status'>Host Status Summary</th><th class='status'>Service Status Summary</th>
+</tr>
+{{range $i, $g := .Data.Groups}}{{$row := row "status" $i}}<tr class='{{$row}}'>
+<td class='{{$row}}'>{{template "grouptitle" .}}</td>
+<td class='{{$row}}' align='center' valign='middle'>{{if .NoHosts}}No matching hosts{{else}}{{template "grouptotals" .HostTotals}}{{end}}</td>
+<td class='{{$row}}' align='center' valign='middle'>{{if .NoServed}}No matching services{{else}}{{template "grouptotals" .ServiceTotals}}{{end}}</td>
+</tr>
+{{end}}</table>
+</div>
+{{end}}
+
+{{define "statusgrid"}}{{template "statushead" .}}<div align='center'>
+{{range .Data.Groups}}{{template "grouptitle" .}}<table class='status' align='center'>
+<tr><th class='status'>Host</th><th class='status'>Services</th><th class='status'>Actions</th></tr>
+{{range .Hosts}}<tr class='{{.Row}}'>
+<td class='{{.Row}}'><a href='extinfo.cgi?type=1&amp;host={{.Name}}' title='{{.Title}}'>{{.Name}}</a>
+{{range .Icons}}{{if not .Target}}<a href='{{.URL}}'>{{icon .Image .Meaning}}</a>
+{{end}}{{end}}</td>
+<td class='{{.Row}}'>{{range .Each}}<a href='{{.URL}}' class='{{.Class}}'>{{.Name}}</a>&nbsp;{{end}}</td>
+<td class='{{.Row}}'>{{template "groupactions" .}}</td>
+</tr>
+{{end}}</table>
+{{end}}</div>
+{{end}}

@@ -119,6 +119,11 @@ func (c *Config) Hosts(match func(*domain.Host) bool) *Table {
 			x, y, known := coordinates(h.Coords2D)
 			o["have_2d_coords"] = known
 			o["x_2d"], o["y_2d"] = x, y
+			o["vrml_image"] = h.VRMLImage
+			space, placed := domain.Coordinates(h.Coords3D)
+			o["have_3d_coords"] = placed
+			o["x_3d"], o["y_3d"], o["z_3d"] = space[0], space[1], space[2]
+			o["should_be_drawn"] = true
 			return o
 		})
 	}

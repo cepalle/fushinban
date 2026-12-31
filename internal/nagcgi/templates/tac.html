@@ -1,0 +1,68 @@
+{{define "tacstates"}}<table class='tac' width='100%' cellspacing='4' cellpadding='0' border='0'>
+<tr><td colspan='{{len .States}}' class='{{.Kind}}Title'>&nbsp;{{.Title}}</td></tr>
+<tr>
+{{range .States}}<td class='{{.Class}}'><a href='{{.URL}}' class='{{.Class}}'>{{.Text}}</a></td>
+{{end}}</tr>
+<tr>
+{{range .States}}<td valign='top'><table border='0' width='100%'>
+{{range .Lines}}<tr><td class='{{.Class}}'><a href='{{.URL}}'>{{.Text}}</a></td></tr>
+{{end}}</table></td>
+{{end}}</tr>
+</table>
+{{end}}
+
+{{define "health"}}<tr><td class='healthItem'>{{.Name}}</td><td class='healthBar'><progress class='health{{.Health.Level}}' max='100' value='{{.Health.Percent}}' title='{{.Health.Percent}}% Health'>{{.Health.Percent}}%</progress></td></tr>
+{{end}}
+
+{{define "tac"}}{{template "nohead" .}}{{with .Data}}
+{{with .Sound}}<audio autoplay src='{{.}}'></audio>
+{{end}}<table border='0' width='100%'><tr>
+<td valign='top'>
+<table class='tac'><tr><td class='outageTitle'>&nbsp;Network Outages</td></tr>
+<tr><td class='outageHeader'><a href='outages.cgi' class='outageHeader'>{{.Outages}} Outages</a></td></tr></table>
+</td>
+<td valign='top' align='center'>
+<table><tr><td class='healthTitle'>&nbsp;Network Health</td></tr>
+<tr><td class='healthBox'><table>
+{{template "health" (dict "Name" "Host Health:" "Health" .HostHealth)}}{{template "health" (dict "Name" "Service Health:" "Health" .ServiceHealth)}}</table></td></tr></table>
+</td>
+{{if .SystemInformation}}<td valign='top' align='right'>
+<table><tr><td class='perfTitle'>&nbsp;<a href='extinfo.cgi?type=4' class='perfTitle'>Monitoring Performance</a></td></tr>
+<tr><td class='perfBox'><table>
+{{range .Figures}}<tr><td class='perfItem'>{{.Name}}</td><td class='perfValue'>{{.Value}}</td></tr>
+{{end}}</table></td></tr></table>
+</td>
+{{end}}</tr></table>
+{{template "tacstates" (dict "Kind" "host" "Title" "Hosts" "States" .Hosts)}}
+{{template "tacstates" (dict "Kind" "service" "Title" "Services" "States" .Services)}}
+<table class='tac' width='100%' cellspacing='4' cellpadding='0' border='0'>
+<tr><td colspan='5' class='featureTitle'>&nbsp;Monitoring Features</td></tr>
+<tr>
+{{range .Features}}<td class='featureHeader'>{{.Name}}</td>
+{{end}}</tr>
+<tr>
+{{range .Features}}<td valign='top'><table border='0' width='100%'><tr>
+<td valign='top'><a href='{{.URL}}'>{{if .On}}{{icon "tacenabled.png" (printf "%s Enabled" .Name)}}{{else}}{{icon "tacdisabled.png" (printf "%s Disabled" .Name)}}{{end}}</a></td>
+<td class='feature{{if .On}}Enabled{{else}}Disabled{{end}}{{.Class}}' width='100%' valign='top'>{{if .On}}<table border='0' width='100%'>
+{{range .Lines}}<tr><td class='{{.Class}}'>{{if .URL}}<a href='{{.URL}}'>{{.Text}}</a>{{else}}{{.Text}}{{end}}</td></tr>
+{{end}}</table>{{else}}N/A{{end}}</td>
+</tr></table></td>
+{{end}}</tr>
+</table>
+{{end}}{{end}}
+
+{{define "outages"}}{{template "nohead" .}}
+<div align='center'>
+<div class='dataTitle'>Blocking Outages</div>
+<table border='0' class='data'>
+<tr><th class='data'>Severity</th><th class='data'>Host</th><th class='data'>State</th><th class='data'>Notes</th><th class='data'>State Duration</th><th class='data'># Hosts Affected</th><th class='data'># Services Affected</th><th class='data'>Actions</th></tr>
+{{range $i, $o := .Data}}{{$row := row "data" $i}}<tr class='{{$row}}'>
+<td class='{{$row}}'>{{.Severity}}</td><td class='{{$row}}'><a href='extinfo.cgi?type=1&amp;host={{.Host}}'>{{.Host}}</a></td><td class='host{{.State}}'>{{.State}}</td>
+<td class='{{$row}}'>{{if .Comments}}<a href='extinfo.cgi?type=1&amp;host={{.Host}}#comments'>{{icon "comment.gif" "This host has comments associated with it"}}</a>{{else}}N/A{{end}}</td>
+<td class='{{$row}}'>{{.Duration}}</td><td class='{{$row}}'>{{.Hosts}}</td><td class='{{$row}}'>{{.Services}}</td>
+<td class='{{$row}}'><a href='status.cgi?host={{.Host}}'>{{icon "status2.gif" "View status detail for this host"}}</a> <a href='statusmap.cgi?host={{.Host}}'>{{icon "status3.gif" "View status map for this host and its children"}}</a> <a href='trends.cgi?host={{.Host}}'>{{icon "trends.gif" "View trends for this host"}}</a> <a href='history.cgi?host={{.Host}}'>{{icon "history.gif" "View alert history for this host"}}</a> <a href='notifications.cgi?host={{.Host}}'>{{icon "notify.gif" "View notifications for this host"}}</a></td>
+</tr>
+{{end}}</table>
+</div>
+<div class='itemTotalsTitle'>{{len .Data}} Blocking Outages Displayed</div>
+{{end}}

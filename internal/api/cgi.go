@@ -105,8 +105,13 @@ var cgiCommonOptions = []string{"query", "formatoptions", "start", "count", "det
 
 func (s *Server) handleNagiosCGI(cgi *nagiosCGI) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		values, err := nagiosOptions(w, r)
+		if err != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_form", "the form could not be read")
+			return
+		}
 		req := &cgiRequest{
-			Request: r, values: r.URL.Query(), scope: scopeOf(r), role: currentRole(r), at: time.Now().UTC(),
+			Request: r, values: url.Values(values), scope: scopeOf(r), role: currentRole(r), at: time.Now().UTC(),
 		}
 		data, err := cgi.answer(s, req)
 		outcome := &cgiError{status: http.StatusOK}

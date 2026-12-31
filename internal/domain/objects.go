@@ -2,7 +2,11 @@
 
 package domain
 
-import "time"
+import (
+	"strconv"
+	"strings"
+	"time"
+)
 
 // ServiceKey uniquely identifies a service attached to a host.
 type ServiceKey struct {
@@ -180,6 +184,8 @@ type Host struct {
 	IconImageAlt               string            `json:"icon_image_alt,omitempty"`
 	StatusMapImage             string            `json:"statusmap_image,omitempty"`
 	Coords2D                   string            `json:"coords_2d,omitempty"`
+	Coords3D                   string            `json:"coords_3d,omitempty"`
+	VRMLImage                  string            `json:"vrml_image,omitempty"`
 	PollerTag                  string            `json:"poller_tag,omitempty"`
 	ReactionnerTag             string            `json:"reactionner_tag,omitempty"`
 	ObsessOver                 bool              `json:"obsess_over,omitempty"`
@@ -528,4 +534,20 @@ type ConfigRevision struct {
 	Message         string    `json:"message"`
 	SHA256          string    `json:"sha256"`
 	CreatedAt       time.Time `json:"created_at"`
+}
+
+// Coordinates reads the place of a host in space, as 3d_coords gives it.
+func Coordinates(raw string) (place [3]float64, known bool) {
+	parts := strings.Split(raw, ",")
+	if len(parts) != len(place) {
+		return place, false
+	}
+	for i, part := range parts {
+		n, err := strconv.ParseFloat(strings.TrimSpace(part), 64)
+		if err != nil {
+			return [3]float64{}, false
+		}
+		place[i] = n
+	}
+	return place, true
 }

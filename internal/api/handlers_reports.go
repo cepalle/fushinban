@@ -118,8 +118,8 @@ func (t reportTarget) history(scope *catalog.Scope, p sla.Period) store.HistoryF
 }
 
 // measureAvailability computes the availability of the objects within reach that are monitored at
-// present.
-func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, target reportTarget, p sla.Period, includeSoft bool) ([]sla.Availability, error) {
+// present. prepare sets the meter up, unless it is nil.
+func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, target reportTarget, p sla.Period, includeSoft bool, prepare func(*sla.Meter)) ([]sla.Availability, error) {
 	filter := target.history(scope, p)
 	if !includeSoft {
 		filter.StateType = "hard"
@@ -167,6 +167,9 @@ func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, 
 		planned[o] = append(planned[o], d)
 	}
 	meter := sla.NewMeter(p, includeSoft)
+	if prepare != nil {
+		prepare(meter)
+	}
 	for i := range hosts {
 		h := &hosts[i]
 		o := sla.Object{Type: domain.ObjectHost, HostName: h.Name}
@@ -225,7 +228,7 @@ func (s *Server) handleReportAvailability(w http.ResponseWriter, r *http.Request
 		return
 	}
 	includeSoft := queryFlag(r, "include_soft")
-	items, err := s.measureAvailability(r.Context(), scope, target, period, includeSoft)
+	items, err := s.measureAvailability(r.Context(), scope, target, period, includeSoft, nil)
 	if err != nil {
 		s.writeInternalError(w, r, "availability report failed", err)
 		return

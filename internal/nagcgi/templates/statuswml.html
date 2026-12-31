@@ -1,0 +1,109 @@
+{{define "wmlhead"}}<!DOCTYPE wml PUBLIC "-//WAPFORUM//DTD WML 1.1//EN" "http://www.wapforum.org/DTD/wml_1.1.xml">
+<wml>
+<head>
+<meta forua="true" http-equiv="Cache-Control" content="max-age=0"/>
+</head>
+<card id='card1' title='{{wml .Title}}'>
+<p align='center' mode='nowrap'>
+{{end}}
+
+{{define "wmlend"}}</p>
+</card>
+</wml>
+{{end}}
+
+{{define "wmlgo"}}<go href='{{.CGI}}' method='post'>{{range .Fields}}<postfield name='{{wml .Name}}' value='{{wml .Value}}'/>{{end}}</go>{{end}}
+
+{{define "wmllink"}}<anchor title='{{wml .Text}}'>{{wml .Text}}{{template "wmlgo" .}}</anchor>{{end}}
+
+{{define "wmltitle"}}<b>{{if .Toggle}}{{template "wmllink" .Toggle}}{{else}}{{wml .Title}}{{end}}</b><br/><br/>
+{{end}}
+
+{{define "wmlrows"}}<table columns='2' align='LL'>
+{{range .}}<tr><td><anchor title='{{wml .Link.Text}}'>{{.State}}{{template "wmlgo" .Link}}</anchor></td><td>{{wml .Name}}</td></tr>
+{{else}}<tr><td>No problems</td><td></td></tr>
+{{end}}</table>
+{{end}}
+
+{{define "wmlresult"}}{{template "wmlhead" .}}{{wml .Text}}<br/>
+<b><anchor title='Home'>Home<go href='statuswml.cgi'/></anchor></b>
+{{template "wmlend"}}{{end}}
+
+{{define "wmlindex"}}{{template "wmlhead" .}}<b>Nagios</b><br/><b>WAP Interface</b><br/>
+{{range .Links}}<b>{{template "wmllink" .}}</b><br/>
+{{end}}{{template "wmlend"}}{{end}}
+
+{{define "wmlstats"}}{{template "wmlhead" .}}<b>Quick Stats</b><br/>
+</p>
+<p align='left' mode='nowrap'>
+<b>Host Totals</b>:<br/>
+{{range .Hosts}}{{.Count}} {{.State}}<br/>
+{{end}}<br/>
+<b>Service Totals:</b><br/>
+{{range .Services}}{{.Count}} {{.State}}<br/>
+{{end}}{{template "wmlend"}}{{end}}
+
+{{define "wmlprocess"}}{{template "wmlhead" .}}<b>Process Info</b><br/><br/>
+Nagios process is running<br/>
+Notifications are {{enabled .Notifs}}<br/>
+Check execution is {{enabled .On}}<br/>
+<br/>
+{{if .Commands}}<b><anchor title='{{.CommandsTitle}}'>{{.CommandsTitle}}<go href='#card2'/></anchor></b>
+{{end}}</p>
+</card>
+{{template "wmlcommands" .}}</wml>
+{{end}}
+
+{{define "wmlcommands"}}{{if .Commands}}<card id='card2' title='{{.CommandsTitle}}'>
+<p align='center' mode='nowrap'>
+<b>{{.CommandsTitle}}</b><br/>
+{{if .Acknowledge}}<b><anchor title='Acknowledge Problem'>Acknowledge Problem<go href='#card3'/></anchor></b><br/>
+{{end}}{{range .Commands}}<b>{{template "wmllink" .}}</b><br/>
+{{end}}</p>
+</card>
+{{end}}{{with .Acknowledge}}<card id='card3' title='Acknowledge Problem'>
+<p align='center' mode='nowrap'>
+<b>Acknowledge Problem</b><br/>
+</p>
+<p align='center' mode='wrap'>
+<b>Your Name:</b><br/>
+<input name='name' value='{{wml $.Author}}'/><br/>
+<b>Comment:</b><br/>
+<input name='comment' value='acknowledged by WAP'/>
+<do type='accept'>
+<go href='{{.CGI}}' method='post'>{{range .Fields}}<postfield name='{{wml .Name}}' value='{{wml .Value}}'/>{{end}}<postfield name='com_author' value='$(name)'/><postfield name='com_data' value='$(comment)'/></go>
+</do>
+</p>
+</card>
+{{end}}{{end}}
+
+{{define "wmlproblems"}}{{template "wmlhead" .}}{{template "wmltitle" .}}<b>Host Problems:</b>
+{{template "wmlrows" .HostRows}}<br/>
+<b>Svc Problems:</b>
+{{template "wmlrows" .Rows}}{{template "wmlend"}}{{end}}
+
+{{define "wmlgroups"}}{{template "wmlhead" .}}{{template "wmltitle" .}}{{range .Groups}}{{if .Rows}}<b>{{wml .Alias}}</b>
+{{template "wmlrows" .Rows}}{{else}}<b><anchor title='{{wml .Link.Text}}'>{{wml .Alias}}{{template "wmlgo" .Link}}</anchor></b>
+<table columns='2' align='LL'>
+<tr><td>Hosts:</td><td>{{.Hosts}}</td></tr>
+<tr><td>Services:</td><td>{{.Services}}</td></tr>
+</table>
+{{end}}<br/>
+{{end}}{{template "wmlend"}}{{end}}
+
+{{define "wmlservices"}}{{template "wmlhead" .}}{{template "wmltitle" .}}<table columns='2' align='LL'>
+{{range .Rows}}<tr><td><anchor title='{{wml .Link.Text}}'>{{.State}}{{template "wmlgo" .Link}}</anchor></td><td>{{wml .Name}}</td></tr>
+{{end}}</table>
+{{template "wmlend"}}{{end}}
+
+{{define "wmlobject"}}{{template "wmlhead" .}}<b>{{wml .Text}}</b><br/>
+<table columns='2' align='LL'>
+{{range .Properties}}<tr><td>{{index . 0}}</td><td>{{wml (index . 1)}}</td></tr>
+{{end}}</table>
+<br/>
+{{range .Links}}<b>{{template "wmllink" .}}</b>
+{{end}}{{if .Commands}}<b><anchor title='{{.CommandsTitle}}'>{{.CommandsTitle}}<go href='#card2'/></anchor></b>
+{{end}}</p>
+</card>
+{{template "wmlcommands" .}}</wml>
+{{end}}

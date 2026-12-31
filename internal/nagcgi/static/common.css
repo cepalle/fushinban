@@ -1,0 +1,56 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* The look of every page. A site changes it with files of the same name in physical_html_path. */
+
+body { margin: 8px; background: #fff; color: #222; font: 13px/1.4 system-ui, "Segoe UI", Roboto, Arial, sans-serif; }
+table { border-collapse: collapse; }
+a { color: #1f56a8; text-decoration: none; }
+a:hover { text-decoration: underline; }
+img { border: 0; vertical-align: middle; }
+td, th { padding: 2px 5px; }
+input, select { font: inherit; }
+
+.navBar { padding: 6px 8px; margin-bottom: 8px; background: #2b3a4a; }
+.navBar a { color: #fff; margin-right: 8px; }
+.navBar form { display: inline; }
+.headertable { margin-bottom: 8px; }
+.infoBox, .linkBox { border: 1px solid #c5ccd3; background: #f5f7f9; text-align: left; margin-bottom: 4px; }
+.infoBoxTitle, .dataTitle, .statusTitle, .cmdType, .reportSelectTitle, .dateSelectTitle, .commentTitle, .downtimeTitle,
+.perfTitle, .outageTitle, .commandTitle, .descriptionTitle { font-weight: bold; font-size: 1.15em; margin: 6px 0; }
+.dataSubTitle, .itemTotalsTitle, .optBoxTitle, .filterTitle, .healthTitle, .featureTitle, .perfTypeTitle { font-weight: bold; }
+.infoBoxBadProcStatus, .errorMessage, .warningMessage { color: #b3261e; font-weight: bold; }
+.errorMessage, .infoMessage, .errorDescription { margin: 16px 0; }
+.optBox, .filter, .healthBox, .perfBox, .commandPanel, .commentPanel, .stateInfoPanel, .commandDescription, .navBox { border: 1px solid #c5ccd3; background: #f5f7f9; }
+.optBoxRequiredItem { color: #b3261e; }
+.reportRange, .reportDuration, .reportTime, .reportTimePeriod, .navBoxFile { color: #555; }
+.logEntries { text-align: left; font-family: ui-monospace, Consolas, monospace; }
+.dateTimeBreak { font-weight: bold; margin: 8px 0; }
+
+table.status, table.data, table.comment, table.downtime, table.queue, table.notifications, table.log, table.hostTotals, table.serviceTotals { border: 1px solid #c5ccd3; }
+th { background: #dfe5ea; text-align: left; }
+td.status, td.data, td.comment, td.downtime, td.queue, td.notifications { border-bottom: 1px solid #e6eaee; }
+[class$='Even'] { background: #f6f8fa; }
+[class$='Odd'] { background: #e9eef2; }
+
+/* The states, whatever the page: the class of a state ends with its name, or with who takes care of it. */
+[class$='OK'], [class$='UP'], [class$='RECOVERY'], [class$='ENABLED'], .notflapping, .downtimeINACTIVE, [class^='featureEnabled'] { background: #7fd48b; }
+[class$='WARNING'] { background: #f7e26b; }
+[class$='UNKNOWN'] { background: #f5b56b; }
+[class$='CRITICAL'], [class$='DOWN'], [class$='UNREACHABLE'], [class$='DISABLED'], .flapping, .downtimeACTIVE, [class^='featureDisabled'] { background: #f28b82; }
+[class$='PENDING'], [class$='INDETERMINATE'] { background: #cfd6dc; }
+[class*='WARNINGACK'], [class*='WARNINGSCHED'] { background: #fbf2bd; }
+[class*='UNKNOWNACK'], [class*='UNKNOWNSCHED'] { background: #fadfbf; }
+[class*='CRITICALACK'], [class*='CRITICALSCHED'], [class*='DOWNACK'], [class*='DOWNSCHED'], [class*='UNREACHABLEACK'], [class*='UNREACHABLESCHED'] { background: #f9d0cc; }
+[class^='statusBG'] { background: #fdeeed; }
+[class^='statusBGWARNING'] { background: #fefadf; }
+[class^='statusBGUNKNOWN'] { background: #fef2e4; }
+[class$='ImportantProblem'] { background: #f28b82; font-weight: bold; }
+[class$='UnimportantProblem'] { background: #f3e6c4; }
+[class^='featureItemEnabled'], [class$='NotFlapping'] { background: #e2f5e5; }
+[class^='featureItemDisabled'], [class$='sFlapping'] { background: #fbe3e1; }
+.featureHeader, .outageHeader, [class$='Header'] { background: #dfe5ea; font-weight: bold; }
+.dataVar, .perfItem, .optBoxItem, .filterName { font-weight: 600; }
+
+progress { width: 160px; }
+.healthok { accent-color: #2ea043; }
+.healthwarn { accent-color: #e6a51a; }
+.healthcrit { accent-color: #d63333; }

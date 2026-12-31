@@ -14,14 +14,17 @@ import (
 
 // Settings are the directives of hosts and services that status.dat repeats. A host has the key
 // of a service without description.
-type Settings map[domain.ServiceKey]objectSettings
+type Settings map[domain.ServiceKey]Details
 
-type objectSettings struct {
-	checkPeriod, notificationPeriod, handlerPeriod     string
-	checkInterval, retryInterval, notificationInterval time.Duration
-	importance                                         int
-	flapDetection, perfdata, obsess                    bool
-	customVars                                         map[string]string
+// Details are the directives of a host or of a service.
+type Details struct {
+	CheckPeriod, NotificationPeriod, EventHandlerPeriod string
+	CheckInterval, RetryInterval, NotificationInterval  time.Duration
+	Importance                                          int
+	FlapDetection, PerfData, Obsess                     bool
+	CustomVars                                          map[string]string
+	// What maps draw, for a host.
+	MapImage, VRMLImage, Coords3D string
 }
 
 // SettingsOf keeps what status.dat needs of a configuration.
@@ -29,34 +32,35 @@ func SettingsOf(o *catalog.Objects) Settings {
 	out := make(Settings, len(o.Hosts)+len(o.Services))
 	for i := range o.Hosts {
 		h := &o.Hosts[i]
-		out[domain.ServiceKey{HostName: h.Name}] = objectSettings{
-			checkPeriod: h.CheckPeriod, notificationPeriod: h.NotificationPeriod, handlerPeriod: h.EventHandlerPeriod,
-			checkInterval: h.CheckInterval, retryInterval: h.RetryInterval, notificationInterval: h.NotificationInterval,
-			importance: h.Importance, flapDetection: h.FlapDetectionEnabled, obsess: h.ObsessOver,
-			perfdata: h.ProcessPerformanceData == nil || *h.ProcessPerformanceData, customVars: h.CustomVars,
+		out[domain.ServiceKey{HostName: h.Name}] = Details{
+			CheckPeriod: h.CheckPeriod, NotificationPeriod: h.NotificationPeriod, EventHandlerPeriod: h.EventHandlerPeriod,
+			CheckInterval: h.CheckInterval, RetryInterval: h.RetryInterval, NotificationInterval: h.NotificationInterval,
+			Importance: h.Importance, FlapDetection: h.FlapDetectionEnabled, Obsess: h.ObsessOver,
+			PerfData: h.ProcessPerformanceData == nil || *h.ProcessPerformanceData, CustomVars: h.CustomVars,
+			MapImage: h.StatusMapImage, VRMLImage: h.VRMLImage, Coords3D: h.Coords3D,
 		}
 	}
 	for i := range o.Services {
 		s := &o.Services[i]
-		out[s.Key()] = objectSettings{
-			checkPeriod: s.CheckPeriod, notificationPeriod: s.NotificationPeriod, handlerPeriod: s.EventHandlerPeriod,
-			checkInterval: s.CheckInterval, retryInterval: s.RetryInterval, notificationInterval: s.NotificationInterval,
-			importance: s.Importance, flapDetection: s.FlapDetectionEnabled, obsess: s.ObsessOver,
-			perfdata: s.ProcessPerformanceData == nil || *s.ProcessPerformanceData, customVars: s.CustomVars,
+		out[s.Key()] = Details{
+			CheckPeriod: s.CheckPeriod, NotificationPeriod: s.NotificationPeriod, EventHandlerPeriod: s.EventHandlerPeriod,
+			CheckInterval: s.CheckInterval, RetryInterval: s.RetryInterval, NotificationInterval: s.NotificationInterval,
+			Importance: s.Importance, FlapDetection: s.FlapDetectionEnabled, Obsess: s.ObsessOver,
+			PerfData: s.ProcessPerformanceData == nil || *s.ProcessPerformanceData, CustomVars: s.CustomVars,
 		}
 	}
 	return out
 }
 
 // with returns the settings once changed by operators, and the names of the variables changed.
-func (o objectSettings) with(changes []*domain.RuntimeOverride) (objectSettings, map[string]bool) {
+func (o Details) with(changes []*domain.RuntimeOverride) (Details, map[string]bool) {
 	if len(changes) == 0 {
 		return o, nil
 	}
 	s := domain.Service{
-		CheckPeriod: o.checkPeriod, NotificationPeriod: o.notificationPeriod, EventHandlerPeriod: o.handlerPeriod,
-		CheckInterval: o.checkInterval, RetryInterval: o.retryInterval,
-		FlapDetectionEnabled: o.flapDetection, ObsessOver: o.obsess, CustomVars: maps.Clone(o.customVars),
+		CheckPeriod: o.CheckPeriod, NotificationPeriod: o.NotificationPeriod, EventHandlerPeriod: o.EventHandlerPeriod,
+		CheckInterval: o.CheckInterval, RetryInterval: o.RetryInterval,
+		FlapDetectionEnabled: o.FlapDetection, ObsessOver: o.Obsess, CustomVars: maps.Clone(o.CustomVars),
 	}
 	changed := make(map[string]bool)
 	for _, c := range changes {
@@ -68,10 +72,36 @@ func (o objectSettings) with(changes []*domain.RuntimeOverride) (objectSettings,
 			changed[varName(name)] = true
 		}
 	}
-	o.checkPeriod, o.notificationPeriod, o.handlerPeriod = s.CheckPeriod, s.NotificationPeriod, s.EventHandlerPeriod
-	o.checkInterval, o.retryInterval = s.CheckInterval, s.RetryInterval
-	o.flapDetection, o.obsess, o.customVars = s.FlapDetectionEnabled, s.ObsessOver, s.CustomVars
+	o.CheckPeriod, o.NotificationPeriod, o.EventHandlerPeriod = s.CheckPeriod, s.NotificationPeriod, s.EventHandlerPeriod
+	o.CheckInterval, o.RetryInterval = s.CheckInterval, s.RetryInterval
+	o.FlapDetection, o.Obsess, o.CustomVars = s.FlapDetectionEnabled, s.ObsessOver, s.CustomVars
 	return o, changed
+}
+
+// NextNotification returns when contacts are told again of a problem they know of, nil when they
+// are not to be, and whether that is because they are told only once.
+func (o *Details) NextNotification(st *domain.ServiceStatus) (next *time.Time, never bool) {
+	if st.NotificationNumber == 0 || st.LastNotification == nil {
+		return nil, false
+	}
+	if o.NotificationInterval <= 0 {
+		return nil, true
+	}
+	return new(st.LastNotification.Add(o.NotificationInterval)), false
+}
+
+// Of returns the settings of a host, or of a service, once changed by operators. known is false
+// when the configuration does not have it.
+func (s *State) Of(key domain.ServiceKey) (d Details, known bool) {
+	d, known = s.Settings[key]
+	if !known {
+		return d, false
+	}
+	if s.changes == nil {
+		s.changes = s.objectChanges()
+	}
+	d, _ = d.with(s.changes[key])
+	return d, true
 }
 
 func varName(name string) string { return "_" + strings.TrimPrefix(name, "_") }

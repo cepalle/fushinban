@@ -1,0 +1,164 @@
+{{define "nohead"}}{{template "head" .}}{{template "headright" .}}{{template "headend" .}}{{end}}
+
+{{define "variables"}}<table border='0'>
+{{range .}}<tr><td class='dataVar'>{{.Name}}</td><td class='dataVal'>{{if .Class}}<div class='{{.Class}}'>&nbsp;&nbsp;{{.Value}}&nbsp;&nbsp;</div>{{else}}{{.Value}}{{end}}</td></tr>
+{{end}}</table>
+{{end}}
+
+{{define "actions"}}<table border='0' cellpadding='0' cellspacing='0' class='command'>
+{{range .}}<tr class='command'><td>{{icon .Image .Text}}</td><td class='command'><a href='{{.URL}}'>{{.Text}}</a></td></tr>
+{{end}}</table>
+{{end}}
+
+{{define "commandpanel"}}<td align='center' valign='top' class='commandPanel'>
+<div class='commandTitle'>{{.Title}}</div>
+{{if .Commands}}{{template "actions" .Actions}}{{else}}<div class='infoMessage'>Your account does not have permissions to execute commands.</div>{{end}}
+</td>
+{{end}}
+
+{{define "process"}}{{template "nohead" .}}{{with .Data}}
+<table border='0' cellpadding='20'>
+<tr><td valign='top'>
+<div class='dataTitle'>Process Information</div>
+<table border='1' cellspacing='0' cellpadding='0' class='data'><tr><td class='stateInfoTable1'>
+{{template "variables" .Variables}}</td></tr></table>
+</td>
+{{template "commandpanel" (dict "Title" "Process Commands" "Commands" .Commands "Actions" .Actions)}}</tr>
+</table>
+{{end}}{{end}}
+
+{{define "morelinks"}}<table border='0'>
+{{range .}}<tr><td align='right'><a href='{{.URL}}' target='{{.Target}}'>{{icon .Image .Meaning}}</a><br><i>{{.Meaning}}</i></td></tr>
+{{end}}</table>
+{{end}}
+
+{{define "groups"}}{{range $i, $g := .}}{{if $i}}, {{end}}<a href='{{.URL}}'>{{.Text}}</a>{{end}}{{end}}
+
+{{define "object"}}{{template "head" .}}{{if not .NoHeader}}{{with .Data}}<div class='data'>{{.Kind}}</div>
+<div class='dataTitle'>{{.Title}}</div>
+{{if eq .Kind "Service"}}<div class='data'>On Host</div>
+<div class='dataTitle'>{{.OnHost}}</div>
+<div class='dataTitle'>(<a href='extinfo.cgi?type=1&amp;host={{.HostID}}'>{{.HostID}}</a>)</div><br>
+{{else}}<div class='dataTitle'>({{.Name}})</div><br>
+{{with .Parents}}<div class='data'>Parents:</div>
+<div class='dataTitle'>{{template "groups" .}}</div><br>
+{{end}}{{end}}<div class='data'>Member of</div><div class='dataTitle'>{{if .Groups}}{{template "groups" .Groups}}{{else}}No {{if eq .Kind "Service"}}servicegroups{{else}}hostgroups{{end}}.{{end}}</div><br>
+<div class='data'>{{.Address}}</div>
+{{with .Icon}}{{icon .Image .Meaning}}<br><i>( {{.Meaning}} )</i>
+{{end}}{{with .Notes}}<p>{{.}}</p>
+{{end}}{{end}}{{end}}{{template "headright" .}}{{if not .NoHeader}}{{template "morelinks" .Data.Links}}{{end}}{{template "headend" .}}{{with .Data}}
+<div align='center'>
+<table border='0' width='100%'>
+<tr>
+<td align='center' valign='top' class='stateInfoPanel'>
+<div class='dataTitle'>{{.Kind}} State Information</div>
+<table border='0'>
+<tr><td>
+<table border='1' cellspacing='0' cellpadding='0'><tr><td class='stateInfoTable1'>
+{{template "variables" .State}}</td></tr></table>
+</td></tr>
+<tr><td>
+<table border='1' cellspacing='0' cellpadding='0' align='left'><tr><td class='stateInfoTable2'>
+{{template "variables" .Switches}}</td></tr></table>
+</td></tr>
+</table>
+{{with .Splunk}}<a href='{{.}}'>Splunk it</a>
+{{end}}</td>
+{{template "commandpanel" (dict "Title" (printf "%s Commands" .Kind) "Commands" .Commands "Actions" .Actions)}}</tr>
+<tr><td colspan='2' align='center' valign='top' class='commentPanel'>
+<a name='comments'></a><div class='commentTitle'>{{.Kind}} Comments</div>
+{{with .Comments}}<table border='0'><tr>
+<td>{{icon "comment.gif" "Add a new comment"}}</td><td><a href='{{.CommandURL .Add}}' class='comment'>Add a new comment</a></td>
+<td>{{icon "delete.gif" "Delete all comments"}}</td><td><a href='{{.CommandURL .Clear}}' class='comment'>Delete all comments</a></td>
+</tr></table>
+{{template "commenttable" (dict "List" . "Objects" false)}}{{end}}</td></tr>
+</table>
+</div>
+{{end}}{{end}}
+
+{{define "commenttable"}}{{$objects := .Objects}}{{$services := .List.Services}}<div align='center'>
+<table border='0' class='comment'>
+<tr class='comment'>{{if $objects}}<th class='comment'>Host Name</th>{{if $services}}<th class='comment'>Service</th>{{end}}{{end}}<th class='comment'>Entry Time</th><th class='comment'>Author</th><th class='comment'>Comment</th><th class='comment'>Comment ID</th><th class='comment'>Persistent</th><th class='comment'>Type</th><th class='comment'>Expires</th><th class='comment'>Actions</th></tr>
+{{range $i, $c := .List.Rows}}{{$row := row "comment" $i}}<tr class='{{$row}}'>
+{{if $objects}}<td class='{{$row}}'><a href='{{.HostURL}}'>{{.HostName}}</a></td>{{if $services}}<td class='{{$row}}'><a href='{{.ServiceURL}}'>{{.Service}}</a></td>{{end}}{{end}}<td class='{{$row}}'>{{.Entry}}</td><td class='{{$row}}'>{{.Author}}</td><td class='{{$row}}'>{{.Text}}</td><td class='{{$row}}'>{{.Number}}</td><td class='{{$row}}'>{{yesno .Persistent}}</td><td class='{{$row}}'>{{.Type}}</td><td class='{{$row}}'>{{.Expires}}</td><td><a href='{{.DeleteURL}}'>{{icon "delete.gif" "Delete This Comment"}}</a></td></tr>
+{{else}}<tr class='commentOdd'><td align='center' class='commentOdd' colspan='10'>{{if not $objects}}This {{if $services}}service{{else}}host{{end}} has no comments associated with it{{else if $services}}There are no service comments{{else}}There are no host comments{{end}}</td></tr>
+{{end}}</table>
+</div>
+{{end}}
+
+{{define "comments"}}{{template "nohead" .}}{{with .Data}}
+<div align='center' class='commentNav'>[&nbsp;<a href='#HOSTCOMMENTS' class='commentNav'>Host Comments</a>&nbsp;|&nbsp;<a href='#SERVICECOMMENTS' class='commentNav'>Service Comments</a>&nbsp;]</div>
+<a name='HOSTCOMMENTS'></a>
+<div class='commentTitle'>Host Comments</div>
+<div class='comment'>{{icon "comment.gif" "Host Comments"}}&nbsp;<a href='cmd.cgi?cmd_typ=1'>Add a new host comment</a></div>
+{{template "commenttable" (dict "List" .Hosts "Objects" true)}}
+<a name='SERVICECOMMENTS'></a>
+<div class='commentTitle'>Service Comments</div>
+<div class='comment'>{{icon "comment.gif" "Service Comments"}}&nbsp;<a href='cmd.cgi?cmd_typ=3'>Add a new service comment</a></div>
+{{template "commenttable" (dict "List" .Services "Objects" true)}}{{end}}{{end}}
+
+{{define "downtimetable"}}{{$services := .Services}}<div align='center'>
+<table border='0' class='downtime'>
+<tr class='downtime'><th class='downtime'>Host Name</th>{{if $services}}<th class='downtime'>Service</th>{{end}}<th class='downtime'>Entry Time</th><th class='downtime'>Author</th><th class='downtime'>Comment</th><th class='downtime'>Start Time</th><th class='downtime'>End Time</th><th class='downtime'>Type</th><th class='downtime'>Duration</th><th class='downtime'>Downtime ID</th><th class='downtime'>Trigger ID</th><th class='downtime'>Actions</th></tr>
+{{range $i, $d := .Rows}}{{$row := row "downtime" $i}}<tr class='{{$row}}'>
+<td class='{{$row}}'><a href='{{.HostURL}}'>{{.HostName}}</a></td>{{if $services}}<td class='{{$row}}'><a href='{{.ServiceURL}}'>{{.Service}}</a></td>{{end}}<td class='{{$row}}'>{{.Entry}}</td><td class='{{$row}}'>{{.Author}}</td><td class='{{$row}}'>{{.Comment}}</td><td class='{{$row}}'>{{.Start}}</td><td class='{{$row}}'>{{.End}}</td><td class='{{$row}}'>{{.Type}}</td><td class='{{$row}}'>{{.Duration}}</td><td class='{{$row}}'>{{.Number}}</td><td class='{{$row}}'>{{.Trigger}}</td><td><a href='{{.DeleteURL}}'>{{icon "delete.gif" "Delete/Cancel This Scheduled Downtime Entry"}}</a></td></tr>
+{{else}}<tr class='downtimeOdd'><td align='center' class='downtimeOdd' colspan='12'>There are no {{if $services}}services{{else}}hosts{{end}} with scheduled downtime</td></tr>
+{{end}}</table>
+</div>
+{{end}}
+
+{{define "downtimes"}}{{template "nohead" .}}{{with .Data}}
+<div align='center' class='downtimeNav'>[&nbsp;<a href='#HOSTDOWNTIME' class='downtimeNav'>Host Downtime</a>&nbsp;|&nbsp;<a href='#SERVICEDOWNTIME' class='downtimeNav'>Service Downtime</a>&nbsp;]</div>
+<a name='HOSTDOWNTIME'></a>
+<div class='downtimeTitle'>Scheduled Host Downtime</div>
+<div class='comment'>{{icon "downtime.gif" "Scheduled Host Downtime"}}&nbsp;<a href='cmd.cgi?cmd_typ=55'>Schedule host downtime</a></div>
+{{template "downtimetable" (dict "Services" false "Rows" .Hosts)}}
+<a name='SERVICEDOWNTIME'></a>
+<div class='downtimeTitle'>Scheduled Service Downtime</div>
+<div class='comment'>{{icon "downtime.gif" "Scheduled Service Downtime"}}&nbsp;<a href='cmd.cgi?cmd_typ=56'>Schedule service downtime</a></div>
+{{template "downtimetable" (dict "Services" true "Rows" .Services)}}{{end}}{{end}}
+
+{{define "group"}}{{template "head" .}}{{if not .NoHeader}}{{with .Data}}<div class='data'>{{.Kind}}</div>
+<div class='dataTitle'>{{.Alias}}</div>
+<div class='dataTitle'>({{.Name}})</div>
+{{with .Notes}}<p>{{.}}</p>
+{{end}}{{end}}{{end}}{{template "headright" .}}{{if not .NoHeader}}{{template "morelinks" .Data.Links}}{{end}}{{template "headend" .}}{{with .Data}}
+<div align='center'>
+<table border='0' width='100%'><tr>
+{{template "commandpanel" (dict "Title" (printf "%s Commands" .Kind) "Commands" .Commands "Actions" .Actions)}}</tr></table>
+</div>
+{{end}}{{end}}
+
+{{define "queue"}}{{template "nohead" .}}{{with .Data}}
+<div align='center' class='statusSort'>Entries sorted by <b>{{.Order}}</b></div>
+{{template "pages" .Pages}}<div align='center'>
+<table border='0' class='queue'>
+{{template "sorted" (dict "Class" "queue" "Columns" .Columns)}}{{range $i, $q := .Rows}}{{$row := row "queue" $i}}<tr class='{{$row}}'>
+<td class='{{$row}}'><a href='{{.HostURL}}'>{{.HostName}}</a></td><td class='{{$row}}'>{{if .Service}}<a href='{{.ServiceURL}}'>{{.Service}}</a>{{else}}&nbsp;{{end}}</td><td class='{{$row}}'>{{.LastCheck}}</td><td class='{{$row}}'>{{.NextCheck}}</td><td class='{{$row}}'>Normal </td><td class='queue{{enabled .Enabled}}'>{{enabled .Enabled}}</td><td class='{{$row}}'>{{range .Actions}}<a href='{{.URL}}'>{{icon .Image .Text}}</a> {{end}}</td></tr>
+{{end}}</table>
+</div>
+{{template "pagesend" .Pages}}Checks</div>
+{{end}}{{end}}
+
+{{define "performance"}}{{template "nohead" .}}
+<div align='center'>
+<div class='dataTitle'>Program-Wide Performance Information</div>
+<table border='0' cellpadding='10'>
+{{range .Data}}<tr>
+<td valign='middle'><div class='perfTypeTitle'>{{.Title}}</div></td>
+<td valign='top'><table border='1' cellspacing='0' cellpadding='0'><tr><td class='stateInfoTable1'>
+<table border='0'>
+<tr class='data'><th class='data'>Time Frame</th><th class='data'>{{.Column}}</th></tr>
+{{range .Frames}}<tr><td class='dataVar'>{{index . 0}}</td><td class='dataVal'>{{index . 1}}</td></tr>
+{{end}}</table>
+</td></tr></table></td>
+<td valign='top'><table border='1' cellspacing='0' cellpadding='0'><tr><td class='stateInfoTable2'>
+<table border='0'>
+<tr class='data'><th class='data'>Metric</th><th class='data'>Min.</th><th class='data'>Max.</th><th class='data'>Average</th></tr>
+{{range .Metrics}}<tr><td class='dataVar'>{{index . 0}}</td><td class='dataVal'>{{index . 1}}</td><td class='dataVal'>{{index . 2}}</td><td class='dataVal'>{{index . 3}}</td></tr>
+{{end}}</table>
+</td></tr></table></td>
+</tr>
+{{end}}</table>
+</div>
+{{end}}

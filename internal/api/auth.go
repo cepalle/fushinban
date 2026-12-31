@@ -649,6 +649,28 @@ func (s *Server) verifyLocalCredentials(ctx context.Context, username, password 
 	return u, true, true, nil
 }
 
+// verifyCredentials looks up a user in the local store, then in the htpasswd file.
+func (s *Server) verifyCredentials(ctx context.Context, username, password string) (u *store.User, ok bool, err error) {
+	u, ok, found, err := s.verifyLocalCredentials(ctx, username, password)
+	// Fall back to htpasswd ONLY when the user does not exist in the local store,
+	// so local accounts (password changes, OIDC accounts, demotions) stay authoritative.
+	if err != nil || found || s.htpasswd == nil || !s.htpasswd.Verify(username, password) {
+		return u, ok, err
+	}
+	role := s.htpasswdDefaultRole
+	if !isValidRole(role) {
+		role = "viewer"
+	}
+	return &store.User{
+		ID:          0,
+		Username:    username,
+		Role:        role,
+		DisplayName: username,
+		ContactName: username, // as in the Nagios CGIs: a user is the contact of the same name, or sees nothing
+		AuthSource:  htpasswdAuthSource,
+	}, true, nil
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if s.authStore == nil && s.htpasswd == nil {
@@ -679,27 +701,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	u, ok, found, err := s.verifyLocalCredentials(r.Context(), username, req.Password)
+	u, ok, err := s.verifyCredentials(r.Context(), username, req.Password)
 	if err != nil {
 		s.writeInternalError(w, r, "login lookup failed", err)
 		return
-	}
-	// Fall back to htpasswd ONLY when the user does not exist in the local store,
-	// so local accounts (password changes, OIDC accounts, demotions) stay authoritative.
-	if !found && s.htpasswd != nil && s.htpasswd.Verify(username, req.Password) {
-		role := s.htpasswdDefaultRole
-		if !isValidRole(role) {
-			role = "viewer"
-		}
-		u = &store.User{
-			ID:          0,
-			Username:    username,
-			Role:        role,
-			DisplayName: username,
-			ContactName: username, // as in the Nagios CGIs: a user is the contact of the same name, or sees nothing
-			AuthSource:  htpasswdAuthSource,
-		}
-		ok = true
 	}
 	if !ok {
 		s.loginBackoff.RecordFailure(username, clientIP)

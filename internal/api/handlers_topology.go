@@ -16,6 +16,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
+	"github.com/cepalle/shinken-go/internal/nagfmt"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -520,6 +521,23 @@ type configSnapshot struct {
 	redactedErr  error
 
 	contactsBody []byte
+
+	settingsOnce sync.Once
+	settings     nagfmt.Settings
+	settingsErr  error
+}
+
+// objectSettings returns the settings of hosts and services that the state does not repeat.
+func (c *configSnapshot) objectSettings() (nagfmt.Settings, error) {
+	c.settingsOnce.Do(func() {
+		objects, err := catalog.ParseObjects(c.adminBody)
+		if err != nil {
+			c.settingsErr = err
+			return
+		}
+		c.settings = nagfmt.SettingsOf(objects)
+	})
+	return c.settings, c.settingsErr
 }
 
 func newConfigSnapshot(hash string, body []byte) (*configSnapshot, error) {

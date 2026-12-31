@@ -727,6 +727,8 @@ func (b *objectBuilder) buildHost(
 		IconImageAlt:               getStr(blk, "icon_image_alt"),
 		StatusMapImage:             getStr(blk, "statusmap_image"),
 		Coords2D:                   getStr(blk, "2d_coords"),
+		Coords3D:                   getStr(blk, "3d_coords"),
+		VRMLImage:                  getStr(blk, "vrml_image"),
 		PollerTag:                  getStr(blk, "poller_tag"),
 		ReactionnerTag:             getStr(blk, "reactionner_tag"),
 		ObsessOver:                 getBool(blk, "obsess_over_host", getBool(blk, "obsess_over", true, hostErr), hostErr),

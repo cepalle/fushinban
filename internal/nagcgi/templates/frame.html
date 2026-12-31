@@ -1,0 +1,69 @@
+{{define "frame"}}{{if not .Embedded}}<!DOCTYPE html>
+<html>
+<head>
+<meta charset='utf-8'>
+<title>{{.Title}}</title>
+<link rel='stylesheet' type='text/css' href='/nagios/stylesheets/common.css'>
+<link rel='stylesheet' type='text/css' href='/nagios/stylesheets/{{.Class}}.css'>
+</head>
+<body class='{{.Class}}'>
+{{.Header}}
+{{if not .NoHeader}}<div class='navBar'>
+<a href='tac.cgi'>Overview</a> <a href='statusmap.cgi?host=all'>Map</a>
+<a href='status.cgi?hostgroup=all&amp;style=hostdetail'>Hosts</a> <a href='status.cgi?host=all'>Services</a>
+<a href='status.cgi?hostgroup=all&amp;style=overview'>Host Groups</a> <a href='status.cgi?servicegroup=all&amp;style=overview'>Service Groups</a>
+<a href='status.cgi?host=all&amp;servicestatustypes=28'>Problems</a> <a href='outages.cgi'>Outages</a>
+<a href='avail.cgi'>Availability</a> <a href='trends.cgi'>Trends</a> <a href='history.cgi?host=all'>Alerts</a>
+<a href='summary.cgi'>Summary</a> <a href='histogram.cgi'>Histogram</a> <a href='notifications.cgi?contact=all'>Notifications</a>
+<a href='showlog.cgi'>Event Log</a> <a href='extinfo.cgi?type=3'>Comments</a> <a href='extinfo.cgi?type=6'>Downtime</a>
+<a href='extinfo.cgi?type=0'>Process</a> <a href='extinfo.cgi?type=4'>Performance</a> <a href='extinfo.cgi?type=7'>Queue</a>
+<a href='config.cgi'>Configuration</a>
+<form method='get' action='status.cgi'><input type='hidden' name='navbarsearch' value='1'><input type='text' name='host' size='15' placeholder='Search'></form>
+</div>
+{{end}}{{end}}{{.Content}}{{if not .Embedded}}
+{{.Footer}}
+</body>
+</html>
+{{end}}{{end}}
+
+{{define "head"}}{{if not .NoHeader}}<table class='headertable' border='0' width='100%'>
+<tr>
+<td align='left' valign='top' width='33%'>
+<table class='infoBox' border='1' cellspacing='0' cellpadding='0'>
+<tr><td class='infoBox'>
+<div class='infoBoxTitle'>{{.Title}}</div>
+Last Updated: {{.Date}}<br>
+{{with .RefreshSeconds}}Updated every {{.}} seconds<br>
+{{end}}{{.Site.Version}}<br>
+Logged in as <i>{{.Site.User}}</i><br>
+{{if not .Site.Program.Notifications}}<div class='infoBoxBadProcStatus'>- Notifications are disabled</div>
+{{end}}{{if not .Site.Program.ExecuteServiceChecks}}<div class='infoBoxBadProcStatus'>- Service checks are disabled</div>
+{{end}}</td></tr>
+</table>
+{{if .Links}}<table class='linkBox' border='1' cellspacing='0' cellpadding='0'>
+<tr><td class='linkBox'>
+{{range .Links}}<a href='{{.URL}}'>{{.Text}}</a><br>
+{{end}}</td></tr>
+</table>
+{{end}}</td>
+<td align='center' valign='top' width='33%'>
+{{end}}{{end}}
+
+{{define "headright"}}{{if not .NoHeader}}</td>
+<td align='right' valign='top' width='33%'>
+{{end}}{{end}}
+
+{{define "headend"}}{{if not .NoHeader}}</td>
+</tr>
+</table>
+{{end}}{{end}}
+
+{{define "message"}}{{template "head" .}}{{template "headright" .}}{{template "headend" .}}
+<div align='center' class='errorMessage'>{{.Data.Text}}</div>
+<div align='center' class='errorDescription'>{{.Data.More}}</div>
+{{end}}
+
+{{define "option"}}<option value='{{.Value}}'{{if .Selected}} selected{{end}}>{{.Text}}</option>
+{{end}}
+
+{{define "options"}}{{range .}}{{template "option" .}}{{end}}{{end}}

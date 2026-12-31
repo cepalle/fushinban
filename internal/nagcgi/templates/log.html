@@ -1,0 +1,45 @@
+{{define "loghead"}}{{template "head" .}}{{if not .NoHeader}}{{with .Data}}{{with .Subject}}<div align='center' class='dataTitle'>{{.}}</div>
+{{end}}<div class='navBoxFile'>{{.Period.From}} to {{.Period.To}}</div>
+<table class='navBox'><tr>
+<td class='navBoxItem'><a href='{{.Earlier}}'>{{icon "left.gif" "Earlier Archive"}} Earlier Archive</a></td>
+{{with .Later}}<td class='navBoxItem'><a href='{{.}}'>Later Archive {{icon "right.gif" "Later Archive"}}</a></td>
+{{end}}</tr></table>
+{{end}}{{end}}{{template "headright" .}}{{if not .NoHeader}}{{with .Data}}<form method='get'>
+<table class='optBox'>
+{{if .StateTypes}}<tr><td class='optBoxItem'>State type options:</td></tr>
+<tr><td class='optBoxItem'><select name='statetype'>
+{{template "options" .StateTypes}}</select></td></tr>
+{{end}}{{if .Types}}<tr><td class='optBoxItem'>{{.TypesLabel}}</td></tr>
+<tr><td class='optBoxItem'><select name='type'>
+{{template "options" .Types}}</select></td></tr>
+{{end}}{{range .Boxes}}<tr><td class='optBoxItem'>{{template "field" .}} {{.Label}}</td></tr>
+{{end}}<tr><td class='optBoxItem'>{{range .Hidden}}<input type='hidden' name='{{.Name}}' value='{{.Value}}'>
+{{end}}<input type='submit' value='Update'></td></tr>
+</table>
+</form>
+{{end}}{{end}}{{template "headend" .}}{{if .Data.More}}<div align='center' class='warningMessage'>Only the latest entries are shown.</div>
+{{end}}{{end}}
+
+{{define "log"}}{{template "loghead" .}}{{with .Data}}{{$frills := .Frills}}<div class='logEntries'>
+{{range .Events}}{{with .Break}}<div align='center' class='dateTimeBreak'>{{.}}</div>
+{{end}}{{if $frills}}{{icon .Icon ""}}{{end}}[{{.Time}}]  {{.Text}}<br>
+{{else}}<div align='center' class='warningMessage'>No history information was found for this period.</div>
+{{end}}</div>
+{{end}}{{end}}
+
+{{define "notifications"}}{{template "loghead" .}}{{with .Data}}<div align='center'>
+<table border='0' class='notifications'>
+<tr class='notifications'><th class='notifications'>Host</th><th class='notifications'>Service</th><th class='notifications'>Type</th><th class='notifications'>Time</th><th class='notifications'>Contact</th><th class='notifications'>Notification Command</th><th class='notifications'>Information</th></tr>
+{{range $i, $n := .Notifications}}{{$row := row "notifications" $i}}<tr class='{{$row}}'>
+<td class='{{$row}}'><a href='{{.HostURL}}'>{{.Host}}</a></td>
+<td class='{{$row}}'>{{if .ServiceURL}}<a href='{{.ServiceURL}}'>{{.Service}}</a>{{else}}{{.Service}}{{end}}</td>
+<td class='{{.Class}}'>{{.Type}}</td>
+<td class='{{$row}}'>{{.Time}}</td>
+<td class='{{$row}}'><a href='{{.ContactURL}}'>{{.Contact}}</a></td>
+<td class='{{$row}}'><a href='{{.CommandURL}}'>{{.Command}}</a></td>
+<td class='{{$row}}'>{{.Information}}</td>
+</tr>
+{{end}}</table>
+</div>
+{{if not .Notifications}}<div align='center' class='errorMessage'>No notifications have been recorded during this period.</div>
+{{end}}{{end}}{{end}}

@@ -19,6 +19,8 @@ type State struct {
 	Settings  Settings  // for status.dat only
 	Activity  *Activity // for status.dat only
 	domain.RetentionSnapshot
+
+	changes map[domain.ServiceKey][]*domain.RuntimeOverride // by host or service, once needed
 }
 
 // Status renders status.dat, the state of everything at this moment.
@@ -253,24 +255,20 @@ func (s *State) liveStatus(b *blocks, st *domain.ServiceStatus, key domain.Servi
 		return
 	}
 	settings, changedVars := settings.with(changes)
-	b.text("check_period", settings.checkPeriod)
-	b.text("notification_period", settings.notificationPeriod)
-	b.text("event_handler_period", settings.handlerPeriod)
-	num(b, "importance", settings.importance)
+	b.text("check_period", settings.CheckPeriod)
+	b.text("notification_period", settings.NotificationPeriod)
+	b.text("event_handler_period", settings.EventHandlerPeriod)
+	num(b, "importance", settings.Importance)
 	unit := time.Duration(max(s.Catalog.IntervalLength(), 1)) * time.Second
-	b.decimal("check_interval", float64(settings.checkInterval)/float64(unit), 6)
-	b.decimal("retry_interval", float64(settings.retryInterval)/float64(unit), 6)
-	var next *time.Time
-	told := st.NotificationNumber > 0 && st.LastNotification != nil
-	if told && settings.notificationInterval > 0 {
-		next = new(st.LastNotification.Add(settings.notificationInterval))
-	}
+	b.decimal("check_interval", float64(settings.CheckInterval)/float64(unit), 6)
+	b.decimal("retry_interval", float64(settings.RetryInterval)/float64(unit), 6)
+	next, never := settings.NextNotification(st)
 	b.at("next_notification", next)
-	b.flag("no_more_notifications", told && settings.notificationInterval <= 0)
-	b.flag("flap_detection_enabled", settings.flapDetection)
-	b.flag("process_performance_data", settings.perfdata)
-	b.flag("obsess", settings.obsess)
-	b.customVars(settings.customVars, changedVars)
+	b.flag("no_more_notifications", never)
+	b.flag("flap_detection_enabled", settings.FlapDetection)
+	b.flag("process_performance_data", settings.PerfData)
+	b.flag("obsess", settings.Obsess)
+	b.customVars(settings.CustomVars, changedVars)
 }
 
 // objectChanges returns what operators changed on each host and service.
@@ -344,36 +342,73 @@ func (s *State) contacts(b *blocks, kind string) {
 	}
 }
 
-func (s *State) comments(b *blocks) {
-	const fromUser, external = 1, 1
-	const fromAck, internal = 4, 0
-	for i := range s.Acknowledgements {
-		if a := &s.Acknowledgements[i]; a.Active {
-			openAbout(b, a.ObjectType, a.HostName, a.ServiceDesc, "comment")
-			num(b, "entry_type", fromAck)
-			num(b, "comment_id", domain.NumericRef(a.ID))
-			num(b, "source", internal)
-			b.flag("persistent", a.Persistent)
-			b.at("entry_time", &a.CreatedAt)
-			b.flag("expires", a.ExpiresAt != nil)
-			b.at("expire_time", a.ExpiresAt)
-			b.text("author", a.Author)
-			b.text("comment_data", a.Comment)
-			b.close()
+// Comment is what the files and the CGIs of Nagios take for a comment: one a user left, or the
+// one that goes with an acknowledgement.
+type Comment struct {
+	Number      int64
+	Entry       CommentEntry
+	ObjectType  domain.ObjectType
+	HostName    string
+	ServiceDesc string
+	Author      string
+	Text        string
+	Persistent  bool
+	At          time.Time
+	ExpiresAt   *time.Time
+}
+
+// CommentEntry tells where a comment comes from.
+type CommentEntry int
+
+// The origins of comments, among those of Nagios.
+const (
+	CommentByUser          CommentEntry = 1
+	CommentAcknowledgement CommentEntry = 4
+)
+
+// Source is 1 for a comment a user left, and 0 for one that the program wrote.
+func (c *Comment) Source() int {
+	if c.Entry == CommentByUser {
+		return 1
+	}
+	return 0
+}
+
+// CommentsOf returns the comments of users, and those of the acknowledgements in force.
+func CommentsOf(snapshot *domain.RetentionSnapshot) []Comment {
+	out := make([]Comment, 0, len(snapshot.Acknowledgements)+len(snapshot.Comments))
+	for i := range snapshot.Acknowledgements {
+		if a := &snapshot.Acknowledgements[i]; a.Active {
+			out = append(out, Comment{
+				Number: domain.NumericRef(a.ID), Entry: CommentAcknowledgement,
+				ObjectType: a.ObjectType, HostName: a.HostName, ServiceDesc: a.ServiceDesc,
+				Author: a.Author, Text: a.Comment, Persistent: a.Persistent, At: a.CreatedAt, ExpiresAt: a.ExpiresAt,
+			})
 		}
 	}
-	for i := range s.Comments {
-		c := &s.Comments[i]
+	for i := range snapshot.Comments {
+		c := &snapshot.Comments[i]
+		out = append(out, Comment{
+			Number: c.Number(), Entry: CommentByUser,
+			ObjectType: c.ObjectType, HostName: c.HostName, ServiceDesc: c.ServiceDesc,
+			Author: c.Author, Text: c.Content, Persistent: c.Persistent, At: c.CreatedAt,
+		})
+	}
+	return out
+}
+
+func (s *State) comments(b *blocks) {
+	for _, c := range CommentsOf(&s.RetentionSnapshot) {
 		openAbout(b, c.ObjectType, c.HostName, c.ServiceDesc, "comment")
-		num(b, "entry_type", fromUser)
-		num(b, "comment_id", c.Number())
-		num(b, "source", external)
+		num(b, "entry_type", int(c.Entry))
+		num(b, "comment_id", c.Number)
+		num(b, "source", c.Source())
 		b.flag("persistent", c.Persistent)
-		b.at("entry_time", &c.CreatedAt)
-		b.flag("expires", false)
-		b.at("expire_time", nil)
+		b.at("entry_time", &c.At)
+		b.flag("expires", c.ExpiresAt != nil)
+		b.at("expire_time", c.ExpiresAt)
 		b.text("author", c.Author)
-		b.text("comment_data", c.Content)
+		b.text("comment_data", c.Text)
 		b.close()
 	}
 }

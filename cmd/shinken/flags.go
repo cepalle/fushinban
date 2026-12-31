@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -443,6 +444,7 @@ type apiFlags struct {
 	OIDCAllowedCIDRs      string
 	HTPasswdFile          string
 	HTPasswdDefaultRole   string
+	CGIConfigFile         string
 	PacksDir              string
 	DiscoveryAllowedCIDRs string
 
@@ -502,6 +504,7 @@ func addAPIFlagsWithShared(fs *flag.FlagSet, rpcSec *rpcSecurityFlags) *apiFlags
 	fs.StringVar(&cfg.OIDCAllowedCIDRs, "oidc-allowed-cidrs", envStr("SHINKEN_OIDC_ALLOWED_CIDRS", ""), "comma-separated CIDRs permitted for outbound OIDC provider requests")
 	fs.StringVar(&cfg.HTPasswdFile, "htpasswd-file", envStr("SHINKEN_HTPASSWD_FILE", ""), "optional Apache htpasswd file fallback for local login (bcrypt/$apr1$/{SHA})")
 	fs.StringVar(&cfg.HTPasswdDefaultRole, "htpasswd-default-role", envStr("SHINKEN_HTPASSWD_DEFAULT_ROLE", "viewer"), "default RBAC role for authenticated htpasswd users (admin|operator|viewer)")
+	fs.StringVar(&cfg.CGIConfigFile, "cgi-config-file", envStr("SHINKEN_CGI_CONFIG_FILE", ""), "optional cgi.cfg of Nagios, for the rights and the look of the pages under /nagios/")
 	fs.StringVar(&cfg.PacksDir, "packs-dir", envStr("SHINKEN_PACKS_DIR", ""), "optional directory of custom monitoring packs overlaid onto built-in packs")
 	fs.StringVar(&cfg.DiscoveryAllowedCIDRs, "discovery-allowed-cidrs", envStr("SHINKEN_DISCOVERY_ALLOWED_CIDRS", ""), "comma-separated CIDRs permitted for API network discovery scans")
 	return cfg
@@ -613,6 +616,14 @@ func (c *apiFlags) validateAndPrepare(logger *slog.Logger) ([]netip.Prefix, *tls
 	return trustedProxies, apiTLS, packReg, nil
 }
 
+// findCGIConfig takes the cgi.cfg that sits beside the configuration, unless a flag names one.
+func (c *apiFlags) findCGIConfig(dir string) {
+	path := filepath.Join(dir, "cgi.cfg")
+	if info, err := os.Stat(path); c.CGIConfigFile == "" && err == nil && info.Mode().IsRegular() {
+		c.CGIConfigFile = path
+	}
+}
+
 func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedProxies []netip.Prefix, packReg *packs.Registry, retPolicy store.RetentionPolicy, logger *slog.Logger) *api.Server {
 	var discoveryPolicy *netguard.Policy
 	discoveryCIDRs := c.discoveryCIDRs
@@ -651,6 +662,7 @@ func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedPro
 		OIDC:                 c.oidcConfig(),
 		HTPasswdFile:         strings.TrimSpace(c.HTPasswdFile),
 		HTPasswdDefaultRole:  strings.TrimSpace(c.HTPasswdDefaultRole),
+		CGIConfigFile:        strings.TrimSpace(c.CGIConfigFile),
 		Logger:               logger,
 	})
 }
