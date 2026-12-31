@@ -555,7 +555,14 @@ export function patchCacheFromStreamEvent(
 
     case 'downtime':
     case 'acknowledgement': {
-      const keys: string[][] = [['overview'], ['problems'], ['hosts'], ['services'], ['history']];
+      const keys: string[][] = [
+        [event.type === 'downtime' ? 'downtimes' : 'acknowledgements'],
+        ['overview'],
+        ['problems'],
+        ['hosts'],
+        ['services'],
+        ['history'],
+      ];
       const hostName = typeof data.host_name === 'string' ? data.host_name : '';
       const svcDesc = typeof data.service_desc === 'string' ? data.service_desc : '';
       if (hostName.length > 0) {
@@ -571,7 +578,7 @@ export function patchCacheFromStreamEvent(
 
     case 'comment':
     case 'comment_delete': {
-      const keys: string[][] = [['overview'], ['problems'], ['history']];
+      const keys: string[][] = [['comments'], ['overview'], ['problems'], ['history']];
       const hostName = typeof data.host_name === 'string' ? data.host_name : '';
       const svcDesc = typeof data.service_desc === 'string' ? data.service_desc : '';
       if (hostName.length > 0) {
@@ -596,7 +603,22 @@ export function patchCacheFromStreamEvent(
       return [['config'], ['topology'], ['impact-graph']];
 
     case 'initial_sync':
-      return [['overview'], ['problems'], ['hosts'], ['services'], ['history'], ['impact-graph']];
+      // The whole state of a Scheduler, sent after a configuration change. It stands for the events
+      // that were waiting, such as a downtime just scheduled: they do not come on their own.
+      return [
+        ['overview'],
+        ['problems'],
+        ['hosts'],
+        ['host'],
+        ['services'],
+        ['service'],
+        ['history'],
+        ['impact-graph'],
+        ['downtimes'],
+        ['comments'],
+        ['acknowledgements'],
+        ['contact-downtimes'],
+      ];
 
     default:
       return [];
