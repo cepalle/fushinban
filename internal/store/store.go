@@ -592,6 +592,26 @@ func ValidateSavedViewKind(kind string) bool {
 	}
 }
 
+// ValidateShareScope reports whether scope is private, groups, or all.
+func ValidateShareScope(scope string) bool {
+	switch scope {
+	case "private", "groups", "all":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateShareAccess reports whether access is view or edit.
+func ValidateShareAccess(access string) bool {
+	switch access {
+	case "view", "edit":
+		return true
+	default:
+		return false
+	}
+}
+
 // SavedViewStore persists user-owned and team-shared portals/views.
 type SavedViewStore interface {
 	ListSavedViews(ctx context.Context, owner string, includeShared bool) ([]SavedView, error)

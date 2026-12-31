@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Inbox, RefreshCw, Search } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useSearchParams } from 'react-router-dom';
+import { Check, Inbox, Pin, RefreshCw, Search } from 'lucide-react';
 import { api } from '../api/client';
 import { enterpriseApi, type ConsoleEvent } from '../api/enterprise';
 import { useFallbackRefetchInterval } from '../api/sse';
@@ -15,31 +16,56 @@ import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [dateFormat] = useDateFormat();
   const canOperate = user.role === 'admin' || user.role === 'operator';
-  const [kind, setKind] = useState('');
-  const [stateFilter, setStateFilter] = useState('');
-  const [q, setQ] = useState('');
-  const [unhandledOnly, setUnhandledOnly] = useState(false);
+  const [kind, setKind] = useState(() => searchParams.get('kind') ?? '');
+  const [stateFilter, setStateFilter] = useState(() => searchParams.get('state') ?? '');
+  const [q, setQ] = useState(() => searchParams.get('q') ?? searchParams.get('realm') ?? '');
+  const [unhandledOnly, setUnhandledOnly] = useState(() => searchParams.get('unhandled') === 'true');
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [ackComment, setAckComment] = useState('Acknowledged from Event Console');
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
+  useEffect(() => {
+    const next = new URLSearchParams();
+    if (kind) next.set('kind', kind);
+    if (stateFilter) next.set('state', stateFilter);
+    if (q.trim()) next.set('q', q.trim());
+    if (unhandledOnly) next.set('unhandled', 'true');
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [kind, stateFilter, q, unhandledOnly, searchParams, setSearchParams]);
+
   const refetchInterval = useFallbackRefetchInterval(10_000);
-  const query = useQuery({
+  const query = useInfiniteQuery({
     queryKey: ['event-console', kind, stateFilter, q, unhandledOnly],
-    queryFn: () =>
+    initialPageParam: '',
+    queryFn: ({ pageParam }) =>
       enterpriseApi.events({
         kind: kind || undefined,
         state: stateFilter || undefined,
         q: q.trim() || undefined,
         unhandled: unhandledOnly || undefined,
-        limit: 150,
+        limit: 100,
+        cursor: pageParam || undefined,
       }),
+    getNextPageParam: (lastPage) => lastPage.next_cursor || undefined,
     refetchInterval,
   });
 
-  const events = query.data?.events ?? [];
+  const pages = query.data?.pages ?? [];
+  const seen = new Set<string>();
+  const events: ConsoleEvent[] = [];
+  for (const page of pages) {
+    for (const ev of page.events) {
+      if (seen.has(ev.id)) continue;
+      seen.add(ev.id);
+      events.push(ev);
+    }
+  }
+  const pinnedProblems = pages[0]?.pinned_problems ?? 0;
   const selectedProblems = events.filter((ev) => ev.kind === 'problem' && selected[ev.id]);
 
   const bulkAckMutation = useMutation({
@@ -79,7 +105,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
             Event Console
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Unified event tray combining root problems, state transitions, and notifications with bulk acknowledgement.
+            Unified event tray pinning open root problems above paginated state transitions and notifications.
           </p>
         </div>
         <button
@@ -140,6 +166,13 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </label>
       </div>
 
+      {pinnedProblems > 0 && (
+        <div className="inline-flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-400">
+          <Pin className="h-3.5 w-3.5" aria-hidden="true" />
+          {pinnedProblems} open root problem(s) pinned at top — never hidden behind recent log noise
+        </div>
+      )}
+
       {canOperate && selectedProblems.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 text-xs">
           <span className="font-semibold">{selectedProblems.length} selected problem(s)</span>
@@ -192,7 +225,12 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 </tr>
               ) : (
                 events.map((ev) => (
-                  <tr key={ev.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                  <tr
+                    key={ev.id}
+                    className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
+                      ev.kind === 'problem' ? 'bg-rose-500/[0.03]' : ''
+                    }`}
+                  >
                     <td className="px-3 py-2.5">
                       {canOperate && ev.kind === 'problem' && !ev.acknowledged && (
                         <input
@@ -207,7 +245,8 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       {formatNagiosDate(ev.occurred_at, dateFormat)}
                     </td>
                     <td className="whitespace-nowrap px-3 py-2.5 font-mono uppercase text-[10px]">
-                      <span className="rounded border border-slate-300 dark:border-slate-700 px-1.5 py-0.5">
+                      <span className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-1.5 py-0.5">
+                        {ev.kind === 'problem' && <Pin className="h-2.5 w-2.5 text-rose-500" aria-hidden="true" />}
                         {ev.kind.replace('_', ' ')}
                       </span>
                     </td>
@@ -237,6 +276,19 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
             </tbody>
           </table>
         </div>
+
+        {query.hasNextPage && (
+          <div className="flex justify-center">
+            <button
+              type="button"
+              disabled={query.isFetchingNextPage}
+              onClick={() => void query.fetchNextPage()}
+              className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+            >
+              {query.isFetchingNextPage ? 'Loading older events…' : 'Load older events'}
+            </button>
+          </div>
+        )}
       </QueryStateGuard>
     </div>
   );

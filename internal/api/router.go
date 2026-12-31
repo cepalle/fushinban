@@ -468,6 +468,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/services/{host}/{service}", s.scoped(s.handleGetService))
 	m.HandleFunc("GET /api/v1/problems", s.scoped(s.handleProblems))
 	m.HandleFunc("GET /api/v1/perfdata", s.configReadLimiter.Middleware(s.scoped(s.handlePerfdata)))
+	m.HandleFunc("POST /api/v1/perfdata/batch", s.configReadLimiter.Middleware(s.scoped(s.handlePerfdataBatch)))
 	m.HandleFunc("GET /api/v1/history", s.configReadLimiter.Middleware(s.scoped(s.handleHistory)))
 	m.HandleFunc("GET /api/v1/downtimes", s.scoped(s.handleListDowntimes))
 	m.HandleFunc("GET /api/v1/comments", s.scoped(s.handleListComments))
@@ -482,6 +483,7 @@ func (s *Server) routes() {
 	// Shinken Enterprise views: portals/saved views, service weather, event console & BP rule builder.
 	m.HandleFunc("GET /api/v1/views", s.unscoped(s.handleListSavedViews))
 	m.HandleFunc("POST /api/v1/views", s.configLimiter.Middleware(s.unscoped(s.handleCreateSavedView)))
+	m.HandleFunc("GET /api/v1/views/default", s.unscoped(s.handleDefaultSavedView))
 	m.HandleFunc("GET /api/v1/views/{id}", s.unscoped(s.handleGetSavedView))
 	m.HandleFunc("PUT /api/v1/views/{id}", s.configLimiter.Middleware(s.unscoped(s.handleUpdateSavedView)))
 	m.HandleFunc("DELETE /api/v1/views/{id}", s.configLimiter.Middleware(s.unscoped(s.handleDeleteSavedView)))

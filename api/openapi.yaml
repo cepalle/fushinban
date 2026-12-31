@@ -870,6 +870,32 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /api/v1/perfdata/batch:
+    post:
+      tags:
+        - Monitoring
+      summary: Query multi-object performance data series in one scoped batch request
+      operationId: queryPerfdataBatch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Time range and array of named performance data series
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
   /api/v1/history:
     get:
       tags:
@@ -2755,6 +2781,20 @@ paths:
       responses:
         "201":
           description: Created saved view
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/views/default:
+    get:
+      tags:
+        - Monitoring
+      summary: Resolve the default team or user portal view for the current caller
+      operationId: getDefaultSavedView
+      responses:
+        "200":
+          description: Default saved view or null
           content:
             application/json:
               schema:

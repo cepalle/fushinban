@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
-import { Cloud, CloudLightning, CloudSun, RefreshCw, Sun } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { Clock, Cloud, CloudLightning, CloudSun, RefreshCw, Sun } from 'lucide-react';
 import { enterpriseApi, type WeatherGroupBy, type WeatherTile } from '../api/enterprise';
 import { useFallbackRefetchInterval } from '../api/sse';
 import { QueryStateGuard } from '../components/QueryStateGuard';
@@ -15,6 +15,13 @@ const GROUP_OPTIONS: ReadonlyArray<{ value: WeatherGroupBy; label: string }> = [
   { value: 'servicegroup', label: 'By Service Group' },
   { value: 'business_impact', label: 'By Business Impact' },
 ];
+
+function parseGroupBy(raw: string | null): WeatherGroupBy {
+  if (raw === 'hostgroup' || raw === 'servicegroup' || raw === 'business_impact' || raw === 'realm') {
+    return raw;
+  }
+  return 'realm';
+}
 
 function weatherMeta(weather: WeatherTile['weather']) {
   switch (weather) {
@@ -42,6 +49,14 @@ function weatherMeta(weather: WeatherTile['weather']) {
         iconColor: 'text-amber-500',
         bar: 'bg-amber-500',
       };
+    case 'pending':
+      return {
+        label: 'Pending',
+        icon: Clock,
+        border: 'border-slate-400/40 bg-slate-500/10',
+        iconColor: 'text-slate-400',
+        bar: 'bg-slate-400',
+      };
     case 'sun':
       return {
         label: 'Clear',
@@ -61,8 +76,19 @@ function tileTargetLink(tile: WeatherTile): string {
 }
 
 export const WeatherPage: React.FC = () => {
-  const [groupBy, setGroupBy] = useState<WeatherGroupBy>('realm');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [groupBy, setGroupBy] = useState<WeatherGroupBy>(() => parseGroupBy(searchParams.get('group_by')));
+  const realmFilter = (searchParams.get('realm') ?? '').trim().toLowerCase();
   const refetchInterval = useFallbackRefetchInterval(15_000);
+
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (groupBy === 'realm') next.delete('group_by');
+    else next.set('group_by', groupBy);
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [groupBy, searchParams, setSearchParams]);
 
   const query = useQuery({
     queryKey: ['weather', groupBy],
@@ -70,7 +96,10 @@ export const WeatherPage: React.FC = () => {
     refetchInterval,
   });
 
-  const tiles = query.data?.tiles ?? [];
+  const allTiles = query.data?.tiles ?? [];
+  const tiles = realmFilter && groupBy === 'realm'
+    ? allTiles.filter((t) => t.key.toLowerCase() === realmFilter)
+    : allTiles;
 
   return (
     <div className="space-y-5">
@@ -126,6 +155,8 @@ export const WeatherPage: React.FC = () => {
             {tiles.map((tile) => {
               const meta = weatherMeta(tile.weather);
               const Icon = meta.icon;
+              const pendingTotal = (tile.hosts_pending ?? 0) + (tile.services_pending ?? 0);
+              const handledTotal = tile.handled_problems ?? 0;
               return (
                 <Link
                   key={`${tile.group_by}:${tile.key}`}
@@ -175,6 +206,31 @@ export const WeatherPage: React.FC = () => {
                       <div className="text-slate-500">Root Causes</div>
                     </div>
                   </div>
+
+                  {(pendingTotal > 0 || handledTotal > 0 || tile.acknowledged > 0 || tile.in_downtime > 0) && (
+                    <div className="mt-3 flex flex-wrap gap-1.5 text-[10px] font-mono">
+                      {pendingTotal > 0 && (
+                        <span className="rounded bg-slate-500/15 px-1.5 py-0.5 text-slate-600 dark:text-slate-300">
+                          PENDING: {pendingTotal}
+                        </span>
+                      )}
+                      {tile.acknowledged > 0 && (
+                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-600 dark:text-emerald-400">
+                          ACK: {tile.acknowledged}
+                        </span>
+                      )}
+                      {tile.in_downtime > 0 && (
+                        <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-600 dark:text-sky-400">
+                          DT: {tile.in_downtime}
+                        </span>
+                      )}
+                      {handledTotal > 0 && tile.weather === 'partly_cloudy' && (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-600 dark:text-amber-400">
+                          Handled ({handledTotal})
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </Link>
               );
             })}

@@ -3,8 +3,8 @@
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
-import { Check, ChevronDown, ChevronRight, Clock, Download, Maximize2, Minimize2, RefreshCw } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { Check, ChevronDown, ChevronRight, Clock, Download, Maximize2, Minimize2, RefreshCw, Search } from 'lucide-react';
 import { api } from '../api/client';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuthUser, ProblemSummary } from '../api/types';
@@ -23,8 +23,20 @@ const getProblemKey = (p: ProblemSummary) => `${p.object_type}:${p.host_name}/${
 
 export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { wallMode, toggleWallMode } = useWallMode();
+  const [realmFilter, setRealmFilter] = useState(() => searchParams.get('realm') ?? '');
+  const [qFilter, setQFilter] = useState(() => searchParams.get('q') ?? '');
   const refetchInterval = useFallbackRefetchInterval(15_000);
+
+  useEffect(() => {
+    const next = new URLSearchParams();
+    if (realmFilter.trim()) next.set('realm', realmFilter.trim());
+    if (qFilter.trim()) next.set('q', qFilter.trim());
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [realmFilter, qFilter, searchParams, setSearchParams]);
 
   const {
     data,
@@ -48,7 +60,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const pages = useMemo(() => data?.pages ?? [], [data?.pages]);
   const {
-    items: problems,
+    items: allProblems,
     total,
     pageIndex,
     hasPrev,
@@ -68,6 +80,20 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     fallbackErrorMessage: 'Failed to load more root problems',
     fetchNextPage,
   });
+
+  const problems = useMemo(() => {
+    const r = realmFilter.trim().toLowerCase();
+    const q = qFilter.trim().toLowerCase();
+    if (!r && !q) return allProblems;
+    return allProblems.filter((p) => {
+      if (r && p.realm.toLowerCase() !== r) return false;
+      if (q) {
+        const hay = `${p.host_name} ${p.service_desc ?? ''} ${p.output}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [allProblems, realmFilter, qFilter]);
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [modal, setModal] = useState<{ kind: ModalKind; target: ProblemSummary } | null>(null);
@@ -156,6 +182,27 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       </div>
 
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
+
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-2.5">
+        <div className="relative flex-1 min-w-[180px]">
+          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+          <input
+            type="search"
+            value={qFilter}
+            onChange={(e) => setQFilter(e.target.value)}
+            placeholder="Filter root problems by host, service, output…"
+            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent py-1.5 pl-8 pr-3 text-xs"
+          />
+        </div>
+        <input
+          type="text"
+          value={realmFilter}
+          onChange={(e) => setRealmFilter(e.target.value)}
+          aria-label="Filter problems by realm"
+          placeholder="Realm filter…"
+          className="w-40 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs"
+        />
+      </div>
 
       <QueryStateGuard
         isLoading={isLoading}

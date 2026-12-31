@@ -72,6 +72,25 @@ export interface SLAComplianceResponse {
 }
 
 export type SavedViewKind = 'portal' | 'list' | 'events' | 'weather';
+export type ShareScope = 'private' | 'groups' | 'all';
+export type ShareAccess = 'view' | 'edit';
+
+export type PortalWidgetType =
+  | 'counters'
+  | 'weather'
+  | 'problems'
+  | 'events'
+  | 'multi_perfdata'
+  | 'sla_summary'
+  | 'markdown_note';
+
+export interface PortalWidgetConfig {
+  id: string;
+  type: PortalWidgetType;
+  title: string;
+  span?: 1 | 2;
+  config: Record<string, unknown>;
+}
 
 export interface SavedView {
   id: string;
@@ -81,6 +100,10 @@ export interface SavedView {
   owner: string;
   team?: string;
   shared: boolean;
+  share_scope?: ShareScope;
+  share_groups?: string[];
+  share_access?: ShareAccess;
+  default_for_team?: boolean;
   filters: Record<string, unknown>;
   layout: Record<string, unknown>;
   created_at: string;
@@ -92,18 +115,23 @@ export type WeatherGroupBy = 'realm' | 'hostgroup' | 'servicegroup' | 'business_
 export interface WeatherTile {
   key: string;
   group_by: WeatherGroupBy;
-  weather: 'sun' | 'partly_cloudy' | 'cloudy' | 'storm';
+  weather: 'sun' | 'partly_cloudy' | 'cloudy' | 'storm' | 'pending';
   worst_state: string;
   health_pct: number;
   hosts_total: number;
   hosts_up: number;
   hosts_down: number;
+  hosts_pending?: number;
   services_total: number;
   services_ok: number;
   services_warning: number;
   services_critical: number;
   services_unknown: number;
+  services_pending?: number;
   root_problems: number;
+  unhandled_critical?: number;
+  unhandled_warning?: number;
+  handled_problems?: number;
   acknowledged: number;
   in_downtime: number;
   max_business_impact: number;
@@ -133,7 +161,31 @@ export interface ConsoleEvent {
 
 export interface EventConsoleResponse {
   total: number;
+  pinned_problems?: number;
+  next_cursor?: string;
+  has_more?: boolean;
   events: ConsoleEvent[];
+}
+
+export interface PerfdataBatchTarget {
+  host: string;
+  service?: string;
+  metric?: string;
+  label?: string;
+}
+
+export interface PerfdataBatchSeries {
+  host: string;
+  service?: string;
+  metric: string;
+  label: string;
+  points: import('./types').PerfdataPoint[];
+}
+
+export interface PerfdataBatchResponse {
+  from: string;
+  to: string;
+  series: PerfdataBatchSeries[];
 }
 
 export interface BPRulePreviewResponse {
@@ -208,12 +260,18 @@ export const enterpriseApi = {
     const s = qs.toString();
     return apiFetch<SavedView[]>(`/api/v1/views${s ? `?${s}` : ''}`);
   },
+  defaultView: (): Promise<{ view: SavedView | null }> =>
+    apiFetch<{ view: SavedView | null }>('/api/v1/views/default'),
   createView: (payload: {
     name: string;
     description?: string;
     kind: SavedViewKind;
     team?: string;
-    shared: boolean;
+    shared?: boolean;
+    share_scope?: ShareScope;
+    share_groups?: string[];
+    share_access?: ShareAccess;
+    default_for_team?: boolean;
     filters?: Record<string, unknown>;
     layout?: Record<string, unknown>;
   }): Promise<SavedView> =>
@@ -229,6 +287,10 @@ export const enterpriseApi = {
       kind: SavedViewKind;
       team: string;
       shared: boolean;
+      share_scope: ShareScope;
+      share_groups: string[];
+      share_access: ShareAccess;
+      default_for_team: boolean;
       filters: Record<string, unknown>;
       layout: Record<string, unknown>;
     }>,
@@ -239,6 +301,16 @@ export const enterpriseApi = {
     }),
   deleteView: (id: string): Promise<undefined> =>
     apiFetch<undefined>(`/api/v1/views/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  perfdataBatch: (payload: {
+    from?: string;
+    to?: string;
+    points?: number;
+    targets: PerfdataBatchTarget[];
+  }): Promise<PerfdataBatchResponse> =>
+    apiFetch<PerfdataBatchResponse>('/api/v1/perfdata/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   weather: (groupBy: WeatherGroupBy): Promise<WeatherResponse> =>
     apiFetch<WeatherResponse>(`/api/v1/weather?group_by=${encodeURIComponent(groupBy)}`),
   events: (params: {
@@ -247,6 +319,7 @@ export const enterpriseApi = {
     q?: string;
     unhandled?: boolean;
     limit?: number;
+    cursor?: string;
   }): Promise<EventConsoleResponse> => {
     const qs = new URLSearchParams();
     if (params.kind) qs.set('kind', params.kind);
@@ -254,6 +327,7 @@ export const enterpriseApi = {
     if (params.q) qs.set('q', params.q);
     if (params.unhandled) qs.set('unhandled', 'true');
     if (params.limit) qs.set('limit', String(params.limit));
+    if (params.cursor) qs.set('cursor', params.cursor);
     const s = qs.toString();
     return apiFetch<EventConsoleResponse>(`/api/v1/events${s ? `?${s}` : ''}`);
   },
