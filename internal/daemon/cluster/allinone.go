@@ -46,6 +46,7 @@ type AllInOneOptions struct {
 	TLS                        rpc.TLSConfig
 	AuthOptions                rpc.AuthOptions
 	LivestatusAddr             string
+	LivestatusRole             string // of TCP clients; viewer when empty
 	LivestatusSocket           string
 	LivestatusAllowedCIDRs     []netip.Prefix
 	LivestatusTLSConfig        *tls.Config
@@ -501,6 +502,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	if lsLn != nil {
 		lsSrv = livestatus.NewTCPServer(livestatus.TCPServerOptions{
 			ListenAddr:      opts.LivestatusAddr,
+			Role:            opts.LivestatusRole,
 			Store:           brk.LivestatusStore(),
 			CommandExecutor: brk.LivestatusCommandExecutor(),
 			Logger:          opts.Logger,

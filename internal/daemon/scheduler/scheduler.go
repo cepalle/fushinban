@@ -27,9 +27,9 @@ import (
 )
 
 const (
-	defaultMaxBroks             = 65536
 	defaultLeaseTimeout         = 30 * time.Second
 	defaultStartupSpread        = 3 * time.Second
+	startupChecksPerSecond      = 2000
 	defaultHydrationTimeout     = 15 * time.Second
 	defaultHeartbeatLeaseTTL    = 15 * time.Second
 	defaultMaxActionQueue       = 65536
@@ -292,12 +292,6 @@ func New(opts Options) (*Daemon, error) {
 	}
 	if opts.Version == "" {
 		opts.Version = "1.0.0"
-	}
-	if opts.MaxBroks <= 0 {
-		opts.MaxBroks = defaultMaxBroks
-	}
-	if opts.MaxBrokBytes <= 0 {
-		opts.MaxBrokBytes = defaultMaxBrokBytes
 	}
 	if opts.MaxActionQueue <= 0 {
 		opts.MaxActionQueue = defaultMaxActionQueue

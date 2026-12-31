@@ -105,7 +105,7 @@
   "faq_scale_q": "Are 250,000 services proven in production?",
   "faq_scale_a": "Not to our knowledge. It is a target, measured on one machine with simulated checks and a few minutes of history. The [scale page](./scaling.md) gives the results, what they leave out, and how to size your own installation.",
   "faq_tools_q": "Will Thruk and NagVis keep working?",
-  "faq_tools_a": "Yes, through Livestatus. Connect them with the Unix socket, on the same machine as the Broker: over the network, the outputs of the checks are hidden. See [Livestatus](./integrations.md#livestatus).",
+  "faq_tools_a": "Yes, through Livestatus, with the Unix socket or over the network. See [Livestatus](./integrations.md#livestatus).",
   "faq_ldap_q": "Does it work with my company accounts?",
   "faq_ldap_a": "Yes, with a provider that speaks OpenID Connect, such as Keycloak or Microsoft Entra ID. There is no direct LDAP connection. See [single sign-on](./security.md#single-sign-on).",
   "faq_price_q": "What does it cost?",

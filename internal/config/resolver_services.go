@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -639,11 +640,15 @@ type duplicateEntry struct {
 	Values []string
 }
 
-// parseDuplicateForeach parses Shinken 2.x duplicate_foreach host custom macro values such as:
+// parseDuplicateForeach parses the custom variable a duplicate_foreach service is repeated for,
+// in any of these forms:
 //
 //	/ (80,90), /var (85,95)
+//	/$(80)$$(90)$, /var$(85)$$(95)$
 //	80, 443, 8080
 //	eth0=1000, eth1=10000
+//
+// As in Shinken, a key such as "port [1-24]" or "port [1-24/2]" stands for several.
 func parseDuplicateForeach(raw string) []duplicateEntry {
 	var parts []string
 	var cur strings.Builder
@@ -679,7 +684,9 @@ func parseDuplicateForeach(raw string) []duplicateEntry {
 	out := make([]duplicateEntry, 0, len(parts))
 	for _, p := range parts {
 		entry := duplicateEntry{Key: p}
-		if lp := strings.IndexByte(p, '('); lp > 0 && strings.HasSuffix(p, ")") {
+		if key, values, ok := parseShinkenValues(p); ok {
+			entry.Key, entry.Value, entry.Values = key, values[0], values
+		} else if lp := strings.IndexByte(p, '('); lp > 0 && strings.HasSuffix(p, ")") {
 			entry.Key = strings.TrimSpace(p[:lp])
 			inner := strings.TrimSpace(p[lp+1 : len(p)-1])
 			entry.Value = inner
@@ -692,11 +699,59 @@ func parseDuplicateForeach(raw string) []duplicateEntry {
 			entry.Value = val
 			entry.Values = []string{val}
 		}
-		if entry.Key != "" {
+		if entry.Key == "" {
+			continue
+		}
+		for _, key := range expandKeyRanges(entry.Key) {
+			entry.Key = key
 			out = append(out, entry)
 		}
 	}
 	return out
+}
+
+// parseShinkenValues splits "key$(value1)$$(value2)$", the form of Shinken.
+func parseShinkenValues(s string) (key string, values []string, ok bool) {
+	key, rest, ok := strings.Cut(s, "$(")
+	if !ok || !strings.HasSuffix(rest, ")$") {
+		return "", nil, false
+	}
+	return strings.TrimSpace(key), strings.Split(strings.TrimSuffix(rest, ")$"), ")$$("), true
+}
+
+var keyRange = regexp.MustCompile(`\[(\d{1,9})-(\d{1,9})(?:/(\d{1,9}))?\]`)
+
+// maxRangeKeys bounds how many services a key such as "[1-99999999]" may create.
+const maxRangeKeys = 10_000
+
+// expandKeyRanges replaces each [first-last] or [first-last/step] of a key by its numbers. A key
+// whose range is impossible stays as it is.
+func expandKeyRanges(key string) []string {
+	keys := []string{key}
+	for {
+		at := keyRange.FindStringIndex(keys[0])
+		if at == nil {
+			return keys
+		}
+		m := keyRange.FindStringSubmatch(keys[0])
+		first, _ := strconv.Atoi(m[1]) //nolint:errcheck // digits only
+		last, _ := strconv.Atoi(m[2])  //nolint:errcheck // digits only
+		step := 1
+		if m[3] != "" {
+			step, _ = strconv.Atoi(m[3]) //nolint:errcheck // digits only
+		}
+		if last < first || step == 0 || ((last-first)/step+1)*len(keys) > maxRangeKeys {
+			return []string{key}
+		}
+		var next []string
+		for _, k := range keys {
+			at := keyRange.FindStringIndex(k)
+			for n := first; n <= last; n += step {
+				next = append(next, k[:at[0]]+strconv.Itoa(n)+k[at[1]:])
+			}
+		}
+		keys = next
+	}
 }
 
 var dupValueTokens = [8]string{

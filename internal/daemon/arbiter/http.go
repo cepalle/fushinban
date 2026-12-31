@@ -61,12 +61,12 @@ func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 	rpc.WriteJSON(w, http.StatusOK, resp)
 }
 
-func (d *Daemon) handleImpactGraph(w http.ResponseWriter, _ *http.Request) {
-	rpc.WriteJSON(w, http.StatusOK, map[string]any{"edges": d.Edges()})
+func (d *Daemon) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
+	rpc.StreamJSON(w, r, map[string]any{"edges": d.Edges()})
 }
 
-func (d *Daemon) handleConfigObjects(w http.ResponseWriter, _ *http.Request) {
-	rpc.WriteJSON(w, http.StatusOK, d.ConfigObjects())
+func (d *Daemon) handleConfigObjects(w http.ResponseWriter, r *http.Request) {
+	rpc.StreamJSON(w, r, d.ConfigObjects())
 }
 
 func (d *Daemon) handleDiscoveryRules(w http.ResponseWriter, _ *http.Request) {

@@ -288,6 +288,7 @@ func setupLivestatusAuxListener(
 	}
 	lsSrv := livestatus.NewTCPServer(livestatus.TCPServerOptions{
 		ListenAddr:      lsCfg.Addr,
+		Role:            lsCfg.Role,
 		Store:           st,
 		CommandExecutor: cmdExec,
 		Logger:          logger,

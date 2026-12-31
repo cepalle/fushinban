@@ -418,11 +418,14 @@ loop:
 		case <-refillCh:
 			lastConsumed = jobsConsumed.Load()
 			backoff.Reset()
-			if now := time.Now(); now.Sub(lastTick) >= minRefillGap {
-				lastTick = now
-				tickFn(ctx, jobs, ps)
-				resetTimer(backoff.Current())
+			now := time.Now()
+			if early := minRefillGap - now.Sub(lastTick); early > 0 {
+				resetTimer(early) // quick jobs must not wait for the next regular tick
+				continue
 			}
+			lastTick = now
+			tickFn(ctx, jobs, ps)
+			resetTimer(backoff.Current())
 		}
 	}
 

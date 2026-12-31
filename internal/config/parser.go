@@ -42,15 +42,19 @@ type RawConfig struct {
 	Blocks         []*RawBlock
 	UserMacros     map[string]string
 	GlobalSettings map[string]string
-	IntervalLength int // 0 means unset (defaults to 1s); Nagios/Shinken legacy sets 60
+	IntervalLength int // what the files set, or 0
 	Source         string
 	Files          []string
+
+	assumed assumedInterval
 }
 
 const (
-	maxConfigFileBytes = 16 << 20 // 16 MiB per config file
-	maxConfigFiles     = 4096     // max total files loaded per directory
-	maxConfigBlocks    = 200_000  // max total define blocks parsed per config
+	// Sites with 250,000 services often have one definition for each, or one file for each host,
+	// written by another tool.
+	maxConfigFileBytes = 256 << 20 // per config file
+	maxConfigFiles     = 200_000   // max total files loaded per directory
+	maxConfigBlocks    = 2_000_000 // max total define blocks parsed per config
 
 	maxInternLen     = 128  // intern short repeated config tokens; clone longer values
 	maxInternEntries = 8192 // cap per-file interner table size
@@ -173,6 +177,7 @@ func LoadRawDirectory(dir string) (*RawConfig, error) {
 			if err := loadMainFile(root, rootCanonical, confined, rc, visitedFiles, visitedDirs); err != nil {
 				return nil, err
 			}
+			rc.assumed = assumeInterval(rc, candidate)
 			return rc, nil
 		}
 	}
@@ -180,6 +185,7 @@ func LoadRawDirectory(dir string) (*RawConfig, error) {
 	if err := loadDirParallel(root, rootCanonical, rootCanonical, rc, visitedFiles, visitedDirs); err != nil {
 		return nil, err
 	}
+	rc.assumed = assumeInterval(rc, "")
 	return rc, nil
 }
 

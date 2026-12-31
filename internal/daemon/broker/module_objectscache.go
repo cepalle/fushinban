@@ -51,11 +51,11 @@ func (m *objectsCacheModule) HandleBroks(ctx context.Context, _ []domain.Brok) e
 
 func (m *objectsCacheModule) update(ctx context.Context) error {
 	hash := m.broker.currentConfigHash()
-	raw, err := m.broker.configObjectsJSON(ctx)
+	raw, err := m.broker.compressedConfig(ctx)
 	if err != nil || len(raw) == 0 {
 		return err
 	}
-	objects, err := catalog.ParseObjects(raw)
+	objects, err := readConfig(raw, catalog.ReadObjects)
 	if err != nil {
 		return err
 	}

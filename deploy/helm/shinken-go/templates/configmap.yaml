@@ -46,21 +46,16 @@ data:
         spare        1
     }
     {{- end }}
+    {{- range include "shinken-go.schedulers" . | fromYamlArray }}
 
     define scheduler {
-        scheduler_name scheduler-1
-        address        {{ $fullname }}-scheduler
-        port           {{ .Values.scheduler.primary.port }}
-        realm          {{ .Values.scheduler.realm }}
-    }
-    {{- if .Values.scheduler.spare.enabled }}
-
-    define scheduler {
-        scheduler_name scheduler-spare
-        address        {{ $fullname }}-scheduler-spare
-        port           {{ .Values.scheduler.spare.port }}
-        realm          {{ .Values.scheduler.realm }}
+        scheduler_name {{ .name }}
+        address        {{ $fullname }}-{{ .component }}
+        port           {{ .values.port }}
+        realm          {{ $.Values.scheduler.realm }}
+        {{- if .spare }}
         spare          1
+        {{- end }}
     }
     {{- end }}
     {{- range $i := until (int .Values.poller.replicas) }}
@@ -252,11 +247,11 @@ data:
         register               0
         check_command          check_host_alive!0
         check_period           24x7
-        check_interval         15
-        retry_interval         5
+        check_interval         15s
+        retry_interval         5s
         max_check_attempts     2
         notification_period    24x7
-        notification_interval  600
+        notification_interval  10m
         notification_options   d,u,r
         contact_groups         ops
         flap_detection_enabled 1
@@ -268,7 +263,7 @@ data:
         name            linux-server
         use             generic-host
         register        0
-        check_interval  12
+        check_interval  12s
         contact_groups  +admins
         _OS             linux
     }
@@ -277,7 +272,7 @@ data:
         name            network-equipment
         use             generic-host
         register        0
-        check_interval  10
+        check_interval  10s
         business_impact 4
         _TIER           network
     }
@@ -286,11 +281,11 @@ data:
         name                   generic-service
         register               0
         check_period           24x7
-        check_interval         15
-        retry_interval         5
+        check_interval         15s
+        retry_interval         5s
         max_check_attempts     2
         notification_period    24x7
-        notification_interval  600
+        notification_interval  10m
         notification_options   w,c,u,r
         contact_groups         ops
         flap_detection_enabled 1
@@ -300,7 +295,7 @@ data:
         name               critical-service
         use                generic-service
         register           0
-        check_interval     10
+        check_interval     10s
         max_check_attempts 1
         business_impact    5
         contact_groups     +admins
@@ -388,7 +383,7 @@ data:
         use                 generic-service
         host_name           shinken-control-plane
         service_description Go Runtime Health
-        check_interval      10
+        check_interval      10s
         check_command       check_self_runtime
     }
 
@@ -396,7 +391,7 @@ data:
         use                 generic-service
         host_name           web-01
         service_description HTTP Latency
-        check_interval      10
+        check_interval      10s
         check_command       check_sim!ok!http_ms!32!18!200!500!ms!0.2
     }
 
@@ -404,7 +399,7 @@ data:
         use                 critical-service
         host_name           db-primary
         service_description PostgreSQL Connections
-        check_interval      10
+        check_interval      10s
         check_command       check_sim!ok!connections!42!15!150!190!conn!0.7
     }
 

@@ -169,64 +169,35 @@ func TestSSEHub_ByteBudgetEvictionAndRedactedAccounting(t *testing.T) {
 	}
 }
 
-func TestConfigSnapshot_FreesRawObjsAndRedactsLazily(t *testing.T) {
-	type sentinel struct {
-		Tag string `json:"tag"`
-	}
-	collected := make(chan struct{})
-
-	makeSnap := func() *configSnapshot {
-		s := &sentinel{Tag: "gc-check"}
-		runtime.AddCleanup(s, func(done chan struct{}) {
-			close(done)
-		}, collected)
-
-		objs := map[string]any{
-			"sentinel": s,
-			"contacts": []domain.Contact{
-				{Name: "bob"},
-				{Name: "alice"},
-			},
-			"user_macros": map[string]any{
-				"$USER1$": "/usr/lib/nagios/plugins",
-				"$USER2$": "super-secret-macro",
-			},
-			"hosts": []map[string]any{
-				{
-					"host_name":     "web-01",
-					"check_command": "check_db!user!bangsecret",
-					"custom_vars": map[string]any{
-						"_API_KEY": "secret-api-key",
-						"_TEAM":    "platform",
-					},
+func TestConfigSnapshot_RedactsLazily(t *testing.T) {
+	objs := map[string]any{
+		"contacts": []domain.Contact{
+			{Name: "bob"},
+			{Name: "alice"},
+		},
+		"user_macros": map[string]any{
+			"$USER1$": "/usr/lib/nagios/plugins",
+			"$USER2$": "super-secret-macro",
+		},
+		"hosts": []map[string]any{
+			{
+				"host_name":     "web-01",
+				"check_command": "check_db!user!bangsecret",
+				"custom_vars": map[string]any{
+					"_API_KEY": "secret-api-key",
+					"_TEAM":    "platform",
 				},
 			},
-		}
-		snap, err := newConfigSnapshot("hash-v1", objs)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return snap
+		},
 	}
-
-	snap := makeSnap()
-
-	// Verify objects inside the original objs graph are reclaimed by GC while snap remains live.
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		runtime.GC()
-		select {
-		case <-collected:
-			goto gcDone
-		default:
-			if time.Now().After(deadline) {
-				runtime.KeepAlive(snap)
-				t.Fatal("raw objs graph sentinel was NOT garbage-collected while configSnapshot stayed alive")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+	body, err := json.Marshal(objs)
+	if err != nil {
+		t.Fatal(err)
 	}
-gcDone:
+	snap, err := newConfigSnapshot("hash-v1", body)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Admin projection preserves raw secrets.
 	adminBody, err := snap.visibleTo("admin", catalog.Everything())
@@ -237,7 +208,6 @@ gcDone:
 		t.Fatalf("expected adminBody to retain raw secrets, got: %s", string(adminBody))
 	}
 
-	// Contacts projection was serialized eagerly before clearing objs.
 	if string(snap.contactsBody) != `["alice","bob"]` {
 		t.Fatalf("unexpected contactsBody: %s", snap.contactsBody)
 	}

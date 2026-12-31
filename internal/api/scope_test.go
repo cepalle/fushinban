@@ -95,8 +95,8 @@ func (b *contactScopeBroker) GetEdges(_ context.Context) ([]graph.Edge, error) {
 	}, nil
 }
 
-func (b *contactScopeBroker) GetConfigObjects(_ context.Context) (map[string]any, error) {
-	return b.objs, nil
+func (b *contactScopeBroker) ConfigObjectsJSON(_ context.Context) ([]byte, error) {
+	return json.Marshal(b.objs)
 }
 
 func (b *contactScopeBroker) TriggerReload(_ context.Context) (rpc.ReloadResponse, error) {

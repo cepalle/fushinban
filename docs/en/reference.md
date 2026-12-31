@@ -163,6 +163,7 @@ Except for `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` and `SHINKEN_MEMLIMIT_RATIO
 | --- | --- | --- |
 | `SHINKEN_LIVESTATUS_ADDR`, `SHINKEN_LIVESTATUS_SOCKET` | Where Livestatus listens | `127.0.0.1:6557` |
 | `SHINKEN_LIVESTATUS_ALLOWED_CIDRS` | Networks allowed to use it | |
+| `SHINKEN_LIVESTATUS_ROLE` | Rights of the clients: `viewer`, `operator` or `admin` | `viewer` |
 | `SHINKEN_ALLOW_INSECURE_LIVESTATUS` | Listen on the network without any restriction | `false` |
 | `SHINKEN_NSCA_ADDR` | Where NSCA listens | `127.0.0.1:5667` |
 | `SHINKEN_NSCA_PASSWORD`, `SHINKEN_NSCA_ENCRYPTION` | [Password and method](./integrations.md#nsca) | |

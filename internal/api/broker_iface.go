@@ -27,7 +27,7 @@ type TopologyBroker interface {
 
 // ConfigBroker reads compiled configuration objects and triggers Arbiter reloads.
 type ConfigBroker interface {
-	GetConfigObjects(ctx context.Context) (map[string]any, error)
+	ConfigObjectsJSON(ctx context.Context) ([]byte, error)
 	TriggerReload(ctx context.Context) (rpc.ReloadResponse, error)
 }
 

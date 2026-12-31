@@ -4,40 +4,43 @@
 {{- $labels := include "shinken-go.labels" . -}}
 {{- $secretChecksum := include "shinken-go.secretChecksum" . -}}
 {{- $needWaitMigrate := and .Values.postgresql.enabled (include "shinken-go.migrateJobEnabled" .) -}}
+{{- /* Every Scheduler has its own name and address: the Arbiter shares the hosts between them. */ -}}
+{{- range include "shinken-go.schedulers" . | fromYamlArray }}
+---
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ $fullname }}-scheduler
+  name: {{ $fullname }}-{{ .component }}
   labels:
     {{- $labels | nindent 4 }}
-    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" $ "component" .component) | nindent 4 }}
 spec:
   type: ClusterIP
   ports:
     - name: rpc
-      port: {{ .Values.scheduler.primary.port }}
+      port: {{ .values.port }}
       targetPort: rpc
       protocol: TCP
   selector:
-    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" $ "component" .component) | nindent 4 }}
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ $fullname }}-scheduler
+  name: {{ $fullname }}-{{ .component }}
   labels:
     {{- $labels | nindent 4 }}
-    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" $ "component" .component) | nindent 4 }}
 spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: 1
-  replicas: {{ .Values.scheduler.primary.replicas }}
+  replicas: {{ .replicas }}
   selector:
     matchLabels:
-      {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 6 }}
+      {{- include "shinken-go.selectorLabels" (dict "root" $ "component" .component) | nindent 6 }}
   template:
     metadata:
       {{- if $secretChecksum }}
@@ -46,170 +49,64 @@ spec:
       {{- end }}
       labels:
         {{- $labels | nindent 8 }}
-        {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 8 }}
+        {{- include "shinken-go.selectorLabels" (dict "root" $ "component" .component) | nindent 8 }}
         app.kubernetes.io/role: scheduler
     spec:
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
-      {{- with .Values.imagePullSecrets }}
+      terminationGracePeriodSeconds: {{ $.Values.lifecycle.terminationGracePeriodSeconds }}
+      {{- with $.Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
-      {{- if .Values.scheduler.spare.enabled }}
-      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/component" "matchValue" "scheduler-spare") | nindent 6 }}
-      {{- end }}
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      {{- include "shinken-go.podAntiAffinity" (dict "root" $ "matchKey" "app.kubernetes.io/role" "matchValue" "scheduler" "exceptComponent" .component) | nindent 6 }}
       {{- if $needWaitMigrate }}
       initContainers:
-        {{- include "shinken-go.waitAndMigrateInitContainer" . | nindent 8 }}
+        {{- include "shinken-go.waitAndMigrateInitContainer" $ | nindent 8 }}
       {{- end }}
       containers:
-        - name: scheduler
-          image: {{ include "shinken-go.backendImage" . | quote }}
-          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+        - name: {{ .container }}
+          image: {{ include "shinken-go.backendImage" $ | quote }}
+          imagePullPolicy: {{ $.Values.images.backend.pullPolicy }}
           securityContext:
-            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+            {{- toYaml $.Values.containerSecurityContext | nindent 12 }}
           args:
             - scheduler
             - --name
-            - scheduler-1
+            - {{ .name }}
             - --realm
-            - {{ .Values.scheduler.realm | quote }}
+            - {{ $.Values.scheduler.realm | quote }}
             - --listen
-            - {{ printf ":%v" .Values.scheduler.primary.port | quote }}
+            - {{ printf ":%v" .values.port | quote }}
             - --advertise
-            - {{ printf "%s-scheduler" $fullname | quote }}
+            - {{ printf "%s-%s" $fullname .component | quote }}
             - --port
-            - {{ .Values.scheduler.primary.port | quote }}
+            - {{ .values.port | quote }}
           ports:
             - name: rpc
-              containerPort: {{ .Values.scheduler.primary.port }}
+              containerPort: {{ .values.port }}
               protocol: TCP
           env:
-            {{- include "shinken-go.databaseEnv" . | nindent 12 }}
-            {{- include "shinken-go.rpcEnv" . | nindent 12 }}
-            {{- include "shinken-go.runtimeEnv" . | nindent 12 }}
-            {{- with .Values.scheduler.extraEnv }}
+            {{- include "shinken-go.databaseEnv" $ | nindent 12 }}
+            {{- include "shinken-go.rpcEnv" $ | nindent 12 }}
+            {{- include "shinken-go.runtimeEnv" $ | nindent 12 }}
+            {{- with $.Values.scheduler.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-            {{- with .Values.scheduler.primary.extraEnv }}
+            {{- with .values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
+          {{- include "shinken-go.preStopLifecycle" $ | nindent 10 }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-            {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
-          {{- include "shinken-go.rpcProbes" . | nindent 10 }}
+            {{- include "shinken-go.rpcTLSVolumeMount" $ | nindent 12 }}
+          {{- include "shinken-go.rpcProbes" $ | nindent 10 }}
           resources:
-            {{- toYaml .Values.scheduler.primary.resources | nindent 12 }}
+            {{- toYaml .values.resources | nindent 12 }}
       volumes:
         - name: tmp
           emptyDir: {}
-        {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
-{{- if .Values.scheduler.spare.enabled }}
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ $fullname }}-scheduler-spare
-  labels:
-    {{- $labels | nindent 4 }}
-    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 4 }}
-spec:
-  type: ClusterIP
-  ports:
-    - name: rpc
-      port: {{ .Values.scheduler.spare.port }}
-      targetPort: rpc
-      protocol: TCP
-  selector:
-    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 4 }}
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: {{ $fullname }}-scheduler-spare
-  labels:
-    {{- $labels | nindent 4 }}
-    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 4 }}
-spec:
-  strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: 1
-  replicas: {{ .Values.scheduler.spare.replicas }}
-  selector:
-    matchLabels:
-      {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 6 }}
-  template:
-    metadata:
-      {{- if $secretChecksum }}
-      annotations:
-        checksum/secret: {{ $secretChecksum }}
-      {{- end }}
-      labels:
-        {{- $labels | nindent 8 }}
-        {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 8 }}
-        app.kubernetes.io/role: scheduler
-    spec:
-      automountServiceAccountToken: false
-      terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
-      {{- with .Values.imagePullSecrets }}
-      imagePullSecrets:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
-      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/component" "matchValue" "scheduler") | nindent 6 }}
-      {{- if $needWaitMigrate }}
-      initContainers:
-        {{- include "shinken-go.waitAndMigrateInitContainer" . | nindent 8 }}
-      {{- end }}
-      containers:
-        - name: scheduler-spare
-          image: {{ include "shinken-go.backendImage" . | quote }}
-          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
-          securityContext:
-            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
-          args:
-            - scheduler
-            - --name
-            - scheduler-spare
-            - --realm
-            - {{ .Values.scheduler.realm | quote }}
-            - --listen
-            - {{ printf ":%v" .Values.scheduler.spare.port | quote }}
-            - --advertise
-            - {{ printf "%s-scheduler-spare" $fullname | quote }}
-            - --port
-            - {{ .Values.scheduler.spare.port | quote }}
-          ports:
-            - name: rpc
-              containerPort: {{ .Values.scheduler.spare.port }}
-              protocol: TCP
-          env:
-            {{- include "shinken-go.databaseEnv" . | nindent 12 }}
-            {{- include "shinken-go.rpcEnv" . | nindent 12 }}
-            {{- include "shinken-go.runtimeEnv" . | nindent 12 }}
-            {{- with .Values.scheduler.extraEnv }}
-            {{- toYaml . | nindent 12 }}
-            {{- end }}
-            {{- with .Values.scheduler.spare.extraEnv }}
-            {{- toYaml . | nindent 12 }}
-            {{- end }}
-          {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
-          volumeMounts:
-            - name: tmp
-              mountPath: /tmp
-            {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
-          {{- include "shinken-go.rpcProbes" . | nindent 10 }}
-          resources:
-            {{- toYaml .Values.scheduler.spare.resources | nindent 12 }}
-      volumes:
-        - name: tmp
-          emptyDir: {}
-        {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
+        {{- include "shinken-go.rpcTLSVolume" $ | nindent 8 }}
 {{- end }}

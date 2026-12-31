@@ -61,7 +61,6 @@ Ce que Shinken-Go comprend de Nagios 3/4 et de Shinken 2.x. Les deux sortes de c
 | `satellitelinks` à plusieurs sauts, satellites `passive` | L'Arbiter doit joindre directement chaque démon |
 | Fichiers RRD binaires | Exportez-les avec `rrdtool dump` |
 | NRPE sans certificat (ADH) | Utilisez un certificat, ou `-n` sans chiffrement |
-| Valeurs de `duplicate_foreach` écrites `$(80)$$(90)$` | Écrivez `(80,90)` |
 
 Ces directives sont acceptées pour que vos fichiers se chargent, mais n'ont aucun effet :
 
@@ -72,7 +71,7 @@ Ces directives sont acceptées pour que vos fichiers se chargent, mais n'ont auc
 
 ## Ce qui se comporte autrement
 
-- `interval_length` vaut une seconde quand il est absent, et non 60. Voyez [les intervalles](./migration.md#les-intervalles).
+- Quand `interval_length` est absent, il vaut 60 secondes pour les fichiers reconnus comme venant de Nagios ou de Shinken, et une seconde pour les autres. Voyez [les intervalles](./migration.md#les-intervalles).
 - Les heures sont en UTC, sauf si `use_timezone` est défini.
 - Vos plugins ne tournent pas tant que vous ne les [autorisez pas](./checks.md#vos-propres-plugins).
 - Une alerte dont le sort est inconnu est signalée comme non confirmée, et n'est pas renvoyée.

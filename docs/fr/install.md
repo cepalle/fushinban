@@ -93,7 +93,7 @@ Le chart se trouve aussi dans `deploy/helm/shinken-go`.
 | --- | --- | --- |
 | Secrets | Refuse les secrets d'exemple, et un secret JWT de moins de 32 octets | `security.strictSecrets=true` |
 | Base de données | Démarre PostgreSQL, ou utilise la vôtre depuis un Secret | `postgresql.enabled=false`, `postgresql.externalSecretRef.name` |
-| Bascule | Un Arbiter et un Scheduler, chacun avec sa réserve | `arbiter.spare.enabled`, `scheduler.spare.enabled` |
+| Bascule | Une réserve pour l'Arbiter, et une commune aux Schedulers | `arbiter.spare.enabled`, `scheduler.spare.enabled` |
 | Mises à jour | Le nouvel Arbiter ou Scheduler est prêt avant l'arrêt de l'ancien | `RollingUpdate`, `maxUnavailable: 0` |
 | Satellites | Autant de Pollers, Reactionners, Receivers et Brokers que demandé | `poller.replicas`, `broker.replicas` |
 | Configuration | En lecture seule par défaut. Pour la modifier depuis la Console web, gardez la base pour l'Arbiter | `arbiter.readOnlyConfig=false`, `arbiter.database.enabled=true` |
@@ -103,7 +103,7 @@ Le chart se trouve aussi dans `deploy/helm/shinken-go`.
 
 Les conteneurs tournent sans droits root, sur un système de fichiers en lecture seule. NSCA est coupé tant que vous ne mettez pas `receiver.nsca.enabled=true`.
 
-Le chart fait tourner un seul Scheduler actif. Au-delà d'environ 100 000 services, voyez [plusieurs Schedulers](./scaling.md#plusieurs-schedulers).
+Le chart fait tourner un seul Scheduler actif. Au-delà d'environ 100 000 services, augmentez `scheduler.primary.replicas` : voyez [plusieurs Schedulers](./scaling.md#plusieurs-schedulers).
 
 ## Après l'installation
 

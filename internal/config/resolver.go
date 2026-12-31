@@ -113,6 +113,14 @@ func newObjectBuilder(raw *RawConfig, hostTemplates map[string]bool) *objectBuil
 			Object:   "global",
 			Message:  fmt.Sprintf("invalid interval_length %q (must be a positive integer)", rawIL),
 		})
+	} else {
+		if raw.assumed.length > 0 {
+			cfg.IntervalLength = raw.assumed.length
+			b.intervalUnit = time.Duration(raw.assumed.length) * time.Second
+		}
+		if raw.assumed.warning != "" {
+			b.warns = append(b.warns, ValidationIssue{Severity: "warning", Object: "global", Message: raw.assumed.warning})
+		}
 	}
 
 	globalErr := func(msg string) {

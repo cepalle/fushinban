@@ -93,7 +93,7 @@ The chart is also in `deploy/helm/shinken-go`.
 | --- | --- | --- |
 | Secrets | Refuses example secrets, and a JWT secret shorter than 32 bytes | `security.strictSecrets=true` |
 | Database | Starts PostgreSQL, or uses yours from a Secret | `postgresql.enabled=false`, `postgresql.externalSecretRef.name` |
-| Failover | One Arbiter and one Scheduler, each with its spare | `arbiter.spare.enabled`, `scheduler.spare.enabled` |
+| Failover | One spare for the Arbiter, and one shared by the Schedulers | `arbiter.spare.enabled`, `scheduler.spare.enabled` |
 | Upgrades | The new Arbiter or Scheduler is ready before the old one stops | `RollingUpdate`, `maxUnavailable: 0` |
 | Satellites | As many Pollers, Reactionners, Receivers and Brokers as you ask for | `poller.replicas`, `broker.replicas` |
 | Configuration | Read-only by default. For changes from the Web Console, keep the database for the Arbiter | `arbiter.readOnlyConfig=false`, `arbiter.database.enabled=true` |
@@ -103,7 +103,7 @@ The chart is also in `deploy/helm/shinken-go`.
 
 Containers run without root rights, on a read-only file system. NSCA is off until you set `receiver.nsca.enabled=true`.
 
-The chart runs one active Scheduler. For more than about 100,000 services, see [several Schedulers](./scaling.md#several-schedulers).
+The chart runs one active Scheduler. For more than about 100,000 services, raise `scheduler.primary.replicas`: see [several Schedulers](./scaling.md#several-schedulers).
 
 ## After the installation
 

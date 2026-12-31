@@ -63,7 +63,6 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 | `satellitelinks` over several hops, `passive` satellites | The Arbiter must reach every daemon directly |
 | Binary RRD files | Export them with `rrdtool dump` |
 | NRPE without a certificate (ADH) | Use a certificate, or `-n` without encryption |
-| `duplicate_foreach` values written `$(80)$$(90)$` | Write `(80,90)` |
 
 These directives are accepted so that your files load, but have no effect:
 
@@ -74,7 +73,7 @@ These directives are accepted so that your files load, but have no effect:
 
 ## What behaves differently
 
-- `interval_length` is one second when it is not set, not 60. See [intervals](./migration.md#intervals).
+- When `interval_length` is not set, it is 60 seconds for files recognized as Nagios or Shinken ones, and one second for the others. See [intervals](./migration.md#intervals).
 - Hours are in UTC unless `use_timezone` is set.
 - Your plugins do not run until you [allow them](https://cepalle.github.io/shinken-go/docs/checks/#your-own-plugins).
 - An alert whose outcome is unknown is reported as unconfirmed, not sent again.

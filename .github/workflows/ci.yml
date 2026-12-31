@@ -268,8 +268,11 @@ jobs:
             --set 'poller.extraVolumes[0].secret.secretName=shinken-gcp-key' \
             --set 'poller.extraVolumeMounts[0].name=gcp-key' \
             --set 'poller.extraVolumeMounts[0].mountPath=/etc/shinken/gcp' \
+            --set scheduler.primary.replicas=3 \
+            --set affinity.podAntiAffinity=hard \
             > /tmp/rendered-strict-prod.yaml
           test -s /tmp/rendered-strict-prod.yaml
+          test "$(grep -c 'scheduler_name scheduler-[123]$' /tmp/rendered-strict-prod.yaml)" = 3
 
           # 3. Strict external-secret + Prometheus ServiceMonitor profile
           helm template shinken-prod-ext deploy/helm/shinken-go \

@@ -880,6 +880,7 @@ type livestatusFlags struct {
 	TLSKey                  string
 	TLSCA                   string
 	AllowInsecureLivestatus bool
+	Role                    string
 }
 
 func addLivestatusFlags(fs *flag.FlagSet) *livestatusFlags {
@@ -891,6 +892,7 @@ func addLivestatusFlags(fs *flag.FlagSet) *livestatusFlags {
 	fs.StringVar(&cfg.TLSKey, "livestatus-tls-key", envStr("SHINKEN_LIVESTATUS_TLS_KEY", ""), "path to TCP Livestatus TLS private key PEM")
 	fs.StringVar(&cfg.TLSCA, "livestatus-tls-ca", envStr("SHINKEN_LIVESTATUS_TLS_CA", ""), "path to TCP Livestatus client CA PEM (enables mTLS when set)")
 	fs.BoolVar(&cfg.AllowInsecureLivestatus, "allow-insecure-livestatus", envBool("SHINKEN_ALLOW_INSECURE_LIVESTATUS", false), "allow unauthenticated TCP Livestatus without CIDR allowlist on non-loopback addresses (unsafe in production)")
+	fs.StringVar(&cfg.Role, "livestatus-role", envStr("SHINKEN_LIVESTATUS_ROLE", "viewer"), "what TCP Livestatus clients may do: viewer reads the state without its secrets, operator also sends commands, admin also reads the secrets")
 	return cfg
 }
 
@@ -901,6 +903,12 @@ func (c *livestatusFlags) prepare() (allowedCIDRs []netip.Prefix, tlsCfg *tls.Co
 func (c *livestatusFlags) prepareWithLogger(logger *slog.Logger) (allowedCIDRs []netip.Prefix, tlsCfg *tls.Config, err error) {
 	if strings.TrimSpace(c.Addr) == "" {
 		return nil, nil, nil
+	}
+	c.Role = strings.ToLower(strings.TrimSpace(c.Role))
+	switch c.Role {
+	case "", "viewer", "operator", "admin":
+	default:
+		return nil, nil, fmt.Errorf("--livestatus-role must be viewer, operator or admin, not %q", c.Role)
 	}
 	allowedCIDRs, err = parseCIDRList(c.AllowedCIDRs)
 	if err != nil {
@@ -913,6 +921,9 @@ func (c *livestatusFlags) prepareWithLogger(logger *slog.Logger) (allowedCIDRs [
 	if !isLoopbackListenAddr(c.Addr) && len(allowedCIDRs) == 0 && strings.TrimSpace(c.TLSCA) == "" {
 		if !c.AllowInsecureLivestatus {
 			return nil, nil, fmt.Errorf("refusing to start TCP Livestatus on non-loopback address %q without --livestatus-allowed-cidrs, --livestatus-tls-ca (mTLS), or explicit --allow-insecure-livestatus / SHINKEN_ALLOW_INSECURE_LIVESTATUS=true", c.Addr)
+		}
+		if c.Role != "" && c.Role != "viewer" {
+			return nil, nil, fmt.Errorf("refusing --livestatus-role=%s on non-loopback address %q open to everyone: set --livestatus-allowed-cidrs or --livestatus-tls-ca (mTLS)", c.Role, c.Addr)
 		}
 		if logger != nil {
 			logger.Warn("starting non-loopback TCP Livestatus without CIDR allowlist or mTLS CA (explicitly permitted)",

@@ -177,6 +177,10 @@ spec:
             - name: SHINKEN_LIVESTATUS_ALLOWED_CIDRS
               value: {{ .Values.broker.livestatus.allowedCIDRs | quote }}
             {{- end }}
+            {{- if .Values.broker.livestatus.enabled }}
+            - name: SHINKEN_LIVESTATUS_ROLE
+              value: {{ .Values.broker.livestatus.role | default "viewer" | quote }}
+            {{- end }}
             {{- if and .Values.broker.livestatus.enabled .Values.broker.livestatus.tlsSecretName }}
             - name: SHINKEN_LIVESTATUS_TLS_CERT
               value: "/etc/shinken/livestatus-tls/tls.crt"

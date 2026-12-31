@@ -6,15 +6,17 @@ The documentation of Shinken in Python [advises 60,000 services at most](https:/
 
 ## What was measured
 
-Version 1.5, on a laptop: Intel Core i7-12700H, 32 GB of memory, database included. 4 Schedulers, 1 Poller, 1 Broker, 1 Arbiter.
+Development version after 1.5, on a laptop: Intel Core i7-12700H, 32 GB of memory, database included. 4 Schedulers, 1 Poller, 1 Broker, 1 Arbiter.
 
 | Load | Result | Processor | Memory |
 | --- | --- | --- | --- |
 | 250,125 services and 25,000 hosts, every 5 minutes | All checked on time, every measurement stored | About 1 core | About 5 GB |
 | 100,050 services and 10,000 hosts, every minute | All checked on time, every measurement stored once started | About 1 core | About 3 GB |
-| 250,125 services and 25,000 hosts, every minute | All checked on time, but [only part of the measurements stored](#known-limits) | Not measured | About 8 GB |
+| 250,125 services and 25,000 hosts, every minute | All checked on time, every measurement stored | About 3 cores | About 5 GB |
 
-The processor and the memory are the total of all the daemons and PostgreSQL.
+The processor and the memory are the total of all the daemons and PostgreSQL. A single Scheduler also passed the first test.
+
+The very first round is slower, because the database creates every service. With 250,000 services, the Web Console was up to 6 minutes late, then caught up without losing anything.
 
 ### What the figures do not say
 
@@ -32,9 +34,9 @@ Test with your own configuration before you rely on a figure. `builtin://check_s
 
 ### Workers of the Pollers
 
-A worker runs one check at a time, and starts 10 per second at most.
+A worker runs one check at a time, and starts 50 per second at most.
 
-> workers = checks per second × duration of a check in seconds, and at least checks per second ÷ 10. Add 20%.
+> workers = checks per second × duration of a check in seconds, and at least checks per second ÷ 50. Add 20%.
 
 | Checks per minute | Checks of 0.1 s or less | Checks of 1 s |
 | --- | --- | --- |
@@ -43,9 +45,7 @@ A worker runs one check at a time, and starts 10 per second at most.
 | 60,000 | 120 | 1,200 |
 | 100,000 | 200 | 2,000 |
 
-Set `--workers`, `SHINKEN_POLLER_WORKERS`, or `poller.workers` with Helm, and divide the total between the Pollers. With the default of 16 workers, a Poller runs 9,600 checks per minute at most.
-
-Do not set far more than needed: workers that are too fast send the results in bursts, and [measurements can be lost](#known-limits).
+Set `--workers`, `SHINKEN_POLLER_WORKERS`, or `poller.workers` with Helm, and divide the total between the Pollers. With the default of 16 workers, a Poller runs 9,600 checks of 0.1 s per minute.
 
 ### Several Schedulers
 
@@ -53,7 +53,9 @@ One Scheduler for 100,000 services is a good limit: count about 10 KB of memory 
 
 Declare more Schedulers in the same realm, and the hosts are shared among them. Hosts linked by `parents`, dependencies or `bp_rule` stay together. `check-config` warns when such a group is too big.
 
-The Helm chart starts one active Scheduler and its spare. For more, run the others yourself, and declare them in `config.extraFiles`. Raise the memory limits too: those of the chart suit about 50,000 services.
+With Helm, set `scheduler.primary.replicas`. Raise the memory limits too: those of the chart suit about 50,000 services per Scheduler.
+
+At startup, a Scheduler spreads the first checks at 2,000 per second, so 250,000 services take about two minutes.
 
 ### Disk
 
@@ -68,10 +70,9 @@ With the [default durations](./storage.md#how-long-data-is-kept) and one measure
 
 | Limit | What happens | What to do |
 | --- | --- | --- |
-| About 190,000 simple services per Scheduler, fewer if they have many variables | Its configuration exceeds 128 MiB and is refused: its checks do not start, and the Arbiter logs `request body too large` | Add Schedulers |
-| Bursts of results | A Scheduler keeps 65,536 events for the Broker. Beyond that, measurements are lost. States and alerts stay right | Set the workers just above the need. Watch the [events](./high-availability.md#watch-shinken-go) |
+| Results faster than the database for a long time | A Scheduler keeps up to 512 MiB of events for the Broker, or a quarter of its memory limit. Beyond that, the oldest measurements are lost. States and alerts stay right | Give the database a faster disk. Watch the [events](./high-availability.md#watch-shinken-go) |
 | 100,000 rows per Livestatus query | The query is refused | Filter the queries, on a group for example |
-| 200,000 definitions, 4,096 files, 16 MiB per file | The configuration is refused | Use templates and groups instead of generated definitions |
+| 2,000,000 definitions, 200,000 files, 256 MiB per file | The configuration is refused | Use templates and groups instead of generated definitions |
 | 256 addresses per discovery | The scan is refused | Scan several smaller networks |
 
 ## Slow checks

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -546,6 +547,27 @@ func TestResultHub_JitteredRetryBackoffsAndOneShotRetries(t *testing.T) {
 		mu.Unlock()
 		if len(gotDelays) != 4 || gotDelays[0] != 2*time.Millisecond || gotDelays[3] != 8*time.Millisecond {
 			t.Fatalf("unexpected custom backoff sequence: %v", gotDelays)
+		}
+	})
+}
+
+func TestRunWorkerPoolAsksForMoreAsSoonAsQuickJobsEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const workers = 10
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		var executed atomic.Int64
+		RunWorkerPool(ctx, make(chan int, 2*workers), workers, 200*time.Millisecond, time.Second,
+			func(_ context.Context, jobs chan int, _ *PollState) {
+				for range workers {
+					jobs <- 1
+				}
+			},
+			func(context.Context, int) { executed.Add(1) },
+			func(int) {}, func() {}, func() {}, func() {})
+		// Regular ticks alone, every 200 ms, would give 100 of them.
+		if got := executed.Load(); got < 500 {
+			t.Errorf("%d jobs in 2 s", got)
 		}
 	})
 }

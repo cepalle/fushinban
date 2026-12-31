@@ -51,12 +51,12 @@ define host {
 - Avec `use a,b`, le premier modèle l'emporte.
 - `+` ajoute à la liste héritée au lieu de la remplacer. `null` annule une valeur héritée.
 - Un nom qui commence par `_` est une variable à vous, lue dans les commandes avec `$_HOSTHTTP_PORT$` ou `$_SERVICEHTTP_PORT$`.
-- Les durées s'écrivent `60s` ou `5m`. Un nombre seul est multiplié par `interval_length`, qui vaut une seconde quand il est absent. Nagios prend alors 60 secondes : [précisez-le](./migration.md#les-intervalles) quand vous chargez des fichiers Nagios.
+- Les durées s'écrivent `60s` ou `5m`. Écrivez toujours l'unité : un nombre seul est multiplié par `interval_length`, dont la valeur [dépend de l'origine des fichiers](./migration.md#les-intervalles) quand il est absent.
 - `host_name` accepte des motifs : `web-*`, `!staging-*`.
 
 ## Un service pour beaucoup d'hôtes
 
-Attachez un service à un groupe avec `hostgroup_name`, ou à un modèle : chaque hôte qui utilise le modèle reçoit le service. `duplicate_foreach` crée un service par entrée d'une variable.
+Attachez un service à un groupe avec `hostgroup_name`, ou à un modèle : chaque hôte qui utilise le modèle reçoit le service. `duplicate_foreach` crée un service par entrée d'une variable. La forme de Shinken, `/$(80)$$(90)$`, et les plages comme `port [1-24]` fonctionnent aussi.
 
 ```cfg
 define host {

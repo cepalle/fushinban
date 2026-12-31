@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/redact"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -169,8 +170,8 @@ func stateHistRecord(e *domain.StateHistoryEntry, until time.Time, period time.D
 		part = lasted.Seconds() / period.Seconds()
 	}
 	out := e.Output
-	if redactViewer && out != "" {
-		out = "[REDACTED]"
+	if redactViewer {
+		out = redact.SecretOutputString(out)
 	}
 	return map[string]any{
 		"host_name":           e.HostName,

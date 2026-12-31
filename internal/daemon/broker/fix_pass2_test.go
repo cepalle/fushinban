@@ -246,14 +246,14 @@ func TestBroker_GetTopologyNilStoreAndCacheCloning(t *testing.T) {
 		t.Fatalf("expected cloned edges cache, got %v err=%v", edges2, err)
 	}
 
-	objs1, err := d.GetConfigObjects(context.Background())
+	objs1, err := configObjects(context.Background(), d)
 	if err != nil {
-		t.Fatalf("GetConfigObjects: %v", err)
+		t.Fatalf("ConfigObjectsJSON: %v", err)
 	}
 	objs1["hosts"].([]any)[0].(map[string]any)["name"] = "mutated"
-	objs2, err := d.GetConfigObjects(context.Background())
+	objs2, err := configObjects(context.Background(), d)
 	if err != nil {
-		t.Fatalf("GetConfigObjects second call: %v", err)
+		t.Fatalf("ConfigObjectsJSON second call: %v", err)
 	}
 	if objs2["hosts"].([]any)[0].(map[string]any)["name"] != "h1" {
 		t.Fatalf("expected cloned config objects cache, got %+v", objs2)

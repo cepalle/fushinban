@@ -5,18 +5,19 @@ package broker
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"io"
 	"sync"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/catalog"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
 // catalogCache keeps the parsed form of the last configuration read.
 type catalogCache struct {
 	mu     sync.Mutex
-	raw    []byte
+	raw    []byte // compressed
 	parsed *catalog.Catalog
 	// failure is what the last read led to, and answers for it until retryAt.
 	failure error
@@ -42,7 +43,7 @@ func (d *Daemon) Catalog(ctx context.Context) (*catalog.Catalog, error) {
 		return nil, failure
 	}
 
-	raw, err := d.configObjectsJSON(ctx)
+	raw, err := d.compressedConfig(ctx)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err != nil {
@@ -61,7 +62,7 @@ func (d *Daemon) Catalog(ctx context.Context) (*catalog.Catalog, error) {
 	if c.parsed != nil && bytes.Equal(raw, c.raw) {
 		return c.parsed, nil
 	}
-	parsed, err := catalog.Parse(raw)
+	parsed, err := readConfig(raw, catalog.Read)
 	if err != nil {
 		return nil, err
 	}
@@ -79,48 +80,40 @@ func (d *Daemon) settings(ctx context.Context) domain.GlobalSettings {
 	return cat.Settings()
 }
 
-// configObjectsJSON fetches the compiled configuration from the Arbiter. It is cached per
-// configHash as compact JSON, which costs the garbage collector nothing; callers must not modify
-// it. It is empty when there is no Arbiter to ask.
-func (d *Daemon) configObjectsJSON(ctx context.Context) ([]byte, error) {
+// compressedConfig fetches the compiled configuration from the Arbiter, and keeps it as long as
+// configHash does not change. It stays compressed, fifty times smaller: see readConfig. It is
+// empty when there is no Arbiter to ask. Callers must not modify it.
+func (d *Daemon) compressedConfig(ctx context.Context) ([]byte, error) {
 	return cachedArbiterGet(
 		d, ctx, "cfg:", &d.cfgCacheHash, &d.cfgCache,
 		func(v []byte) bool { return len(v) > 0 },
 		func(v []byte) []byte { return v }, // immutable
 		nil,
 		func(sfCtx context.Context, arbURL string) ([]byte, error) {
-			var msg json.RawMessage
-			if err := d.client.GetJSON(sfCtx, arbURL+"/rpc/config-objects", &msg); err != nil {
-				return nil, err
-			}
-			var compact bytes.Buffer
-			if err := json.Compact(&compact, msg); err != nil {
-				return nil, err
-			}
-			b := bytes.Clone(compact.Bytes())
-			if len(b) == 0 || (b[0] != '{' && !bytes.Equal(b, []byte("null"))) {
-				var check map[string]any
-				if err := json.Unmarshal(b, &check); err != nil {
-					return nil, err
-				}
-			}
-			return b, nil
+			return d.client.GetCompressed(sfCtx, arbURL+"/rpc/config-objects")
 		},
 	)
 }
 
-// GetConfigObjects returns the compiled objects for the Config Browser UI. They are decoded on
-// demand so that large object trees are never permanently pinned in Broker RAM.
-func (d *Daemon) GetConfigObjects(ctx context.Context) (map[string]any, error) {
-	raw, err := d.configObjectsJSON(ctx)
+func readConfig[T any](compressed []byte, read func(io.Reader) (T, error)) (T, error) {
+	r, err := rpc.ReadCompressed(compressed)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	defer func() { _ = r.Close() }()
+	return read(r)
+}
+
+// ConfigObjectsJSON returns the compiled objects for the Config Browser, null when there is no
+// Arbiter to ask.
+func (d *Daemon) ConfigObjectsJSON(ctx context.Context) ([]byte, error) {
+	raw, err := d.compressedConfig(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]any{}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return nil, err
-		}
+	if len(raw) == 0 {
+		return []byte("null"), nil
 	}
-	return out, nil
+	return readConfig(raw, io.ReadAll)
 }

@@ -508,23 +508,18 @@ func cloneCustomVars(src map[string]string) map[string]string {
 	return dst
 }
 
+// redactRecordSecrets hides from viewers what the REST API hides from them: commands and custom
+// variables entirely, and the secrets found in what is meant to be read.
 func redactRecordSecrets(rec map[string]any) {
-	for _, key := range []string{
-		"check_command",
-		"event_handler",
-		"output",
-		"plugin_output",
-		"long_plugin_output",
-		"perf_data",
-		"notes_url",
-		"action_url",
-		"message",
-	} {
+	for _, key := range []string{"check_command", "event_handler"} {
 		if s, ok := rec[key].(string); ok && s != "" {
 			rec[key] = "[REDACTED]"
 		}
 	}
-	for _, key := range []string{"comment", "content"} {
+	for _, key := range []string{
+		"output", "plugin_output", "long_plugin_output", "perf_data",
+		"notes_url", "action_url", "message", "comment", "content",
+	} {
 		if s, ok := rec[key].(string); ok && s != "" {
 			rec[key] = redact.SecretOutputString(s)
 		}
