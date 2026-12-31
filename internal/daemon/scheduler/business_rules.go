@@ -18,6 +18,7 @@ import (
 // ruleBook holds the business rules of a configuration. The key of the rule of a host has no
 // description. Guarded by Daemon.mu once in use.
 type ruleBook struct {
+	// topology is kept for the rules that hold macros, nil without any.
 	topology   *bprule.Topology
 	bpCompiled map[domain.ServiceKey]*bprule.CompiledRule
 	// bpTexts are the rules that hold macros, as they were last resolved.
@@ -44,7 +45,6 @@ func nodeKey(id bprule.NodeID) checkKey {
 // compileRules compiles the rules of the configuration.
 func (d *Daemon) compileRules(c *precompiledSlice) ruleBook {
 	b := ruleBook{
-		topology:       bprule.NewTopology(maps.Values(c.hostCfg), maps.Values(c.svcCfg), c.hostGroups, c.svcGroups),
 		bpCompiled:     make(map[domain.ServiceKey]*bprule.CompiledRule),
 		bpTexts:        make(map[domain.ServiceKey]string),
 		bpByDep:        make(map[bprule.NodeID][]domain.ServiceKey),
@@ -52,13 +52,16 @@ func (d *Daemon) compileRules(c *precompiledSlice) ruleBook {
 	}
 	add := func(key domain.ServiceKey, raw string, host *domain.Host, service *domain.Service) {
 		text := macro.ResolveBusinessRule(host, service, c.userMacros)
-		if text != raw {
+		if strings.ContainsRune(raw, '$') {
 			b.bpTexts[key] = text
 		}
 		node, err := bprule.Parse(text)
 		if err != nil {
 			d.logger.Warn("ignoring an invalid business rule", "object", ruleKey(key).String(), "err", err)
 			return
+		}
+		if b.topology == nil {
+			b.topology = bprule.NewTopology(maps.Values(c.hostCfg), maps.Values(c.svcCfg), c.hostGroups, c.svcGroups)
 		}
 		rule := bprule.CompileFor(key.HostName, node, b.topology)
 		b.bpCompiled[key] = rule
@@ -68,14 +71,18 @@ func (d *Daemon) compileRules(c *precompiledSlice) ruleBook {
 	}
 	for name, h := range c.hostCfg {
 		if h.BPRule != "" {
-			add(domain.ServiceKey{HostName: name}, h.BPRule, &h, nil)
+			host := h // only the objects that have a rule go to the heap
+			add(domain.ServiceKey{HostName: name}, h.BPRule, &host, nil)
 		}
 	}
 	for key, s := range c.svcCfg {
 		if s.BPRule != "" {
-			h := c.hostCfg[key.HostName]
-			add(key, s.BPRule, &h, &s)
+			host, service := c.hostCfg[key.HostName], s
+			add(key, s.BPRule, &host, &service)
 		}
+	}
+	if len(b.bpTexts) == 0 {
+		b.topology = nil
 	}
 	order, err := bprule.TopologicalOrderCompiled(b.bpCompiled)
 	if err != nil {
@@ -135,9 +142,9 @@ func (d *Daemon) markChangedRulesLocked(ld *loading, fx *effects) {
 // ruleLookup tells rules the state of the objects they are about. A problem counts once it is
 // certain: until then, an object keeps the last state that was.
 type ruleLookup struct {
-	*bprule.Topology
-	hosts map[string]*domain.HostStatus
-	svcs  map[domain.ServiceKey]*domain.ServiceStatus
+	*bprule.Topology // nil: a compiled rule only asks for states
+	hosts            map[string]*domain.HostStatus
+	svcs             map[domain.ServiceKey]*domain.ServiceStatus
 }
 
 func (l ruleLookup) HostState(name string) (domain.HostState, bool) {
@@ -181,7 +188,7 @@ func (l ruleLookup) state(id bprule.NodeID) (domain.ServiceState, bool) {
 }
 
 func (d *Daemon) ruleLookupLocked() ruleLookup {
-	return ruleLookup{Topology: d.topology, hosts: d.hosts, svcs: d.svcs}
+	return ruleLookup{hosts: d.hosts, svcs: d.svcs}
 }
 
 // markDirtyBPsLocked has the business rules that depend on an object evaluated again.

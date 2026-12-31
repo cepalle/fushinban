@@ -51,13 +51,14 @@ func (c *CompiledConfig) compileBusinessRules() map[domain.ServiceKey]BusinessRu
 func (c *CompiledConfig) eachRule(do func(key domain.ServiceKey, text string)) {
 	for name, h := range c.Hosts {
 		if h.BPRule != "" {
-			do(domain.ServiceKey{HostName: name}, macro.ResolveBusinessRule(&h, nil, c.UserMacros))
+			host := h // only the objects that have a rule go to the heap
+			do(domain.ServiceKey{HostName: name}, macro.ResolveBusinessRule(&host, nil, c.UserMacros))
 		}
 	}
 	for key, s := range c.Services {
 		if s.BPRule != "" {
-			h := c.Hosts[key.HostName]
-			do(key, macro.ResolveBusinessRule(&h, &s, c.UserMacros))
+			host, service := c.Hosts[key.HostName], s
+			do(key, macro.ResolveBusinessRule(&host, &service, c.UserMacros))
 		}
 	}
 }
