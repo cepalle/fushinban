@@ -481,6 +481,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ needs.version.outputs.tag }}
+          # A cached "apk upgrade" would keep packages whose fixes came later.
+          no-cache-filters: runtime
           cache-from: type=gha,scope=${{ matrix.component }}-amd64
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}-amd64
 
@@ -521,6 +523,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ needs.version.outputs.tag }}
+          # A cached "apk upgrade" would keep packages whose fixes came later.
+          no-cache-filters: runtime
           cache-from: type=gha,scope=${{ matrix.component }}-arm64
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}-arm64
 
