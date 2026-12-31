@@ -172,6 +172,8 @@ func configFileErrorCode(err error) string {
 	switch {
 	case errors.Is(err, ErrReadOnly):
 		return "read_only"
+	case errors.Is(err, ErrForbidden):
+		return "delegation_scope_violation"
 	case errors.Is(err, errNotActiveLeader):
 		return "not_active_leader"
 	case errors.Is(err, ErrConflict):
@@ -191,7 +193,7 @@ func configFileErrorCode(err error) string {
 
 func configFileErrorStatus(err error) int {
 	switch {
-	case errors.Is(err, ErrReadOnly):
+	case errors.Is(err, ErrReadOnly), errors.Is(err, ErrForbidden):
 		return http.StatusForbidden
 	case errors.Is(err, errNotActiveLeader), errors.Is(err, ErrConflict):
 		return http.StatusConflict

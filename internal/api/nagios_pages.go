@@ -192,6 +192,9 @@ func (s *Server) nagiosSite(r *http.Request, host string) (*nagcgi.Site, error) 
 	}
 	global := snap.catalog.Settings()
 	now := time.Now()
+	if s.nowFunc != nil {
+		now = s.nowFunc()
+	}
 	if zone, err := time.LoadLocation(global.UseTimezone); err == nil && global.UseTimezone != "" {
 		now = now.In(zone)
 	}

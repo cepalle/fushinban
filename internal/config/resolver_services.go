@@ -35,6 +35,9 @@ type serviceBlockTemplate struct {
 	parents            []string
 	svcGroups          []string
 	importance         int
+	slaTarget          float64
+	slaWarningMargin   float64
+	slaWindow          string
 	checkPeriod        string
 	checkInterval      time.Duration
 	retryInterval      time.Duration
@@ -288,6 +291,9 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		hasExplicitBI:      hasExplicitBI,
 		explicitBI:         parseIntDirAny(blk, []string{"business_impact", "criticity"}, 0, svcErr),
 		importance:         parseIntDirAny(blk, []string{"importance", "hourly_value"}, 0, svcErr),
+		slaTarget:          parseFloatDir(blk, "sla_target", 0, svcErr),
+		slaWarningMargin:   parseFloatDir(blk, "sla_warning_margin", 0, svcErr),
+		slaWindow:          strings.TrimSpace(getStr(blk, "sla_window")),
 		baseCustomVars:     getCustomVars(blk),
 		parents:            getList(blk, "parents"),
 		svcGroups:          mergeUniqueLists(getList(blk, "servicegroups"), getList(blk, "service_groups")),
@@ -413,6 +419,9 @@ func (b *objectBuilder) materializeServiceInstance(
 		BusinessImpact:             domain.BusinessImpact(tpl.explicitBI).Clamp(),
 		Importance:                 tpl.importance,
 		Realm:                      tpl.blockRealm,
+		SLATarget:                  tpl.slaTarget,
+		SLAWarningMargin:           tpl.slaWarningMargin,
+		SLAWindow:                  tpl.slaWindow,
 		EventHandler:               eventHandler,
 		EventHandlerEnabled:        ehEnabled,
 		CheckModulations:           cloneStringSlice(tpl.checkMods),

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -150,6 +151,10 @@ func (s *Store) SaveBrokCursor(ctx context.Context, cursor store.BrokCursor) err
 
 // --- CanonicalConfigStore ---
 
+func canonicalContentAAD(path string) string {
+	return "canonical_config_files|" + path + "|content"
+}
+
 func (s *Store) ListCanonicalConfigFiles(ctx context.Context) ([]store.CanonicalConfigFile, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT path, content, sha256, version, updated_by, updated_at
@@ -166,6 +171,11 @@ func (s *Store) ListCanonicalConfigFiles(ctx context.Context) ([]store.Canonical
 		if err := rows.Scan(&f.Path, &f.Content, &f.SHA256, &f.Version, &f.UpdatedBy, &f.UpdatedAt); err != nil {
 			return nil, err
 		}
+		dec, err := s.crypto.DecryptWithAAD(f.Content, canonicalContentAAD(f.Path))
+		if err != nil {
+			return nil, fmt.Errorf("decrypt canonical config %s: %w", f.Path, err)
+		}
+		f.Content = dec
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -185,6 +195,11 @@ func (s *Store) GetCanonicalConfigFile(ctx context.Context, path string) (*store
 		}
 		return nil, err
 	}
+	dec, err := s.crypto.DecryptWithAAD(f.Content, canonicalContentAAD(f.Path))
+	if err != nil {
+		return nil, fmt.Errorf("decrypt canonical config %s: %w", f.Path, err)
+	}
+	f.Content = dec
 	return &f, nil
 }
 
@@ -203,6 +218,10 @@ func (s *Store) PutCanonicalConfigFileFenced(ctx context.Context, file store.Can
 	if sum == "" {
 		h := sha256.Sum256([]byte(content))
 		sum = hex.EncodeToString(h[:])
+	}
+	encContent, err := s.crypto.EncryptWithAAD(content, canonicalContentAAD(pg(path)))
+	if err != nil {
+		return nil, err
 	}
 	updatedAt := file.UpdatedAt
 	if updatedAt.IsZero() {
@@ -233,7 +252,7 @@ func (s *Store) PutCanonicalConfigFileFenced(ctx context.Context, file store.Can
 			    leader_epoch = $7
 			WHERE path = $1 AND sha256 = $6 AND (leader_epoch <= $7 OR leader_epoch = 0)
 			RETURNING path, content, sha256, version, updated_by, updated_at
-		`, pg(path), content, sum, pg(file.UpdatedBy), updatedAt, expectedSHA256, leaderEpoch).Scan(
+		`, pg(path), encContent, sum, pg(file.UpdatedBy), updatedAt, expectedSHA256, leaderEpoch).Scan(
 			&out.Path, &out.Content, &out.SHA256, &out.Version, &out.UpdatedBy, &out.UpdatedAt,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -263,7 +282,7 @@ func (s *Store) PutCanonicalConfigFileFenced(ctx context.Context, file store.Can
 				leader_epoch = EXCLUDED.leader_epoch
 			WHERE canonical_config_files.leader_epoch <= EXCLUDED.leader_epoch OR canonical_config_files.leader_epoch = 0
 			RETURNING path, content, sha256, version, updated_by, updated_at
-		`, pg(path), content, sum, pg(file.UpdatedBy), updatedAt, leaderEpoch).Scan(
+		`, pg(path), encContent, sum, pg(file.UpdatedBy), updatedAt, leaderEpoch).Scan(
 			&out.Path, &out.Content, &out.SHA256, &out.Version, &out.UpdatedBy, &out.UpdatedAt,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -276,6 +295,7 @@ func (s *Store) PutCanonicalConfigFileFenced(ctx context.Context, file store.Can
 	if err := tx.Commit(ctx); err != nil {
 		return nil, mapPGError(err)
 	}
+	out.Content = content
 	return &out, nil
 }
 
@@ -384,6 +404,10 @@ func (s *Store) SeedCanonicalConfigFiles(ctx context.Context, files []store.Cano
 			h := sha256.Sum256([]byte(content))
 			sum = hex.EncodeToString(h[:])
 		}
+		encContent, err := s.crypto.EncryptWithAAD(content, canonicalContentAAD(pg(p)))
+		if err != nil {
+			return false, err
+		}
 		ts := f.UpdatedAt
 		if ts.IsZero() {
 			ts = now
@@ -392,7 +416,7 @@ func (s *Store) SeedCanonicalConfigFiles(ctx context.Context, files []store.Cano
 			INSERT INTO canonical_config_files (path, content, sha256, version, updated_by, updated_at, leader_epoch)
 			VALUES ($1, $2, $3, 1, $4, $5, 0)
 			ON CONFLICT (path) DO NOTHING
-		`, pg(p), content, sum, pg(f.UpdatedBy), ts)
+		`, pg(p), encContent, sum, pg(f.UpdatedBy), ts)
 		inserted++
 	}
 	br := tx.SendBatch(ctx, batch)

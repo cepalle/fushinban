@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/cepalle/shinken-go/internal/cryptobox"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -51,6 +52,12 @@ type OpenOptions struct {
 	PgBouncerTransactionPool bool
 	// SimpleProtocol explicitly enables pgx.QueryExecModeSimpleProtocol (equivalent to PgBouncerTransactionPool).
 	SimpleProtocol bool
+	// EncryptionBox optionally supplies an AES-256-GCM box for encrypting sensitive columns at rest.
+	// When nil, cryptobox.FromEnv() is consulted (SHINKEN_DB_ENCRYPTION_KEY).
+	EncryptionBox *cryptobox.Box
+	// EncryptOutputs optionally encrypts check output messages in state_history and notifications.
+	// Defaults to false (SHINKEN_DB_ENCRYPT_OUTPUTS) so substring search remains fast.
+	EncryptOutputs bool
 }
 
 // Options is an alias for OpenOptions for ergonomics.
@@ -78,8 +85,10 @@ type Store struct {
 	trainCh     chan outputTrainJob
 	trainCancel context.CancelFunc
 	trainWG     sync.WaitGroup
-	dictSyncMu  sync.Mutex
-	dictSyncAt  time.Time
+	dictSyncMu     sync.Mutex
+	dictSyncAt     time.Time
+	crypto         *cryptobox.Box
+	encryptOutputs bool
 }
 
 var (
@@ -102,6 +111,8 @@ var (
 	_ store.OutputDictionaryMetaStore = (*Store)(nil)
 	_ store.OutputCodecProvider       = (*Store)(nil)
 	_ store.CompactRetentionStore     = (*Store)(nil)
+	_ store.SavedViewStore            = (*Store)(nil)
+	_ store.UserDelegationStore       = (*Store)(nil)
 )
 
 // Open connects to PostgreSQL with tuned pool defaults, verifies connectivity,
@@ -164,6 +175,14 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 
 	listenCfg := cfg.ConnConfig.Copy()
 
+	cryptoBox := opts.EncryptionBox
+	if cryptoBox == nil {
+		cryptoBox, err = cryptobox.FromEnv()
+		if err != nil {
+			return nil, fmt.Errorf("init db encryption: %w", err)
+		}
+	}
+
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres pool: %w", mapPGError(err))
@@ -182,6 +201,8 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 		listenCfg:          listenCfg,
 		knownPartDays:      make(map[string]struct{}),
 		partitionDaysAhead: daysAhead,
+		crypto:             cryptoBox,
+		encryptOutputs:     opts.EncryptOutputs || cryptobox.EncryptOutputsFromEnv(),
 	}
 	if !opts.DisableOutputCodec {
 		codec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
@@ -248,6 +269,10 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 		go st.runOutputDictTrainer(trainCtx)
 		go st.runOutputDictMaintenance(trainCtx)
 	}
+	if err := st.verifyEncryptionConfigured(ctx); err != nil {
+		st.Close()
+		return nil, err
+	}
 	return st, nil
 }
 
@@ -278,6 +303,27 @@ func dsnHasParam(dsn, key string) bool {
 // Pool exposes the underlying pgxpool.Pool for advanced CLI/migration tooling.
 func (s *Store) Pool() *pgxpool.Pool            { return s.pool }
 func (s *Store) Ping(ctx context.Context) error { return mapPGError(s.pool.Ping(ctx)) }
+
+func (s *Store) encryptText(v string) (string, error) {
+	return s.crypto.Encrypt(v)
+}
+
+func (s *Store) decryptText(v string) (string, error) {
+	return s.crypto.Decrypt(v)
+}
+
+func (s *Store) encryptJSON(raw json.RawMessage) (json.RawMessage, error) {
+	return s.crypto.EncryptJSON(raw)
+}
+
+func (s *Store) decryptJSON(raw json.RawMessage) (json.RawMessage, error) {
+	return s.crypto.DecryptJSON(raw)
+}
+
+// EncryptionEnabled reports whether at-rest AES-256-GCM encryption is active.
+func (s *Store) EncryptionEnabled() bool {
+	return s != nil && s.crypto.Enabled()
+}
 func (s *Store) Close() {
 	if s.trainCancel != nil {
 		s.trainCancel()

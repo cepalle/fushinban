@@ -54,6 +54,9 @@ Except for `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` and `SHINKEN_MEMLIMIT_RATIO
 | --- | --- | --- |
 | `SHINKEN_CONFIG_DIR` | Configuration directory | `./configs/demo` |
 | `SHINKEN_DATABASE_URL` | Address of the [database](./storage.md#choose-the-database). Empty: everything stays in memory | |
+| `SHINKEN_DB_ENCRYPTION_KEY` | Optional 32-byte AES-256-GCM key (hex or base64) encrypting sensitive database fields at rest | |
+| `SHINKEN_DB_PREVIOUS_ENCRYPTION_KEYS` | Comma-separated retired encryption keys kept for decryption during key rotation | |
+| `SHINKEN_DB_ENCRYPT_OUTPUTS` | Optional (`true`/`false`, default `false`): also encrypt check output messages in database (disables substring search on outputs) | `false` |
 | `SHINKEN_STATE_DIR` | Alerts sent during a database outage, for `all-in-one` | `.shinken` in the configuration directory |
 | `SHINKEN_PACKS_DIR` | Directory of your own packs | |
 | `SHINKEN_API_ADDR` | Address of the API | `:8090` |

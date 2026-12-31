@@ -11,33 +11,46 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/cepalle/shinken-go/internal/cryptobox"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 func (s *Store) AppendStateHistory(ctx context.Context, entry domain.StateHistoryEntry) error {
-	return appendStateHistoryExec(ctx, s.pool.Exec, entry, nil, 0, 0, 0)
+	var box *cryptobox.Box
+	if s.encryptOutputs {
+		box = s.crypto
+	}
+	return appendStateHistoryExec(ctx, s.pool.Exec, box, entry, nil, 0, 0, 0)
 }
 
-func appendStateHistoryExec(ctx context.Context, execFn execFunc, entry domain.StateHistoryEntry, brokSource *string, epoch, brokSeq int64, itemIdx int) error {
+func appendStateHistoryExec(ctx context.Context, execFn execFunc, box *cryptobox.Box, entry domain.StateHistoryEntry, brokSource *string, epoch, brokSeq int64, itemIdx int) error {
 	occ := entry.OccurredAt
 	if occ.IsZero() {
 		occ = time.Now().UTC()
 	}
 	pg := textenc.SanitizeUTF8
+	outText := pg(entry.Output)
+	if box.Enabled() {
+		var err error
+		outText, err = box.EncryptWithAAD(outText, "state_history|"+pg(entry.HostName)+"|"+pg(entry.ServiceDesc)+"|output")
+		if err != nil {
+			return err
+		}
+	}
 	if brokSource != nil {
 		_, err := execFn(ctx, `
 			INSERT INTO state_history (object_type, host_name, service_desc, state, state_type, attempt, output, occurred_at, brok_source, scheduler_epoch, brok_seq, brok_item_idx)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 			ON CONFLICT (brok_source, scheduler_epoch, brok_seq, brok_item_idx) WHERE brok_source IS NOT NULL DO NOTHING
-		`, string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.State), int(entry.StateType), entry.Attempt, pg(entry.Output), occ, pg(*brokSource), epoch, brokSeq, itemIdx)
+		`, string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.State), int(entry.StateType), entry.Attempt, outText, occ, pg(*brokSource), epoch, brokSeq, itemIdx)
 		return err
 	}
 	_, err := execFn(ctx, `
 		INSERT INTO state_history (object_type, host_name, service_desc, state, state_type, attempt, output, occurred_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-	`, string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.State), int(entry.StateType), entry.Attempt, pg(entry.Output), occ)
+	`, string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.State), int(entry.StateType), entry.Attempt, outText, occ)
 	return mapPGError(err)
 }
 
@@ -111,6 +124,7 @@ func (s *Store) EachStateChange(ctx context.Context, f store.HistoryFilter, fn f
 		if err != nil {
 			return err
 		}
+		e.Output = s.crypto.DecryptOrPlaceholder(e.Output, "state_history|"+e.HostName+"|"+e.ServiceDesc+"|output")
 		if err := fn(&e); err != nil {
 			return err
 		}
@@ -187,12 +201,27 @@ var stateHistoryTable = historyTable[domain.StateHistoryEntry]{
 	position:  store.StateChangePosition,
 }
 
+func (s *Store) decryptHistoryOutputs(items []domain.StateHistoryEntry) []domain.StateHistoryEntry {
+	for i := range items {
+		items[i].Output = s.crypto.DecryptOrPlaceholder(items[i].Output, "state_history|"+items[i].HostName+"|"+items[i].ServiceDesc+"|output")
+	}
+	return items
+}
+
 func (s *Store) ListStateHistory(ctx context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, error) {
-	return stateHistoryTable.list(ctx, s.pool, f)
+	items, err := stateHistoryTable.list(ctx, s.pool, f)
+	if err != nil {
+		return nil, err
+	}
+	return s.decryptHistoryOutputs(items), nil
 }
 
 func (s *Store) ListStateHistoryKeyset(ctx context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, string, error) {
-	return stateHistoryTable.keyset(ctx, s.pool, f)
+	items, next, err := stateHistoryTable.keyset(ctx, s.pool, f)
+	if err != nil {
+		return nil, "", err
+	}
+	return s.decryptHistoryOutputs(items), next, nil
 }
 
 func (s *Store) AppendNotification(ctx context.Context, entry store.NotificationLogEntry) error {
@@ -284,10 +313,14 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, d
 		details = json.RawMessage(`{}`)
 	}
 	pg := textenc.SanitizeUTF8
-	cleanDetails := stripJSONNullEscapes(pg(string(details)))
-	_, err := s.pool.Exec(ctx, `
+	cleanDetails := json.RawMessage(stripJSONNullEscapes(pg(string(details))))
+	cleanDetails, err := s.encryptJSON(cleanDetails)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
 		INSERT INTO audit_log (actor, action, target, details) VALUES ($1,$2,$3,$4)
-	`, pg(actor), pg(action), pg(target), json.RawMessage(cleanDetails))
+	`, pg(actor), pg(action), pg(target), cleanDetails)
 	return mapPGError(err)
 }
 
@@ -321,10 +354,30 @@ var auditTable = historyTable[domain.AuditEntry]{
 	position: store.AuditPosition,
 }
 
+func (s *Store) decryptAuditEntries(items []domain.AuditEntry) ([]domain.AuditEntry, error) {
+	for i := range items {
+		dec, err := s.decryptJSON(items[i].Details)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt audit entry %d: %w", items[i].ID, err)
+		}
+		items[i].Details = dec
+	}
+	return items, nil
+}
+
 func (s *Store) ListAudit(ctx context.Context, f store.HistoryFilter) ([]domain.AuditEntry, error) {
-	return auditTable.list(ctx, s.pool, f)
+	items, err := auditTable.list(ctx, s.pool, f)
+	if err != nil {
+		return nil, err
+	}
+	return s.decryptAuditEntries(items)
 }
 
 func (s *Store) ListAuditKeyset(ctx context.Context, f store.HistoryFilter) ([]domain.AuditEntry, string, error) {
-	return auditTable.keyset(ctx, s.pool, f)
+	items, next, err := auditTable.keyset(ctx, s.pool, f)
+	if err != nil {
+		return nil, "", err
+	}
+	items, err = s.decryptAuditEntries(items)
+	return items, next, err
 }

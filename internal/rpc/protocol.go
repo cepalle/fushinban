@@ -200,20 +200,22 @@ type ConfigFilesResponse struct {
 
 // SaveConfigFileRequest validates and atomically writes a .cfg file on the Arbiter.
 type SaveConfigFileRequest struct {
-	Path           string `json:"path"`
-	Content        string `json:"content"`
-	Author         string `json:"author,omitempty"`
-	Message        string `json:"message,omitempty"`
-	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
-	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`
+	Path             string `json:"path"`
+	Content          string `json:"content"`
+	Author           string `json:"author,omitempty"`
+	Message          string `json:"message,omitempty"`
+	ExpectedSHA256   string `json:"expected_sha256,omitempty"`
+	LeaderEpoch      int64  `json:"leader_epoch,omitempty"`
+	DelegatedContact string `json:"delegated_contact,omitempty"`
 }
 
 // DeleteConfigFileRequest validates and deletes a .cfg file on the Arbiter.
 type DeleteConfigFileRequest struct {
-	Path           string `json:"path"`
-	Author         string `json:"author,omitempty"`
-	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
-	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`
+	Path             string `json:"path"`
+	Author           string `json:"author,omitempty"`
+	ExpectedSHA256   string `json:"expected_sha256,omitempty"`
+	LeaderEpoch      int64  `json:"leader_epoch,omitempty"`
+	DelegatedContact string `json:"delegated_contact,omitempty"`
 }
 
 // ValidationErrorResponse reports structured validation or conflict failures over RPC.

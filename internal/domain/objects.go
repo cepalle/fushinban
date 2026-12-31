@@ -169,6 +169,9 @@ type Host struct {
 	HighFlapThreshold          float64           `json:"high_flap_threshold"`
 	BusinessImpact             BusinessImpact    `json:"business_impact"`
 	Importance                 int               `json:"importance,omitempty"`
+	SLATarget                  float64           `json:"sla_target,omitempty"`
+	SLAWarningMargin           float64           `json:"sla_warning_margin,omitempty"`
+	SLAWindow                  string            `json:"sla_window,omitempty"`
 	Realm                      string            `json:"realm"`
 	EventHandler               string            `json:"event_handler,omitempty"`
 	EventHandlerEnabled        bool              `json:"event_handler_enabled"`
@@ -235,6 +238,9 @@ type Service struct {
 	HighFlapThreshold          float64           `json:"high_flap_threshold"`
 	BusinessImpact             BusinessImpact    `json:"business_impact"`
 	Importance                 int               `json:"importance,omitempty"`
+	SLATarget                  float64           `json:"sla_target,omitempty"`
+	SLAWarningMargin           float64           `json:"sla_warning_margin,omitempty"`
+	SLAWindow                  string            `json:"sla_window,omitempty"`
 	Realm                      string            `json:"realm"`
 	EventHandler               string            `json:"event_handler,omitempty"`
 	EventHandlerEnabled        bool              `json:"event_handler_enabled"`

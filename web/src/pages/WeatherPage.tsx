@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import type React from 'react';
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
+import { Cloud, CloudLightning, CloudSun, RefreshCw, Sun } from 'lucide-react';
+import { enterpriseApi, type WeatherGroupBy, type WeatherTile } from '../api/enterprise';
+import { useFallbackRefetchInterval } from '../api/sse';
+import { QueryStateGuard } from '../components/QueryStateGuard';
+
+const GROUP_OPTIONS: ReadonlyArray<{ value: WeatherGroupBy; label: string }> = [
+  { value: 'realm', label: 'By Realm (Multi-Site)' },
+  { value: 'hostgroup', label: 'By Host Group' },
+  { value: 'servicegroup', label: 'By Service Group' },
+  { value: 'business_impact', label: 'By Business Impact' },
+];
+
+function weatherMeta(weather: WeatherTile['weather']) {
+  switch (weather) {
+    case 'storm':
+      return {
+        label: 'Storm',
+        icon: CloudLightning,
+        border: 'border-rose-500/40 bg-rose-500/10',
+        iconColor: 'text-rose-500',
+        bar: 'bg-rose-500',
+      };
+    case 'cloudy':
+      return {
+        label: 'Overcast',
+        icon: Cloud,
+        border: 'border-violet-500/40 bg-violet-500/10',
+        iconColor: 'text-violet-500',
+        bar: 'bg-violet-500',
+      };
+    case 'partly_cloudy':
+      return {
+        label: 'Partly Cloudy',
+        icon: CloudSun,
+        border: 'border-amber-500/40 bg-amber-500/10',
+        iconColor: 'text-amber-500',
+        bar: 'bg-amber-500',
+      };
+    case 'sun':
+      return {
+        label: 'Clear',
+        icon: Sun,
+        border: 'border-emerald-500/40 bg-emerald-500/10',
+        iconColor: 'text-emerald-500',
+        bar: 'bg-emerald-500',
+      };
+  }
+}
+
+function tileTargetLink(tile: WeatherTile): string {
+  if (tile.group_by === 'realm') return `/hosts?realm=${encodeURIComponent(tile.key)}`;
+  if (tile.group_by === 'hostgroup') return `/hosts?hostgroup=${encodeURIComponent(tile.key)}`;
+  if (tile.group_by === 'servicegroup') return `/services?servicegroup=${encodeURIComponent(tile.key)}`;
+  return '/problems';
+}
+
+export const WeatherPage: React.FC = () => {
+  const [groupBy, setGroupBy] = useState<WeatherGroupBy>('realm');
+  const refetchInterval = useFallbackRefetchInterval(15_000);
+
+  const query = useQuery({
+    queryKey: ['weather', groupBy],
+    queryFn: () => enterpriseApi.weather(groupBy),
+    refetchInterval,
+  });
+
+  const tiles = query.data?.tiles ?? [];
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="inline-flex items-center gap-2 text-2xl font-bold tracking-tight">
+            <CloudSun className="h-6 w-6 text-sky-500" aria-hidden="true" />
+            Service Weather
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            At-a-glance health weather across realms, host groups, service groups, and business impact tiers.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <select
+            aria-label="Group weather tiles by"
+            value={groupBy}
+            onChange={(e) => setGroupBy(e.target.value as WeatherGroupBy)}
+            className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
+          >
+            {GROUP_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => void query.refetch()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      <QueryStateGuard
+        isLoading={query.isLoading}
+        isError={query.isError}
+        error={query.error}
+        hasData={Boolean(query.data)}
+        loadingLabel="Loading service weather…"
+        title="Unable to load service weather"
+        onRetry={() => void query.refetch()}
+      >
+        {tiles.length === 0 ? (
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-10 text-center text-sm text-slate-500">
+            No monitored objects found for this grouping.
+          </div>
+        ) : (
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            {tiles.map((tile) => {
+              const meta = weatherMeta(tile.weather);
+              const Icon = meta.icon;
+              return (
+                <Link
+                  key={`${tile.group_by}:${tile.key}`}
+                  to={tileTargetLink(tile)}
+                  className={`block rounded-2xl border p-5 transition-transform hover:-translate-y-0.5 ${meta.border}`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-mono uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                        {meta.label} · {tile.worst_state}
+                      </div>
+                      <h2 className="mt-1 truncate text-lg font-bold">{tile.key}</h2>
+                    </div>
+                    <Icon className={`h-9 w-9 shrink-0 ${meta.iconColor}`} aria-hidden="true" />
+                  </div>
+
+                  <div className="mt-4">
+                    <div className="flex items-center justify-between text-xs font-mono">
+                      <span>Health</span>
+                      <span className="font-semibold tabular-nums">{tile.health_pct.toFixed(1)}%</span>
+                    </div>
+                    <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                      <div
+                        className={`h-full rounded-full ${meta.bar}`}
+                        style={{ width: `${Math.max(0, Math.min(100, tile.health_pct))}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-3 gap-2 text-center text-[11px] font-mono">
+                    <div className="rounded-lg bg-white/60 dark:bg-slate-950/40 px-2 py-1.5">
+                      <div className="font-bold text-slate-900 dark:text-slate-100">
+                        {tile.hosts_up}/{tile.hosts_total}
+                      </div>
+                      <div className="text-slate-500">Hosts UP</div>
+                    </div>
+                    <div className="rounded-lg bg-white/60 dark:bg-slate-950/40 px-2 py-1.5">
+                      <div className="font-bold text-slate-900 dark:text-slate-100">
+                        {tile.services_ok}/{tile.services_total}
+                      </div>
+                      <div className="text-slate-500">Services OK</div>
+                    </div>
+                    <div className="rounded-lg bg-white/60 dark:bg-slate-950/40 px-2 py-1.5">
+                      <div className="font-bold text-rose-600 dark:text-rose-400">
+                        {tile.root_problems}
+                      </div>
+                      <div className="text-slate-500">Root Causes</div>
+                    </div>
+                  </div>
+                </Link>
+              );
+            })}
+          </div>
+        )}
+      </QueryStateGuard>
+    </div>
+  );
+};

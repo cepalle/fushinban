@@ -126,10 +126,12 @@ type Server struct {
 	protectMetrics       bool
 	allowInsecureCookies bool
 	logger               *slog.Logger
+	nowFunc              func() time.Time
 	mux                  *http.ServeMux
 	overviewSF           singleflight.Group
 	impactGraphSF        singleflight.Group
 	configSF             singleflight.Group
+	stateCache           stateSnapshotCache
 	configSnapMu         sync.RWMutex
 	configSnap           *configSnapshot
 	httpMetrics          httpRequestMetrics
@@ -415,6 +417,13 @@ func NewServer(opts Options) *Server {
 
 func (s *Server) Auth() *AuthManager { return s.auth }
 
+func (s *Server) nowTime() time.Time {
+	if s != nil && s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
+}
+
 // Close shuts down background resources held by the Server (e.g., the shared SSE upstream
 // subscription and internally-owned OIDC HTTP client pools).
 func (s *Server) Close() {
@@ -465,8 +474,19 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/acknowledgements", s.scoped(s.handleListAcknowledgements))
 	m.HandleFunc("GET /api/v1/contact-downtimes", s.scoped(s.handleListContactDowntimes))
 	m.HandleFunc("GET /api/v1/reports/availability", s.configReadLimiter.Middleware(s.scoped(s.handleReportAvailability)))
+	m.HandleFunc("GET /api/v1/reports/sla-compliance", s.configReadLimiter.Middleware(s.scoped(s.handleReportSLACompliance)))
 	m.HandleFunc("GET /api/v1/reports/summary", s.configReadLimiter.Middleware(s.scoped(s.handleReportSummary)))
 	m.HandleFunc("GET /api/v1/reports/histogram", s.configReadLimiter.Middleware(s.scoped(s.handleReportHistogram)))
+
+	// Shinken Enterprise views: portals/saved views, service weather, event console & BP rule builder.
+	m.HandleFunc("GET /api/v1/views", s.unscoped(s.handleListSavedViews))
+	m.HandleFunc("POST /api/v1/views", s.configLimiter.Middleware(s.unscoped(s.handleCreateSavedView)))
+	m.HandleFunc("GET /api/v1/views/{id}", s.unscoped(s.handleGetSavedView))
+	m.HandleFunc("PUT /api/v1/views/{id}", s.configLimiter.Middleware(s.unscoped(s.handleUpdateSavedView)))
+	m.HandleFunc("DELETE /api/v1/views/{id}", s.configLimiter.Middleware(s.unscoped(s.handleDeleteSavedView)))
+	m.HandleFunc("GET /api/v1/weather", s.scoped(s.handleWeather))
+	m.HandleFunc("GET /api/v1/events", s.scoped(s.handleEventConsole))
+	m.HandleFunc("POST /api/v1/bp-rules/preview", s.configReadLimiter.Middleware(s.scoped(s.handleBPRulePreview)))
 
 	// Nagios Core 4 compatible JSON CGIs (authenticated, contact-scoped, role-redacted).
 	m.HandleFunc("GET /cgi-bin/statusjson.cgi", s.nagiosJSON(statusJSON))
@@ -490,12 +510,12 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/v1/config/validate", s.configLimiter.Middleware(s.unscoped(s.handleValidateConfig)))
 	m.HandleFunc("POST /api/v1/config/migrate", s.configLimiter.Middleware(s.unscoped(s.handleMigrateConfig)))
 	m.HandleFunc("POST /api/v1/config/reload", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleReloadConfig)))
-	m.HandleFunc("GET /api/v1/config/files", s.configReadLimiter.Middleware(s.requireRole(adminOnly, s.handleListConfigFiles)))
-	m.HandleFunc("GET /api/v1/config/file", s.configReadLimiter.Middleware(s.requireRole(adminOnly, s.handleGetConfigFile)))
-	m.HandleFunc("PUT /api/v1/config/file", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleSaveConfigFile)))
-	m.HandleFunc("DELETE /api/v1/config/file", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleDeleteConfigFile)))
+	m.HandleFunc("GET /api/v1/config/files", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleListConfigFiles)))
+	m.HandleFunc("GET /api/v1/config/file", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleGetConfigFile)))
+	m.HandleFunc("PUT /api/v1/config/file", s.configLimiter.Middleware(s.requireConfigEditor(s.handleSaveConfigFile)))
+	m.HandleFunc("DELETE /api/v1/config/file", s.configLimiter.Middleware(s.requireConfigEditor(s.handleDeleteConfigFile)))
 	m.HandleFunc("GET /api/v1/config/revisions", s.configReadLimiter.Middleware(s.requireRole(adminOnly, s.handleListConfigRevisions)))
-	m.HandleFunc("POST /api/v1/config/revisions/{id}/rollback", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleRollbackConfigRevision)))
+	m.HandleFunc("POST /api/v1/config/revisions/{id}/rollback", s.configLimiter.Middleware(s.requireConfigEditor(s.handleRollbackConfigRevision)))
 
 	// Monitoring packs.
 	m.HandleFunc("GET /api/v1/packs", s.unscoped(s.handleListPacks))
@@ -524,6 +544,8 @@ func (s *Server) routes() {
 	// Network discovery (admin-only + rate limited + bounded concurrency).
 	m.HandleFunc("POST /api/v1/discovery/scan", s.discoveryLimiter.Middleware(s.requireRole(adminOnly, s.handleDiscoveryScan)))
 	m.HandleFunc("GET /api/v1/discovery/runs", s.requireRole(adminOnly, s.handleListDiscoveryRuns))
+	m.HandleFunc("GET /api/v1/discovery/rules", s.requireRole(adminOnly, s.handleListDiscoveryRules))
+	m.HandleFunc("POST /api/v1/discovery/analyze", s.discoveryLimiter.Middleware(s.requireRole(adminOnly, s.handleDiscoveryAnalyze)))
 }
 
 func (s *Server) Handler() http.Handler {

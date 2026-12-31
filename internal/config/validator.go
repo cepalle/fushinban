@@ -193,6 +193,12 @@ func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIs
 		if h.LowFlapThreshold < 0 || h.HighFlapThreshold < 0 || h.LowFlapThreshold > h.HighFlapThreshold {
 			pushErr("host:"+name, fmt.Sprintf("invalid flap thresholds (low=%g, high=%g): require 0 <= low <= high", h.LowFlapThreshold, h.HighFlapThreshold))
 		}
+		if h.SLATarget < 0 || h.SLATarget > 100 {
+			pushErr("host:"+name, fmt.Sprintf("invalid sla_target %g: must be between 0 and 100", h.SLATarget))
+		}
+		if h.SLAWarningMargin < 0 || h.SLAWarningMargin > 100 {
+			pushErr("host:"+name, fmt.Sprintf("invalid sla_warning_margin %g: must be between 0 and 100", h.SLAWarningMargin))
+		}
 		validateOptionLetters(h.NotificationOptions, validHostNotifOpts, "notification_options", func() string { return "host:" + name }, pushErr)
 		validateOptionLetters(h.FlapDetectionOptions, validHostStateOpts, "flap_detection_options", func() string { return "host:" + name }, pushErr)
 		validateStalkingOptionLetters(h.StalkingOptions, validHostStateOpts, "stalking_options", func() string { return "host:" + name }, pushErr)
@@ -326,6 +332,12 @@ func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]Validatio
 			}
 		} else if s.ActiveChecksEnabled {
 			pushWarn(getObj(), "active service has neither check_command nor bp_rule")
+		}
+		if s.SLATarget < 0 || s.SLATarget > 100 {
+			pushErr(getObj(), fmt.Sprintf("invalid sla_target %g: must be between 0 and 100", s.SLATarget))
+		}
+		if s.SLAWarningMargin < 0 || s.SLAWarningMargin > 100 {
+			pushErr(getObj(), fmt.Sprintf("invalid sla_warning_margin %g: must be between 0 and 100", s.SLAWarningMargin))
 		}
 		if s.CheckPeriod != "" {
 			if _, ok := cfg.TimePeriod[s.CheckPeriod]; !ok {

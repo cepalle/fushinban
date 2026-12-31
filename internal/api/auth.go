@@ -89,16 +89,17 @@ type sseTicketPersistence interface {
 
 // Claims represents a signed HMAC-SHA256 JWT payload.
 type Claims struct {
-	Sub          int64  `json:"sub"`
-	Username     string `json:"username"`
-	Role         string `json:"role"`
-	DisplayName  string `json:"display_name"`
-	ContactName  string `json:"contact_name,omitempty"`
-	AuthSource   string `json:"as,omitempty"`
-	Iat          int64  `json:"iat"`
-	Nbf          int64  `json:"nbf,omitempty"`
-	Exp          int64  `json:"exp"`
-	TokenVersion int64  `json:"tv,omitempty"`
+	Sub             int64  `json:"sub"`
+	Username        string `json:"username"`
+	Role            string `json:"role"`
+	DisplayName     string `json:"display_name"`
+	ContactName     string `json:"contact_name,omitempty"`
+	CanManageConfig bool   `json:"can_manage_config,omitempty"`
+	AuthSource      string `json:"as,omitempty"`
+	Iat             int64  `json:"iat"`
+	Nbf             int64  `json:"nbf,omitempty"`
+	Exp             int64  `json:"exp"`
+	TokenVersion    int64  `json:"tv,omitempty"`
 }
 
 type jwtHeader struct {
@@ -215,16 +216,17 @@ func (a *AuthManager) IssueTokenWithVersion(u *store.User, tokenVersion int64) (
 		authSource = htpasswdAuthSource
 	}
 	payloadBytes, err := json.Marshal(Claims{
-		Sub:          u.ID,
-		Username:     u.Username,
-		Role:         u.Role,
-		DisplayName:  u.DisplayName,
-		ContactName:  strings.TrimSpace(u.ContactName),
-		AuthSource:   authSource,
-		Iat:          now.Unix(),
-		Nbf:          now.Unix(),
-		Exp:          exp.Unix(),
-		TokenVersion: tokenVersion,
+		Sub:             u.ID,
+		Username:        u.Username,
+		Role:            u.Role,
+		DisplayName:     u.DisplayName,
+		ContactName:     strings.TrimSpace(u.ContactName),
+		CanManageConfig: u.CanManageConfig,
+		AuthSource:      authSource,
+		Iat:             now.Unix(),
+		Nbf:             now.Unix(),
+		Exp:             exp.Unix(),
+		TokenVersion:    tokenVersion,
 	})
 	if err != nil {
 		return "", time.Time{}, err
@@ -809,19 +811,22 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	contactName := strings.TrimSpace(claims.ContactName)
+	canManageConfig := isAdminRole(claims.Role) || claims.CanManageConfig
 	if s.authStore != nil && claims.Sub > 0 {
 		if u, uErr := s.authStore.GetUserByID(r.Context(), claims.Sub); uErr == nil && u != nil {
 			contactName = strings.TrimSpace(u.ContactName)
+			canManageConfig = isAdminRole(u.Role) || u.CanManageConfig
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
 		"user": map[string]any{
-			"id":           claims.Sub,
-			"username":     claims.Username,
-			"role":         claims.Role,
-			"display_name": claims.DisplayName,
-			"contact_name": contactName,
+			"id":                claims.Sub,
+			"username":          claims.Username,
+			"role":              claims.Role,
+			"display_name":      claims.DisplayName,
+			"contact_name":      contactName,
+			"can_manage_config": canManageConfig,
 		},
 	})
 }
@@ -830,17 +835,20 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	claims := currentClaims(r)
 	contactName := strings.TrimSpace(claims.ContactName)
+	canManageConfig := isAdminRole(claims.Role) || claims.CanManageConfig
 	if s.authStore != nil && claims.Sub > 0 {
 		if u, uErr := s.authStore.GetUserByID(r.Context(), claims.Sub); uErr == nil && u != nil {
 			contactName = strings.TrimSpace(u.ContactName)
+			canManageConfig = isAdminRole(u.Role) || u.CanManageConfig
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":           claims.Sub,
-		"username":     claims.Username,
-		"role":         claims.Role,
-		"display_name": claims.DisplayName,
-		"contact_name": contactName,
+		"id":                claims.Sub,
+		"username":          claims.Username,
+		"role":              claims.Role,
+		"display_name":      claims.DisplayName,
+		"contact_name":      contactName,
+		"can_manage_config": canManageConfig,
 	})
 }
 
@@ -922,11 +930,12 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Username    string `json:"username"`
-		Password    string `json:"password"`
-		Role        string `json:"role"`
-		DisplayName string `json:"display_name"`
-		ContactName string `json:"contact_name"`
+		Username        string `json:"username"`
+		Password        string `json:"password"`
+		Role            string `json:"role"`
+		DisplayName     string `json:"display_name"`
+		ContactName     string `json:"contact_name"`
+		CanManageConfig bool   `json:"can_manage_config"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
 		writeDecodeError(w, r, err)
@@ -949,11 +958,12 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := s.authStore.CreateUser(r.Context(), store.User{
-		Username:     req.Username,
-		PasswordHash: string(hash),
-		Role:         req.Role,
-		DisplayName:  req.DisplayName,
-		ContactName:  req.ContactName,
+		Username:        req.Username,
+		PasswordHash:    string(hash),
+		Role:            req.Role,
+		DisplayName:     req.DisplayName,
+		ContactName:     req.ContactName,
+		CanManageConfig: req.CanManageConfig,
 	})
 	if err != nil {
 		s.writeUserStoreError(w, r, err, "", "create user failed")
@@ -978,10 +988,11 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Role        *string `json:"role"`
-		DisplayName *string `json:"display_name"`
-		Password    *string `json:"password"`
-		ContactName *string `json:"contact_name"`
+		Role            *string `json:"role"`
+		DisplayName     *string `json:"display_name"`
+		Password        *string `json:"password"`
+		ContactName     *string `json:"contact_name"`
+		CanManageConfig *bool   `json:"can_manage_config"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
 		writeDecodeError(w, r, err)
@@ -1061,6 +1072,16 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		contactChanged = target.ContactName != updated.ContactName
 	}
+	if req.CanManageConfig != nil {
+		updated, err = s.setUserDelegation(r.Context(), id, *req.CanManageConfig)
+		if err != nil {
+			s.writeUserStoreError(w, r, err, "", "update user delegation flag failed")
+			return
+		}
+		if target.CanManageConfig != updated.CanManageConfig {
+			contactChanged = true
+		}
+	}
 	if contactChanged {
 		if bumper, ok := s.authStore.(TokenVersionBumper); ok {
 			if bumpErr := bumper.BumpUserTokenVersion(r.Context(), id); bumpErr != nil && !errors.Is(bumpErr, store.ErrNotFound) {
@@ -1074,11 +1095,12 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	updated.PasswordHash = ""
 	s.audit(r.Context(), currentClaims(r).Username, "UPDATE_USER", updated.Username, mustJSON(map[string]any{
-		"id":               updated.ID,
-		"role":             updated.Role,
-		"display_name":     updated.DisplayName,
-		"contact_name":     updated.ContactName,
-		"password_changed": passwordHash != "",
+		"id":                updated.ID,
+		"role":              updated.Role,
+		"display_name":      updated.DisplayName,
+		"contact_name":      updated.ContactName,
+		"can_manage_config": updated.CanManageConfig,
+		"password_changed":  passwordHash != "",
 	}))
 	writeJSON(w, http.StatusOK, updated)
 }

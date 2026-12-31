@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/cepalle/shinken-go/internal/cryptobox"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -72,7 +73,7 @@ func (s *Store) applyInitialSyncWithRetry(ctx context.Context, p domain.InitialS
 		if err != nil {
 			return mapPGError(err)
 		}
-		err = applyInitialSyncPreparedTx(ctx, tx, p, epoch, brokSeq, sortedHosts, hostHot, sortedSvcs, svcHot)
+		err = applyInitialSyncPreparedTx(ctx, tx, s.crypto, p, epoch, brokSeq, sortedHosts, hostHot, sortedSvcs, svcHot)
 		if err != nil {
 			_ = tx.Rollback(ctx)
 			if isLongOutputDictFKViolation(err) {
@@ -103,6 +104,7 @@ func (s *Store) applyInitialSyncWithRetry(ctx context.Context, p domain.InitialS
 func applyInitialSyncPreparedTx(
 	ctx context.Context,
 	tx pgx.Tx,
+	box *cryptobox.Box,
 	p domain.InitialSyncPayload,
 	epoch, brokSeq int64,
 	sortedHosts []domain.HostStatus,
@@ -114,22 +116,22 @@ func applyInitialSyncPreparedTx(
 		return err
 	}
 	for _, d := range p.Downtimes {
-		if err := upsertDowntimeExec(ctx, tx.Exec, d); err != nil {
+		if err := upsertDowntimeExec(ctx, tx.Exec, box, d); err != nil {
 			return err
 		}
 	}
 	for _, a := range p.Acknowledgements {
-		if err := upsertAcknowledgementExec(ctx, tx.Exec, a); err != nil {
+		if err := upsertAcknowledgementExec(ctx, tx.Exec, box, a); err != nil {
 			return err
 		}
 	}
 	for _, c := range p.Comments {
-		if err := upsertCommentExec(ctx, tx.Exec, c); err != nil {
+		if err := upsertCommentExec(ctx, tx.Exec, box, c); err != nil {
 			return err
 		}
 	}
 	for _, cd := range p.ContactDowntimes {
-		if err := upsertContactDowntimeExec(ctx, tx.Exec, cd); err != nil {
+		if err := upsertContactDowntimeExec(ctx, tx.Exec, box, cd); err != nil {
 			return err
 		}
 	}
@@ -782,7 +784,7 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 			for i := range activeState.segments {
 				seg := &activeState.segments[i]
 				if seg.initSync != nil {
-					if err := applyInitialSyncPreparedTx(ctx, tx, *seg.initSync, epoch, seg.initSeq, seg.initHosts, seg.initHostHot, seg.initSvcs, seg.initSvcHot); err != nil {
+					if err := applyInitialSyncPreparedTx(ctx, tx, s.crypto, *seg.initSync, epoch, seg.initSeq, seg.initHosts, seg.initHostHot, seg.initSvcs, seg.initSvcHot); err != nil {
 						return err
 					}
 					continue
@@ -1037,7 +1039,7 @@ func (t *txBrokTarget) ApplyInitialSync(ctx context.Context, p domain.InitialSyn
 	if err != nil {
 		return err
 	}
-	return applyInitialSyncPreparedTx(ctx, t.tx, p, t.epoch, t.brokSeq, sh, hh, ss, shh)
+	return applyInitialSyncPreparedTx(ctx, t.tx, t.store.crypto, p, t.epoch, t.brokSeq, sh, hh, ss, shh)
 }
 
 func (t *txBrokTarget) UpsertHostStatus(ctx context.Context, h domain.HostStatus) error {
@@ -1097,7 +1099,11 @@ func (t *txBrokTarget) SyncSchedulerState(ctx context.Context, schedulerName str
 }
 
 func (t *txBrokTarget) AppendStateHistory(ctx context.Context, entry domain.StateHistoryEntry) error {
-	return appendStateHistoryExec(ctx, t.tx.Exec, entry, t.idempSource(), t.epoch, t.brokSeq, 0)
+	var box *cryptobox.Box
+	if t.store.encryptOutputs {
+		box = t.store.crypto
+	}
+	return appendStateHistoryExec(ctx, t.tx.Exec, box, entry, t.idempSource(), t.epoch, t.brokSeq, 0)
 }
 
 func (t *txBrokTarget) InsertPerfdata(ctx context.Context, points []domain.PerfdataPoint) error {
@@ -1128,15 +1134,15 @@ func (t *txBrokTarget) InsertPerfdata(ctx context.Context, points []domain.Perfd
 }
 
 func (t *txBrokTarget) UpsertDowntime(ctx context.Context, d domain.Downtime) error {
-	return upsertDowntimeExec(ctx, t.tx.Exec, d)
+	return upsertDowntimeExec(ctx, t.tx.Exec, t.store.crypto, d)
 }
 
 func (t *txBrokTarget) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error {
-	return upsertAcknowledgementExec(ctx, t.tx.Exec, a)
+	return upsertAcknowledgementExec(ctx, t.tx.Exec, t.store.crypto, a)
 }
 
 func (t *txBrokTarget) UpsertComment(ctx context.Context, c domain.Comment) error {
-	return upsertCommentExec(ctx, t.tx.Exec, c)
+	return upsertCommentExec(ctx, t.tx.Exec, t.store.crypto, c)
 }
 
 func (t *txBrokTarget) DeleteComment(ctx context.Context, id string) error {
@@ -1153,11 +1159,11 @@ func (t *txBrokTarget) UpsertDaemon(ctx context.Context, d domain.DaemonInfo) er
 }
 
 func (t *txBrokTarget) SaveConfigSnapshot(ctx context.Context, snap domain.ConfigSnapshot) error {
-	return saveConfigSnapshotExec(ctx, t.tx.Exec, snap)
+	return saveConfigSnapshotExec(ctx, t.tx.Exec, t.store.crypto, snap)
 }
 
 func (t *txBrokTarget) UpsertContactDowntime(ctx context.Context, d domain.ContactDowntime) error {
-	return upsertContactDowntimeExec(ctx, t.tx.Exec, d)
+	return upsertContactDowntimeExec(ctx, t.tx.Exec, t.store.crypto, d)
 }
 
 func (t *txBrokTarget) UpsertRuntimeOverride(ctx context.Context, o domain.RuntimeOverride) error {

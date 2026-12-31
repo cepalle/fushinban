@@ -58,6 +58,18 @@ const DowntimesPage = lazy(() =>
   import('./pages/DowntimesPage').then((m) => ({ default: m.DowntimesPage })),
 );
 const UsersPage = lazy(() => import('./pages/UsersPage').then((m) => ({ default: m.UsersPage })));
+const PortalsPage = lazy(() =>
+  import('./pages/PortalsPage').then((m) => ({ default: m.PortalsPage })),
+);
+const WeatherPage = lazy(() =>
+  import('./pages/WeatherPage').then((m) => ({ default: m.WeatherPage })),
+);
+const EventConsolePage = lazy(() =>
+  import('./pages/EventConsolePage').then((m) => ({ default: m.EventConsolePage })),
+);
+const BusinessIndicatorsPage = lazy(() =>
+  import('./pages/BusinessIndicatorsPage').then((m) => ({ default: m.BusinessIndicatorsPage })),
+);
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -189,6 +201,38 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
           element={
             <RouteGuard>
               <TacticalOverviewPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="portals"
+          element={
+            <RouteGuard>
+              <PortalsPage user={user} />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="weather"
+          element={
+            <RouteGuard>
+              <WeatherPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="events"
+          element={
+            <RouteGuard>
+              <EventConsolePage user={user} />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="business-indicators"
+          element={
+            <RouteGuard>
+              <BusinessIndicatorsPage />
             </RouteGuard>
           }
         />

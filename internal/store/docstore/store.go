@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/cepalle/shinken-go/internal/cryptobox"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
@@ -29,6 +30,7 @@ var (
 	snapshotTable = Table{Name: "config_snapshots"}
 	revisionTable = Table{Name: "config_revisions", Grouped: true}
 	discoverTable = Table{Name: "discovery_runs"}
+	viewTable     = Table{Name: "saved_views"}
 	oidcTable     = Table{Name: "oidc_states"}
 	ticketTable   = Table{Name: "sse_tickets"}
 
@@ -52,7 +54,7 @@ var (
 func Tables() []Table {
 	return []Table{
 		metaTable, recordTable, changeTable, leaseTable, cursorTable, configTable, daemonTable, snapshotTable, revisionTable,
-		discoverTable, oidcTable, ticketTable, ownerTable, outboxTable, outboxKeyTable, alertStateTable, historyTable,
+		discoverTable, viewTable, oidcTable, ticketTable, ownerTable, outboxTable, outboxKeyTable, alertStateTable, historyTable,
 		notificationTable, auditTable, perfdataTable, hourlyTable, metricTable, eventTable,
 	}
 }
@@ -84,15 +86,19 @@ type Options struct {
 	// Create makes the missing tables.
 	Create             bool
 	DisableOutputCodec bool
+	// EncryptionBox optionally supplies an AES-256-GCM box for encrypting Doc.Body at rest.
+	// When nil, cryptobox.FromEnv() is consulted (SHINKEN_DB_ENCRYPTION_KEY).
+	EncryptionBox *cryptobox.Box
 }
 
 // Store implements store.Store on an Engine.
 type Store struct {
-	eng   Engine
-	codec *outputcodec.Codec
-	live  mirror
-	perf  metricCache
-	bus   eventBus
+	eng    Engine
+	crypto *cryptobox.Box
+	codec  *outputcodec.Codec
+	live   mirror
+	perf   metricCache
+	bus    eventBus
 	// closing collects the mirrors that were replaced.
 	closing sync.WaitGroup
 }
@@ -104,15 +110,48 @@ var (
 
 // Open makes a store of an engine, which it closes at the end, or when it fails.
 func Open(ctx context.Context, eng Engine, opts Options) (*Store, error) {
+	box := opts.EncryptionBox
+	if box == nil {
+		var err error
+		box, err = cryptobox.FromEnv()
+		if err != nil {
+			eng.Close()
+			return nil, fmt.Errorf("init db encryption: %w", err)
+		}
+	}
 	if err := prepare(ctx, eng, opts.Create); err != nil {
 		eng.Close()
 		return nil, err
 	}
-	s := &Store{eng: eng}
+	// Check whether the database already holds encrypted documents.
+	encryptedFlag, _, err := readJSON[bool](ctx, eng, metaTable, metaEncrypted)
+	if err != nil {
+		eng.Close()
+		return nil, err
+	}
+	if encryptedFlag && !box.Enabled() {
+		eng.Close()
+		return nil, fmt.Errorf("the %s database contains encrypted data, but %s is not set", eng.Name(), cryptobox.EnvEncryptionKey)
+	}
+	if box.Enabled() && !encryptedFlag {
+		if err := eng.Update(ctx, func(tx Tx) error {
+			u := newUnit(tx)
+			if err := putJSON(u, metaTable, metaEncrypted, "", true); err != nil {
+				return err
+			}
+			return u.flush(ctx)
+		}); err != nil {
+			eng.Close()
+			return nil, err
+		}
+	}
+	// Wrap with encryptedEngine whenever encryption is enabled (or with nil box to escape literal headers safely).
+	wrapped := &encryptedEngine{base: eng, box: box}
+	s := &Store{eng: wrapped, crypto: box}
 	if !opts.DisableOutputCodec {
 		codec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
 		if err != nil {
-			eng.Close()
+			wrapped.Close()
 			return nil, err
 		}
 		codec.SetLoader(s.GetOutputDictionary)
@@ -120,6 +159,11 @@ func Open(ctx context.Context, eng Engine, opts Options) (*Store, error) {
 	}
 	s.bus.init(rand.Text()) //nolint:contextcheck // lives as long as the store
 	return s, nil
+}
+
+// EncryptionEnabled reports whether at-rest AES-256-GCM encryption is active.
+func (s *Store) EncryptionEnabled() bool {
+	return s != nil && s.crypto.Enabled()
 }
 
 func prepare(ctx context.Context, eng Engine, create bool) error {

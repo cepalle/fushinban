@@ -139,3 +139,58 @@ func (s *Server) handleListDiscoveryRuns(w http.ResponseWriter, r *http.Request)
 	}
 	writeJSON(w, http.StatusOK, nonNilSlice(runs))
 }
+
+func (s *Server) handleListDiscoveryRules(w http.ResponseWriter, r *http.Request) {
+	var rules []domain.DiscoveryRule
+	if s.discoveryRules != nil {
+		fetched, err := s.discoveryRules.GetDiscoveryRules(r.Context())
+		if err != nil {
+			s.writeBadGatewayError(w, r, "failed to fetch discovery rules", err)
+			return
+		}
+		rules = fetched
+	}
+	writeJSON(w, http.StatusOK, nonNilSlice(rules))
+}
+
+func (s *Server) handleDiscoveryAnalyze(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Assets       []discovery.InventoryAsset `json:"assets"`
+		OmitDefaults bool                       `json:"omit_defaults"`
+		Save         bool                       `json:"save"`
+	}
+	if err := decodeJSONWithWriter(w, r, &req); err != nil {
+		writeDecodeError(w, r, err)
+		return
+	}
+	var rules []domain.DiscoveryRule
+	if s.discoveryRules != nil {
+		if fetched, err := s.discoveryRules.GetDiscoveryRules(r.Context()); err == nil {
+			rules = fetched
+		}
+	}
+	actor := currentActor(r)
+	run, err := discovery.AnalyzeInventory(discovery.AnalyzeRequest{
+		Assets:       req.Assets,
+		Rules:        rules,
+		TriggeredBy:  actor,
+		OmitDefaults: req.OmitDefaults,
+	})
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_inventory", err.Error())
+		return
+	}
+	run.Ports = nonNilSlice(run.Ports)
+	run.Results = nonNilSlice(run.Results)
+	if req.Save && s.discoveryStore != nil {
+		if err := s.discoveryStore.SaveDiscoveryRun(r.Context(), run); err != nil {
+			s.writeInternalError(w, r, "save inventory discovery run failed", err)
+			return
+		}
+	}
+	s.audit(r.Context(), actor, "DISCOVERY_ANALYZE", fmt.Sprintf("%d assets", len(req.Assets)), mustJSON(map[string]any{
+		"run_id":      run.ID,
+		"hosts_found": run.HostsFound,
+	}))
+	writeJSON(w, http.StatusOK, run)
+}

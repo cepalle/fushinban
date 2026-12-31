@@ -2694,6 +2694,198 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /api/v1/reports/sla-compliance:
+    get:
+      tags:
+        - Monitoring
+      summary: Evaluate SLA targets and breach alerts
+      operationId: getSLACompliance
+      responses:
+        "200":
+          description: SLA compliance summary, per-object metrics, and breach/warning alerts
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/views:
+    get:
+      tags:
+        - Monitoring
+      summary: List user-owned and shared supervision views (portals, lists, event console, weather)
+      operationId: listSavedViews
+      responses:
+        "200":
+          description: List of saved views
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+    post:
+      tags:
+        - Monitoring
+      summary: Create a saved or shared supervision view
+      operationId: createSavedView
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "201":
+          description: Created saved view
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/views/{id}:
+    get:
+      tags:
+        - Monitoring
+      summary: Get a saved view by ID
+      operationId: getSavedView
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Saved view
+          content:
+            application/json:
+              schema:
+                type: object
+    put:
+      tags:
+        - Monitoring
+      summary: Update a saved view
+      operationId: updateSavedView
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Updated saved view
+          content:
+            application/json:
+              schema:
+                type: object
+    delete:
+      tags:
+        - Monitoring
+      summary: Delete a saved view
+      operationId: deleteSavedView
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Deleted
+
+  /api/v1/weather:
+    get:
+      tags:
+        - Monitoring
+      summary: Service weather tiles grouped by realm, hostgroup, servicegroup, or business impact
+      operationId: getServiceWeather
+      responses:
+        "200":
+          description: Service weather tiles
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/events:
+    get:
+      tags:
+        - Monitoring
+      summary: Unified event console feed (problems, state changes, notifications)
+      operationId: getEventConsole
+      responses:
+        "200":
+          description: Unified events list
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/bp-rules/preview:
+    post:
+      tags:
+        - Monitoring
+      summary: Validate and live-evaluate a bp_rule business indicator expression
+      operationId: previewBPRule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Live bp_rule evaluation and generated configuration block
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/discovery/rules:
+    get:
+      tags:
+        - Discovery
+      summary: List active auto-configuration discovery rules (admin)
+      operationId: listDiscoveryRules
+      responses:
+        "200":
+          description: Discovery rules
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+
+  /api/v1/discovery/analyze:
+    post:
+      tags:
+        - Discovery
+      summary: Auto-assign templates, groups, and services from external inventory JSON (admin)
+      operationId: analyzeDiscoveryInventory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Discovery run generated from inventory assets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DiscoveryRun"
+
 components:
   securitySchemes:
     bearerAuth:
@@ -4217,6 +4409,9 @@ components:
         contact_name:
           type: string
           description: Optional Shinken contact name restricting visibility and actions for non-admin users.
+        can_manage_config:
+          type: boolean
+          description: Allows a non-admin user linked to a contact to edit host/service config files inside their contact scope.
         auth_source:
           type: string
           enum:
@@ -4257,6 +4452,9 @@ components:
         contact_name:
           type: string
           description: Optional Shinken contact name restricting visibility and actions for non-admin users.
+        can_manage_config:
+          type: boolean
+          description: Allows a non-admin user linked to a contact to edit host/service config files inside their contact scope.
 
     LoginRequest:
       type: object

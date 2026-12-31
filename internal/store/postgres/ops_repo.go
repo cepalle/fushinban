@@ -14,17 +14,22 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/cepalle/shinken-go/internal/cryptobox"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 func (s *Store) UpsertDowntime(ctx context.Context, d domain.Downtime) error {
-	return mapPGError(upsertDowntimeExec(ctx, s.pool.Exec, d))
+	return mapPGError(upsertDowntimeExec(ctx, s.pool.Exec, s.crypto, d))
 }
 
-func upsertDowntimeExec(ctx context.Context, execFn execFunc, d domain.Downtime) error {
+func upsertDowntimeExec(ctx context.Context, execFn execFunc, box *cryptobox.Box, d domain.Downtime) error {
 	d, err := store.PrepareDowntime(d, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	comment, err := box.EncryptWithAAD(textenc.SanitizeUTF8(d.Comment), "downtimes|"+textenc.SanitizeUTF8(d.ID)+"|comment")
 	if err != nil {
 		return err
 	}
@@ -44,7 +49,7 @@ func upsertDowntimeExec(ctx context.Context, execFn execFunc, d domain.Downtime)
 			fixed=EXCLUDED.fixed, duration_ns=EXCLUDED.duration_ns, trigger_id=EXCLUDED.trigger_id,
 			triggered_by=EXCLUDED.triggered_by, started_at=EXCLUDED.started_at,
 			propagated=EXCLUDED.propagated, expires_at=EXCLUDED.expires_at
-	`, pg(d.ID), string(d.ObjectType), pg(d.HostName), pg(d.ServiceDesc), pg(d.Author), pg(d.Comment), d.StartTime, d.EndTime, d.Active, d.Cancelled, d.CreatedAt,
+	`, pg(d.ID), string(d.ObjectType), pg(d.HostName), pg(d.ServiceDesc), pg(d.Author), comment, d.StartTime, d.EndTime, d.Active, d.Cancelled, d.CreatedAt,
 		d.Fixed, int64(d.Duration), d.TriggerID, pg(d.TriggeredBy), d.StartedAt, d.Propagated, expiresAt)
 	return mapPGError(err)
 }
@@ -58,7 +63,7 @@ const (
 	downtimePendingSQL = "cancelled = FALSE AND COALESCE(expires_at, end_time) > NOW()"
 )
 
-func scanDowntimes(rows pgx.Rows, out []domain.Downtime) ([]domain.Downtime, error) {
+func scanDowntimes(rows pgx.Rows, box *cryptobox.Box, out []domain.Downtime) ([]domain.Downtime, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var d domain.Downtime
@@ -67,6 +72,7 @@ func scanDowntimes(rows pgx.Rows, out []domain.Downtime) ([]domain.Downtime, err
 			&d.Fixed, &d.Duration, &d.TriggerID, &d.TriggeredBy, &d.StartedAt, &d.Propagated); err != nil {
 			return nil, err
 		}
+		d.Comment = box.DecryptOrPlaceholder(d.Comment, "downtimes|"+d.ID+"|comment")
 		d.ObjectType = domain.ObjectType(obj)
 		out = append(out, d)
 	}
@@ -100,24 +106,28 @@ func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string,
 	if err != nil {
 		return nil, mapPGError(err)
 	}
-	return scanDowntimes(rows, nil)
+	return scanDowntimes(rows, s.crypto, nil)
 }
 
 func (s *Store) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error {
-	return upsertAcknowledgementExec(ctx, s.pool.Exec, a)
+	return upsertAcknowledgementExec(ctx, s.pool.Exec, s.crypto, a)
 }
 
-func upsertAcknowledgementExec(ctx context.Context, execFn execFunc, a domain.Acknowledgement) error {
+func upsertAcknowledgementExec(ctx context.Context, execFn execFunc, box *cryptobox.Box, a domain.Acknowledgement) error {
 	created := a.CreatedAt
 	if created.IsZero() {
 		created = time.Now().UTC()
 	}
 	pg := textenc.SanitizeUTF8
-	_, err := execFn(ctx, `
+	comment, err := box.EncryptWithAAD(pg(a.Comment), "acknowledgements|"+pg(a.ID)+"|comment")
+	if err != nil {
+		return err
+	}
+	_, err = execFn(ctx, `
 		INSERT INTO acknowledgements (id, object_type, host_name, service_desc, author, comment, sticky, persistent, notify, active, created_at, expires_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		ON CONFLICT (id) DO UPDATE SET active=EXCLUDED.active, comment=EXCLUDED.comment, expires_at=EXCLUDED.expires_at
-	`, pg(a.ID), string(a.ObjectType), pg(a.HostName), pg(a.ServiceDesc), pg(a.Author), pg(a.Comment), a.Sticky, a.Persistent, a.Notify, a.Active, created, a.ExpiresAt)
+	`, pg(a.ID), string(a.ObjectType), pg(a.HostName), pg(a.ServiceDesc), pg(a.Author), comment, a.Sticky, a.Persistent, a.Notify, a.Active, created, a.ExpiresAt)
 	return err
 }
 
@@ -156,6 +166,7 @@ func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc 
 		if err := rows.Scan(&a.ID, &obj, &a.HostName, &a.ServiceDesc, &a.Author, &a.Comment, &a.Sticky, &a.Persistent, &a.Notify, &a.Active, &a.CreatedAt, &a.ExpiresAt); err != nil {
 			return nil, err
 		}
+		a.Comment = s.crypto.DecryptOrPlaceholder(a.Comment, "acknowledgements|"+a.ID+"|comment")
 		a.ObjectType = domain.ObjectType(obj)
 		out = append(out, a)
 	}
@@ -163,20 +174,24 @@ func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc 
 }
 
 func (s *Store) UpsertComment(ctx context.Context, c domain.Comment) error {
-	return upsertCommentExec(ctx, s.pool.Exec, c)
+	return upsertCommentExec(ctx, s.pool.Exec, s.crypto, c)
 }
 
-func upsertCommentExec(ctx context.Context, execFn execFunc, c domain.Comment) error {
+func upsertCommentExec(ctx context.Context, execFn execFunc, box *cryptobox.Box, c domain.Comment) error {
 	created := c.CreatedAt
 	if created.IsZero() {
 		created = time.Now().UTC()
 	}
 	pg := textenc.SanitizeUTF8
-	_, err := execFn(ctx, `
+	content, err := box.EncryptWithAAD(pg(c.Content), "comments|"+pg(c.ID)+"|content")
+	if err != nil {
+		return err
+	}
+	_, err = execFn(ctx, `
 		INSERT INTO comments (id, object_type, host_name, service_desc, author, content, persistent, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 		ON CONFLICT (id) DO UPDATE SET content=EXCLUDED.content, persistent=EXCLUDED.persistent
-	`, pg(c.ID), string(c.ObjectType), pg(c.HostName), pg(c.ServiceDesc), pg(c.Author), pg(c.Content), c.Persistent, created)
+	`, pg(c.ID), string(c.ObjectType), pg(c.HostName), pg(c.ServiceDesc), pg(c.Author), content, c.Persistent, created)
 	return err
 }
 
@@ -217,6 +232,7 @@ func (s *Store) ListComments(ctx context.Context, hostName, serviceDesc string) 
 		if err := rows.Scan(&c.ID, &obj, &c.HostName, &c.ServiceDesc, &c.Author, &c.Content, &c.Persistent, &c.CreatedAt); err != nil {
 			return nil, err
 		}
+		c.Content = s.crypto.DecryptOrPlaceholder(c.Content, "comments|"+c.ID+"|content")
 		c.ObjectType = domain.ObjectType(obj)
 		out = append(out, c)
 	}
@@ -267,10 +283,10 @@ func (s *Store) ListDaemons(ctx context.Context) ([]domain.DaemonInfo, error) {
 }
 
 func (s *Store) SaveConfigSnapshot(ctx context.Context, snap domain.ConfigSnapshot) error {
-	return saveConfigSnapshotExec(ctx, s.pool.Exec, snap)
+	return saveConfigSnapshotExec(ctx, s.pool.Exec, s.crypto, snap)
 }
 
-func saveConfigSnapshotExec(ctx context.Context, execFn execFunc, snap domain.ConfigSnapshot) error {
+func saveConfigSnapshotExec(ctx context.Context, execFn execFunc, box *cryptobox.Box, snap domain.ConfigSnapshot) error {
 	loaded := snap.LoadedAt
 	if loaded.IsZero() {
 		loaded = time.Now().UTC()
@@ -279,10 +295,14 @@ func saveConfigSnapshotExec(ctx context.Context, execFn execFunc, snap domain.Co
 	if len(raw) == 0 {
 		raw = json.RawMessage(`{}`)
 	}
-	_, err := execFn(ctx, `
+	encRaw, err := box.EncryptJSONWithAAD(raw, "config_snapshots|"+snap.Hash+"|raw_summary")
+	if err != nil {
+		return err
+	}
+	_, err = execFn(ctx, `
 		INSERT INTO config_snapshots (hash, source, loaded_at, host_count, service_count, command_count, contact_count, realm_count, raw_summary)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-	`, snap.Hash, snap.Source, loaded, snap.HostCount, snap.ServiceCount, snap.CommandCount, snap.ContactCount, snap.RealmCount, raw)
+	`, snap.Hash, snap.Source, loaded, snap.HostCount, snap.ServiceCount, snap.CommandCount, snap.ContactCount, snap.RealmCount, encRaw)
 	return err
 }
 
@@ -298,6 +318,11 @@ func (s *Store) LatestConfigSnapshot(ctx context.Context) (*domain.ConfigSnapsho
 		}
 		return nil, err
 	}
+	dec, err := s.crypto.DecryptJSONWithAAD(snap.RawSummary, "config_snapshots|"+snap.Hash+"|raw_summary")
+	if err != nil {
+		return nil, fmt.Errorf("decrypt config snapshot %d: %w", snap.ID, err)
+	}
+	snap.RawSummary = dec
 	return &snap, nil
 }
 
@@ -311,7 +336,15 @@ func (s *Store) SaveDiscoveryRun(ctx context.Context, run domain.DiscoveryRun) e
 		completed = started
 	}
 	pg := textenc.SanitizeUTF8
-	_, err := s.pool.Exec(ctx, `
+	encCfg, err := s.encryptText(pg(run.GeneratedCfg))
+	if err != nil {
+		return err
+	}
+	encResults, err := s.encryptJSON(json.RawMessage(mustJSON(run.Results, "[]")))
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
 		INSERT INTO discovery_runs (id, targets, ports, triggered_by, started_at, completed_at, hosts_found, results, generated_cfg)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 		ON CONFLICT (id) DO UPDATE SET
@@ -323,7 +356,7 @@ func (s *Store) SaveDiscoveryRun(ctx context.Context, run domain.DiscoveryRun) e
 			hosts_found=EXCLUDED.hosts_found,
 			results=EXCLUDED.results,
 			generated_cfg=EXCLUDED.generated_cfg
-	`, pg(run.ID), pg(run.Targets), mustJSON(run.Ports, "[]"), pg(run.TriggeredBy), started, completed, run.HostsFound, mustJSON(run.Results, "[]"), pg(run.GeneratedCfg))
+	`, pg(run.ID), pg(run.Targets), mustJSON(run.Ports, "[]"), pg(run.TriggeredBy), started, completed, run.HostsFound, encResults, encCfg)
 	return err
 }
 
@@ -353,9 +386,18 @@ func (s *Store) ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.Disc
 		if err := unmarshalJSONB(portsRaw, &run.Ports); err != nil {
 			return nil, fmt.Errorf("decode discovery run %s ports: %w", run.ID, err)
 		}
-		if err := unmarshalJSONB(resultsRaw, &run.Results); err != nil {
+		decResults, err := s.decryptJSON(resultsRaw)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt discovery run %s results: %w", run.ID, err)
+		}
+		if err := unmarshalJSONB(decResults, &run.Results); err != nil {
 			return nil, fmt.Errorf("decode discovery run %s results: %w", run.ID, err)
 		}
+		decCfg, err := s.decryptText(run.GeneratedCfg)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt discovery run %s cfg: %w", run.ID, err)
+		}
+		run.GeneratedCfg = decCfg
 		out = append(out, run)
 	}
 	return out, rows.Err()
@@ -515,7 +557,7 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 		if err != nil {
 			return snap, mapPGError(err)
 		}
-		if snap.Downtimes, err = scanDowntimes(rows, snap.Downtimes); err != nil {
+		if snap.Downtimes, err = scanDowntimes(rows, s.crypto, snap.Downtimes); err != nil {
 			return snap, err
 		}
 	}
@@ -555,6 +597,7 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 				rows.Close()
 				return snap, scanErr
 			}
+			a.Comment = s.crypto.DecryptOrPlaceholder(a.Comment, "acknowledgements|"+a.ID+"|comment")
 			a.ObjectType = domain.ObjectType(obj)
 			snap.Acknowledgements = append(snap.Acknowledgements, a)
 		}
@@ -599,6 +642,7 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 				rows.Close()
 				return snap, scanErr
 			}
+			c.Content = s.crypto.DecryptOrPlaceholder(c.Content, "comments|"+c.ID+"|content")
 			c.ObjectType = domain.ObjectType(obj)
 			snap.Comments = append(snap.Comments, c)
 		}
@@ -632,6 +676,7 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 			rows.Close()
 			return snap, scanErr
 		}
+		cd.Comment = s.crypto.DecryptOrPlaceholder(cd.Comment, "contact_downtimes|"+cd.ID+"|comment")
 		snap.ContactDowntimes = append(snap.ContactDowntimes, cd)
 	}
 	if err := rows.Err(); err != nil {
@@ -710,10 +755,10 @@ func upsertRuntimeOverrideExec(ctx context.Context, execFn execFunc, o domain.Ru
 }
 
 func (s *Store) UpsertContactDowntime(ctx context.Context, d domain.ContactDowntime) error {
-	return mapPGError(upsertContactDowntimeExec(ctx, s.pool.Exec, d))
+	return mapPGError(upsertContactDowntimeExec(ctx, s.pool.Exec, s.crypto, d))
 }
 
-func upsertContactDowntimeExec(ctx context.Context, execFn execFunc, d domain.ContactDowntime) error {
+func upsertContactDowntimeExec(ctx context.Context, execFn execFunc, box *cryptobox.Box, d domain.ContactDowntime) error {
 	if !d.EndTime.After(d.StartTime) {
 		return fmt.Errorf("%w: contact downtime end_time must be after start_time", store.ErrValidation)
 	}
@@ -722,7 +767,11 @@ func upsertContactDowntimeExec(ctx context.Context, execFn execFunc, d domain.Co
 		created = time.Now().UTC()
 	}
 	pg := textenc.SanitizeUTF8
-	_, err := execFn(ctx, `
+	comment, err := box.EncryptWithAAD(pg(d.Comment), "contact_downtimes|"+pg(d.ID)+"|comment")
+	if err != nil {
+		return err
+	}
+	_, err = execFn(ctx, `
 		INSERT INTO contact_downtimes (id, contact_name, author, comment, start_time, end_time, active, cancelled, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 		ON CONFLICT (id) DO UPDATE SET
@@ -733,7 +782,7 @@ func upsertContactDowntimeExec(ctx context.Context, execFn execFunc, d domain.Co
 			end_time=EXCLUDED.end_time,
 			active=EXCLUDED.active,
 			cancelled=EXCLUDED.cancelled
-	`, pg(d.ID), pg(d.ContactName), pg(d.Author), pg(d.Comment), d.StartTime, d.EndTime, d.Active, d.Cancelled, created)
+	`, pg(d.ID), pg(d.ContactName), pg(d.Author), comment, d.StartTime, d.EndTime, d.Active, d.Cancelled, created)
 	return mapPGError(err)
 }
 
@@ -768,6 +817,7 @@ func (s *Store) ListContactDowntimes(ctx context.Context, contactName string, ac
 		if err := rows.Scan(&d.ID, &d.ContactName, &d.Author, &d.Comment, &d.StartTime, &d.EndTime, &d.Active, &d.Cancelled, &d.CreatedAt); err != nil {
 			return nil, err
 		}
+		d.Comment = s.crypto.DecryptOrPlaceholder(d.Comment, "contact_downtimes|"+d.ID+"|comment")
 		out = append(out, d)
 	}
 	return out, rows.Err()
@@ -779,17 +829,29 @@ func (s *Store) SaveConfigRevision(ctx context.Context, rev domain.ConfigRevisio
 		created = time.Now().UTC()
 	}
 	pg := textenc.SanitizeUTF8
+	plainContent := pg(rev.Content)
+	plainPrev := pg(rev.PreviousContent)
+	encContent, err := s.encryptText(plainContent)
+	if err != nil {
+		return nil, err
+	}
+	encPrev, err := s.encryptText(plainPrev)
+	if err != nil {
+		return nil, err
+	}
 	var out domain.ConfigRevision
-	err := s.pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		INSERT INTO config_revisions (path, content, previous_content, author, message, sha256, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		RETURNING id, path, content, previous_content, author, message, sha256, created_at
-	`, pg(rev.Path), pg(rev.Content), pg(rev.PreviousContent), pg(rev.Author), pg(rev.Message), pg(rev.SHA256), created).Scan(
+	`, pg(rev.Path), encContent, encPrev, pg(rev.Author), pg(rev.Message), pg(rev.SHA256), created).Scan(
 		&out.ID, &out.Path, &out.Content, &out.PreviousContent, &out.Author, &out.Message, &out.SHA256, &out.CreatedAt,
 	)
 	if err != nil {
 		return nil, err
 	}
+	out.Content = plainContent
+	out.PreviousContent = plainPrev
 	return &out, nil
 }
 
@@ -830,6 +892,16 @@ func (s *Store) ListConfigRevisions(ctx context.Context, path string, limit int)
 		if err := rows.Scan(&rev.ID, &rev.Path, &rev.Content, &rev.PreviousContent, &rev.Author, &rev.Message, &rev.SHA256, &rev.CreatedAt); err != nil {
 			return nil, err
 		}
+		if dec, err := s.decryptText(rev.Content); err != nil {
+			return nil, fmt.Errorf("decrypt config revision %d content: %w", rev.ID, err)
+		} else {
+			rev.Content = dec
+		}
+		if dec, err := s.decryptText(rev.PreviousContent); err != nil {
+			return nil, fmt.Errorf("decrypt config revision %d previous content: %w", rev.ID, err)
+		} else {
+			rev.PreviousContent = dec
+		}
 		out = append(out, rev)
 	}
 	return out, rows.Err()
@@ -847,6 +919,16 @@ func (s *Store) GetConfigRevision(ctx context.Context, id int64) (*domain.Config
 			return nil, store.ErrNotFound
 		}
 		return nil, err
+	}
+	if dec, err := s.decryptText(rev.Content); err != nil {
+		return nil, fmt.Errorf("decrypt config revision %d content: %w", rev.ID, err)
+	} else {
+		rev.Content = dec
+	}
+	if dec, err := s.decryptText(rev.PreviousContent); err != nil {
+		return nil, fmt.Errorf("decrypt config revision %d previous content: %w", rev.ID, err)
+	} else {
+		rev.PreviousContent = dec
 	}
 	return &rev, nil
 }

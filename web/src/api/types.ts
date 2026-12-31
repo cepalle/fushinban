@@ -20,7 +20,9 @@ export type MigrationSeverity = Schemas['MigrationItem']['severity'];
  * admin user-management endpoints (`User`).
  */
 export type AuthUser = Schemas['UserSummary'] &
-  Partial<Omit<Schemas['User'], keyof Schemas['UserSummary']>>;
+  Partial<Omit<Schemas['User'], keyof Schemas['UserSummary']>> & {
+    can_manage_config?: boolean;
+  };
 
 export type LoginResponse = Omit<Schemas['LoginResponse'], 'user'> & {
   user: AuthUser;
@@ -47,9 +49,13 @@ export type ProblemDetails = Omit<
   errors?: ValidationIssue[];
 };
 
-export type CreateUserRequest = Schemas['CreateUserRequest'];
+export type CreateUserRequest = Schemas['CreateUserRequest'] & {
+  can_manage_config?: boolean;
+};
 
-export type UpdateUserRequest = Schemas['UpdateUserRequest'];
+export type UpdateUserRequest = Schemas['UpdateUserRequest'] & {
+  can_manage_config?: boolean;
+};
 
 export type DiscoveryHostResult = Schemas['DiscoveryHostResult'];
 

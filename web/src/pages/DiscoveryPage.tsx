@@ -17,6 +17,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { ApiError, api } from '../api/client';
+import { enterpriseApi, type InventoryAsset } from '../api/enterprise';
 import { invalidateAfterConfigChange } from '../api/queryKeys';
 import type { AuthUser, DiscoveryRun, ValidationResult } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
@@ -87,6 +88,43 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [applying, setApplying] = useState(false);
   const [applySuccess, setApplySuccess] = useState('');
   const [applyError, setApplyError] = useState('');
+  const [inventoryJson, setInventoryJson] = useState(
+    JSON.stringify(
+      [{ host_name: 'app-01', address: '10.0.1.25', os: 'Ubuntu Linux', open_ports: [22, 443] }],
+      null,
+      2,
+    ),
+  );
+  const [analyzing, setAnalyzing] = useState(false);
+
+  const rulesQuery = useQuery({
+    queryKey: ['discovery-rules'],
+    queryFn: enterpriseApi.listDiscoveryRules,
+    enabled: isAdmin,
+  });
+
+  const handleAnalyzeInventory = async () => {
+    setAnalyzing(true);
+    setScanError('');
+    try {
+      const parsed = JSON.parse(inventoryJson) as InventoryAsset[];
+      if (!Array.isArray(parsed) || parsed.length === 0) {
+        throw new Error('Provide a non-empty JSON array of assets.');
+      }
+      const run = await enterpriseApi.analyzeInventory({
+        assets: parsed,
+        omit_defaults: true,
+        save: true,
+      });
+      setLatestRun(run);
+      setSelectedRunId(run.id);
+      void qc.invalidateQueries({ queryKey: ['discovery-runs'] });
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : 'Inventory analysis failed');
+    } finally {
+      setAnalyzing(false);
+    }
+  };
 
   const allRuns = useMemo(() => {
     const base = persistedRuns ?? [];
@@ -291,6 +329,54 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       </div>
 
       {/* Scan Launcher Form */}
+      {isAdmin && (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3">
+            <h2 className="text-base font-semibold">Auto-Config Rules ({rulesQuery.data?.length ?? 0})</h2>
+            <p className="text-xs text-slate-500">
+              Active discoveryrule directives automatically assign templates, host groups, services, and realms.
+            </p>
+            {(rulesQuery.data?.length ?? 0) === 0 ? (
+              <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-4 text-xs text-slate-500">
+                No discovery rules loaded. Add <code>define discoveryrule</code> blocks in your config to automate template assignment.
+              </div>
+            ) : (
+              <div className="max-h-48 space-y-2 overflow-y-auto text-xs">
+                {rulesQuery.data?.map((r) => (
+                  <div key={r.name} className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-2.5 font-mono">
+                    <div className="font-semibold text-sky-600 dark:text-sky-400">{r.name}</div>
+                    <div className="text-[11px] text-slate-500">
+                      ports: {r.matches_ports?.join(', ') || 'any'}
+                      {r.host_template ? ` · template: ${r.host_template}` : ''}
+                      {r.realm ? ` · realm: ${r.realm}` : ''}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3">
+            <h2 className="text-base font-semibold">Collector / API Inventory Import</h2>
+            <textarea
+              rows={5}
+              value={inventoryJson}
+              onChange={(e) => setInventoryJson(e.target.value)}
+              aria-label="Inventory assets JSON"
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 p-2.5 font-mono text-[11px]"
+            />
+            <button
+              type="button"
+              disabled={analyzing}
+              onClick={() => void handleAnalyzeInventory()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              {analyzing ? 'Analyzing…' : 'Analyze & Auto-Configure'}
+            </button>
+          </div>
+        </div>
+      )}
+
       <form
         onSubmit={(e) => {
           void handleScan(e);

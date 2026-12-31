@@ -121,6 +121,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runMigrate(subArgs, *logDefaults, stdout, stderr)
 	case "db-copy":
 		return runDBCopy(subArgs, *logDefaults, stdout, stderr)
+	case "db-encrypt":
+		return runDBEncrypt(subArgs, *logDefaults, stdout, stderr)
 	case "version":
 		return runVersion(subArgs, stdout, stderr)
 	case "help":
@@ -162,6 +164,7 @@ Subcommands:
   packs              List or install built-in monitoring packs into a config directory
   migrate            Create or update the tables of the database
   db-copy            Copy data between any two supported databases (e.g. SQLite -> PostgreSQL)
+  db-encrypt         Encrypt existing plaintext rows or rotate database encryption keys in place
   version            Print version
 
 Programs of Nagios, also run through a link that has their name:
