@@ -17,7 +17,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
-func importPerfdataLog(ctx context.Context, st store.Store, path string, dryRun bool, seen *boundedLRU, report *LegacyDataImportReport) error {
+func importPerfdataLog(ctx context.Context, st store.Store, path string, dryRun bool, seen *recentHashes, report *LegacyDataImportReport) error {
 	sc, closer, err := openStreamingScanner(path)
 	if err != nil {
 		return fmt.Errorf("open perfdata file %s: %w", path, err)

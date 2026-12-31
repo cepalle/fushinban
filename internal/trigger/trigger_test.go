@@ -472,9 +472,6 @@ func TestEvaluate_AddMetricUpdatesPerfdataRaw(t *testing.T) {
 
 func TestTriggerCache_LazyInit(t *testing.T) {
 	c := newTriggerCache(maxTriggerCacheSize)
-	if c.items != nil || c.order != nil {
-		t.Fatalf("expected lazy nil items/order on unused triggerCache, got items=%v order=%v", c.items != nil, c.order != nil)
-	}
 	if c.len() != 0 {
 		t.Fatalf("expected len() == 0 on unused triggerCache, got %d", c.len())
 	}

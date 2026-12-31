@@ -4,7 +4,6 @@ package migration
 
 import (
 	"bufio"
-	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/lru"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -108,8 +108,8 @@ func ImportLegacyDataWithTime(ctx context.Context, st store.Store, opts LegacyDa
 		return report, err
 	}
 	if len(logPaths) > 0 {
-		seenHist := newBoundedLRU(legacyImportLRUCap)
-		seenNotif := newBoundedLRU(legacyImportLRUCap)
+		seenHist := newRecentHashes()
+		seenNotif := newRecentHashes()
 		for _, p := range logPaths {
 			if err := importNagiosLog(ctx, st, p, opts.DryRun, seenHist, seenNotif, report); err != nil {
 				return report, err
@@ -130,7 +130,7 @@ func ImportLegacyDataWithTime(ctx context.Context, st store.Store, opts LegacyDa
 		return report, err
 	}
 	if len(perfPaths) > 0 || len(whisperPaths) > 0 || len(rrdXMLPaths) > 0 {
-		seenPerf := newBoundedLRU(legacyImportLRUCap)
+		seenPerf := newRecentHashes()
 		for _, p := range perfPaths {
 			if err := importPerfdataLog(ctx, st, p, opts.DryRun, seenPerf, report); err != nil {
 				return report, err
@@ -162,41 +162,19 @@ func ImportLegacyDataWithTime(ctx context.Context, st store.Store, opts LegacyDa
 	return report, nil
 }
 
-// boundedLRU tracks recently seen uint64 idempotency hashes with strictly bounded memory.
-type boundedLRU struct {
-	cap   int
-	ll    *list.List
-	items map[uint64]*list.Element
+// recentHashes is the set of the latest idempotency hashes, bounded in memory.
+type recentHashes struct{ hashes *lru.Cache[uint64, struct{}] }
+
+func newRecentHashes() *recentHashes {
+	return &recentHashes{lru.New[uint64, struct{}](legacyImportLRUCap)}
 }
 
-func newBoundedLRU(capacity int) *boundedLRU {
-	if capacity <= 0 {
-		capacity = legacyImportLRUCap
+func (r *recentHashes) seenOrAdd(hash uint64) bool {
+	_, seen := r.hashes.Get(hash)
+	if !seen {
+		r.hashes.Put(hash, struct{}{})
 	}
-	return &boundedLRU{
-		cap:   capacity,
-		ll:    list.New(),
-		items: make(map[uint64]*list.Element, min(capacity, 1024)),
-	}
-}
-
-func (c *boundedLRU) seenOrAdd(key uint64) bool {
-	if el, ok := c.items[key]; ok {
-		c.ll.MoveToFront(el)
-		return true
-	}
-	el := c.ll.PushFront(key)
-	c.items[key] = el
-	if c.ll.Len() > c.cap {
-		tail := c.ll.Back()
-		if tail != nil {
-			c.ll.Remove(tail)
-			if k, ok := tail.Value.(uint64); ok {
-				delete(c.items, k)
-			}
-		}
-	}
-	return false
+	return seen
 }
 
 func expandInputFiles(inputs []string) ([]string, error) {

@@ -4,8 +4,6 @@ package memory
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -294,52 +292,6 @@ func (s *Store) syncSchedulerStateWithPrepsLocked(schedulerName string, epoch, b
 	return nil
 }
 
-func normalizeServiceSort(sortBy string) string {
-	switch sortBy {
-	case "impact", "state":
-		return sortBy
-	default:
-		return "name"
-	}
-}
-
-type serviceCursor struct {
-	Sort        string `json:"s"`
-	Impact      int    `json:"i"`
-	State       int    `json:"t"`
-	HostName    string `json:"h"`
-	Description string `json:"d"`
-}
-
-func encodeServiceCursor(sortBy string, svc domain.ServiceStatus) string {
-	b, err := json.Marshal(serviceCursor{
-		Sort:        normalizeServiceSort(sortBy),
-		Impact:      int(svc.EffectiveBusinessImpact),
-		State:       int(svc.State),
-		HostName:    svc.HostName,
-		Description: svc.Description,
-	})
-	if err != nil {
-		return ""
-	}
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-func decodeServiceCursor(raw, sortBy string) (serviceCursor, error) {
-	b, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return serviceCursor{}, store.ErrValidation
-	}
-	var c serviceCursor
-	if err := json.Unmarshal(b, &c); err != nil {
-		return serviceCursor{}, store.ErrValidation
-	}
-	if normalizeServiceSort(c.Sort) != normalizeServiceSort(sortBy) {
-		return serviceCursor{}, store.ErrValidation
-	}
-	return c, nil
-}
-
 func serviceStateSeverity(st domain.ServiceState) int {
 	switch st {
 	case domain.ServiceCritical:
@@ -355,7 +307,7 @@ func serviceStateSeverity(st domain.ServiceState) int {
 	}
 }
 
-func serviceAfterCursor(svc domain.ServiceStatus, cur serviceCursor, sortKey string) bool {
+func serviceAfterCursor(svc domain.ServiceStatus, cur store.ServiceCursor, sortKey string) bool {
 	keyAfter := svc.HostName > cur.HostName || (svc.HostName == cur.HostName && svc.Description > cur.Description)
 	switch sortKey {
 	case "impact":
@@ -379,9 +331,9 @@ type serviceSortStub struct {
 	sev    int
 }
 
-func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, hasCursor bool, cur serviceCursor) (out []domain.ServiceStatus, total int, hasMore bool) {
+func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, hasCursor bool, cur store.ServiceCursor) (out []domain.ServiceStatus, total int, hasMore bool) {
 	q := strings.ToLower(f.Query)
-	sortKey := normalizeServiceSort(f.Sort)
+	sortKey := store.NormalizeSort(f.Sort)
 	var filterState domain.ServiceState
 	hasStateFilter := false
 	if f.State != "" {
@@ -527,7 +479,7 @@ func (s *Store) ListServices(ctx context.Context, f store.ServiceFilter) ([]doma
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
-	out, _, _ := s.selectServicesPage(ctx, f, false, serviceCursor{})
+	out, _, _ := s.selectServicesPage(ctx, f, false, store.ServiceCursor{})
 	return out, nil
 }
 
@@ -536,7 +488,7 @@ func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]
 		return nil, 0, err
 	}
 	f.SkipCount = false
-	out, total, _ := s.selectServicesPage(ctx, f, false, serviceCursor{})
+	out, total, _ := s.selectServicesPage(ctx, f, false, store.ServiceCursor{})
 	return out, total, nil
 }
 
@@ -544,23 +496,18 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 	if err := checkCtx(ctx); err != nil {
 		return nil, "", 0, err
 	}
-	sortKey := normalizeServiceSort(f.Sort)
-	var (
-		hasCursor bool
-		cur       serviceCursor
-		err       error
-	)
+	sortKey := store.NormalizeSort(f.Sort)
+	var cur store.ServiceCursor
 	if f.Cursor != "" {
-		cur, err = decodeServiceCursor(f.Cursor, sortKey)
-		if err != nil {
+		var err error
+		if cur, err = store.DecodeServiceCursor(f.Cursor, sortKey); err != nil {
 			return nil, "", 0, err
 		}
-		hasCursor = true
 	}
-	out, total, hasMore := s.selectServicesPage(ctx, f, hasCursor, cur)
+	out, total, hasMore := s.selectServicesPage(ctx, f, f.Cursor != "", cur)
 	var nextCursor string
 	if hasMore && len(out) > 0 {
-		nextCursor = encodeServiceCursor(sortKey, out[len(out)-1])
+		nextCursor = store.EncodeServiceCursor(sortKey, &out[len(out)-1])
 	}
 	return out, nextCursor, total, nil
 }

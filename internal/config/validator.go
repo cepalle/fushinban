@@ -517,7 +517,7 @@ func validateTimePeriods(cfg *CompiledConfig, addErr func(obj, msg string)) {
 			}
 		}
 	}
-	if cycle := detectTimePeriodCycle(cfg.TimePeriod); len(cycle) > 0 {
+	if cycle := detectReferenceCycle(cfg.TimePeriod, func(o domain.TimePeriod) []string { return o.Exclude }); len(cycle) > 0 {
 		addErr("timeperiods", fmt.Sprintf("circular timeperiod exclusion: %s", strings.Join(cycle, " -> ")))
 	}
 }
@@ -645,7 +645,7 @@ func validateGroupsAndRealms(cfg *CompiledConfig, addErr func(obj, msg string)) 
 			}
 		}
 	}
-	if cycle := detectHostGroupCycle(cfg.HostGrp); len(cycle) > 0 {
+	if cycle := detectReferenceCycle(cfg.HostGrp, func(o domain.HostGroup) []string { return o.HostGroupMembers }); len(cycle) > 0 {
 		addErr("hostgroups", fmt.Sprintf("circular hostgroup_members hierarchy: %s", strings.Join(cycle, " -> ")))
 	}
 	for sgName, sg := range cfg.ServiceGrp {
@@ -662,7 +662,7 @@ func validateGroupsAndRealms(cfg *CompiledConfig, addErr func(obj, msg string)) 
 			}
 		}
 	}
-	if cycle := detectServiceGroupCycle(cfg.ServiceGrp); len(cycle) > 0 {
+	if cycle := detectReferenceCycle(cfg.ServiceGrp, func(o domain.ServiceGroup) []string { return o.ServiceGroupMembers }); len(cycle) > 0 {
 		addErr("servicegroups", fmt.Sprintf("circular servicegroup_members hierarchy: %s", strings.Join(cycle, " -> ")))
 	}
 	for cgName, cg := range cfg.ContactGrp {
@@ -679,7 +679,7 @@ func validateGroupsAndRealms(cfg *CompiledConfig, addErr func(obj, msg string)) 
 			}
 		}
 	}
-	if cycle := detectContactGroupCycle(cfg.ContactGrp); len(cycle) > 0 {
+	if cycle := detectReferenceCycle(cfg.ContactGrp, func(o domain.ContactGroup) []string { return o.ContactGroupMembers }); len(cycle) > 0 {
 		addErr("contactgroups", fmt.Sprintf("circular contactgroup_members hierarchy: %s", strings.Join(cycle, " -> ")))
 	}
 	for rName, r := range cfg.Realms {
@@ -691,7 +691,7 @@ func validateGroupsAndRealms(cfg *CompiledConfig, addErr func(obj, msg string)) 
 			}
 		}
 	}
-	if cycle := detectRealmCycle(cfg.Realms); len(cycle) > 0 {
+	if cycle := detectReferenceCycle(cfg.Realms, func(o domain.Realm) []string { return o.RealmMembers }); len(cycle) > 0 {
 		addErr("realms", fmt.Sprintf("circular realm_members hierarchy: %s", strings.Join(cycle, " -> ")))
 	}
 }
@@ -764,7 +764,7 @@ func detectServiceParentCycle(services map[domain.ServiceKey]domain.Service) []s
 	if len(adj) == 0 {
 		return nil
 	}
-	return detectStringGraphCycle(adj, false)
+	return detectStringGraphCycle(adj)
 }
 
 func validateEscalations(cfg *CompiledConfig, addErr func(obj, msg string)) {
@@ -842,10 +842,25 @@ func detectParentCycle(hosts map[string]domain.Host) []string {
 		}
 		sort.Strings(adj[name])
 	}
-	return detectStringGraphCycle(adj, false)
+	return detectStringGraphCycle(adj)
 }
 
-func detectStringGraphCycle(adj map[string][]string, skipSelf bool) []string {
+// detectReferenceCycle looks for a cycle between objects that refer to others by name. An object
+// that refers to itself is not one: this is reported apart.
+func detectReferenceCycle[T any](objects map[string]T, refs func(T) []string) []string {
+	adj := make(map[string][]string, len(objects))
+	for name, o := range objects {
+		for _, ref := range refs(o) {
+			if _, ok := objects[ref]; ok && ref != name {
+				adj[name] = append(adj[name], ref)
+			}
+		}
+		sort.Strings(adj[name])
+	}
+	return detectStringGraphCycle(adj)
+}
+
+func detectStringGraphCycle(adj map[string][]string) []string {
 	state := make(map[string]int, len(adj))
 	var stack []string
 
@@ -854,9 +869,6 @@ func detectStringGraphCycle(adj map[string][]string, skipSelf bool) []string {
 		state[name] = 1
 		stack = append(stack, name)
 		for _, next := range adj[name] {
-			if skipSelf && next == name {
-				continue
-			}
 			if state[next] == 1 {
 				for i, s := range stack {
 					if s == next {
@@ -890,82 +902,6 @@ func detectStringGraphCycle(adj map[string][]string, skipSelf bool) []string {
 	return nil
 }
 
-func detectRealmCycle(realms map[string]domain.Realm) []string {
-	if len(realms) == 0 {
-		return nil
-	}
-	adj := make(map[string][]string, len(realms))
-	for name, r := range realms {
-		for _, m := range r.RealmMembers {
-			if m == name {
-				continue // self-membership reported directly
-			}
-			if _, ok := realms[m]; ok {
-				adj[name] = append(adj[name], m)
-			}
-		}
-		sort.Strings(adj[name])
-	}
-	return detectStringGraphCycle(adj, true)
-}
-
-func detectHostGroupCycle(groups map[string]domain.HostGroup) []string {
-	if len(groups) == 0 {
-		return nil
-	}
-	adj := make(map[string][]string, len(groups))
-	for name, g := range groups {
-		for _, sub := range g.HostGroupMembers {
-			if sub == name {
-				continue // self-membership reported directly
-			}
-			if _, ok := groups[sub]; ok {
-				adj[name] = append(adj[name], sub)
-			}
-		}
-		sort.Strings(adj[name])
-	}
-	return detectStringGraphCycle(adj, true)
-}
-
-func detectServiceGroupCycle(groups map[string]domain.ServiceGroup) []string {
-	if len(groups) == 0 {
-		return nil
-	}
-	adj := make(map[string][]string, len(groups))
-	for name, g := range groups {
-		for _, sub := range g.ServiceGroupMembers {
-			if sub == name {
-				continue // self-membership reported directly
-			}
-			if _, ok := groups[sub]; ok {
-				adj[name] = append(adj[name], sub)
-			}
-		}
-		sort.Strings(adj[name])
-	}
-	return detectStringGraphCycle(adj, true)
-}
-
-func detectContactGroupCycle(groups map[string]domain.ContactGroup) []string {
-	if len(groups) == 0 {
-		return nil
-	}
-	adj := make(map[string][]string, len(groups))
-	for name, g := range groups {
-		for _, sub := range g.ContactGroupMembers {
-			if sub == name {
-				continue // self-membership reported directly
-			}
-			if _, ok := groups[sub]; ok {
-				adj[name] = append(adj[name], sub)
-			}
-		}
-		sort.Strings(adj[name])
-	}
-	return detectStringGraphCycle(adj, true)
-}
-
 func detectHostDepCycle(deps []domain.HostDependency) []string {
 	if len(deps) == 0 {
 		return nil
@@ -977,7 +913,7 @@ func detectHostDepCycle(deps []domain.HostDependency) []string {
 	for k := range adj {
 		sort.Strings(adj[k])
 	}
-	return detectStringGraphCycle(adj, false)
+	return detectStringGraphCycle(adj)
 }
 
 func detectServiceDepCycle(deps []domain.ServiceDependency) []string {
@@ -993,7 +929,7 @@ func detectServiceDepCycle(deps []domain.ServiceDependency) []string {
 	for k := range adj {
 		sort.Strings(adj[k])
 	}
-	return detectStringGraphCycle(adj, false)
+	return detectStringGraphCycle(adj)
 }
 
 func detectBPRuleCycle(services map[domain.ServiceKey]domain.Service) []string {
@@ -1105,24 +1041,5 @@ func detectBPRuleCycle(services map[domain.ServiceKey]domain.Service) []string {
 		sort.Strings(list)
 		adj[from] = list
 	}
-	return detectStringGraphCycle(adj, false)
-}
-
-func detectTimePeriodCycle(periods map[string]domain.TimePeriod) []string {
-	if len(periods) == 0 {
-		return nil
-	}
-	adj := make(map[string][]string, len(periods))
-	for name, tp := range periods {
-		for _, ex := range tp.Exclude {
-			if ex == name {
-				continue // self-exclusion reported directly
-			}
-			if _, ok := periods[ex]; ok {
-				adj[name] = append(adj[name], ex)
-			}
-		}
-		sort.Strings(adj[name])
-	}
-	return detectStringGraphCycle(adj, true)
+	return detectStringGraphCycle(adj)
 }

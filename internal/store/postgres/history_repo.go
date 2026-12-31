@@ -4,7 +4,6 @@ package postgres
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -16,31 +15,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
-
-type timeIDCursor struct {
-	OccurredAt time.Time `json:"t"`
-	ID         int64     `json:"i"`
-}
-
-func encodeTimeIDCursor(ts time.Time, id int64) string {
-	b, err := json.Marshal(timeIDCursor{OccurredAt: ts.UTC(), ID: id})
-	if err != nil {
-		return ""
-	}
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-func decodeTimeIDCursor(raw string) (timeIDCursor, error) {
-	b, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return timeIDCursor{}, store.ErrValidation
-	}
-	var c timeIDCursor
-	if err := json.Unmarshal(b, &c); err != nil || c.OccurredAt.IsZero() {
-		return timeIDCursor{}, store.ErrValidation
-	}
-	return c, nil
-}
 
 func (s *Store) AppendStateHistory(ctx context.Context, entry domain.StateHistoryEntry) error {
 	return appendStateHistoryExec(ctx, s.pool.Exec, entry, nil, 0, 0, 0)
@@ -109,13 +83,13 @@ func buildStateHistoryWhere(f store.HistoryFilter) ([]string, []any) {
 
 const stateHistoryColumns = "id, object_type, host_name, service_desc, state, state_type, attempt, output, occurred_at"
 
-func scanStateHistory(rows pgx.Rows) (domain.StateHistoryEntry, error) {
+func scanStateHistory(row pgx.Row) (domain.StateHistoryEntry, error) {
 	var (
 		e         domain.StateHistoryEntry
 		objType   string
 		stateType int
 	)
-	err := rows.Scan(&e.ID, &objType, &e.HostName, &e.ServiceDesc, &e.State, &stateType, &e.Attempt, &e.Output, &e.OccurredAt)
+	err := row.Scan(&e.ID, &objType, &e.HostName, &e.ServiceDesc, &e.State, &stateType, &e.Attempt, &e.Output, &e.OccurredAt)
 	e.ObjectType, e.StateType = domain.ObjectType(objType), domain.StateType(stateType)
 	return e, err
 }
@@ -150,7 +124,7 @@ func (s *Store) LastStateChanges(ctx context.Context, f store.HistoryFilter, bef
 	conds, args := buildStateHistoryWhere(f)
 	args = append(args, before.UTC())
 	conds = append(conds, "host_name = o.host", "service_desc = o.service", fmt.Sprintf("occurred_at < $%d", len(args)))
-	rows, err := s.pool.Query(ctx, `
+	return queryRows(ctx, s.pool, scanStateHistory, `
 		SELECT `+stateHistoryColumns+`
 		FROM (
 			SELECT name AS host, '' AS service FROM host_states
@@ -162,92 +136,63 @@ func (s *Store) LastStateChanges(ctx context.Context, f store.HistoryFilter, bef
 			ORDER BY occurred_at DESC, id DESC LIMIT 1
 		) last
 		ORDER BY host_name, service_desc`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []domain.StateHistoryEntry
-	for rows.Next() {
-		e, err := scanStateHistory(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
 }
 
-func (s *Store) ListStateHistory(ctx context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, error) {
-	limit := clampHistoryLimit(f.Limit)
-	offset := max(f.Offset, 0)
-	conds, args := buildStateHistoryWhere(f)
-	sql := "SELECT " + stateHistoryColumns + " FROM state_history"
+// historyTable reads one of the tables of history, latest entry first.
+type historyTable[T any] struct {
+	selectSQL string
+	where     func(store.HistoryFilter) (conds []string, args []any)
+	scan      func(pgx.Row) (T, error)
+	position  func(*T) store.HistoryCursor
+}
+
+func (h historyTable[T]) read(ctx context.Context, q rowQuerier, conds []string, args []any, limit, offset int) ([]T, error) {
+	sql := h.selectSQL
 	if len(conds) > 0 {
 		sql += " WHERE " + strings.Join(conds, " AND ")
 	}
-	args = append(args, limit, offset)
-	sql += fmt.Sprintf(" ORDER BY occurred_at DESC, id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-
-	rows, err := s.pool.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []domain.StateHistoryEntry
-	for rows.Next() {
-		e, err := scanStateHistory(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
+	sql, args = appendLimit(sql+" ORDER BY occurred_at DESC, id DESC", args, limit, offset)
+	return queryRows(ctx, q, h.scan, sql, args...)
 }
 
-// ListStateHistoryKeyset performs O(limit) cursor-based pagination over state_history.
-func (s *Store) ListStateHistoryKeyset(ctx context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, string, error) {
-	limit := clampHistoryLimit(f.Limit)
-	conds, args := buildStateHistoryWhere(f)
+func (h historyTable[T]) list(ctx context.Context, q rowQuerier, f store.HistoryFilter) ([]T, error) {
+	conds, args := h.where(f)
+	return h.read(ctx, q, conds, args, clampHistoryLimit(f.Limit), f.Offset)
+}
+
+// keyset reads the page that follows f.Cursor, in a time that only depends on the limit.
+func (h historyTable[T]) keyset(ctx context.Context, q rowQuerier, f store.HistoryFilter) ([]T, string, error) {
+	conds, args := h.where(f)
 	if f.Cursor != "" {
-		cur, err := decodeTimeIDCursor(f.Cursor)
+		cur, err := store.DecodeHistoryCursor(f.Cursor)
 		if err != nil {
 			return nil, "", err
 		}
 		args = append(args, cur.OccurredAt, cur.ID)
 		conds = append(conds, fmt.Sprintf("(occurred_at, id) < ($%d, $%d)", len(args)-1, len(args)))
 	}
-	sql := "SELECT " + stateHistoryColumns + " FROM state_history"
-	if len(conds) > 0 {
-		sql += " WHERE " + strings.Join(conds, " AND ")
-	}
-	args = append(args, limit+1)
-	sql += fmt.Sprintf(" ORDER BY occurred_at DESC, id DESC LIMIT $%d", len(args))
-
-	rows, err := s.pool.Query(ctx, sql, args...)
+	limit := clampHistoryLimit(f.Limit)
+	out, err := h.read(ctx, q, conds, args, limit+1, 0)
 	if err != nil {
 		return nil, "", err
 	}
-	defer rows.Close()
+	out, next := store.CutPage(out, limit, func(e *T) string { return store.EncodeHistoryCursor(h.position(e)) })
+	return out, next, nil
+}
 
-	var out []domain.StateHistoryEntry
-	for rows.Next() {
-		e, err := scanStateHistory(rows)
-		if err != nil {
-			return nil, "", err
-		}
-		out = append(out, e)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, "", err
-	}
-	var nextCursor string
-	if len(out) > limit {
-		out = out[:limit]
-		last := out[len(out)-1]
-		nextCursor = encodeTimeIDCursor(last.OccurredAt, last.ID)
-	}
-	return out, nextCursor, nil
+var stateHistoryTable = historyTable[domain.StateHistoryEntry]{
+	selectSQL: "SELECT " + stateHistoryColumns + " FROM state_history",
+	where:     buildStateHistoryWhere,
+	scan:      scanStateHistory,
+	position:  store.StateChangePosition,
+}
+
+func (s *Store) ListStateHistory(ctx context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, error) {
+	return stateHistoryTable.list(ctx, s.pool, f)
+}
+
+func (s *Store) ListStateHistoryKeyset(ctx context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, string, error) {
+	return stateHistoryTable.keyset(ctx, s.pool, f)
 }
 
 func (s *Store) AppendNotification(ctx context.Context, entry store.NotificationLogEntry) error {
@@ -308,81 +253,24 @@ func buildNotificationWhere(f store.HistoryFilter) ([]string, []any) {
 	return conds, args
 }
 
-func (s *Store) ListNotifications(ctx context.Context, f store.HistoryFilter) ([]store.NotificationLogEntry, error) {
-	limit := clampHistoryLimit(f.Limit)
-	offset := max(f.Offset, 0)
-	conds, args := buildNotificationWhere(f)
-	sql := "SELECT id, object_type, host_name, service_desc, notification_type, state, contact_name, command_name, output, success, occurred_at FROM notifications"
-	if len(conds) > 0 {
-		sql += " WHERE " + strings.Join(conds, " AND ")
-	}
-	args = append(args, limit, offset)
-	sql += fmt.Sprintf(" ORDER BY occurred_at DESC, id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-
-	rows, err := s.pool.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []store.NotificationLogEntry
-	for rows.Next() {
-		var e store.NotificationLogEntry
+var notificationTable = historyTable[store.NotificationLogEntry]{
+	selectSQL: "SELECT id, object_type, host_name, service_desc, notification_type, state, contact_name, command_name, output, success, occurred_at FROM notifications",
+	where:     buildNotificationWhere,
+	scan: func(row pgx.Row) (e store.NotificationLogEntry, err error) {
 		var obj string
-		if err := rows.Scan(&e.ID, &obj, &e.HostName, &e.ServiceDesc, &e.NotificationType, &e.State, &e.ContactName, &e.CommandName, &e.Output, &e.Success, &e.OccurredAt); err != nil {
-			return nil, err
-		}
+		err = row.Scan(&e.ID, &obj, &e.HostName, &e.ServiceDesc, &e.NotificationType, &e.State, &e.ContactName, &e.CommandName, &e.Output, &e.Success, &e.OccurredAt)
 		e.ObjectType = domain.ObjectType(obj)
-		out = append(out, e)
-	}
-	return out, rows.Err()
+		return e, err
+	},
+	position: store.NotificationPosition,
 }
 
-// ListNotificationsKeyset performs O(limit) cursor-based pagination over notifications.
+func (s *Store) ListNotifications(ctx context.Context, f store.HistoryFilter) ([]store.NotificationLogEntry, error) {
+	return notificationTable.list(ctx, s.pool, f)
+}
+
 func (s *Store) ListNotificationsKeyset(ctx context.Context, f store.HistoryFilter) ([]store.NotificationLogEntry, string, error) {
-	limit := clampHistoryLimit(f.Limit)
-	conds, args := buildNotificationWhere(f)
-	if f.Cursor != "" {
-		cur, err := decodeTimeIDCursor(f.Cursor)
-		if err != nil {
-			return nil, "", err
-		}
-		args = append(args, cur.OccurredAt, cur.ID)
-		conds = append(conds, fmt.Sprintf("(occurred_at, id) < ($%d, $%d)", len(args)-1, len(args)))
-	}
-	sql := "SELECT id, object_type, host_name, service_desc, notification_type, state, contact_name, command_name, output, success, occurred_at FROM notifications"
-	if len(conds) > 0 {
-		sql += " WHERE " + strings.Join(conds, " AND ")
-	}
-	args = append(args, limit+1)
-	sql += fmt.Sprintf(" ORDER BY occurred_at DESC, id DESC LIMIT $%d", len(args))
-
-	rows, err := s.pool.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, "", err
-	}
-	defer rows.Close()
-
-	var out []store.NotificationLogEntry
-	for rows.Next() {
-		var e store.NotificationLogEntry
-		var obj string
-		if err := rows.Scan(&e.ID, &obj, &e.HostName, &e.ServiceDesc, &e.NotificationType, &e.State, &e.ContactName, &e.CommandName, &e.Output, &e.Success, &e.OccurredAt); err != nil {
-			return nil, "", err
-		}
-		e.ObjectType = domain.ObjectType(obj)
-		out = append(out, e)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, "", err
-	}
-	var nextCursor string
-	if len(out) > limit {
-		out = out[:limit]
-		last := out[len(out)-1]
-		nextCursor = encodeTimeIDCursor(last.OccurredAt, last.ID)
-	}
-	return out, nextCursor, nil
+	return notificationTable.keyset(ctx, s.pool, f)
 }
 
 func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, details json.RawMessage) error {
@@ -417,75 +305,20 @@ func buildAuditWhere(f store.HistoryFilter) ([]string, []any) {
 	return conds, args
 }
 
-func (s *Store) ListAudit(ctx context.Context, f store.HistoryFilter) ([]domain.AuditEntry, error) {
-	limit := clampHistoryLimit(f.Limit)
-	offset := max(f.Offset, 0)
-	conds, args := buildAuditWhere(f)
-	sql := "SELECT id, actor, action, target, details, occurred_at FROM audit_log"
-	if len(conds) > 0 {
-		sql += " WHERE " + strings.Join(conds, " AND ")
-	}
-	args = append(args, limit, offset)
-	sql += fmt.Sprintf(" ORDER BY occurred_at DESC, id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-
-	rows, err := s.pool.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []domain.AuditEntry
-	for rows.Next() {
-		var e domain.AuditEntry
-		if err := rows.Scan(&e.ID, &e.Actor, &e.Action, &e.Target, &e.Details, &e.OccurredAt); err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
+var auditTable = historyTable[domain.AuditEntry]{
+	selectSQL: "SELECT id, actor, action, target, details, occurred_at FROM audit_log",
+	where:     buildAuditWhere,
+	scan: func(row pgx.Row) (e domain.AuditEntry, err error) {
+		err = row.Scan(&e.ID, &e.Actor, &e.Action, &e.Target, &e.Details, &e.OccurredAt)
+		return e, err
+	},
+	position: store.AuditPosition,
 }
 
-// ListAuditKeyset performs O(limit) cursor-based pagination over audit_log.
+func (s *Store) ListAudit(ctx context.Context, f store.HistoryFilter) ([]domain.AuditEntry, error) {
+	return auditTable.list(ctx, s.pool, f)
+}
+
 func (s *Store) ListAuditKeyset(ctx context.Context, f store.HistoryFilter) ([]domain.AuditEntry, string, error) {
-	limit := clampHistoryLimit(f.Limit)
-	conds, args := buildAuditWhere(f)
-	if f.Cursor != "" {
-		cur, err := decodeTimeIDCursor(f.Cursor)
-		if err != nil {
-			return nil, "", err
-		}
-		args = append(args, cur.OccurredAt, cur.ID)
-		conds = append(conds, fmt.Sprintf("(occurred_at, id) < ($%d, $%d)", len(args)-1, len(args)))
-	}
-	sql := "SELECT id, actor, action, target, details, occurred_at FROM audit_log"
-	if len(conds) > 0 {
-		sql += " WHERE " + strings.Join(conds, " AND ")
-	}
-	args = append(args, limit+1)
-	sql += fmt.Sprintf(" ORDER BY occurred_at DESC, id DESC LIMIT $%d", len(args))
-
-	rows, err := s.pool.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, "", err
-	}
-	defer rows.Close()
-
-	var out []domain.AuditEntry
-	for rows.Next() {
-		var e domain.AuditEntry
-		if err := rows.Scan(&e.ID, &e.Actor, &e.Action, &e.Target, &e.Details, &e.OccurredAt); err != nil {
-			return nil, "", err
-		}
-		out = append(out, e)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, "", err
-	}
-	var nextCursor string
-	if len(out) > limit {
-		out = out[:limit]
-		last := out[len(out)-1]
-		nextCursor = encodeTimeIDCursor(last.OccurredAt, last.ID)
-	}
-	return out, nextCursor, nil
+	return auditTable.keyset(ctx, s.pool, f)
 }

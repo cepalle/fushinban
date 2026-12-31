@@ -417,7 +417,7 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 		if err != nil {
 			return snap, mapPGError(err)
 		}
-		chunkRaw, scanErr := scanRawHostsFromQuery(rows)
+		chunkRaw, scanErr := scanRows(rows, scanHostRaw)
 		if scanErr != nil {
 			return snap, mapPGError(scanErr)
 		}
@@ -466,7 +466,7 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 		if err != nil {
 			return snap, mapPGError(err)
 		}
-		chunkRaw, scanErr := scanRawServicesFromQuery(rows)
+		chunkRaw, scanErr := scanRows(rows, scanServiceRaw)
 		if scanErr != nil {
 			return snap, mapPGError(scanErr)
 		}
