@@ -181,8 +181,10 @@ jobs:
           SHINKEN_TEST_MYSQL_URL: mysql://root:shinken@127.0.0.1:3306/shinken
           SHINKEN_TEST_MARIADB_URL: mariadb://root:shinken@127.0.0.1:3307/shinken
           SHINKEN_TEST_ORACLE_URL: oracle://system:shinken@127.0.0.1:1521/FREEPDB1
-          SHINKEN_TEST_MONGODB_URL: mongodb://127.0.0.1:27017/?replicaSet=rs0
-        run: go test -race -count=1 ./internal/store/docstore/... ./internal/store/database
+          SHINKEN_TEST_MONGODB_URL: mongodb://127.0.0.1:27017/?directConnection=true
+        run: |
+          go test -race -count=1 ./internal/store/docstore/... ./internal/store/database/...
+          go test -race -count=1 -run '^TestOutage' ./internal/daemon/cluster
 
   backend-windows:
     runs-on: windows-latest
