@@ -12,21 +12,21 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
         <div>
           <h2 className="text-base font-semibold">
-            Scan Results · <span className="font-mono text-sky-600 dark:text-sky-400">{run.targets}</span>
+            Scan Results · <span className="font-mono text-sky-700 dark:text-sky-400">{run.targets}</span>
           </h2>
-          <div className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+          <div className="mt-0.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
             run={run.id} · triggered by {run.triggered_by} · ports=[{run.ports.join(', ')}] ·{' '}
             {formatNagiosDate(run.started_at, dateFormat)}
           </div>
         </div>
-        <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono text-xs font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums">
+        <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono text-xs font-semibold text-emerald-800 dark:text-emerald-400 tabular-nums">
           {run.hosts_found} host{run.hosts_found === 1 ? '' : 's'} found
         </span>
       </div>
 
-      <div className="overflow-x-auto">
+      <div tabIndex={0} className="overflow-x-auto">
         <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
+          <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
             <tr>
               <th className="px-4 py-2.5">Host</th>
               <th className="px-4 py-2.5">IP</th>
@@ -39,7 +39,7 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
           <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
             {run.results.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                <td colSpan={6} className="px-4 py-8 text-center text-slate-600 dark:text-slate-400">
                   No responsive hosts discovered for this run.
                 </td>
               </tr>
@@ -52,7 +52,7 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
                   <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-slate-100">
                     {host.hostname || host.address}
                   </td>
-                  <td className="px-4 py-3 font-mono text-slate-500 dark:text-slate-400">
+                  <td className="px-4 py-3 font-mono text-slate-600 dark:text-slate-400">
                     {host.address}
                   </td>
                   <td className="px-4 py-3">
@@ -60,7 +60,7 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
                       {host.open_ports.map((p) => (
                         <span
                           key={p}
-                          className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums"
+                          className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-800 dark:text-emerald-300 tabular-nums"
                         >
                           {p}
                         </span>
@@ -83,7 +83,7 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
                         ))}
                       </div>
                     ) : (
-                      <span className="text-slate-500">—</span>
+                      <span className="text-slate-600 dark:text-slate-400">—</span>
                     )}
                   </td>
                   <td className="px-4 py-3 space-y-1">
@@ -111,7 +111,7 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
                         {host.suggested_services.map((svc) => (
                           <span
                             key={svc}
-                            className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300"
+                            className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-800 dark:text-amber-300"
                           >
                             {svc}
                           </span>
@@ -121,7 +121,7 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
                     {!host.host_template &&
                       (!host.suggested_groups || host.suggested_groups.length === 0) &&
                       (!host.suggested_services || host.suggested_services.length === 0) && (
-                        <span className="text-slate-500">—</span>
+                        <span className="text-slate-600 dark:text-slate-400">—</span>
                       )}
                   </td>
                 </tr>

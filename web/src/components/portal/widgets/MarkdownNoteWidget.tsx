@@ -13,7 +13,7 @@ export const MarkdownNoteWidget: React.FC<{ config: Record<string, unknown> }> =
         if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
           return (
             <div key={i} className="flex gap-1.5">
-              <span className="text-sky-500">•</span>
+              <span className="text-sky-700 dark:text-sky-400">•</span>
               <span>{trimmed.slice(2)}</span>
             </div>
           );

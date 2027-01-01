@@ -11,18 +11,26 @@ import { QueryStateGuard } from '../components/QueryStateGuard';
 import { DowntimeStatusBadge } from '../components/StateBadge';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
-type Tab = 'downtimes' | 'comments' | 'acknowledgements';
+const DOWNTIMES_URL_SCHEMA = {
+  tab: {
+    kind: 'enum',
+    values: ['downtimes', 'comments', 'acknowledgements'],
+    defaultValue: 'downtimes',
+  },
+  host: { kind: 'string' },
+  active: { kind: 'boolean' },
+} as const satisfies UrlFilterSchema;
 
 export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const [dateFormat] = useDateFormat();
   const canOperate = user.role === 'admin' || user.role === 'operator';
-  const [tab, setTab] = useState<Tab>('downtimes');
-  const [hostFilter, setHostFilter] = useState('');
+  const { filters, setFilter } = useUrlSyncedFilters(DOWNTIMES_URL_SCHEMA);
+  const { tab, host: hostFilter, active: activeOnly } = filters;
   const debouncedHostFilter = useDebouncedValue(hostFilter.trim(), 250);
-  const [activeOnly, setActiveOnly] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
@@ -69,7 +77,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Downtimes &amp; Comments</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
             Global view of scheduled maintenance windows, operator comments, and active acknowledgements.
           </p>
         </div>
@@ -88,7 +96,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <div
           role="tablist"
           aria-label="Annotation category"
-          className="flex rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
+          className="flex flex-wrap rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
         >
           {(
             [
@@ -102,9 +110,9 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               type="button"
               role="tab"
               aria-selected={tab === id}
-              onClick={() => setTab(id)}
+              onClick={() => setFilter('tab', id, { replace: false })}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${
-                tab === id ? 'bg-sky-600 text-white' : 'text-slate-500 dark:text-slate-400'
+                tab === id ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
               }`}
             >
               <Icon className="h-3.5 w-3.5" aria-hidden="true" /> {label}
@@ -116,7 +124,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <input
             aria-label="Filter by host"
             value={hostFilter}
-            onChange={(e) => setHostFilter(e.target.value)}
+            onChange={(e) => setFilter('host', e.target.value)}
             placeholder="Filter host…"
             className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 font-mono text-xs"
           />
@@ -125,7 +133,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               <input
                 type="checkbox"
                 checked={activeOnly}
-                onChange={(e) => setActiveOnly(e.target.checked)}
+                onChange={(e) => setFilter('active', e.target.checked)}
               />
               Active only
             </label>
@@ -143,9 +151,9 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           title="Unable to load downtimes"
           onRetry={() => void downtimesQuery.refetch()}
         >
-          <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
+          <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
+            <table className="w-full min-w-[760px] text-left text-xs">
+              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5">Target</th>
                   <th className="px-4 py-2.5">Status</th>
@@ -158,14 +166,14 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               <tbody className="font-mono">
                 {downtimesQuery.data?.length === 0 ? (
                   <tr>
-                    <td colSpan={canOperate ? 6 : 5} className="py-10 text-center font-sans text-slate-500">
+                    <td colSpan={canOperate ? 6 : 5} className="py-10 text-center font-sans text-slate-600 dark:text-slate-400">
                       No downtimes found.
                     </td>
                   </tr>
                 ) : (
                   downtimesQuery.data?.map((dt) => (
                     <tr key={dt.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                      <td className="px-4 py-2.5 font-semibold text-sky-600 dark:text-sky-400">
+                      <td className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
                         {dt.host_name}
                         {dt.service_desc ? ` / ${dt.service_desc}` : ''}
                       </td>
@@ -177,7 +185,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         />
                       </td>
                       <td className="px-4 py-2.5">{dt.author}</td>
-                      <td className="px-4 py-2.5 text-slate-500 tabular-nums">
+                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
                         {formatNagiosDate(dt.start_time, dateFormat)} →{' '}
                         {formatNagiosDate(dt.end_time, dateFormat)}
                       </td>
@@ -195,7 +203,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                                   api.cancelDowntime(dt.id, dt.host_name),
                                 )
                               }
-                              className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-600 dark:text-rose-300 disabled:opacity-50"
+                              className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-800 dark:text-rose-300 disabled:opacity-50"
                             >
                               <XCircle className="h-3 w-3" /> Cancel
                             </button>
@@ -221,9 +229,9 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           title="Unable to load comments"
           onRetry={() => void commentsQuery.refetch()}
         >
-          <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
+          <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
+            <table className="w-full min-w-[760px] text-left text-xs">
+              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5">Target</th>
                   <th className="px-4 py-2.5">Author</th>
@@ -235,19 +243,19 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               <tbody className="font-mono">
                 {commentsQuery.data?.length === 0 ? (
                   <tr>
-                    <td colSpan={canOperate ? 5 : 4} className="py-10 text-center font-sans text-slate-500">
+                    <td colSpan={canOperate ? 5 : 4} className="py-10 text-center font-sans text-slate-600 dark:text-slate-400">
                       No comments found.
                     </td>
                   </tr>
                 ) : (
                   commentsQuery.data?.map((c) => (
                     <tr key={c.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                      <td className="px-4 py-2.5 font-semibold text-sky-600 dark:text-sky-400">
+                      <td className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
                         {c.host_name}
                         {c.service_desc ? ` / ${c.service_desc}` : ''}
                       </td>
                       <td className="px-4 py-2.5">{c.author}</td>
-                      <td className="px-4 py-2.5 text-slate-500 tabular-nums">
+                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
                         {formatNagiosDate(c.created_at, dateFormat)}
                       </td>
                       <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">{c.content}</td>
@@ -261,7 +269,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                                 api.deleteComment(c.id, c.host_name ?? ''),
                               )
                             }
-                            className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-600 dark:text-rose-300 disabled:opacity-50"
+                            className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-800 dark:text-rose-300 disabled:opacity-50"
                           >
                             <Trash2 className="h-3 w-3" /> Delete
                           </button>
@@ -286,9 +294,9 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           title="Unable to load acknowledgements"
           onRetry={() => void acksQuery.refetch()}
         >
-          <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
+          <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
+            <table className="w-full min-w-[760px] text-left text-xs">
+              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5">Target</th>
                   <th className="px-4 py-2.5">Author</th>
@@ -300,19 +308,19 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               <tbody className="font-mono">
                 {acksQuery.data?.length === 0 ? (
                   <tr>
-                    <td colSpan={canOperate ? 5 : 4} className="py-10 text-center font-sans text-slate-500">
+                    <td colSpan={canOperate ? 5 : 4} className="py-10 text-center font-sans text-slate-600 dark:text-slate-400">
                       No active acknowledgements.
                     </td>
                   </tr>
                 ) : (
                   acksQuery.data?.map((ack) => (
                     <tr key={ack.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                      <td className="px-4 py-2.5 font-semibold text-sky-600 dark:text-sky-400">
+                      <td className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
                         {ack.host_name}
                         {ack.service_desc ? ` / ${ack.service_desc}` : ''}
                       </td>
                       <td className="px-4 py-2.5">{ack.author}</td>
-                      <td className="px-4 py-2.5 text-slate-500 tabular-nums">
+                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
                         {formatNagiosDate(ack.created_at, dateFormat)}
                       </td>
                       <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
@@ -332,7 +340,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                                 ),
                               )
                             }
-                            className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-600 dark:text-rose-300 disabled:opacity-50"
+                            className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-800 dark:text-rose-300 disabled:opacity-50"
                           >
                             <XCircle className="h-3 w-3" /> Remove
                           </button>

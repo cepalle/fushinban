@@ -25,7 +25,7 @@ export const MultiPerfdataWidget: React.FC<{ config: Record<string, unknown> }> 
 
   if (targets.length === 0) {
     return (
-      <div className="text-xs text-slate-500">
+      <div className="text-xs text-slate-600 dark:text-slate-400">
         Configure targets as <code className="font-mono">host/service/metric</code> (one per line)
         to compare multiple objects on one chart.
       </div>
@@ -47,7 +47,7 @@ export const MultiPerfdataWidget: React.FC<{ config: Record<string, unknown> }> 
       onRetry={() => void q.refetch()}
     >
       {geometry === null ? (
-        <div className="text-xs text-slate-500">
+        <div className="text-xs text-slate-600 dark:text-slate-400">
           No perfdata samples recorded in window ({from}).
         </div>
       ) : (
@@ -69,7 +69,7 @@ export const MultiPerfdataWidget: React.FC<{ config: Record<string, unknown> }> 
               />
             ))}
           </svg>
-          <div className="flex flex-wrap gap-3 text-[11px] font-mono text-slate-500">
+          <div className="flex flex-wrap gap-3 text-[11px] font-mono text-slate-600 dark:text-slate-400">
             {series.map((s, idx) => (
               <span key={s.label} className="inline-flex items-center gap-1.5">
                 <span

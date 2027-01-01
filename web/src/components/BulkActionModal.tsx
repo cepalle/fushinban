@@ -29,6 +29,8 @@ export interface BulkDowntimeParams {
 interface Props {
   kind: BulkModalKind;
   count: number;
+  /** Selected objects left out because they have no problem to acknowledge. */
+  skippedCount?: number;
   objectLabel: string;
   busy: boolean;
   onClose: () => void;
@@ -39,6 +41,7 @@ interface Props {
 export const BulkActionModal: React.FC<Props> = ({
   kind,
   count,
+  skippedCount = 0,
   objectLabel,
   busy,
   onClose,
@@ -95,7 +98,6 @@ export const BulkActionModal: React.FC<Props> = ({
       onClose={onClose}
       title={model.tag === 'ack' ? 'Bulk Acknowledge' : 'Bulk Schedule Downtime'}
       subtitle={`${count} selected ${objectLabel}`}
-      variant="dark"
     >
       <form onSubmit={handleSubmit} className="space-y-4">
         {model.tag === 'downtime' && (
@@ -113,7 +115,7 @@ export const BulkActionModal: React.FC<Props> = ({
         )}
 
         <div>
-          <label htmlFor="bulk-note" className="mb-1 block text-xs font-medium text-slate-300">
+          <label htmlFor="bulk-note" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
             Note
           </label>
           <textarea
@@ -123,7 +125,7 @@ export const BulkActionModal: React.FC<Props> = ({
             disabled={busy}
             onChange={(e) => dispatch({ type: 'set_comment', value: e.target.value })}
             placeholder="Reason or ticket reference..."
-            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
           />
         </div>
 
@@ -139,10 +141,16 @@ export const BulkActionModal: React.FC<Props> = ({
           />
         )}
 
+        {skippedCount > 0 && (
+          <p className="text-xs text-slate-600 dark:text-slate-400">
+            {skippedCount} selected {objectLabel} without any problem will be skipped.
+          </p>
+        )}
+
         {model.validationError && (
           <div
             role="alert"
-            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300"
           >
             {model.validationError}
           </div>
@@ -153,14 +161,14 @@ export const BulkActionModal: React.FC<Props> = ({
             type="button"
             disabled={busy}
             onClick={onClose}
-            className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+            className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={busy}
-            className="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+            className="rounded-lg bg-sky-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
           >
             {busy ? 'Applying…' : `Apply to ${count}`}
           </button>

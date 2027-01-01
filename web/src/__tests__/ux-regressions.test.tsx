@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import type React from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { ApiError, api } from '../api/client';
+import type { AuthUser, HostStatus, OverviewStats } from '../api/types';
+import { ConfigFileEditor } from '../components/ConfigFileEditor';
+import { Layout } from '../components/Layout';
+import { ModalDialog } from '../components/ModalDialog';
+import { QueryStateGuard } from '../components/QueryStateGuard';
+import { WallModeButton } from '../components/WallModeButton';
+import { HostDetailPage } from '../pages/HostDetailPage';
+import { HostsPage } from '../pages/HostsPage';
+import { NotFoundPage } from '../pages/NotFoundPage';
+import { ProblemsPage } from '../pages/ProblemsPage';
+import { TacticalOverviewPage } from '../pages/TacticalOverviewPage';
+
+const admin: AuthUser = { id: 1, username: 'admin', role: 'admin', display_name: 'Admin' };
+
+const overview: OverviewStats = {
+  total_hosts: 11,
+  total_services: 3,
+  hosts_by_state: { UP: 8, DOWN: 1, UNREACHABLE: 1, PENDING: 1 },
+  services_by_state: { OK: 2, UNKNOWN: 1 },
+  root_problems: 2,
+  impacted_nodes: 1,
+  unhandled_problems: 2,
+  bp_rule_services: 0,
+  daemons_healthy: 6,
+  daemons_total: 6,
+  top_impacts: [],
+};
+
+function host(name: string, state: HostStatus['state']): HostStatus {
+  return {
+    name,
+    alias: name,
+    address: '10.0.0.1',
+    realm: 'All',
+    state,
+    state_type: 1,
+    attempt: 1,
+    max_attempts: 3,
+    output: 'output',
+    acknowledged: false,
+    in_downtime: false,
+    flapping: false,
+    active_checks_enabled: true,
+    passive_checks_enabled: true,
+    notifications_enabled: true,
+    business_impact: 3,
+    effective_business_impact: 3,
+    is_problem: state === 1,
+    is_impact: false,
+    latency_ms: 1,
+    execution_time_ms: 5,
+    percent_state_change: 0,
+    updated_at: '2026-12-30T10:00:00Z',
+  };
+}
+
+function renderAt(ui: React.ReactElement, path = '/') {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={[path]}>{ui}</MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+const Where: React.FC = () => {
+  const { pathname, search } = useLocation();
+  return <div data-testid="where">{pathname + search}</div>;
+};
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  document.documentElement.classList.remove('fushinban-wall-mode');
+});
+
+describe('ModalDialog', () => {
+  it('stays open when a text selection ends on the backdrop, and closes on a real click there', () => {
+    const onClose = vi.fn();
+    render(
+      <ModalDialog open onClose={onClose} title="Downtime">
+        <input aria-label="Note" />
+      </ModalDialog>,
+    );
+    const backdrop = screen.getByRole('dialog');
+    fireEvent.mouseDown(screen.getByLabelText('Note'));
+    fireEvent.mouseUp(backdrop);
+    fireEvent.click(backdrop);
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.mouseDown(backdrop);
+    fireEvent.click(backdrop);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays open on a backdrop click while busy', () => {
+    const onClose = vi.fn();
+    render(
+      <ModalDialog open busy onClose={onClose} title="Downtime">
+        <p>…</p>
+      </ModalDialog>,
+    );
+    fireEvent.mouseDown(screen.getByRole('dialog'));
+    fireEvent.click(screen.getByRole('dialog'));
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('focuses the first field rather than the close button', () => {
+    // JSDOM has no layout: every element would look hidden.
+    vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockReturnValue(document.body);
+    render(
+      <ModalDialog open onClose={vi.fn()} title="Downtime">
+        <button type="button">2h</button>
+        <textarea aria-label="Note" />
+      </ModalDialog>,
+    );
+    expect(screen.getByLabelText('Note')).toHaveFocus();
+  });
+});
+
+describe('Shell', () => {
+  it('opens no search over another dialog', () => {
+    vi.spyOn(api, 'overview').mockResolvedValue(overview);
+    renderAt(
+      <Routes>
+        <Route element={<Layout user={admin} onLogout={vi.fn()} streamStatus="live" />}>
+          <Route index element={<div>Home</div>} />
+        </Route>
+      </Routes>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'About Fushinban' }));
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    fireEvent.keyDown(window, { key: '/' });
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+    expect(screen.queryByLabelText('Search pages, hosts, and services')).not.toBeInTheDocument();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(screen.getByLabelText('Search pages, hosts, and services')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('titles the tab after the page with the unhandled problems first', async () => {
+    vi.spyOn(api, 'overview').mockResolvedValue(overview);
+    renderAt(
+      <Routes>
+        <Route element={<Layout user={admin} onLogout={vi.fn()} streamStatus="live" />}>
+          <Route path="hosts/:name" element={<div>Host</div>} />
+        </Route>
+      </Routes>,
+      '/hosts/web-01',
+    );
+    await waitFor(() => expect(document.title).toBe('(2) web-01 · Fushinban'));
+    expect(screen.getByTestId('unhandled-problems-badge')).toHaveTextContent('2');
+  });
+
+  it('leaves wall mode on Escape', () => {
+    render(<WallModeButton />);
+    fireEvent.click(screen.getByRole('button', { name: 'Wall Mode' }));
+    expect(document.documentElement).toHaveClass('fushinban-wall-mode');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(document.documentElement).not.toHaveClass('fushinban-wall-mode');
+  });
+
+  it('says that an address leads nowhere', () => {
+    renderAt(<NotFoundPage />, '/hots');
+    expect(screen.getByRole('heading', { name: 'Page not found' })).toBeInTheDocument();
+    expect(screen.getByText('/hots')).toBeInTheDocument();
+  });
+});
+
+describe('QueryStateGuard', () => {
+  it.each([
+    [404, /renamed or removed/],
+    [400, /refused this request/],
+    [429, /until the Broker API recovers/],
+    [503, /until the Broker API recovers/],
+  ])('explains HTTP %i', (status, advice) => {
+    render(
+      <QueryStateGuard isLoading={false} isError error={new ApiError(status, 'message')}>
+        <div />
+      </QueryStateGuard>,
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent(advice);
+  });
+});
+
+describe('Overview', () => {
+  it('accounts for every host and leads to each state', async () => {
+    vi.spyOn(api, 'overview').mockResolvedValue(overview);
+    renderAt(<TacticalOverviewPage />);
+    expect(await screen.findByRole('link', { name: '1 PENDING' })).toHaveAttribute(
+      'href',
+      '/hosts?state=PENDING',
+    );
+    expect(screen.getByRole('link', { name: '1 DOWN' })).toHaveAttribute('href', '/hosts?state=DOWN');
+    expect(screen.getByRole('link', { name: '1 UNKNOWN' })).toHaveAttribute(
+      'href',
+      '/services?state=UNKNOWN',
+    );
+  });
+});
+
+describe('ProblemsPage', () => {
+  it('asks the server to filter and never announces zero problems for an empty search', async () => {
+    const page = vi.spyOn(api, 'problemsPage').mockResolvedValue({ items: [], total: 0, limit: 100 });
+    renderAt(<ProblemsPage user={admin} />, '/problems?q=nothing&realm=US');
+    expect(await screen.findByText(/No root problem matches these filters/)).toBeInTheDocument();
+    expect(screen.queryByText(/Zero root problems/)).not.toBeInTheDocument();
+    expect(page).toHaveBeenCalledWith(expect.objectContaining({ q: 'nothing', realm: 'US' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+    expect(await screen.findByText(/Zero root problems/)).toBeInTheDocument();
+  });
+});
+
+describe('Lost API', () => {
+  it('says that the problems on screen are no longer up to date', async () => {
+    vi.spyOn(api, 'problemsPage')
+      .mockResolvedValueOnce({ items: [], total: 0, limit: 100 })
+      .mockRejectedValue(new TypeError('Failed to fetch'));
+    renderAt(<ProblemsPage user={admin} />, '/problems');
+    await screen.findByText(/Zero root problems/);
+    expect(screen.queryByTestId('query-degraded-banner')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByTestId('query-degraded-banner')).toHaveTextContent(
+      'showing last known snapshot',
+    );
+  });
+});
+
+describe('Hosts', () => {
+  it('comes back to the filtered list from a host', async () => {
+    vi.spyOn(api, 'hostsPage').mockResolvedValue({ items: [host('web-01', 0)], total: 1, limit: 100 });
+    vi.spyOn(api, 'hostDetail').mockRejectedValue(new ApiError(404, 'host not found'));
+    renderAt(
+      <>
+        <Where />
+        <Routes>
+          <Route path="hosts" element={<HostsPage user={admin} />} />
+          <Route path="hosts/:name" element={<HostDetailPage user={admin} />} />
+        </Routes>
+      </>,
+      '/hosts?q=web&state=UP',
+    );
+    fireEvent.click(await screen.findByRole('link', { name: 'web-01' }));
+    expect(screen.getByTestId('where')).toHaveTextContent('/hosts/web-01');
+    fireEvent.click(screen.getByRole('link', { name: 'Back to Hosts' }));
+    expect(screen.getByTestId('where')).toHaveTextContent('/hosts?q=web&state=UP');
+  });
+
+  it('acknowledges only the selected hosts that have a problem', async () => {
+    vi.spyOn(api, 'hostsPage').mockResolvedValue({
+      items: [host('healthy', 0), host('broken', 1), host('pending', 3)],
+      total: 3,
+      limit: 100,
+    });
+    const acknowledge = vi.spyOn(api, 'acknowledge').mockResolvedValue({ ok: true });
+    renderAt(<HostsPage user={admin} />, '/hosts');
+
+    fireEvent.click(await screen.findByLabelText('Select host healthy'));
+    expect(screen.getByRole('button', { name: 'Bulk Ack' })).toBeDisabled();
+
+    fireEvent.click(screen.getByLabelText('Select host broken'));
+    fireEvent.click(screen.getByLabelText('Select host pending'));
+    fireEvent.click(screen.getByRole('button', { name: 'Bulk Ack' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveTextContent('2 selected host(s) without any problem will be skipped.');
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Apply to 1' }));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(acknowledge).toHaveBeenCalledTimes(1));
+    expect(acknowledge).toHaveBeenCalledWith(expect.objectContaining({ host_name: 'broken' }));
+  });
+});
+
+describe('ConfigFileEditor', () => {
+  it('keeps unsaved edits while the editor is off screen, for the same user only', async () => {
+    vi.spyOn(api, 'listConfigFiles').mockResolvedValue({
+      files: [{ path: 'hosts.cfg', sha256: 'abc', size: 4, updated_at: '2026-01-01T00:00:00Z' }],
+    });
+    vi.spyOn(api, 'getConfigFile').mockResolvedValue({
+      path: 'hosts.cfg',
+      sha256: 'abc',
+      size: 4,
+      updated_at: '2026-01-01T00:00:00Z',
+      content: 'old',
+    });
+    vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([]);
+
+    const first = renderAt(<ConfigFileEditor user={admin} />);
+    fireEvent.change(await screen.findByDisplayValue('old'), { target: { value: 'edited' } });
+    expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+    first.unmount();
+
+    const second = renderAt(<ConfigFileEditor user={admin} />);
+    expect(screen.getByDisplayValue('edited')).toBeInTheDocument();
+    second.unmount();
+
+    const other = renderAt(<ConfigFileEditor user={{ ...admin, id: 2, username: 'bob' }} />);
+    expect(await screen.findByDisplayValue('old')).toBeInTheDocument();
+    expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+    other.unmount();
+  });
+});

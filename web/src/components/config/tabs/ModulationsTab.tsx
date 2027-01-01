@@ -15,10 +15,10 @@ export const ModulationsTab: React.FC<Props> = ({ items, counts }) => (
       <span className="rounded bg-sky-500/10 px-2 py-0.5 text-sky-700 dark:text-sky-300">
         Check: {counts.check}
       </span>
-      <span className="rounded bg-amber-500/10 px-2 py-0.5 text-amber-700 dark:text-amber-300">
+      <span className="rounded bg-amber-500/10 px-2 py-0.5 text-amber-800 dark:text-amber-300">
         Result: {counts.result}
       </span>
-      <span className="rounded bg-rose-500/10 px-2 py-0.5 text-rose-700 dark:text-rose-300">
+      <span className="rounded bg-rose-500/10 px-2 py-0.5 text-rose-800 dark:text-rose-300">
         BI: {counts.bi}
       </span>
       <span className="rounded bg-indigo-500/10 px-2 py-0.5 text-indigo-700 dark:text-indigo-300">
@@ -53,7 +53,7 @@ export const ModulationsTab: React.FC<Props> = ({ items, counts }) => (
           <td className="px-4 py-2.5 truncate font-mono font-semibold text-slate-900 dark:text-slate-100">
             {m.name}
           </td>
-          <td className="px-4 py-2.5 truncate font-mono text-slate-500">{m.period}</td>
+          <td className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{m.period}</td>
           <td className="px-4 py-2.5 truncate font-mono text-slate-700 dark:text-slate-300">
             {m.detail || '—'}
           </td>

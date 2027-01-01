@@ -11,6 +11,7 @@ import { BusinessImpactBar, StateBadge } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { WallModeButton } from '../components/WallModeButton';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
+import { objectPath } from '../utils/objectLink';
 
 function readStringField(data: unknown, key: string): string | undefined {
   if (typeof data !== 'object' || data === null) return undefined;
@@ -32,9 +33,9 @@ const LiveBrokStreamPanel: React.FC = () => {
         <Radio className="h-4 w-4 text-emerald-400" aria-hidden="true" />
         <h2 className="text-base font-semibold">Live Brok Stream</h2>
       </div>
-      <div className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
+      <div tabIndex={0} className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
         {events.length === 0 ? (
-          <div className="py-10 text-center text-xs text-slate-500">
+          <div className="py-10 text-center text-xs text-slate-600 dark:text-slate-400">
             Listening for Scheduler events…
           </div>
         ) : (
@@ -50,14 +51,14 @@ const LiveBrokStreamPanel: React.FC = () => {
                 className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 text-xs"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono font-semibold text-sky-600 dark:text-sky-400">
+                  <span className="font-mono font-semibold text-sky-700 dark:text-sky-400">
                     {ev.type}
                   </span>
-                  <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+                  <span className="font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
                     {formatNagiosDate(ev.timestamp, dateFormat)}
                   </span>
                 </div>
-                <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                <div className="mt-0.5 truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
                   {target}
                   {description ? ` / ${description}` : ''}
                 </div>
@@ -81,16 +82,19 @@ export const TacticalOverviewPage: React.FC = () => {
   const hostUp = ov?.hosts_by_state.UP ?? 0;
   const hostDown = ov?.hosts_by_state.DOWN ?? 0;
   const hostUnreach = ov?.hosts_by_state.UNREACHABLE ?? 0;
+  const hostPending = ov?.hosts_by_state.PENDING ?? 0;
   const svcOk = ov?.services_by_state.OK ?? 0;
   const svcWarn = ov?.services_by_state.WARNING ?? 0;
   const svcCrit = ov?.services_by_state.CRITICAL ?? 0;
+  const svcUnknown = ov?.services_by_state.UNKNOWN ?? 0;
+  const svcPending = ov?.services_by_state.PENDING ?? 0;
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Tactical Overview</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
             Real-time health, root-cause separation, and business impact across all realms.
           </p>
         </div>
@@ -108,7 +112,7 @@ export const TacticalOverviewPage: React.FC = () => {
       >
         {ov && (
           <>
-            <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
               <SummaryCard
                 title="Hosts"
                 primary={`${hostUp} / ${ov.total_hosts}`}
@@ -117,16 +121,27 @@ export const TacticalOverviewPage: React.FC = () => {
                 pills={[
                   {
                     label: `${hostDown} DOWN`,
+                    to: '/hosts?state=DOWN',
                     cls: hostDown
-                      ? 'text-rose-500 dark:text-rose-400 bg-rose-500/10'
-                      : 'text-slate-500 bg-slate-200/70 dark:bg-slate-800/40',
+                      ? 'text-rose-800 dark:text-rose-400 bg-rose-500/10'
+                      : 'text-slate-600 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
                   },
                   {
                     label: `${hostUnreach} UNREACH`,
+                    to: '/hosts?state=UNREACHABLE',
                     cls: hostUnreach
-                      ? 'text-violet-500 dark:text-violet-400 bg-violet-500/10'
-                      : 'text-slate-500 bg-slate-200/70 dark:bg-slate-800/40',
+                      ? 'text-violet-700 dark:text-violet-400 bg-violet-500/10'
+                      : 'text-slate-600 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
                   },
+                  ...(hostPending > 0
+                    ? [
+                        {
+                          label: `${hostPending} PENDING`,
+                          to: '/hosts?state=PENDING',
+                          cls: 'text-slate-600 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
+                        },
+                      ]
+                    : []),
                 ]}
               />
               <SummaryCard
@@ -137,16 +152,36 @@ export const TacticalOverviewPage: React.FC = () => {
                 pills={[
                   {
                     label: `${svcWarn} WARN`,
+                    to: '/services?state=WARNING',
                     cls: svcWarn
-                      ? 'text-amber-500 dark:text-amber-400 bg-amber-500/10'
-                      : 'text-slate-500 bg-slate-200/70 dark:bg-slate-800/40',
+                      ? 'text-amber-800 dark:text-amber-400 bg-amber-500/10'
+                      : 'text-slate-600 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
                   },
                   {
                     label: `${svcCrit} CRIT`,
+                    to: '/services?state=CRITICAL',
                     cls: svcCrit
-                      ? 'text-rose-500 dark:text-rose-400 bg-rose-500/10'
-                      : 'text-slate-500 bg-slate-200/70 dark:bg-slate-800/40',
+                      ? 'text-rose-800 dark:text-rose-400 bg-rose-500/10'
+                      : 'text-slate-600 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
                   },
+                  ...(svcUnknown > 0
+                    ? [
+                        {
+                          label: `${svcUnknown} UNKNOWN`,
+                          to: '/services?state=UNKNOWN',
+                          cls: 'text-violet-700 dark:text-violet-400 bg-violet-500/10',
+                        },
+                      ]
+                    : []),
+                  ...(svcPending > 0
+                    ? [
+                        {
+                          label: `${svcPending} PENDING`,
+                          to: '/services?state=PENDING',
+                          cls: 'text-slate-600 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
+                        },
+                      ]
+                    : []),
                 ]}
               />
               <SummaryCard
@@ -157,7 +192,8 @@ export const TacticalOverviewPage: React.FC = () => {
                 pills={[
                   {
                     label: `${ov.impacted_nodes} impacts suppressed`,
-                    cls: 'text-violet-600 dark:text-violet-400 bg-violet-500/10',
+                    to: '/problems',
+                    cls: 'text-violet-700 dark:text-violet-400 bg-violet-500/10',
                   },
                 ]}
               />
@@ -168,28 +204,28 @@ export const TacticalOverviewPage: React.FC = () => {
                 icon={<Cpu className="h-5 w-5 text-indigo-400" aria-hidden="true" />}
                 pills={['Arbiter', 'Sched', 'Poll', 'React', 'Broker', 'Recv'].map((role) => ({
                   label: role,
-                  cls: 'text-slate-500 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
+                  cls: 'text-slate-600 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
                 }))}
               />
             </div>
 
-            <div className="grid gap-6 xl:grid-cols-3">
+            <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
               <div className="xl:col-span-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
                 <div className="mb-4 flex items-center justify-between">
                   <h2 className="text-base font-semibold">Top Root Problems by Business Impact</h2>
-                  <Link to="/problems" className="text-xs font-medium text-sky-500 dark:text-sky-400 hover:underline">
+                  <Link to="/problems" className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline">
                     Open triage view →
                   </Link>
                 </div>
 
                 {ov.top_impacts.length === 0 ? (
-                  <div className="py-10 text-center text-sm text-emerald-500 dark:text-emerald-400">
+                  <div className="py-10 text-center text-sm text-emerald-800 dark:text-emerald-400">
                     All systems healthy — zero active root problems.
                   </div>
                 ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-sm">
-                      <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
+                  <div tabIndex={0} className="overflow-x-auto">
+                    <table className="w-full min-w-[600px] text-left text-sm">
+                      <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                         <tr>
                           <th className="py-2 pr-3">Target</th>
                           <th className="py-2 pr-3">State</th>
@@ -200,17 +236,13 @@ export const TacticalOverviewPage: React.FC = () => {
                       </thead>
                       <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
                         {ov.top_impacts.map((p) => {
-                          const link =
-                            p.object_type === 'host'
-                              ? `/hosts/${encodeURIComponent(p.host_name)}`
-                              : `/services/${encodeURIComponent(p.host_name)}/${encodeURIComponent(p.service_desc || '')}`;
                           return (
                             <tr
                               key={`${p.object_type}-${p.host_name}-${p.service_desc || ''}`}
                               className="hover:bg-slate-50 dark:hover:bg-slate-800/40"
                             >
                               <td className="py-2.5 pr-3 font-mono text-xs">
-                                <Link to={link} className="font-semibold text-sky-600 dark:text-sky-400 hover:underline">
+                                <Link to={objectPath(p.host_name, p.service_desc)} className="font-semibold text-sky-700 dark:text-sky-400 hover:underline">
                                   {p.host_name}
                                   {p.service_desc ? ` / ${p.service_desc}` : ''}
                                 </Link>
@@ -224,10 +256,10 @@ export const TacticalOverviewPage: React.FC = () => {
                                   base={p.business_impact}
                                 />
                               </td>
-                              <td className="py-2.5 pr-3 font-mono text-xs tabular-nums text-violet-500 dark:text-violet-400">
+                              <td className="py-2.5 pr-3 font-mono text-xs tabular-nums text-violet-700 dark:text-violet-400">
                                 {p.impacts?.length ?? 0}
                               </td>
-                              <td className="py-2.5 max-w-[260px] truncate text-xs text-slate-500 dark:text-slate-400">
+                              <td className="py-2.5 max-w-[260px] truncate text-xs text-slate-600 dark:text-slate-400">
                                 {p.output}
                               </td>
                             </tr>
@@ -253,25 +285,32 @@ const SummaryCard: React.FC<{
   primary: string;
   subtitle: string;
   icon: React.ReactNode;
-  pills: Array<{ label: string; cls: string }>;
+  pills: ReadonlyArray<{ label: string; cls: string; to?: string }>;
 }> = ({ title, primary, subtitle, icon, pills }) => (
   <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
     <div className="flex items-center justify-between">
-      <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+      <span className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
         {title}
       </span>
       {icon}
     </div>
     <div className="mt-3 flex items-baseline gap-2">
       <span className="text-3xl font-bold font-mono tabular-nums tracking-tight">{primary}</span>
-      <span className="text-xs text-slate-500 dark:text-slate-400">{subtitle}</span>
+      <span className="text-xs text-slate-600 dark:text-slate-400">{subtitle}</span>
     </div>
     <div className="mt-3 flex flex-wrap gap-1.5">
-      {pills.map((p) => (
-        <span key={p.label} className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-medium ${p.cls}`}>
-          {p.label}
-        </span>
-      ))}
+      {pills.map((p) => {
+        const className = `rounded-md px-2 py-0.5 font-mono text-[10px] font-medium ${p.cls}`;
+        return p.to !== undefined ? (
+          <Link key={p.label} to={p.to} className={`${className} hover:underline`}>
+            {p.label}
+          </Link>
+        ) : (
+          <span key={p.label} className={className}>
+            {p.label}
+          </span>
+        );
+      })}
     </div>
   </div>
 );

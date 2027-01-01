@@ -30,11 +30,11 @@ export const ConfigFileListSidebar: React.FC<Props> = ({
   onRetry,
 }) => (
   <aside className="p-4 space-y-2 bg-slate-50/50 dark:bg-slate-950/40">
-    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
       Managed Files ({files.length})
     </div>
     {!canEditConfig ? (
-      <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
+      <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300">
         Administrator or delegated config editor access required to inspect or edit config files.
       </div>
     ) : (
@@ -49,7 +49,7 @@ export const ConfigFileListSidebar: React.FC<Props> = ({
         onRetry={onRetry}
       >
         {files.length === 0 ? (
-          <div className="py-6 text-center text-xs text-slate-500">
+          <div className="py-6 text-center text-xs text-slate-600 dark:text-slate-400">
             No editable .cfg files found.
           </div>
         ) : (
@@ -69,7 +69,7 @@ export const ConfigFileListSidebar: React.FC<Props> = ({
                   }`}
                 >
                   <div className="truncate font-mono text-xs font-semibold">{f.path}</div>
-                  <div className="mt-0.5 flex items-center justify-between font-mono text-[10px] text-slate-500 tabular-nums">
+                  <div className="mt-0.5 flex items-center justify-between font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
                     <span>{f.size} B</span>
                     <span>{f.sha256.slice(0, 8)}</span>
                   </div>

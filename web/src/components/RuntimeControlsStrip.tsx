@@ -100,8 +100,8 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
               onClick={() => void handleToggle('checks', !activeChecksEnabled)}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
                 activeChecksEnabled
-                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
-                  : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20'
+                  : 'border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-300 hover:bg-rose-500/20'
               }`}
             >
               {activeChecksEnabled ? (
@@ -118,8 +118,8 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
               onClick={() => void handleToggle('notifications', !notificationsEnabled)}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
                 notificationsEnabled
-                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
-                  : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20'
+                  : 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20'
               }`}
             >
               {notificationsEnabled ? (
@@ -137,7 +137,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
                 onClick={() => void handleRawToggle('passive_checks', !passiveChecksEnabled)}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
                   passiveChecksEnabled
-                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20'
                     : 'border-slate-400/40 bg-slate-500/10 text-slate-600 dark:text-slate-300 hover:bg-slate-500/20'
                 }`}
               >
@@ -152,7 +152,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
                 onClick={() => void handleRawToggle('event_handler', !eventHandlerEnabled)}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
                   eventHandlerEnabled
-                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20'
                     : 'border-slate-400/40 bg-slate-500/10 text-slate-600 dark:text-slate-300 hover:bg-slate-500/20'
                 }`}
               >
@@ -161,12 +161,12 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
               </button>
             )}
             <div className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px]">
-              <span className="text-slate-500 dark:text-slate-400">Flap:</span>
+              <span className="text-slate-600 dark:text-slate-400">Flap:</span>
               <button
                 type="button"
                 disabled={busyFeature !== null}
                 onClick={() => void handleRawToggle('flap_detection', true)}
-                className="rounded px-1.5 py-0.5 font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 disabled:opacity-50"
+                className="rounded px-1.5 py-0.5 font-medium text-emerald-800 dark:text-emerald-400 hover:bg-emerald-500/15 disabled:opacity-50"
               >
                 On
               </button>
@@ -174,7 +174,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
                 type="button"
                 disabled={busyFeature !== null}
                 onClick={() => void handleRawToggle('flap_detection', false)}
-                className="rounded px-1.5 py-0.5 font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 disabled:opacity-50"
+                className="rounded px-1.5 py-0.5 font-medium text-rose-800 dark:text-rose-400 hover:bg-rose-500/15 disabled:opacity-50"
               >
                 Off
               </button>
@@ -185,8 +185,8 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
             <span
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium ${
                 activeChecksEnabled
-                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                  : 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-400'
+                  : 'border-rose-500/30 bg-rose-500/10 text-rose-800 dark:text-rose-400'
               }`}
             >
               {activeChecksEnabled ? (
@@ -199,8 +199,8 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
             <span
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium ${
                 notificationsEnabled
-                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                  : 'border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-400'
+                  : 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-400'
               }`}
             >
               {notificationsEnabled ? (
@@ -219,17 +219,17 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
           {hasEventHandler && (
             <div className="flex items-center gap-2">
               <Zap className="h-3.5 w-3.5 text-amber-500 shrink-0" aria-hidden="true" />
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
                 Event Handler
               </span>
-              <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+              <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-800 dark:text-amber-300">
                 {eventHandler}
               </span>
               <span
                 className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
                   eventHandlerEnabled
-                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                    : 'bg-slate-500/15 text-slate-500 dark:text-slate-400'
+                    ? 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-400'
+                    : 'bg-slate-500/15 text-slate-600 dark:text-slate-400'
                 }`}
               >
                 {eventHandlerEnabled ? 'active' : 'disabled'}
@@ -243,7 +243,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
                 className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400 shrink-0"
                 aria-hidden="true"
               />
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
                 Active Modulations
               </span>
               {modulations.map((mod) => (
@@ -262,7 +262,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
+          className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300"
         >
           {error}
         </div>

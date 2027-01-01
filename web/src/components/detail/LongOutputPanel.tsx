@@ -52,6 +52,7 @@ export const LongOutputPanel: React.FC<LongOutputPanelProps> = ({ longOutput, re
         <pre
           id={panelId}
           data-testid="long-output-pre"
+          tabIndex={0}
           className="max-h-80 overflow-auto border-t border-slate-200 dark:border-slate-800 px-3 py-2.5 font-mono text-xs leading-5 whitespace-pre-wrap break-words text-slate-800 dark:text-slate-200"
         >
           {longOutput}

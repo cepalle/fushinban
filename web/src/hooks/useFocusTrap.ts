@@ -11,10 +11,17 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
+const FIELD_SELECTOR = 'input, select, textarea';
+
+/** Whether a modal dialog covers the page: shortcuts of the page are off meanwhile. */
+export function isModalOpen(): boolean {
+  return document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
+}
+
 /**
  * Accessible dialog hook:
  * - Restores focus to the triggering element on close
- * - Focuses the first focusable element inside the container on open
+ * - Focuses the first form field inside the container on open, or else its first focusable element
  * - Traps Tab / Shift+Tab focus within the dialog
  * - Dismisses on Escape key
  */
@@ -43,7 +50,7 @@ export function useFocusTrap(
     };
 
     const focusables = getFocusable();
-    const firstEl = focusables[0];
+    const firstEl = focusables.find((el) => el.matches(FIELD_SELECTOR)) ?? focusables[0];
     if (firstEl) {
       firstEl.focus();
     } else if (container) {

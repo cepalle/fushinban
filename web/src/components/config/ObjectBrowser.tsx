@@ -360,7 +360,7 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
         <div>
           <h2 className="text-base font-semibold">Compiled Object Browser</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
+          <p className="text-xs text-slate-600 dark:text-slate-400">
             Inspect compiled Nagios/Shinken definitions active in the Arbiter snapshot.
           </p>
         </div>
@@ -393,7 +393,7 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
             onClick={() => setActiveTab(tab.id)}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
               activeTab === tab.id
-                ? 'bg-sky-600 text-white shadow-xs'
+                ? 'bg-sky-700 text-white shadow-xs'
                 : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800'
             }`}
           >

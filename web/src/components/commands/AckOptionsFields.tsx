@@ -32,7 +32,7 @@ export const AckOptionsFields: React.FC<AckOptionsFieldsProps> = ({
   disabled = false,
 }) => (
   <div className="space-y-3">
-    <div className="flex flex-wrap gap-4 text-xs text-slate-300">
+    <div className="flex flex-wrap gap-4 text-xs text-slate-700 dark:text-slate-300">
       <label className="flex items-center gap-1.5">
         <input
           type="checkbox"
@@ -63,7 +63,7 @@ export const AckOptionsFields: React.FC<AckOptionsFieldsProps> = ({
     </div>
     {onChangeExpireAt !== undefined && (
       <div>
-        <label htmlFor={expireInputId} className="mb-1 block text-[11px] text-slate-400">
+        <label htmlFor={expireInputId} className="mb-1 block text-[11px] text-slate-600 dark:text-slate-400">
           Expire at (optional, uses ACKNOWLEDGE_*_EXPIRE)
         </label>
         <input
@@ -72,7 +72,7 @@ export const AckOptionsFields: React.FC<AckOptionsFieldsProps> = ({
           value={expireAt ?? ''}
           disabled={disabled}
           onChange={(e) => onChangeExpireAt(e.target.value)}
-          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs"
+          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-mono text-xs"
         />
       </div>
     )}

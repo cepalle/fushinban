@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useMemo, useState } from 'react';
-import type { StateHistoryEntry } from '../../api/types';
+import { useEffect, useMemo, useState } from 'react';
+import type { ObjectType, StateHistoryEntry } from '../../api/types';
 import { buildStateHistoryTimeline } from '../../utils/chartGeometry';
 import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
 import { StateBadge, StateTypePill } from '../StateBadge';
@@ -10,20 +10,40 @@ import { StateBadge, StateTypePill } from '../StateBadge';
 interface Props {
   title: string;
   emptyLabel: string;
+  /** Newest events of the object; those of a host come with the ones of its services. */
   history: StateHistoryEntry[];
+  objectType: ObjectType;
   maxHeightClass?: string;
 }
+
+/** The current state goes on: its bar and its duration follow the clock. */
+const CLOCK_REFRESH_MS = 30_000;
 
 export const StateHistoryCard: React.FC<Props> = ({
   title,
   emptyLabel,
   history,
+  objectType,
   maxHeightClass = 'max-h-64',
 }) => {
   const [dateFormat] = useDateFormat();
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
-  const timeline = useMemo(() => buildStateHistoryTimeline(history), [history]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), CLOCK_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [history]);
+
+  const timeline = useMemo(
+    () =>
+      buildStateHistoryTimeline(
+        history.filter((e) => e.object_type === objectType),
+        nowMs,
+      ),
+    [history, objectType, nowMs],
+  );
   const hovered = hoveredIdx !== null ? timeline.segments[hoveredIdx] : undefined;
 
   return (
@@ -60,7 +80,7 @@ export const StateHistoryCard: React.FC<Props> = ({
               </rect>
             ))}
           </svg>
-          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-slate-500 tabular-nums">
+          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
             <span>{formatNagiosDate(timeline.startMs, dateFormat)}</span>
             {hovered ? (
               <span className="truncate text-slate-700 dark:text-slate-200">
@@ -75,9 +95,9 @@ export const StateHistoryCard: React.FC<Props> = ({
         </div>
       )}
 
-      <div className={`space-y-2 ${maxHeightClass} overflow-y-auto`}>
+      <div tabIndex={0} className={`space-y-2 ${maxHeightClass} overflow-y-auto`}>
         {history.length === 0 ? (
-          <div className="text-xs text-slate-500">{emptyLabel}</div>
+          <div className="text-xs text-slate-600 dark:text-slate-400">{emptyLabel}</div>
         ) : (
           history.map((e) => (
             <div
@@ -88,10 +108,13 @@ export const StateHistoryCard: React.FC<Props> = ({
                 <StateBadge state={e.state} />
                 <StateTypePill stateType={e.state_type} />
                 <span className="truncate font-mono text-slate-700 dark:text-slate-300">
+                  {objectType === 'host' && e.service_desc && (
+                    <span className="font-semibold">{e.service_desc}: </span>
+                  )}
                   {e.output}
                 </span>
               </div>
-              <span className="font-mono text-[10px] text-slate-500 tabular-nums shrink-0">
+              <span className="font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums shrink-0">
                 {formatNagiosDate(e.occurred_at, dateFormat)}
               </span>
             </div>

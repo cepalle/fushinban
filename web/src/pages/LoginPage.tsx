@@ -90,7 +90,7 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
     showOIDC && oidcConfig ? buildOidcLoginUrl(oidcConfig.login_url, returnTo) : '';
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-slate-950 p-4 text-slate-100">
+    <div className="scheme-dark flex min-h-screen items-center justify-center bg-slate-950 p-4 text-slate-100">
       <div className="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900/90 p-7 shadow-2xl">
         <div className="mb-6 flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 shadow-lg">
@@ -150,7 +150,7 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
           <button
             type="submit"
             disabled={busy}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+            className="flex w-full items-center justify-center gap-2 rounded-lg bg-sky-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
           >
             <Lock className="h-4 w-4" aria-hidden="true" />
             {busy ? 'Signing in…' : 'Sign in'}
@@ -161,7 +161,7 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
           <div className="mt-4 space-y-3">
             <div className="relative flex items-center py-1">
               <div className="flex-grow border-t border-slate-800" />
-              <span className="mx-3 shrink-0 text-[11px] uppercase tracking-wider text-slate-500">or</span>
+              <span className="mx-3 shrink-0 text-[11px] uppercase tracking-wider text-slate-400">or</span>
               <div className="flex-grow border-t border-slate-800" />
             </div>
             <a

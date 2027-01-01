@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useMemo, useReducer } from 'react';
+import { useEffect, useMemo, useReducer, useRef } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { FileCode2, FilePlus2, RefreshCw } from 'lucide-react';
 import { ApiError, api, getErrorMessage } from '../api/client';
@@ -11,6 +11,7 @@ import { assertNever } from '../utils/assertNever';
 import { ConfigCodeEditor } from './config/ConfigCodeEditor';
 import { ConfigFileListSidebar } from './config/ConfigFileListSidebar';
 import { ConfigRevisionHistory } from './config/ConfigRevisionHistory';
+import { keepConfigDraft, recallConfigDraft } from './config/configDraftMemory';
 import {
   createInitialConfigEditorModel,
   isConfigEditorDirty,
@@ -24,8 +25,19 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const [model, dispatch] = useReducer(
     updateConfigEditor,
-    undefined,
-    createInitialConfigEditorModel,
+    user.username,
+    (username) => recallConfigDraft(username) ?? createInitialConfigEditorModel(),
+  );
+
+  const latestModelRef = useRef(model);
+  useEffect(() => {
+    latestModelRef.current = model;
+  }, [model]);
+  useEffect(
+    () => () => {
+      keepConfigDraft(user.username, latestModelRef.current);
+    },
+    [user.username],
   );
 
   const {
@@ -214,7 +226,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           <FileCode2 className="h-4 w-4 text-sky-500" aria-hidden="true" />
           <div>
             <h2 className="text-base font-semibold">Config File Editor &amp; Revisions</h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
+            <p className="text-xs text-slate-600 dark:text-slate-400">
               Edit live Arbiter .cfg files with optimistic locking, atomic validation, hot reload,
               line-diff history, and 1-click rollback.
             </p>
@@ -245,7 +257,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
       </div>
 
-      <div className="grid lg:grid-cols-[260px_1fr] divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
+      <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
         <ConfigFileListSidebar
           canEditConfig={canEditConfig}
           files={files}

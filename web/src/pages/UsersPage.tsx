@@ -120,13 +120,13 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       <div className="space-y-6">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Users &amp; RBAC</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
             Role-based access control and operator account management.
           </p>
         </div>
 
         <div className="rounded-2xl border border-amber-500/30 bg-amber-500/5 p-6 flex items-start gap-4">
-          <div className="rounded-xl bg-amber-500/15 p-2.5 text-amber-600 dark:text-amber-400">
+          <div className="rounded-xl bg-amber-500/15 p-2.5 text-amber-800 dark:text-amber-400">
             <ShieldAlert className="h-5 w-5" aria-hidden="true" />
           </div>
           <div className="space-y-2">
@@ -157,20 +157,20 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Users &amp; RBAC</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
             Manage cluster accounts, role-based access levels, and operator credentials.
           </p>
         </div>
         <button
           type="button"
           onClick={() => dispatchModal({ type: 'open_create' })}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-800"
         >
           <UserPlus className="h-3.5 w-3.5" aria-hidden="true" /> New User
         </button>
       </div>
 
-      <div className="grid gap-3 md:grid-cols-3">
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
         {(['admin', 'operator', 'viewer'] as const).map((r) => (
           <div
             key={r}
@@ -180,7 +180,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               <RoleBadge role={r} />
               <span className="font-mono text-lg font-bold tabular-nums">{roleCounts[r]}</span>
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">{ROLE_DESCRIPTIONS[r]}</p>
+            <p className="text-xs text-slate-600 dark:text-slate-400">{ROLE_DESCRIPTIONS[r]}</p>
           </div>
         ))}
       </div>

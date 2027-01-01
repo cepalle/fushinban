@@ -216,7 +216,8 @@ describe('buildStateHistoryTimeline & helpers', () => {
   });
 
   it('sorts entries chronologically, skips invalid dates, and produces bounded percentage segments', () => {
-    expect(buildStateHistoryTimeline([])).toEqual({ segments: [], startMs: 0, endMs: 0 });
+    const nowMs = Date.parse('2026-12-30T13:10:00Z');
+    expect(buildStateHistoryTimeline([], nowMs)).toEqual({ segments: [], startMs: 0, endMs: 0 });
     const tl = buildStateHistoryTimeline([
       {
         id: 2,
@@ -239,14 +240,28 @@ describe('buildStateHistoryTimeline & helpers', () => {
         state_type: 1,
         output: 'Skipped',
       },
-    ]);
+    ], nowMs);
     expect(tl.segments).toHaveLength(2);
     expect(tl.segments[0]?.id).toBe(1);
     expect(tl.segments[0]?.stateTypeLabel).toBe('SOFT');
     expect(tl.segments[0]?.xPct).toBe(0);
     expect(tl.segments[1]?.id).toBe(2);
     expect(tl.segments[1]?.stateTypeLabel).toBe('HARD');
-    expect(tl.endMs).toBeGreaterThan(Date.parse('2026-12-30T10:10:00Z'));
+    // The current state goes on until now, and its duration says so.
+    expect(tl.endMs).toBe(nowMs);
+    expect(tl.segments[1]?.durationLabel).toBe('3h 0m');
+    expect(tl.segments[0]?.durationLabel).toBe('10m');
+  });
+
+  it('draws an event dated after now, from a server whose clock is ahead', () => {
+    const occurred_at = '2026-12-30T10:00:05Z';
+    const tl = buildStateHistoryTimeline(
+      [{ id: 1, occurred_at, state: 'DOWN', state_type: 1, output: '' }],
+      Date.parse('2026-12-30T10:00:00Z'),
+    );
+    expect(tl.endMs).toBe(Date.parse(occurred_at));
+    expect(tl.segments[0]?.xPct).toBe(0);
+    expect(tl.segments[0]?.widthPct).toBeGreaterThan(0);
   });
 });
 

@@ -21,8 +21,8 @@ export const ToastBanner: React.FC<Props> = ({ notice, onDismiss }) => {
       role={isSuccess ? 'status' : 'alert'}
       className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs ${
         isSuccess
-          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-          : 'border-rose-500/45 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+          : 'border-rose-500/45 bg-rose-500/10 text-rose-800 dark:text-rose-300'
       }`}
     >
       <div className="flex items-center gap-2 min-w-0">

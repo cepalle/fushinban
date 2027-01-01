@@ -59,9 +59,9 @@ export const AvailabilityTab: React.FC<Props> = ({
       title="Unable to load availability report"
       onRetry={onRetry}
     >
-      <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
+      <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
         <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
+          <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
             <tr>
               <th className="px-4 py-2.5">Target</th>
               <th className="px-4 py-2.5">SLA %</th>
@@ -76,7 +76,7 @@ export const AvailabilityTab: React.FC<Props> = ({
           <tbody className="font-mono tabular-nums">
             {data?.items.length === 0 ? (
               <tr>
-                <td colSpan={8} className="py-10 text-center font-sans text-slate-500">
+                <td colSpan={8} className="py-10 text-center font-sans text-slate-600 dark:text-slate-400">
                   No monitored objects found in this window.
                 </td>
               </tr>
@@ -94,7 +94,7 @@ export const AvailabilityTab: React.FC<Props> = ({
                 const key = `${item.object_type}:${item.host_name}/${item.service_desc ?? ''}`;
                 return (
                   <tr key={key} className="border-b border-slate-200 dark:border-slate-800/70">
-                    <td className="px-4 py-2.5 font-semibold text-sky-600 dark:text-sky-400">
+                    <td className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
                       {item.host_name}
                       {item.service_desc ? ` / ${item.service_desc}` : ''}
                     </td>
@@ -112,19 +112,19 @@ export const AvailabilityTab: React.FC<Props> = ({
                         />
                       </div>
                     </td>
-                    <td className="px-4 py-2.5 text-emerald-600 dark:text-emerald-400">
+                    <td className="px-4 py-2.5 text-emerald-800 dark:text-emerald-400">
                       {okPct.toFixed(2)}%
                     </td>
-                    <td className="px-4 py-2.5 text-amber-600 dark:text-amber-400">
+                    <td className="px-4 py-2.5 text-amber-800 dark:text-amber-400">
                       {warnPct.toFixed(2)}%
                     </td>
-                    <td className="px-4 py-2.5 text-rose-600 dark:text-rose-400">
+                    <td className="px-4 py-2.5 text-rose-800 dark:text-rose-400">
                       {critPct.toFixed(2)}%
                     </td>
-                    <td className="px-4 py-2.5 text-sky-600 dark:text-sky-400">
+                    <td className="px-4 py-2.5 text-sky-700 dark:text-sky-400">
                       {item.scheduled_downtime_percent.toFixed(2)}%
                     </td>
-                    <td className="px-4 py-2.5 text-slate-500">
+                    <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
                       {item.indeterminate_percent.toFixed(2)}%
                     </td>
                   </tr>

@@ -223,6 +223,11 @@ export interface PaginationParams {
   cursor?: string;
 }
 
+export interface ProblemQueryParams extends PaginationParams {
+  q?: string;
+  realm?: string;
+}
+
 export interface ImpactGraphParams {
   root?: string;
   radius?: number;
@@ -457,8 +462,10 @@ export const api = {
     ),
   problems: (): Promise<ProblemSummary[]> =>
     requestValidated('/api/v1/problems', ProblemSummaryListSchema),
-  problemsPage: (params: PaginationParams = {}): Promise<PaginatedResponse<ProblemSummary>> => {
+  problemsPage: (params: ProblemQueryParams = {}): Promise<PaginatedResponse<ProblemSummary>> => {
     const qs = buildQuery({
+      q: params.q,
+      realm: params.realm,
       limit: params.limit ?? 100,
       cursor: params.cursor,
       envelope: 'true',

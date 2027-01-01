@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useCallback, useEffect, useState } from 'react';
+import { isModalOpen } from './useFocusTrap';
 
 const WALL_MODE_CLASS = 'fushinban-wall-mode';
 
@@ -60,6 +61,19 @@ export function useWallMode(): {
     setWallMode(false);
     syncBrowserFullscreen(false);
   }, []);
+
+  // The browser leaves its own full screen on Escape; without it (refused, or not supported)
+  // the page has to.
+  useEffect(() => {
+    if (!wallMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isModalOpen()) exitWallMode();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [wallMode, exitWallMode]);
 
   const toggleWallMode = useCallback(() => {
     const next = !wallMode;

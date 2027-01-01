@@ -3,12 +3,12 @@
 import type React from 'react';
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useLocation, useParams } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
 import { api, getErrorMessage } from '../api/client';
 import { invalidateObject, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
-import { hostStateName, serviceStateName, type AuthUser } from '../api/types';
+import { hostHasProblem, hostStateName, serviceStateName, type AuthUser } from '../api/types';
 import { BusinessImpactBar, ImpactTag, StateBadge, StateTypePill } from '../components/StateBadge';
 import { CommandModal, type ModalKind } from '../components/CommandModals';
 import { ExtInfoCard } from '../components/ExtInfoCard';
@@ -19,9 +19,11 @@ import { ObjectCommandBar } from '../components/detail/ObjectCommandBar';
 import { LongOutputPanel } from '../components/detail/LongOutputPanel';
 import { PerfdataPanel, type PerfdataRange } from '../components/detail/PerfdataPanel';
 import { StateHistoryCard } from '../components/detail/StateHistoryCard';
+import { graphNodePath, listReturnPath } from '../utils/objectLink';
 
 export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const { name = '' } = useParams();
+  const location = useLocation();
   const qc = useQueryClient();
   const [selectedMetric, setSelectedMetric] = useState('');
   const [range, setRange] = useState<PerfdataRange>('1h');
@@ -77,8 +79,8 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   return (
     <div className="space-y-6">
       <Link
-        to="/hosts"
-        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-sky-500"
+        to={listReturnPath('/hosts', location.state)}
+        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-sky-500"
       >
         <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" /> Back to Hosts
       </Link>
@@ -111,7 +113,7 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         base={h.business_impact}
                       />
                     </div>
-                    <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                    <div className="font-mono text-xs text-slate-600 dark:text-slate-400">
                       {h.alias} · {h.address} · realm={h.realm} · attempt {h.attempt}/{h.max_attempts}
                     </div>
                     <div className="rounded-lg bg-slate-100 dark:bg-slate-950 px-3 py-2 font-mono text-xs text-slate-800 dark:text-slate-200">
@@ -119,17 +121,26 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     </div>
                     <LongOutputPanel longOutput={h.long_output} resetKey={h.name} />
                     {h.source_problems && h.source_problems.length > 0 && (
-                      <div className="text-xs text-violet-500 dark:text-violet-400">
+                      <div className="text-xs text-violet-700 dark:text-violet-400">
                         Caused by root problem:{' '}
-                        <span className="font-mono font-semibold">
-                          {h.source_problems.join(', ')}
-                        </span>
+                        {h.source_problems.map((node, i) => (
+                          <span key={node}>
+                            {i > 0 && ', '}
+                            <Link
+                              to={graphNodePath(node)}
+                              className="font-mono font-semibold underline"
+                            >
+                              {node}
+                            </Link>
+                          </span>
+                        ))}
                       </div>
                     )}
                   </div>
 
                   {canOperate && (
                     <ObjectCommandBar
+                      hasProblem={hostHasProblem(h.state)}
                       isForceCheckPending={forceCheckMutation.isPending}
                       onForceCheck={() => forceCheckMutation.mutate()}
                       onOpenModal={(kind) => setModal(kind)}
@@ -177,20 +188,25 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 onRefresh={refresh}
               />
 
-              <div className="grid gap-6 xl:grid-cols-2">
+              <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
                   <h2 className="mb-3 text-base font-semibold">Services ({data.services.length})</h2>
+                  {data.services.length === 0 && (
+                    <p className="text-xs text-slate-600 dark:text-slate-400">
+                      No service is defined on this host.
+                    </p>
+                  )}
                   <div className="divide-y divide-slate-200 dark:divide-slate-800">
                     {data.services.map((s) => (
                       <div key={s.description} className="flex items-center justify-between gap-3 py-2.5">
                         <div className="min-w-0">
                           <Link
                             to={`/services/${encodeURIComponent(s.host_name)}/${encodeURIComponent(s.description)}`}
-                            className="font-mono text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+                            className="font-mono text-xs font-semibold text-sky-700 dark:text-sky-400 hover:underline"
                           >
                             {s.description}
                           </Link>
-                          <div className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          <div className="truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
                             {s.output}
                           </div>
                         </div>
@@ -202,6 +218,7 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
                 <StateHistoryCard
                   title="Recent State History"
+                  objectType="host"
                   emptyLabel="No transitions yet."
                   history={data.history}
                   maxHeightClass="max-h-64"

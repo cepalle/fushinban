@@ -55,7 +55,7 @@ export const ImpactGraphAccessibleList: React.FC<Props> = ({ nodes, onHoverNode 
       className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
           Keyboard-Navigable Nodes ({filteredAccessibleNodes.length})
         </h3>
         <input
@@ -68,7 +68,7 @@ export const ImpactGraphAccessibleList: React.FC<Props> = ({ nodes, onHoverNode 
       </div>
       <div ref={listScrollRef} className="max-h-72 overflow-y-auto pr-1">
         {nodeRows.length === 0 ? (
-          <div className="py-4 text-center text-xs text-slate-500">No nodes match filter.</div>
+          <div className="py-4 text-center text-xs text-slate-600 dark:text-slate-400">No nodes match filter.</div>
         ) : (
           <ul style={{ height: `${listTotalSize}px`, position: 'relative' }}>
             {listVirtualItems.map((vRow) => {
@@ -86,7 +86,7 @@ export const ImpactGraphAccessibleList: React.FC<Props> = ({ nodes, onHoverNode 
                     width: '100%',
                     transform: `translateY(${vRow.start}px)`,
                   }}
-                  className="grid gap-2 pb-2 sm:grid-cols-2 lg:grid-cols-3"
+                  className="grid grid-cols-1 gap-2 pb-2 sm:grid-cols-2 lg:grid-cols-3"
                 >
                   {rowNodes.map((n) => (
                     <Link
@@ -97,10 +97,10 @@ export const ImpactGraphAccessibleList: React.FC<Props> = ({ nodes, onHoverNode 
                       className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 px-3 py-2 text-xs hover:border-sky-500 focus:border-sky-500 focus:outline-none"
                     >
                       <div className="min-w-0">
-                        <div className="truncate font-mono font-semibold text-sky-600 dark:text-sky-400">
+                        <div className="truncate font-mono font-semibold text-sky-700 dark:text-sky-400">
                           {n.label}
                         </div>
-                        <div className="font-mono text-[10px] text-slate-500">
+                        <div className="font-mono text-[10px] text-slate-600 dark:text-slate-400">
                           {n.object_type} · BI {n.effective_business_impact} · {n.realm}
                         </div>
                       </div>

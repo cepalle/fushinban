@@ -36,7 +36,7 @@ export const HistogramTab: React.FC<Props> = ({
   return (
     <div className="space-y-3">
       <div className="flex items-center gap-2 text-xs">
-        <span className="text-slate-500">Bucket:</span>
+        <span className="text-slate-600 dark:text-slate-400">Bucket:</span>
         <select
           aria-label="Histogram bucket size"
           value={bucket}
@@ -88,7 +88,7 @@ export const HistogramTab: React.FC<Props> = ({
                   </g>
                 ))}
               </svg>
-              <div className="flex flex-wrap gap-3 text-[11px] font-mono text-slate-500">
+              <div className="flex flex-wrap gap-3 text-[11px] font-mono text-slate-600 dark:text-slate-400">
                 {HISTOGRAM_SERIES.map((s) => (
                   <span key={s.key} className="inline-flex items-center gap-1.5">
                     <span
@@ -102,7 +102,7 @@ export const HistogramTab: React.FC<Props> = ({
               </div>
             </>
           ) : (
-            <div className="py-10 text-center text-xs text-slate-500">
+            <div className="py-10 text-center text-xs text-slate-600 dark:text-slate-400">
               No state transitions in this window.
             </div>
           )}

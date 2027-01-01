@@ -6,12 +6,15 @@ import type { ModalKind } from '../CommandModals';
 
 interface Props {
   isForceCheckPending: boolean;
+  /** Whether there is a problem: nothing else can be acknowledged. */
+  hasProblem: boolean;
   onForceCheck: () => void;
   onOpenModal: (kind: NonNullable<ModalKind>) => void;
 }
 
 export const ObjectCommandBar: React.FC<Props> = ({
   isForceCheckPending,
+  hasProblem,
   onForceCheck,
   onOpenModal,
 }) => (
@@ -30,15 +33,17 @@ export const ObjectCommandBar: React.FC<Props> = ({
     </button>
     <button
       type="button"
+      disabled={!hasProblem}
+      title={hasProblem ? undefined : 'Nothing to acknowledge: there is no problem'}
       onClick={() => onOpenModal('ack')}
-      className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-700 dark:text-sky-300"
+      className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-700 dark:text-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
     >
       <Check className="h-3.5 w-3.5" aria-hidden="true" /> Ack
     </button>
     <button
       type="button"
       onClick={() => onOpenModal('downtime')}
-      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300"
     >
       <Clock className="h-3.5 w-3.5" aria-hidden="true" /> Downtime
     </button>

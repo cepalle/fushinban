@@ -33,7 +33,7 @@ export const ExtInfoCard: React.FC<{ info: ExtInfoMetadata }> = ({ info }) => {
       className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-4 py-3 text-xs space-y-2.5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
           Extended Info &amp; Runbooks
         </span>
         <div className="flex flex-wrap items-center gap-2">

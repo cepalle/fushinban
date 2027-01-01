@@ -29,12 +29,12 @@ export const ServicesTab: React.FC<{ items: ConfigService[] }> = ({ items }) => 
         <td className="px-4 py-2.5 truncate">
           <Link
             to={`/services/${encodeURIComponent(s.host_name)}/${encodeURIComponent(s.description)}`}
-            className="font-mono font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+            className="font-mono font-semibold text-sky-700 dark:text-sky-400 hover:underline"
           >
             {s.host_name} / {s.description}
           </Link>
         </td>
-        <td className="px-4 py-2.5 truncate font-mono text-slate-500">{s.realm || '—'}</td>
+        <td className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{s.realm || '—'}</td>
         <td className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
           {s.bp_rule ? (
             <span className="rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] text-sky-700 dark:text-sky-300">
@@ -44,10 +44,10 @@ export const ServicesTab: React.FC<{ items: ConfigService[] }> = ({ items }) => 
             s.check_command || '—'
           )}
         </td>
-        <td className="px-4 py-2.5 font-mono text-[11px] text-slate-500 tabular-nums">
+        <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
           {formatGoDuration(s.check_interval)}
         </td>
-        <td className="px-4 py-2.5 truncate font-mono text-slate-500">{s.check_period || '—'}</td>
+        <td className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{s.check_period || '—'}</td>
         <td className="px-4 py-2.5">
           <BusinessImpactBar value={s.business_impact ?? 0} />
         </td>

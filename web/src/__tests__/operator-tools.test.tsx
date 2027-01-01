@@ -514,7 +514,7 @@ describe('PerfdataPanel zoom and CSV export', () => {
       fireEvent.click(screen.getByLabelText('Zoom out time range'));
       expect(onSelectRange).toHaveBeenCalledWith('6h');
 
-      fireEvent.click(screen.getByRole('button', { name: /Export perfdata CSV/i }));
+      fireEvent.click(screen.getByRole('button', { name: /Export CSV of perfdata/i }));
       expect(createObjSpy).toHaveBeenCalledTimes(1);
       expect(clickSpy).toHaveBeenCalledTimes(1);
 

@@ -155,6 +155,15 @@ export function isConfigEditorDirty(model: ConfigEditorModel): boolean {
     : hasLoadedSelectedFile(model) && model.editorContent !== model.savedContent;
 }
 
+/**
+ * What to keep of an editor that leaves the screen: null without unsaved edits. Nobody waits for the
+ * operation under way any more, and the questions asked on screen are dropped.
+ */
+export function suspendConfigEditor(model: ConfigEditorModel): ConfigEditorModel | null {
+  if (!isConfigEditorDirty(model)) return null;
+  return { ...model, operation: { kind: 'idle' }, pendingIntent: null, confirmDelete: false };
+}
+
 export function isConflictErrorCode(code: string): boolean {
   return code === 'conflict' || code === 'sha256_mismatch' || code === 'precondition_failed';
 }

@@ -22,9 +22,9 @@ export const UsersTable: React.FC<UsersTableProps> = ({
   const [dateFormat] = useDateFormat();
 
   return (
-    <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
+    <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
       <table className="w-full text-left text-sm">
-        <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
+        <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
           <tr>
             <th className="px-4 py-3">Username</th>
             <th className="px-4 py-3">Display Name</th>
@@ -37,7 +37,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
         <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
           {users.length === 0 ? (
             <tr>
-              <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
+              <td colSpan={6} className="px-4 py-8 text-center text-slate-600 dark:text-slate-400">
                 No users configured.
               </td>
             </tr>
@@ -52,7 +52,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                         {u.username}
                       </span>
                       {isSelf && (
-                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-800 dark:text-emerald-400">
                           you
                         </span>
                       )}
@@ -66,14 +66,14 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                   </td>
                   <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-300">
                     {u.contact_name ? (
-                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
                         {u.contact_name}
                       </span>
                     ) : (
-                      <span className="text-slate-400">unrestricted</span>
+                      <span className="text-slate-600 dark:text-slate-400">unrestricted</span>
                     )}
                   </td>
-                  <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500">
+                  <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
                     {formatNagiosDate(u.created_at, dateFormat)}
                   </td>
                   <td className="px-4 py-3 text-right">
@@ -92,7 +92,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                           isSelf ? 'Cannot delete your own account' : `Delete ${u.username}`
                         }
                         onClick={() => onDelete(u)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-800 dark:text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         <Trash2 className="h-3 w-3" aria-hidden="true" /> Delete
                       </button>

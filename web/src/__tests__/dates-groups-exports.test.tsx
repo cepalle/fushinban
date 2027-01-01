@@ -292,6 +292,7 @@ describe('Dates, groups, and CSV exports', () => {
         title="State History"
         emptyLabel="No transitions."
         history={history}
+        objectType="service"
       />,
     );
 

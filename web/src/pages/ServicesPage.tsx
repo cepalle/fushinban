@@ -3,12 +3,12 @@
 import type React from 'react';
 import { useMemo, useState } from 'react';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { Download, Search } from 'lucide-react';
 import { api } from '../api/client';
 import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
-import { serviceStateName, type AuthUser, type ServiceStatus } from '../api/types';
+import { serviceHasProblem, serviceStateName, type AuthUser, type ServiceStatus } from '../api/types';
 import { BulkActionBar } from '../components/BulkActionBar';
 import {
   BulkActionModal,
@@ -38,6 +38,7 @@ import {
   runBounded,
 } from '../utils/bulkActions';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
+import { listLinkState, objectPath } from '../utils/objectLink';
 
 const DEFAULT_PAGE_SIZE = 100;
 const getServiceKey = (s: ServiceStatus) => `${s.host_name}/${s.description}`;
@@ -53,6 +54,7 @@ const SERVICES_FILTER_SCHEMA = {
 export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const [dateFormat] = useDateFormat();
+  const { search } = useLocation();
   const canOperate = Boolean(user && (user.role === 'admin' || user.role === 'operator'));
 
   const { filters, setFilter } = useUrlSyncedFilters(SERVICES_FILTER_SCHEMA);
@@ -154,6 +156,9 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     clear: clearSelection,
   } = useBulkSelection(services, getServiceKey, filterResetKey);
 
+  // Only problems can be acknowledged.
+  const selectedProblems = selectedItems.filter((s) => serviceHasProblem(s.state));
+
   const handleBulkRecheck = async () => {
     if (selectedItems.length === 0) return;
     setBulkBusy(true);
@@ -173,11 +178,11 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   };
 
   const handleBulkAck = async (params: BulkAckParams) => {
-    if (selectedItems.length === 0) return;
+    if (selectedProblems.length === 0) return;
     setBulkBusy(true);
     try {
       const res = await runBounded(
-        selectedItems,
+        selectedProblems,
         5,
         (s) =>
           api.acknowledge({
@@ -234,7 +239,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Services</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
             Active checks, passive checks, and composite Business Process rules.
           </p>
         </div>
@@ -288,7 +293,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
           placeholder="Servicegroup…"
           className="w-40 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none"
         />
-        <label className="flex items-center gap-1.5 text-xs font-medium text-sky-600 dark:text-sky-400">
+        <label className="flex items-center gap-1.5 text-xs font-medium text-sky-700 dark:text-sky-400">
           <input
             type="checkbox"
             checked={filters.bpOnly}
@@ -302,6 +307,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         <BulkActionBar
           ariaLabel="Bulk service actions"
           count={selectedCount}
+          problemCount={selectedProblems.length}
           objectLabel="service(s)"
           busy={bulkBusy}
           onRecheck={() => void handleBulkRecheck()}
@@ -313,7 +319,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
 
       <QueryStateGuard
         isLoading={isLoading}
-        isError={isError && !data}
+        isError={isError && !isFetchNextPageError}
         error={error}
         hasData={data !== undefined}
         loadingLabel="Loading services…"
@@ -336,7 +342,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
               label="services"
             />
             {loadMoreError && (
-              <div role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300">
+              <div role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300">
                 {loadMoreError}
               </div>
             )}
@@ -346,7 +352,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
               data-testid="services-virtual-scroll"
               className="max-h-[640px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
             >
-              <table className="w-full table-fixed text-left text-sm">
+              <table className="w-full min-w-[960px] table-fixed text-left text-sm">
                 <colgroup>
                   {canOperate && <col className="w-[44px]" />}
                   <col className="w-[22%]" />
@@ -356,7 +362,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                   <col className="w-[33%]" />
                   <col className="w-[11%]" />
                 </colgroup>
-                <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
+                <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                   <tr>
                     {canOperate && (
                       <th className="px-3 py-3">
@@ -379,7 +385,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                 <tbody>
                   {services.length === 0 ? (
                     <tr>
-                      <td colSpan={colCount} className="px-4 py-8 text-center text-slate-400">
+                      <td colSpan={colCount} className="px-4 py-8 text-center text-slate-600 dark:text-slate-400">
                         No services match current filters.
                       </td>
                     </tr>
@@ -413,12 +419,13 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                             )}
                             <td className="px-4 py-3">
                               <Link
-                                to={`/services/${encodeURIComponent(s.host_name)}/${encodeURIComponent(s.description)}`}
-                                className="font-mono text-xs font-bold text-sky-600 dark:text-sky-400 hover:underline"
+                                to={objectPath(s.host_name, s.description)}
+                                state={listLinkState(search)}
+                                className="font-mono text-xs font-bold text-sky-700 dark:text-sky-400 hover:underline"
                               >
                                 {s.description}
                               </Link>
-                              <div className="font-mono text-[11px] text-slate-500">
+                              <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
                                 {s.host_name}
                               </div>
                             </td>
@@ -451,7 +458,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                             <td className="px-4 py-3 max-w-[340px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
                               {s.output}
                             </td>
-                            <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500">
+                            <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
                               {s.last_check ? formatNagiosDate(s.last_check, dateFormat) : '—'}
                             </td>
                           </tr>
@@ -473,7 +480,8 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
 
       <BulkActionModal
         kind={bulkModal}
-        count={selectedCount}
+        count={bulkModal === 'ack' ? selectedProblems.length : selectedCount}
+        skippedCount={bulkModal === 'ack' ? selectedCount - selectedProblems.length : 0}
         objectLabel="service(s)"
         busy={bulkBusy}
         onClose={() => setBulkModal(null)}

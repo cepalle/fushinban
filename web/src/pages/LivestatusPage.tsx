@@ -68,7 +68,7 @@ export const LivestatusPage: React.FC = () => {
     <div className="space-y-5">
       <div>
         <h1 className="text-2xl font-bold tracking-tight">Livestatus Query Console</h1>
-        <p className="text-sm text-slate-500 dark:text-slate-400">
+        <p className="text-sm text-slate-600 dark:text-slate-400">
           Run live Nagios/Shinken Livestatus queries against the cluster state store.
         </p>
       </div>
@@ -105,20 +105,20 @@ export const LivestatusPage: React.FC = () => {
             type="button"
             disabled={busy}
             onClick={() => void run()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
           >
             <Play className="h-3.5 w-3.5" aria-hidden="true" />{' '}
             {busy ? 'Running…' : 'Execute Query'}
           </button>
           {result && (
-            <div className="flex items-center gap-3 font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            <div className="flex items-center gap-3 font-mono text-xs text-slate-600 dark:text-slate-400 tabular-nums">
               <span>
                 {result.count} row(s) in {result.duration_ms.toFixed(2)}ms
               </span>
               <button
                 type="button"
                 onClick={() => setShowJSON((v) => !v)}
-                className="text-sky-600 dark:text-sky-400 hover:underline"
+                className="text-sky-700 dark:text-sky-400 hover:underline"
               >
                 {showJSON ? 'Table view' : 'JSON view'}
               </button>
@@ -130,7 +130,7 @@ export const LivestatusPage: React.FC = () => {
       {error && (
         <div
           role="alert"
-          className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 font-mono text-xs text-rose-600 dark:text-rose-300"
+          className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 font-mono text-xs text-rose-800 dark:text-rose-300"
         >
           {error}
         </div>
@@ -138,13 +138,14 @@ export const LivestatusPage: React.FC = () => {
 
       {result &&
         (showJSON ? (
-          <pre className="max-h-[560px] overflow-auto rounded-2xl border border-slate-800 bg-slate-950 p-4 font-mono text-xs text-emerald-300">
+          <pre tabIndex={0} className="max-h-[560px] overflow-auto rounded-2xl border border-slate-800 bg-slate-950 p-4 font-mono text-xs text-emerald-300">
             {JSON.stringify(result, null, 2)}
           </pre>
         ) : (
           <div
             ref={scrollRef}
             data-testid="livestatus-virtual-scroll"
+            tabIndex={0}
             className="max-h-[560px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
           >
             <table className="w-full table-fixed text-left text-xs font-mono">
@@ -156,7 +157,7 @@ export const LivestatusPage: React.FC = () => {
                   />
                 ))}
               </colgroup>
-              <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
+              <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                 <tr>
                   {result.columns.map((c) => (
                     <th key={c} className="px-4 py-2.5 truncate">

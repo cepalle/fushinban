@@ -24,15 +24,15 @@ export const ContactsTab: React.FC<{ items: ConfigContact[] }> = ({ items }) => 
         className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
       >
         <td className="px-4 py-2.5 truncate">
-          <div className="truncate font-mono font-semibold text-sky-600 dark:text-sky-400">
+          <div className="truncate font-mono font-semibold text-sky-700 dark:text-sky-400">
             {c.name}
           </div>
-          {c.alias && <div className="truncate text-[11px] text-slate-500">{c.alias}</div>}
+          {c.alias && <div className="truncate text-[11px] text-slate-600 dark:text-slate-400">{c.alias}</div>}
         </td>
         <td className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
           {c.email || '—'}
         </td>
-        <td className="px-4 py-2.5 font-mono text-[11px] text-slate-500">
+        <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
           <div>H: {c.host_notification_period || '—'}</div>
           <div>S: {c.service_notification_period || '—'}</div>
         </td>

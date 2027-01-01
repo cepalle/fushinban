@@ -7,6 +7,7 @@ import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
 import {
   activeTargetPath,
   hasLoadedSelectedFile,
+  isConfigEditorDirty,
   isConflictErrorCode,
   pendingIntentLabel,
   type ConfigEditorModel,
@@ -33,7 +34,7 @@ const LineNumberGutter = memo(function LineNumberGutter({
       ref={gutterRef}
       aria-hidden="true"
       data-testid="cfg-editor-gutter"
-      className="shrink-0 select-none overflow-hidden border-r border-slate-800 bg-slate-900/70 px-2.5 py-3 text-right font-mono text-xs leading-5 text-slate-500 tabular-nums"
+      className="shrink-0 select-none overflow-hidden border-r border-slate-800 bg-slate-900/70 px-2.5 py-3 text-right font-mono text-xs leading-5 text-slate-400 tabular-nums"
       style={{ height: 'calc(14 * 1.25rem + 1.5rem)' }}
     >
       <pre className="m-0 font-mono text-xs leading-5">{gutterText}</pre>
@@ -147,9 +148,14 @@ export const ConfigCodeEditor: React.FC<Props> = ({
           <div>
             <div className="font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
               {model.selectedPath || 'Select a .cfg file'}
+              {isConfigEditorDirty(model) && (
+                <span className="ml-2 rounded bg-amber-500/20 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                  Unsaved changes
+                </span>
+              )}
             </div>
             {model.loadedSha && (
-              <div className="font-mono text-[11px] text-slate-500">
+              <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
                 sha256={model.loadedSha.slice(0, 16)}
                 {model.loadedUpdatedAt
                   ? ` · updated ${formatNagiosDate(model.loadedUpdatedAt, dateFormat)}`
@@ -186,7 +192,7 @@ export const ConfigCodeEditor: React.FC<Props> = ({
                 type="button"
                 disabled={saving || deleting || loadingFile || !hasLoadedSelected}
                 onClick={() => dispatch({ type: 'prompt_delete' })}
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-800 dark:text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Delete File
               </button>
@@ -218,7 +224,7 @@ export const ConfigCodeEditor: React.FC<Props> = ({
         />
       </div>
       {canEditConfig && (
-        <p id="cfg-editor-kbd-hint" className="text-[11px] text-slate-500 dark:text-slate-400">
+        <p id="cfg-editor-kbd-hint" className="text-[11px] text-slate-600 dark:text-slate-400">
           Keyboard: press{' '}
           <kbd className="rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px]">
             Tab
@@ -253,13 +259,13 @@ export const ConfigCodeEditor: React.FC<Props> = ({
           <button
             type="submit"
             disabled={saving || loadingFile || !hasLoadedSelected || !targetPath.trim()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" aria-hidden="true" />
             {saving ? 'Validating & Reloading…' : 'Save & Hot Reload'}
           </button>
         ) : (
-          <span className="text-xs text-slate-500">
+          <span className="text-xs text-slate-600 dark:text-slate-400">
             Admin or delegated config editor role required to save changes.
           </span>
         )}
@@ -279,7 +285,7 @@ export const ConfigCodeEditor: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => dispatch({ type: 'confirm_pending_intent', isAdmin })}
-              className="rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-500"
+              className="rounded-md bg-amber-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-800"
             >
               Discard &amp; Continue
             </button>
@@ -297,7 +303,7 @@ export const ConfigCodeEditor: React.FC<Props> = ({
       {model.saveSuccess && (
         <div
           role="status"
-          className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-700 dark:text-emerald-300"
+          className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-800 dark:text-emerald-300"
         >
           <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{model.saveSuccess}</span>
@@ -307,7 +313,7 @@ export const ConfigCodeEditor: React.FC<Props> = ({
       {(model.saveError || model.saveIssues.length > 0) && (
         <div
           role="alert"
-          className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 space-y-2 text-xs text-rose-700 dark:text-rose-300"
+          className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 space-y-2 text-xs text-rose-800 dark:text-rose-300"
         >
           <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
             <div className="flex items-center gap-2">

@@ -48,7 +48,7 @@ export const ScheduledSourcesPanel: React.FC<{
             <Database className="h-4 w-4 text-sky-500" aria-hidden="true" />
             Scheduled Inventory Sources (<code className="font-mono text-xs">define fushinban_source</code>)
           </h2>
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-600 dark:text-slate-400">
             VMware vSphere, AWS/Azure/GCP/OVH/Scaleway, Kubernetes, CSV/HTTP CMDB, chunked CIDR
             networks, and LDAP/AD inventory. Proposals stage into Change Drafts and never
             auto-delete missing hosts.
@@ -73,7 +73,7 @@ export const ScheduledSourcesPanel: React.FC<{
         onRetry={() => void sourcesQuery.refetch()}
       >
         {sources.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-4 text-xs text-slate-500">
+          <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-4 text-xs text-slate-600 dark:text-slate-400">
             No <code className="font-mono">define fushinban_source</code> blocks compiled yet. Add
             one in your configuration (e.g. <code className="font-mono">source_type vmware</code>,{' '}
             <code className="font-mono">aws</code>, <code className="font-mono">kubernetes</code>,{' '}
@@ -81,9 +81,9 @@ export const ScheduledSourcesPanel: React.FC<{
             schedule automated discovery.
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div tabIndex={0} className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-500">
+              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-600 dark:text-slate-400">
                 <tr>
                   <th className="py-2 pr-3">Source</th>
                   <th className="py-2 pr-3">Type</th>
@@ -98,11 +98,11 @@ export const ScheduledSourcesPanel: React.FC<{
                   <tr key={source.name}>
                     <td className="py-2.5 pr-3 font-mono font-semibold">{source.name}</td>
                     <td className="py-2.5 pr-3 font-mono uppercase text-[10px]">
-                      <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-600 dark:text-sky-400">
+                      <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 dark:text-sky-400">
                         {source.source_type}
                       </span>
                     </td>
-                    <td className="py-2.5 pr-3 font-mono text-slate-500">
+                    <td className="py-2.5 pr-3 font-mono text-slate-600 dark:text-slate-400">
                       {source.output_file || `sources/${source.name}.cfg`}
                     </td>
                     <td className="py-2.5 pr-3 font-mono">
@@ -110,14 +110,14 @@ export const ScheduledSourcesPanel: React.FC<{
                         <span
                           className={
                             last_run.status === 'ok'
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : 'text-rose-500'
+                              ? 'text-emerald-800 dark:text-emerald-400'
+                              : 'text-rose-800 dark:text-rose-400'
                           }
                         >
                           {last_run.status.toUpperCase()} ({last_run.assets_seen} seen)
                         </span>
                       ) : (
-                        <span className="text-slate-400">Never run</span>
+                        <span className="text-slate-600 dark:text-slate-400">Never run</span>
                       )}
                     </td>
                     <td className="py-2.5 pr-3 font-mono">
@@ -134,7 +134,7 @@ export const ScheduledSourcesPanel: React.FC<{
                       {last_run?.draft_id && (
                         <Link
                           to="/config?section=drafts"
-                          className="text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+                          className="text-xs font-semibold text-sky-700 dark:text-sky-400 hover:underline"
                         >
                           Review Draft
                         </Link>
@@ -143,7 +143,7 @@ export const ScheduledSourcesPanel: React.FC<{
                         type="button"
                         disabled={runSourceMutation.isPending}
                         onClick={() => runSourceMutation.mutate(source.name)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-lg bg-sky-700 px-2.5 py-1 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
                       >
                         <Play className="h-3 w-3" aria-hidden="true" /> Run Now
                       </button>
@@ -163,7 +163,7 @@ export const ScheduledSourcesPanel: React.FC<{
             {lastOutcome.changed_assets.length} changed, {lastOutcome.missing_assets.length} missing
           </div>
           {lastOutcome.missing_assets.length > 0 && (
-            <div className="font-mono text-amber-600 dark:text-amber-400">
+            <div className="font-mono text-amber-800 dark:text-amber-400">
               Missing (flagged, NOT deleted): {lastOutcome.missing_assets.join(', ')}
             </div>
           )}
@@ -172,7 +172,7 @@ export const ScheduledSourcesPanel: React.FC<{
               Staged draft <code className="font-mono">{lastOutcome.draft.id}</code> —{' '}
               <Link
                 to="/config?section=drafts"
-                className="font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+                className="font-semibold text-sky-700 dark:text-sky-400 hover:underline"
               >
                 Open Change Drafts
               </Link>

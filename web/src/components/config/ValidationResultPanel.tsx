@@ -48,8 +48,8 @@ export const ValidationResultPanel: React.FC<Props> = ({
             compact ? 'inline-flex px-3.5 py-2 text-xs' : 'px-4 py-3 text-sm'
           } ${
             result.valid
-              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-              : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+              : 'border-rose-500/35 bg-rose-500/10 text-rose-800 dark:text-rose-300'
           }`}
         >
           {result.valid ? (
@@ -64,7 +64,7 @@ export const ValidationResultPanel: React.FC<Props> = ({
       {result.errors?.map((e, i) => (
         <div
           key={`err-${i}`}
-          className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 font-mono text-xs text-rose-700 dark:text-rose-300"
+          className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 font-mono text-xs text-rose-800 dark:text-rose-300"
         >
           {e.object ? `[${e.object}]` : ''}
           {e.line ? ` line ${e.line}` : ''}
@@ -76,7 +76,7 @@ export const ValidationResultPanel: React.FC<Props> = ({
       {result.warnings?.map((w, i) => (
         <div
           key={`warn-${i}`}
-          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 font-mono text-xs text-amber-700 dark:text-amber-300"
+          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 font-mono text-xs text-amber-800 dark:text-amber-300"
         >
           WARNING {w.object ? `[${w.object}]` : ''}
           {w.object ? ': ' : ''}
