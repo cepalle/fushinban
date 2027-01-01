@@ -2,36 +2,18 @@
 
 import type React from 'react';
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { NavLink, NavigationType, Outlet, useLocation, useNavigationType } from 'react-router-dom';
+import { NavigationType, Outlet, useLocation, useNavigationType } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
-  Activity,
-  AlertTriangle,
-  BarChart3,
-  Clock,
-  CloudSun,
   Database,
   ExternalLink,
-  FileCode2,
   GitBranch,
-  History,
-  Inbox,
   Info,
-  Layers,
-  LayoutDashboard,
-  LayoutGrid,
   LogOut,
   Menu,
   Moon,
-  Network,
-  Package,
-  Radar,
   Search,
-  Server,
   Sun,
-  Terminal,
-  Users,
-  Wrench,
   X,
 } from 'lucide-react';
 import type { AuthUser } from '../api/types';
@@ -48,8 +30,19 @@ import {
 import { documentTitle } from '../utils/pageTitle';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { ModalDialog } from './ModalDialog';
+import { SidebarNav } from './SidebarNav';
+import { navGroupsFor, parseClosedGroups, toggleClosedGroup } from './navigation';
 
 const THEME_STORAGE_KEY = 'fushinban_theme';
+const CLOSED_GROUPS_STORAGE_KEY = 'fushinban_closed_nav_groups';
+
+function readClosedGroups(): readonly string[] {
+  try {
+    return parseClosedGroups(localStorage.getItem(CLOSED_GROUPS_STORAGE_KEY));
+  } catch {
+    return [];
+  }
+}
 
 function resolveInitialDarkTheme(): boolean {
   try {
@@ -71,26 +64,6 @@ interface Props {
   /** Optional override for tests; live status is subscribed externally via useStreamStatus(). */
   streamStatus?: StreamStatus;
 }
-
-const navItems = [
-  { to: '/', label: 'Overview', icon: LayoutDashboard, end: true },
-  { to: '/portals', label: 'Portals & Views', icon: LayoutGrid, end: false },
-  { to: '/weather', label: 'Service Weather', icon: CloudSun, end: false },
-  { to: '/events', label: 'Event Console', icon: Inbox, end: false },
-  { to: '/problems', label: 'Root Problems', icon: AlertTriangle, end: false },
-  { to: '/business-indicators', label: 'Business Indicators', icon: Layers, end: false },
-  { to: '/hosts', label: 'Hosts', icon: Server, end: false },
-  { to: '/services', label: 'Services', icon: Activity, end: false },
-  { to: '/topology', label: 'Topology & Graph', icon: Network, end: false },
-  { to: '/discovery', label: 'Discovery', icon: Radar, end: false },
-  { to: '/history', label: 'History & Audit', icon: History, end: false },
-  { to: '/reports', label: 'Reports & SLA', icon: BarChart3, end: false },
-  { to: '/downtimes', label: 'Downtimes & Comments', icon: Clock, end: false },
-  { to: '/config', label: 'Config & Validator', icon: FileCode2, end: false },
-  { to: '/packs', label: 'Monitoring Packs', icon: Package, end: false },
-  { to: '/operations', label: 'Operations', icon: Wrench, end: false },
-  { to: '/livestatus', label: 'Livestatus', icon: Terminal, end: false },
-];
 
 const StreamStatusPill: React.FC<{ override?: StreamStatus }> = ({ override }) => {
   const liveStatus = useStreamStatus();
@@ -152,6 +125,10 @@ const UnhandledProblemsBadge: React.FC = () => {
   );
 };
 
+const NAV_BADGES: Readonly<Record<string, React.ReactNode>> = {
+  '/problems': <UnhandledProblemsBadge />,
+};
+
 const StorageBackendLabel: React.FC = memo(() => {
   const { data: overview, isError: overviewError } = useShellOverview();
   const storageBackend = overviewError
@@ -183,6 +160,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
   const [dark, setDark] = useState<boolean>(resolveInitialDarkTheme);
   const [dateFormat, setDateFormat] = useDateFormat();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [closedGroups, setClosedGroups] = useState<readonly string[]>(readClosedGroups);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
@@ -231,6 +209,16 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
     }
   }, [location.pathname, navigationType]);
 
+  const handleToggleGroup = (id: string) => {
+    const next = toggleClosedGroup(closedGroups, id);
+    setClosedGroups(next);
+    try {
+      localStorage.setItem(CLOSED_GROUPS_STORAGE_KEY, next.join(','));
+    } catch {
+      // ignore storage failures
+    }
+  };
+
   const handleLogout = async () => {
     setLoggingOut(true);
     try {
@@ -240,12 +228,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
     }
   };
 
-  const links = [
-    ...navItems,
-    ...(user.role === 'admin'
-      ? [{ to: '/users', label: 'Users & RBAC', icon: Users, end: false }]
-      : []),
-  ];
+  const searchLinks = navGroupsFor(user.role === 'admin').flatMap((group) => group.items);
 
   const renderSidebarBody = (onNavigate?: () => void) => (
     <>
@@ -273,27 +256,13 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
         )}
       </div>
 
-      <nav aria-label="Primary navigation" className="flex-1 space-y-1 p-3 overflow-y-auto">
-        {links.map(({ to, label, icon: Icon, end }) => (
-          <NavLink
-            key={to}
-            to={to}
-            end={end}
-            onClick={onNavigate}
-            className={({ isActive }) =>
-              `flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                isActive
-                  ? 'bg-sky-500/15 text-sky-700 dark:text-sky-400'
-                  : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100'
-              }`
-            }
-          >
-            <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-            {label}
-            {to === '/problems' && <UnhandledProblemsBadge />}
-          </NavLink>
-        ))}
-      </nav>
+      <SidebarNav
+        isAdmin={user.role === 'admin'}
+        closedGroups={closedGroups}
+        onToggleGroup={handleToggleGroup}
+        badges={NAV_BADGES}
+        onNavigate={onNavigate}
+      />
 
       <div className="border-t border-slate-200 dark:border-slate-800 p-3 space-y-1.5 text-xs text-slate-600 dark:text-slate-400">
         <a
@@ -461,7 +430,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
       </div>
 
       {/* Global Quick Search Modal (Ctrl+K / /) */}
-      <GlobalSearchModal open={searchOpen} onClose={closeSearch} navItems={links} />
+      <GlobalSearchModal open={searchOpen} onClose={closeSearch} navItems={searchLinks} />
 
       {/* Accessible About & Compatibility Modal */}
       <ModalDialog

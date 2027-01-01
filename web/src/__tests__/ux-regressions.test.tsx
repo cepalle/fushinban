@@ -477,3 +477,30 @@ describe('ConfigFileEditor', () => {
     keepConfigDraft(admin.username, createInitialConfigEditorModel());
   });
 });
+
+describe('Sidebar', () => {
+  it('closes a group but keeps the page being read and the count of problems in sight', async () => {
+    localStorage.clear();
+    vi.spyOn(api, 'overview').mockResolvedValue(overview);
+    renderAt(
+      <Routes>
+        <Route element={<Layout user={admin} onLogout={vi.fn()} />}>
+          <Route path="*" element={<div />} />
+        </Route>
+      </Routes>,
+      '/hosts/web-01',
+    );
+    const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
+    await within(nav).findByTestId('unhandled-problems-badge');
+    const monitor = within(nav).getByRole('button', { name: /Monitor/ });
+    expect(monitor).toHaveAttribute('aria-expanded', 'true');
+
+    fireEvent.click(monitor);
+    expect(monitor).toHaveAttribute('aria-expanded', 'false');
+    expect(within(nav).getByRole('link', { name: 'Hosts' })).toBeInTheDocument();
+    expect(within(nav).queryByRole('link', { name: 'Services' })).toBeNull();
+    expect(within(monitor).getByTestId('unhandled-problems-badge')).toHaveTextContent('2');
+    expect(localStorage.getItem('fushinban_closed_nav_groups')).toBe('monitor');
+    localStorage.clear();
+  });
+});
