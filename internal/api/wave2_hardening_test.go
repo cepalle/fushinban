@@ -593,7 +593,7 @@ func TestWave2_M10_SSEHeartbeatFailClosedAfterBoundedErrors(t *testing.T) {
 		t.Fatalf("expected SSE stream to fail closed with session_expired auth_verification_unavailable, got:\n%s", body)
 	}
 	// Verify 5 pings were emitted (2 transient errors + 1 recovery + 2 transient errors) before the 3rd consecutive failure closed the stream.
-	if pings := strings.Count(body, ": ping"); pings != 5 {
+	if pings := strings.Count(body, "event: heartbeat"); pings != 5 {
 		t.Fatalf("expected 5 pings before 3rd consecutive failure closed stream, got %d; body:\n%s", pings, body)
 	}
 }

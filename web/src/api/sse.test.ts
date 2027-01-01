@@ -5,7 +5,7 @@ import { QueryClient } from '@tanstack/react-query';
 import { ApiError, api, clearSession } from './client';
 import { invalidateAfterCommand, invalidateAfterConfigChange, queryKeys } from './queryKeys';
 import { liveStreamStore, patchCacheFromStreamEvent } from './sse';
-import { MAX_PENDING_UPDATES, RESYNC_QUERY_KEYS } from './sseMachine';
+import { MAX_PENDING_UPDATES, RESYNC_QUERY_KEYS, SILENCE_TIMEOUT_MS } from './sseMachine';
 import type { HostStatus, ServiceStatus, StreamEvent } from './types';
 
 class MockEventSource {
@@ -389,6 +389,50 @@ describe('LiveStreamStore effect interpreter', () => {
     } finally {
       window.removeEventListener('fushinban:unauthorized', unauthHandler);
     }
+  });
+
+  it('reconnects when the stream goes silent without an error, and not while heartbeats arrive', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, 'createStreamTicket').mockResolvedValue({ ticket: 'tkt-silence' });
+
+    liveStreamStore.start(new QueryClient());
+    await vi.advanceTimersByTimeAsync(0);
+    const es = MockEventSource.instances[0];
+    es?.emit('connected', '{"status":"live"}');
+
+    for (let i = 0; i < 6; i++) {
+      await vi.advanceTimersByTimeAsync(15_000);
+      es?.emit('heartbeat', '{}');
+    }
+    expect(liveStreamStore.getStatus()).toBe('live');
+    expect(MockEventSource.instances).toHaveLength(1);
+
+    // The Broker died behind a proxy that keeps the connection open.
+    await vi.advanceTimersByTimeAsync(SILENCE_TIMEOUT_MS);
+    expect(liveStreamStore.getStatus()).toBe('reconnecting');
+    expect(es?.closed).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(MockEventSource.instances).toHaveLength(2);
+    MockEventSource.instances[1]?.emit('connected', '{"status":"live"}');
+    expect(liveStreamStore.getStatus()).toBe('live');
+  });
+
+  it('takes updates as a sign of life from a Broker that sends no heartbeat', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, 'createStreamTicket').mockResolvedValue({ ticket: 'tkt-old-broker' });
+
+    liveStreamStore.start(new QueryClient());
+    await vi.advanceTimersByTimeAsync(0);
+    const es = MockEventSource.instances[0];
+    es?.emit('connected', '{"status":"live"}');
+
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(SILENCE_TIMEOUT_MS - 1_000);
+      es?.emit('update', '{}');
+    }
+    expect(liveStreamStore.getStatus()).toBe('live');
+    expect(MockEventSource.instances).toHaveLength(1);
   });
 
   it('refcounts multiple subscribers and coalesces burst updates over 150ms', async () => {

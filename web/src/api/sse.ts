@@ -190,6 +190,7 @@ class LiveStreamStore {
     max_wait: null,
     resync: null,
     reconnect: null,
+    silence: null,
   };
   private queryClient: QueryClient | null = null;
 
@@ -325,6 +326,7 @@ class LiveStreamStore {
     this.cancelTimer('max_wait');
     this.cancelTimer('resync');
     this.cancelTimer('reconnect');
+    this.cancelTimer('silence');
   }
 
   private dispatchTimerFired(timer: SseTimerKind): void {
@@ -346,6 +348,9 @@ class LiveStreamStore {
           type: 'reconnect_timer_fired',
           eventSourceSupported: typeof EventSource !== 'undefined',
         });
+        break;
+      case 'silence':
+        this.dispatch({ type: 'silence_timer_fired' });
         break;
       default:
         assertNever(timer, 'LiveStreamStore.dispatchTimerFired');
@@ -403,6 +408,11 @@ class LiveStreamStore {
     source.addEventListener('connected', () => {
       if (this.source !== source) return;
       this.dispatch({ type: 'source_connected', epoch });
+    });
+
+    source.addEventListener('heartbeat', () => {
+      if (this.source !== source) return;
+      this.dispatch({ type: 'source_heartbeat', epoch });
     });
 
     source.addEventListener('update', (rawEv) => {
