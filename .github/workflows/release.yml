@@ -23,7 +23,7 @@ on:
           - minor
           - major
       version:
-        description: 'Optional explicit release version override (e.g. v2.0.0-beta.1 or v2.0.0)'
+        description: 'Optional explicit release version override (e.g. v1.0.0-beta.1 or v1.0.0)'
         required: false
         default: ''
 
@@ -327,15 +327,15 @@ jobs:
                 SHOULD_RELEASE="true"
               fi
             else
-              latest_stable_v2="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v([2-9]|[1-9][0-9]+)\.[0-9]+\.[0-9]+$' | head -n1 || true)"
-              if [[ "${INPUT_BUMP}" == "beta" ]] || [[ "${INPUT_BUMP}" == "auto" && -z "${latest_stable_v2}" ]]; then
-                latest_beta="$(git tag -l 'v2.0.0-beta.*' --sort=-v:refname | grep -E '^v2\.0\.0-beta\.[0-9]+$' | head -n1 || true)"
+              latest_stable_v1="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[1-9][0-9]*\.[0-9]+\.[0-9]+$' | head -n1 || true)"
+              if [[ "${INPUT_BUMP}" == "beta" ]] || [[ "${INPUT_BUMP}" == "auto" && -z "${latest_stable_v1}" ]]; then
+                latest_beta="$(git tag -l 'v1.0.0-beta.*' --sort=-v:refname | grep -E '^v1\.0\.0-beta\.[0-9]+$' | head -n1 || true)"
                 if [[ -z "${latest_beta}" ]]; then
-                  TAG="v2.0.0-beta.1"
-                  echo "Starting beta pre-release series at ${TAG}."
+                  TAG="v1.0.0-beta.1"
+                  echo "Starting 1.0 beta pre-release series at ${TAG}."
                 else
-                  beta_num="${latest_beta#v2.0.0-beta.}"
-                  TAG="v2.0.0-beta.$((10#${beta_num} + 1))"
+                  beta_num="${latest_beta#v1.0.0-beta.}"
+                  TAG="v1.0.0-beta.$((10#${beta_num} + 1))"
                   echo "Bumping beta pre-release ${latest_beta} -> ${TAG}."
                 fi
               else
@@ -828,7 +828,7 @@ jobs:
           set -euo pipefail
           beta_banner=""
           if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            beta_banner=$'> **Pre-release (Beta):** Shinken-Go is under active development. Features, APIs, and database schemas may still change before `v2.0.0`. Docker `:latest` is not updated for beta builds.\n\n'
+            beta_banner=$'> **Pre-release (Beta):** Shinken-Go is under active development. Features, APIs, and database schemas may still change before `v1.0.0`. Docker `:latest` is not updated for beta builds.\n\n'
           fi
           cat > release-notes.md <<EOF
           ## Shinken-Go ${TAG}

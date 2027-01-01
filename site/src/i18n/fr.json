@@ -12,7 +12,7 @@
   "home_title": "Shinken-Go — La supervision qui garde votre configuration Nagios",
   "home_description": "Supervision open source pour les grands parcs. Shinken-Go charge vos fichiers Nagios et Shinken tels quels, montre la cause d’une panne avant ses conséquences, et vise 250 000 services par cluster.",
   "dev_notice_badge": "Bêta — En développement",
-  "dev_notice_text": "Publié en pré-releases v2.0.0-beta.x. Les fonctionnalités, API et schémas peuvent encore évoluer avant la v2.0.0.",
+  "dev_notice_text": "Publié en pré-releases v1.0.0-beta.x. Les fonctionnalités, API et schémas peuvent encore évoluer avant la v1.0.0.",
   "hero_title": "Gardez votre configuration Nagios. Changez le moteur.",
   "hero_sub": "Shinken-Go charge vos fichiers Nagios et Shinken tels quels, montre la cause d’une panne avant ses conséquences, et continue de surveiller quand un serveur tombe.",
   "cta_start": "L’essayer en 3 commandes",

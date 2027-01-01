@@ -12,7 +12,7 @@
   "home_title": "Shinken-Go — Monitoring that keeps your Nagios configuration",
   "home_description": "Open-source monitoring for large estates. It loads your Nagios and Shinken files as they are, shows the cause of an outage before its consequences, and targets 250,000 services in one cluster.",
   "dev_notice_badge": "Beta — In development",
-  "dev_notice_text": "Published as v2.0.0-beta.x pre-releases. Features, APIs, and schemas may still evolve before v2.0.0.",
+  "dev_notice_text": "Published as v1.0.0-beta.x pre-releases. Features, APIs, and schemas may still evolve before v1.0.0.",
   "hero_title": "Keep your Nagios configuration. Change the engine.",
   "hero_sub": "Shinken-Go loads your Nagios and Shinken files as they are, shows the cause of an outage before its consequences, and keeps checking when a server goes down.",
   "cta_start": "Try it in 3 commands",
