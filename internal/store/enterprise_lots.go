@@ -10,21 +10,9 @@ import (
 	"github.com/cepalle/fushinban/internal/domain"
 )
 
-// SLADailyRollup stores per-day aggregated SLA availability counters for one object
-// and optional timeperiod so annual SLAs remain accurate after raw history pruning.
-type SLADailyRollup struct {
-	Day                      time.Time         `json:"day"`
-	ObjectType               domain.ObjectType `json:"object_type"`
-	HostName                 string            `json:"host_name"`
-	ServiceDesc              string            `json:"service_desc,omitempty"`
-	TimePeriod               string            `json:"time_period,omitempty"`
-	TotalSeconds             float64           `json:"total_seconds"`
-	AvailableSeconds         float64           `json:"available_seconds"`
-	UnplannedDowntimeSeconds float64           `json:"unplanned_downtime_seconds"`
-	ScheduledDowntimeSeconds float64           `json:"scheduled_downtime_seconds"`
-	IndeterminateSeconds     float64           `json:"indeterminate_seconds"`
-	Transitions              int               `json:"transitions"`
-}
+// SLADailyRollup aliases domain.SLADailyRollup so store, sla, broker, and API layers
+// share a single canonical struct without conversion boilerplate.
+type SLADailyRollup = domain.SLADailyRollup
 
 // SLARollupStore persists daily SLA rollups across all supported databases.
 type SLARollupStore interface {
@@ -32,15 +20,8 @@ type SLARollupStore interface {
 	ListSLADailyRollups(ctx context.Context, hostName, serviceDesc string, from, to time.Time) ([]SLADailyRollup, error)
 }
 
-// ConfigDraftChange represents a single file edit staged inside a ConfigDraft.
-type ConfigDraftChange struct {
-	Path            string `json:"path"`
-	Action          string `json:"action"` // "upsert" | "delete"
-	Content         string `json:"content,omitempty"`
-	PreviousContent string `json:"previous_content,omitempty"`
-	ExpectedSHA256  string `json:"expected_sha256,omitempty"`
-	Summary         string `json:"summary,omitempty"`
-}
+// ConfigDraftChange aliases domain.ConfigDraftChange for storage and API parity.
+type ConfigDraftChange = domain.ConfigDraftChange
 
 // ConfigDraft holds a multi-file configuration change batch staged by forms,
 // delegated users, business indicator builder, or scheduled discovery collectors.
@@ -98,4 +79,10 @@ type CollectorRun struct {
 type CollectorRunStore interface {
 	SaveCollectorRun(ctx context.Context, run CollectorRun) error
 	ListCollectorRuns(ctx context.Context, sourceName string, limit int) ([]CollectorRun, error)
+}
+
+// Reencrypter is implemented by database stores that support in-place key rotation
+// / initial encryption of stored secret columns (`fushinban db-encrypt`).
+type Reencrypter interface {
+	ReencryptAll(ctx context.Context) (int64, error)
 }

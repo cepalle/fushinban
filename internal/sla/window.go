@@ -11,22 +11,9 @@ import (
 	"github.com/cepalle/fushinban/internal/domain"
 )
 
-// DailyRollup stores aggregated SLA availability counters for one UTC calendar day
-// and one object (optionally restricted to a timeperiod). Persisting daily rollups
-// keeps annual (365-day) SLAs accurate even after 90-day raw state_history pruning.
-type DailyRollup struct {
-	Day                      time.Time         `json:"day"` // UTC 00:00:00
-	ObjectType               domain.ObjectType `json:"object_type"`
-	HostName                 string            `json:"host_name"`
-	ServiceDesc              string            `json:"service_desc,omitempty"`
-	TimePeriod               string            `json:"time_period,omitempty"`
-	TotalSeconds             float64           `json:"total_seconds"`
-	AvailableSeconds         float64           `json:"available_seconds"`
-	UnplannedDowntimeSeconds float64           `json:"unplanned_downtime_seconds"`
-	ScheduledDowntimeSeconds float64           `json:"scheduled_downtime_seconds"`
-	IndeterminateSeconds     float64           `json:"indeterminate_seconds"`
-	Transitions              int               `json:"transitions"`
-}
+// DailyRollup aliases domain.SLADailyRollup so SLA, store, broker, and API layers
+// share a single canonical struct without conversion boilerplate.
+type DailyRollup = domain.SLADailyRollup
 
 // SLAServiceDescription returns the synthetic passive service name used to emit
 // SLA breach/warning alerts through the Scheduler's normal notification pipeline.
