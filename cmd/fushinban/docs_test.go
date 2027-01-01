@@ -78,7 +78,7 @@ func TestDocumentedVariables(t *testing.T) {
 		}
 	}
 	deploy := variables(readTree(t, func(string) bool { return true }, "docker-compose.yml", "deploy", ".agents/plugins/fushinban/skills/fushinban-migrate-legacy/scripts"))
-	for name := range variables(readTree(t, markdown, "docs", ".agents", "README.md", "README.fr.md")) {
+	for name := range variables(readTree(t, markdown, "docs", ".agents", "README.md")) {
 		if !code[name] && !deploy[name] {
 			t.Errorf("the documentation names %s, which does not exist", name)
 		}
@@ -105,7 +105,7 @@ func TestDocumentedCommandsAndFlags(t *testing.T) {
 	} {
 		flags[name] = true
 	}
-	docs := readTree(t, markdown, "docs", ".agents", "README.md", "README.fr.md")
+	docs := readTree(t, markdown, "docs", ".agents", "README.md")
 	for _, span := range reCodeSpan.FindAllString(docs, -1) {
 		for _, match := range reDocFlag.FindAllStringSubmatch(span, -1) {
 			if !flags[match[1]] {

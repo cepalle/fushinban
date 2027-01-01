@@ -5,7 +5,7 @@
 [![Status: Beta](https://img.shields.io/badge/Status-Beta%20%28In%20Development%29-orange.svg)](https://github.com/cepalle/fushinban/releases)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](./LICENSE)
 
-[Version française](./README.fr.md) · [Website](https://cepalle.github.io/fushinban/) · [Documentation](https://cepalle.github.io/fushinban/docs/) · [AI skills](https://cepalle.github.io/fushinban/skills/)
+[Documentation en français](./docs/fr/index.md) · [Website](https://cepalle.github.io/fushinban/) · [Documentation](https://cepalle.github.io/fushinban/docs/) · [AI skills](https://cepalle.github.io/fushinban/skills/)
 
 > [!WARNING]
 > **Active development (Beta).** Fushinban is currently under active development and published as `v1.0.0-beta.x` pre-releases. Features, APIs, and database schemas may still change before `v1.0.0`. Test it side by side with your existing monitoring before using it in production.
