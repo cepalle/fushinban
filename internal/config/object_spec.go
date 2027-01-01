@@ -392,6 +392,17 @@ var objectSpecs = []ObjectSpec{
 		InConfigHash:     true,
 	},
 	{
+		Type:             "source",
+		Category:         ObjectCategoryCore,
+		PrimaryKeys:      []string{"source_name"},
+		AdditiveKeys:     []string{"rules"},
+		CanonicalFile:    "advanced.cfg",
+		CompiledField:    "CollectorSources",
+		CountKey:         "collector_sources",
+		DeduplicateByKey: true,
+		InConfigHash:     true,
+	},
+	{
 		Type:          "arbiter",
 		Category:      ObjectCategorySatellite,
 		PrimaryKeys:   []string{"arbiter_name"},

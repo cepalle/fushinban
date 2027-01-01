@@ -23,6 +23,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/cepalle/shinken-go/internal/collectors"
 	"github.com/cepalle/shinken-go/internal/discovery"
 	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/netguard"
@@ -120,16 +121,20 @@ type Server struct {
 	sseHeartbeatInterval time.Duration
 	discoverySem         chan struct{}
 	discoveryScanner     *discovery.Scanner
+	discoveryPolicy      netguard.Policy
+	collectorReg         *collectors.Registry
 	cors                 []string
 	trustedProxies       []netip.Prefix
 	metricsToken         string
 	protectMetrics       bool
 	allowInsecureCookies bool
 	logger               *slog.Logger
+	nowFunc              func() time.Time
 	mux                  *http.ServeMux
 	overviewSF           singleflight.Group
 	impactGraphSF        singleflight.Group
 	configSF             singleflight.Group
+	stateCache           stateSnapshotCache
 	configSnapMu         sync.RWMutex
 	configSnap           *configSnapshot
 	httpMetrics          httpRequestMetrics
@@ -415,6 +420,13 @@ func NewServer(opts Options) *Server {
 
 func (s *Server) Auth() *AuthManager { return s.auth }
 
+func (s *Server) nowTime() time.Time {
+	if s != nil && s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
+}
+
 // Close shuts down background resources held by the Server (e.g., the shared SSE upstream
 // subscription and internally-owned OIDC HTTP client pools).
 func (s *Server) Close() {
@@ -459,14 +471,28 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/services/{host}/{service}", s.scoped(s.handleGetService))
 	m.HandleFunc("GET /api/v1/problems", s.scoped(s.handleProblems))
 	m.HandleFunc("GET /api/v1/perfdata", s.configReadLimiter.Middleware(s.scoped(s.handlePerfdata)))
+	m.HandleFunc("POST /api/v1/perfdata/batch", s.configReadLimiter.Middleware(s.scoped(s.handlePerfdataBatch)))
 	m.HandleFunc("GET /api/v1/history", s.configReadLimiter.Middleware(s.scoped(s.handleHistory)))
 	m.HandleFunc("GET /api/v1/downtimes", s.scoped(s.handleListDowntimes))
 	m.HandleFunc("GET /api/v1/comments", s.scoped(s.handleListComments))
 	m.HandleFunc("GET /api/v1/acknowledgements", s.scoped(s.handleListAcknowledgements))
 	m.HandleFunc("GET /api/v1/contact-downtimes", s.scoped(s.handleListContactDowntimes))
 	m.HandleFunc("GET /api/v1/reports/availability", s.configReadLimiter.Middleware(s.scoped(s.handleReportAvailability)))
+	m.HandleFunc("GET /api/v1/reports/sla-compliance", s.configReadLimiter.Middleware(s.scoped(s.handleReportSLACompliance)))
+	m.HandleFunc("GET /api/v1/reports/sla-trend", s.configReadLimiter.Middleware(s.scoped(s.handleReportSLATrend)))
 	m.HandleFunc("GET /api/v1/reports/summary", s.configReadLimiter.Middleware(s.scoped(s.handleReportSummary)))
 	m.HandleFunc("GET /api/v1/reports/histogram", s.configReadLimiter.Middleware(s.scoped(s.handleReportHistogram)))
+
+	// Shinken Enterprise views: portals/saved views, service weather, event console & BP rule builder.
+	m.HandleFunc("GET /api/v1/views", s.unscoped(s.handleListSavedViews))
+	m.HandleFunc("POST /api/v1/views", s.configLimiter.Middleware(s.unscoped(s.handleCreateSavedView)))
+	m.HandleFunc("GET /api/v1/views/default", s.unscoped(s.handleDefaultSavedView))
+	m.HandleFunc("GET /api/v1/views/{id}", s.unscoped(s.handleGetSavedView))
+	m.HandleFunc("PUT /api/v1/views/{id}", s.configLimiter.Middleware(s.unscoped(s.handleUpdateSavedView)))
+	m.HandleFunc("DELETE /api/v1/views/{id}", s.configLimiter.Middleware(s.unscoped(s.handleDeleteSavedView)))
+	m.HandleFunc("GET /api/v1/weather", s.scoped(s.handleWeather))
+	m.HandleFunc("GET /api/v1/events", s.scoped(s.handleEventConsole))
+	m.HandleFunc("POST /api/v1/bp-rules/preview", s.configReadLimiter.Middleware(s.scoped(s.handleBPRulePreview)))
 
 	// Nagios Core 4 compatible JSON CGIs (authenticated, contact-scoped, role-redacted).
 	m.HandleFunc("GET /cgi-bin/statusjson.cgi", s.nagiosJSON(statusJSON))
@@ -490,12 +516,25 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/v1/config/validate", s.configLimiter.Middleware(s.unscoped(s.handleValidateConfig)))
 	m.HandleFunc("POST /api/v1/config/migrate", s.configLimiter.Middleware(s.unscoped(s.handleMigrateConfig)))
 	m.HandleFunc("POST /api/v1/config/reload", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleReloadConfig)))
-	m.HandleFunc("GET /api/v1/config/files", s.configReadLimiter.Middleware(s.requireRole(adminOnly, s.handleListConfigFiles)))
-	m.HandleFunc("GET /api/v1/config/file", s.configReadLimiter.Middleware(s.requireRole(adminOnly, s.handleGetConfigFile)))
-	m.HandleFunc("PUT /api/v1/config/file", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleSaveConfigFile)))
-	m.HandleFunc("DELETE /api/v1/config/file", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleDeleteConfigFile)))
+	m.HandleFunc("GET /api/v1/config/files", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleListConfigFiles)))
+	m.HandleFunc("GET /api/v1/config/file", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleGetConfigFile)))
+	m.HandleFunc("PUT /api/v1/config/file", s.configLimiter.Middleware(s.requireConfigEditor(s.handleSaveConfigFile)))
+	m.HandleFunc("DELETE /api/v1/config/file", s.configLimiter.Middleware(s.requireConfigEditor(s.handleDeleteConfigFile)))
 	m.HandleFunc("GET /api/v1/config/revisions", s.configReadLimiter.Middleware(s.requireRole(adminOnly, s.handleListConfigRevisions)))
-	m.HandleFunc("POST /api/v1/config/revisions/{id}/rollback", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleRollbackConfigRevision)))
+	m.HandleFunc("POST /api/v1/config/revisions/{id}/rollback", s.configLimiter.Middleware(s.requireConfigEditor(s.handleRollbackConfigRevision)))
+	// Structured form config editor, inheritance provenance & change drafts (Lot 4).
+	m.HandleFunc("GET /api/v1/config/object-schema", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleConfigObjectSchema)))
+	m.HandleFunc("GET /api/v1/config/provenance", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleConfigProvenance)))
+	m.HandleFunc("POST /api/v1/config/render-block", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleRenderConfigBlock)))
+	m.HandleFunc("GET /api/v1/config/drafts", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleListConfigDrafts)))
+	m.HandleFunc("POST /api/v1/config/drafts", s.configLimiter.Middleware(s.requireConfigEditor(s.handleCreateConfigDraft)))
+	m.HandleFunc("POST /api/v1/config/drafts/bulk", s.configLimiter.Middleware(s.requireConfigEditor(s.handleBulkConfigDraft)))
+	m.HandleFunc("GET /api/v1/config/drafts/{id}", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleGetConfigDraft)))
+	m.HandleFunc("PUT /api/v1/config/drafts/{id}", s.configLimiter.Middleware(s.requireConfigEditor(s.handleUpdateConfigDraft)))
+	m.HandleFunc("DELETE /api/v1/config/drafts/{id}", s.configLimiter.Middleware(s.requireConfigEditor(s.handleDeleteConfigDraft)))
+	m.HandleFunc("POST /api/v1/config/drafts/{id}/validate", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleValidateConfigDraft)))
+	m.HandleFunc("POST /api/v1/config/drafts/{id}/submit", s.configLimiter.Middleware(s.requireConfigEditor(s.handleSubmitConfigDraft)))
+	m.HandleFunc("POST /api/v1/config/drafts/{id}/apply", s.configLimiter.Middleware(s.requireConfigEditor(s.handleApplyConfigDraft)))
 
 	// Monitoring packs.
 	m.HandleFunc("GET /api/v1/packs", s.unscoped(s.handleListPacks))
@@ -524,6 +563,12 @@ func (s *Server) routes() {
 	// Network discovery (admin-only + rate limited + bounded concurrency).
 	m.HandleFunc("POST /api/v1/discovery/scan", s.discoveryLimiter.Middleware(s.requireRole(adminOnly, s.handleDiscoveryScan)))
 	m.HandleFunc("GET /api/v1/discovery/runs", s.requireRole(adminOnly, s.handleListDiscoveryRuns))
+	m.HandleFunc("GET /api/v1/discovery/rules", s.requireRole(adminOnly, s.handleListDiscoveryRules))
+	m.HandleFunc("POST /api/v1/discovery/analyze", s.discoveryLimiter.Middleware(s.requireRole(adminOnly, s.handleDiscoveryAnalyze)))
+	m.HandleFunc("POST /api/v1/discovery/host-analyze", s.discoveryLimiter.Middleware(s.requireRole(adminOnly, s.handleHostAnalyze)))
+	m.HandleFunc("GET /api/v1/sources", s.requireRole(adminOnly, s.handleListSources))
+	m.HandleFunc("GET /api/v1/sources/runs", s.requireRole(adminOnly, s.handleListCollectorRuns))
+	m.HandleFunc("POST /api/v1/sources/{name}/run", s.discoveryLimiter.Middleware(s.requireRole(adminOnly, s.handleRunSource)))
 }
 
 func (s *Server) Handler() http.Handler {

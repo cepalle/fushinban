@@ -25,6 +25,15 @@ Pour les [pages de Nagios](./integrations.md#pages-de-nagios), `cgi.cfg` peut do
 
 Les échecs de connexion répétés depuis une même adresse sont ralentis.
 
+### Déléguer une partie de la configuration
+
+Dans **Utilisateurs**, un administrateur peut autoriser un compte lié à un contact à modifier la configuration de ses propres hôtes et services. Ce compte :
+
+- ne lit et ne modifie que les fichiers dont tous les objets sont à son contact ;
+- ne peut pas toucher aux objets partagés : modèles, commandes, contacts, groupes, périodes, dépendances et escalades des autres ;
+- choisit un `check_command` parmi les commandes qui contrôlent déjà quelque chose. Pour en ouvrir une nouvelle, utilisez-la d'abord vous-même. Ses arguments restent libres : n'utilisez pas comme contrôle une commande dont les arguments peuvent nuire ;
+- ne peut ni changer `event_handler`, `snapshot_command`, `maintenance_check_command`, `triggers`, `poller_tag`, `service_overrides` et les modulations, ni utiliser les macros `$USERn$`, qui contiennent souvent des mots de passe.
+
 ## Connexion unique
 
 Shinken-Go fonctionne avec les fournisseurs OpenID Connect comme Keycloak, Okta, Entra ID ou Authentik. Définissez ces variables sur le `broker`, ou sur `all-in-one` :
@@ -81,6 +90,19 @@ Les programmes externes sont refusés tant que vous ne désignez pas leur dossie
 
 - **JWT** : mettez l'ancienne valeur dans `SHINKEN_JWT_PREVIOUS_SECRET` et la nouvelle dans `SHINKEN_JWT_SECRET`. Les sessions restent ouvertes. Retirez l'ancienne plus tard.
 - **Jeton RPC** : changez-le sur chaque démon, puis redémarrez-les.
+
+## Chiffrer la base
+
+Avec `SHINKEN_DB_ENCRYPTION_KEY`, les données sont chiffrées avant d'être écrites. PostgreSQL chiffre les fichiers de configuration et leurs versions, les brouillons, les commentaires, le journal d'audit et les découvertes, et `SHINKEN_DB_ENCRYPT_OUTPUTS` y ajoute le texte des contrôles dans l'historique. L'état en cours, les mesures et les notifications restent en clair. Les autres bases chiffrent tout le contenu des documents, mais pas leurs clés.
+
+Créez une clé avec `openssl rand -hex 32`, et donnez la même à tous les démons. **Gardez-en une copie hors du serveur : sans elle, les données chiffrées sont perdues**, sauvegardes comprises.
+
+Pour chiffrer une base existante, ou changer de clé :
+
+1. Sauvegardez la base.
+2. Mettez la nouvelle clé dans `SHINKEN_DB_ENCRYPTION_KEY` et l'ancienne, s'il y en a une, dans `SHINKEN_DB_PREVIOUS_ENCRYPTION_KEYS`, sur tous les démons. Redémarrez-les.
+3. Lancez `shinken db-encrypt` avec les mêmes variables. PostgreSQL accepte que les démons tournent. Pour les autres bases, arrêtez-les d'abord et attendez une minute : la commande refuse de démarrer sinon.
+4. Retirez l'ancienne clé quand la commande a réussi. Si elle signale des valeurs illisibles, elle les a laissées intactes : il manque une ancienne clé.
 
 ## Vérifier ce que vous installez
 

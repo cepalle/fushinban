@@ -69,7 +69,11 @@ func openDocstore(ctx context.Context, eng docstore.Engine, err error, opts Opti
 	if err != nil {
 		return nil, err
 	}
-	st, err := docstore.Open(ctx, eng, docstore.Options{Create: opts.AutoMigrate, DisableOutputCodec: opts.DisableOutputCodec})
+	st, err := docstore.Open(ctx, eng, docstore.Options{
+		Create:             opts.AutoMigrate,
+		DisableOutputCodec: opts.DisableOutputCodec,
+		EncryptionBox:      opts.EncryptionBox,
+	})
 	if err != nil {
 		return nil, err
 	}

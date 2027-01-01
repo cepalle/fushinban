@@ -41,18 +41,19 @@ type ServiceKey = domain.ServiceKey
 
 // User represents an authenticated console/API user.
 type User struct {
-	ID           int64     `json:"id"`
-	Username     string    `json:"username"`
-	PasswordHash string    `json:"-"`
-	Role         string    `json:"role"` // "admin" | "operator" | "viewer"
-	DisplayName  string    `json:"display_name"`
-	ContactName  string    `json:"contact_name,omitempty"`
-	AuthSource   string    `json:"auth_source,omitempty"` // "local" | "oidc"
-	OIDCIssuer   string    `json:"oidc_issuer,omitempty"`
-	OIDCSubject  string    `json:"oidc_subject,omitempty"`
-	TokenVersion int64     `json:"-"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID              int64     `json:"id"`
+	Username        string    `json:"username"`
+	PasswordHash    string    `json:"-"`
+	Role            string    `json:"role"` // "admin" | "operator" | "viewer"
+	DisplayName     string    `json:"display_name"`
+	ContactName     string    `json:"contact_name,omitempty"`
+	CanManageConfig bool      `json:"can_manage_config,omitempty"`
+	AuthSource      string    `json:"auth_source,omitempty"` // "local" | "oidc"
+	OIDCIssuer      string    `json:"oidc_issuer,omitempty"`
+	OIDCSubject     string    `json:"oidc_subject,omitempty"`
+	TokenVersion    int64     `json:"-"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // HostFilter filters host listings.
@@ -526,6 +527,104 @@ type OutputCodecProvider interface {
 	OutputCodec() *outputcodec.Codec
 }
 
+// SavedView represents an organized, optionally shared supervision view
+// (portal, list, event console, or service weather).
+type SavedView struct {
+	ID             string          `json:"id"`
+	Name           string          `json:"name"`
+	Description    string          `json:"description,omitempty"`
+	Kind           string          `json:"kind"` // "portal" | "list" | "events" | "weather"
+	Owner          string          `json:"owner"`
+	Team           string          `json:"team,omitempty"`
+	Shared         bool            `json:"shared"`
+	ShareScope     string          `json:"share_scope,omitempty"`  // "private" | "groups" | "all"
+	ShareGroups    []string        `json:"share_groups,omitempty"` // contact groups when share_scope == "groups"
+	ShareAccess    string          `json:"share_access,omitempty"` // "view" | "edit"
+	DefaultForTeam bool            `json:"default_for_team,omitempty"`
+	Filters        json.RawMessage `json:"filters"`
+	Layout         json.RawMessage `json:"layout"`
+	CreatedAt      time.Time       `json:"created_at"`
+	UpdatedAt      time.Time       `json:"updated_at"`
+}
+
+// NormalizeSavedView fills default share fields while preserving compatibility with Shared.
+func NormalizeSavedView(v SavedView) SavedView {
+	switch strings.ToLower(strings.TrimSpace(v.ShareScope)) {
+	case "all":
+		v.ShareScope = "all"
+		v.Shared = true
+	case "groups":
+		v.ShareScope = "groups"
+		v.Shared = len(v.ShareGroups) > 0
+	case "private":
+		v.ShareScope = "private"
+		v.Shared = false
+	default:
+		if v.Shared {
+			v.ShareScope = "all"
+		} else if len(v.ShareGroups) > 0 {
+			v.ShareScope = "groups"
+		} else {
+			v.ShareScope = "private"
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(v.ShareAccess), "edit") {
+		v.ShareAccess = "edit"
+	} else {
+		v.ShareAccess = "view"
+	}
+	if len(v.Filters) == 0 {
+		v.Filters = json.RawMessage(`{}`)
+	}
+	if len(v.Layout) == 0 {
+		v.Layout = json.RawMessage(`{}`)
+	}
+	return v
+}
+
+// ValidateSavedViewKind reports whether kind is a supported saved view type.
+func ValidateSavedViewKind(kind string) bool {
+	switch kind {
+	case "portal", "list", "events", "weather":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateShareScope reports whether scope is private, groups, or all.
+func ValidateShareScope(scope string) bool {
+	switch scope {
+	case "private", "groups", "all":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateShareAccess reports whether access is view or edit.
+func ValidateShareAccess(access string) bool {
+	switch access {
+	case "view", "edit":
+		return true
+	default:
+		return false
+	}
+}
+
+// SavedViewStore persists user-owned and team-shared portals/views.
+type SavedViewStore interface {
+	ListSavedViews(ctx context.Context, owner string, includeShared bool) ([]SavedView, error)
+	GetSavedView(ctx context.Context, id string) (*SavedView, error)
+	SaveSavedView(ctx context.Context, v SavedView) (*SavedView, error)
+	DeleteSavedView(ctx context.Context, id string) error
+}
+
+// UserDelegationStore persists delegated configuration editing permission on users.
+type UserDelegationStore interface {
+	SetUserCanManageConfig(ctx context.Context, id int64, allowed bool) (*User, error)
+}
+
 // ArbiterStore defines the persistence contract required by the Arbiter daemon
 // for HA leader leasing, canonical config storage, fencing epoch recovery, and snapshots.
 type ArbiterStore interface {
@@ -592,6 +691,11 @@ type APIStore interface {
 	ConfigStore
 	AuthStore
 	AuthSecurityStore
+	UserDelegationStore
+	SavedViewStore
+	SLARollupStore
+	ConfigDraftStore
+	CollectorRunStore
 	DiscoveryStore
 	ContactDowntimeStore
 	RuntimeOverrideStore
@@ -612,6 +716,11 @@ type Store interface {
 	DaemonStore
 	ConfigStore
 	AuthStore
+	UserDelegationStore
+	SavedViewStore
+	SLARollupStore
+	ConfigDraftStore
+	CollectorRunStore
 	DiscoveryStore
 	RetentionStore
 	CompactRetentionStore

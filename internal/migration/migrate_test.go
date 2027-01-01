@@ -327,6 +327,12 @@ func TestMigrate_CanonicalAndTemplateFileBucketsMatchObjectSpecs(t *testing.T) {
 	receiver_name recv-1
 	port 7773
 }`,
+		"source": `define source {
+	source_name cmdb-1
+	source_type csv
+	address https://cmdb.internal/hosts.csv
+	interval 15m
+}`,
 	}
 
 	specs := config.AllObjectSpecs()

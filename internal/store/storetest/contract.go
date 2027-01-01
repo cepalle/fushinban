@@ -119,6 +119,9 @@ func RunContractSuite(t *testing.T, factory Factory) {
 	t.Run("VisibilityFilters", func(t *testing.T) {
 		testVisibilityFilters(t, factory(t))
 	})
+	t.Run("SavedViewsAndDelegation", func(t *testing.T) {
+		testSavedViewsAndDelegation(t, factory(t))
+	})
 	t.Run("HistoryFilters", func(t *testing.T) {
 		testHistoryFilters(t, factory(t))
 	})

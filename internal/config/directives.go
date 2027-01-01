@@ -40,7 +40,7 @@ const (
 		business_rule_output_template business_rule_smart_notifications business_rule_downtime_as_ack
 		business_rule_host_notification_options business_rule_service_notification_options
 		maintenance_period maintenance_checks_enabled maintenance_check_command maintenance_check_period
-		maintenance_check_interval maintenance_retry_interval snapshot_enabled snapshot_command snapshot_period snapshot_criteria snapshot_interval `
+		maintenance_check_interval maintenance_retry_interval sla_period sla_target sla_warning_margin sla_window snapshot_enabled snapshot_command snapshot_period snapshot_criteria snapshot_interval `
 	display    = " notes notes_url action_url icon_image icon_image_alt statusmap_image 2d_coords "
 	groupTexts = " alias notes notes_url action_url members "
 	notifying  = ` host_notifications_enabled service_notifications_enabled host_notification_period
@@ -51,7 +51,7 @@ const (
 		notification_failure_options dependency_period `
 	escalating = ` first_notification last_notification first_notification_time last_notification_time
 		notification_interval escalation_period escalation_options contacts contact_groups contactgroups `
-	satellite = ` address port realm spare modules manage_sub_realms data_timeout poller_tag poller_tags
+	satellite = ` address port realm spare passive modules manage_sub_realms data_timeout poller_tag poller_tags
 		reactionner_tag reactionner_tags `
 )
 
@@ -86,6 +86,7 @@ var knownDirectives = map[string]map[string]bool{
 	"macromodulation": words(everyObject, "macromodulation_name modulation_period"),
 	"snmptrap":        words(everyObject, "snmptrap_name trap_oid host_name service_description state output variable variable_matches"),
 	"trigger":         words(everyObject, "trigger_name condition action target value enabled"),
+	"source":          words(everyObject, "source_name source_type address credentials_env credentials_file interval rules output_file realm enabled folder base_dn filter namespace community ports region project subscription insecure"),
 	"arbiter":         words(everyObject, satellite, "arbiter_name"),
 	"scheduler":       words(everyObject, satellite, "scheduler_name"),
 	"poller":          words(everyObject, satellite, "poller_name"),

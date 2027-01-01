@@ -114,11 +114,32 @@ define discoveryrule {
     discoveryrule_name web-servers
     matches_ports      80,443
     matches_banner     nginx|apache
+    matches_labels     env=prod
+    matches_folder     Production/Web
+    host_pattern       web-*
     host_template      pack-http-host
     add_host_groups    web-servers
     realm              All
 }
 ```
+
+### Sources planifiées et analyseur d'hôte
+
+Déclarez des collecteurs d'inventaire planifiés avec `define source` (`vmware`, `aws`, `azure`, `gcp`, `ovh`, `scaleway`, `kubernetes`, `csv`, `http_json`, `network`, ou `ldap` uniquement pour l'inventaire) :
+
+```cfg
+define source {
+    source_name     vcenter-prod
+    source_type     vmware
+    address         https://vcenter.internal
+    credentials_env VCENTER_CREDS
+    interval        15m
+    output_file     sources/vcenter-prod.cfg
+    realm           All
+}
+```
+
+Les collecteurs associent les actifs par identité stable, appliquent les règles de découverte, créent des brouillons de configuration dans la Console web et signalent les hôtes disparus sans jamais les supprimer automatiquement. Utilisez l'*Analyseur d'hôte* (`POST /api/v1/discovery/host-analyze`) pour inspecter un serveur via SNMPv2c ou WinRM et proposer disques, services et packs.
 
 Une règle s'applique quand un des ports est ouvert et que le texte correspond au titre de la page ou à l'en-tête `Server`.
 

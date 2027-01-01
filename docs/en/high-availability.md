@@ -137,3 +137,14 @@ With Helm, set `serviceMonitor.enabled=true` and `serviceMonitor.daemons.enabled
 ## Silence someone, not a host
 
 A contact downtime stops the alerts of one person, on leave for example, without silencing the hosts for the others. Plan it from the Web Console, or with `POST /api/v1/commands/contact-downtime`.
+
+## Remote sites and DMZ (passive pull satellites)
+
+To monitor an isolated network or DMZ without opening inbound ports from the center, set `passive 1` on the Poller or Reactionner definition and start the satellite with `--passive`, `--arbiter-url`, and (for a Poller) `--spool-dir`:
+
+```bash
+shinken poller --name poller-dmz --realm DMZ --passive --listen none \
+  --arbiter-url https://arbiter-1.internal:7770 --spool-dir /var/lib/shinken/spool
+```
+
+The satellite opens only outbound HTTPS/mTLS connections to pull configuration and work. During a WAN outage, a Poller spools check results locally with their original timestamps and replays them in order when the link recovers; `shinken_rpc_bytes_sent_total`, `shinken_rpc_bytes_received_total`, and `shinken_spool_pending_results` expose per-site traffic and spool backlog on `/metrics`.

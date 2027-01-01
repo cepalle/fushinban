@@ -12,13 +12,17 @@ import { ConfigFileEditor } from '../components/ConfigFileEditor';
 import { LegacyConfigImporter } from '../components/LegacyConfigImporter';
 import { ValidatorSandbox } from '../components/config/ValidatorSandbox';
 import { ObjectBrowser } from '../components/config/ObjectBrowser';
+import { ObjectFormEditor } from '../components/config/ObjectFormEditor';
+import { DraftWorkbench } from '../components/config/DraftWorkbench';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { assertNever } from '../utils/assertNever';
 
-type ConfigSection = 'editor' | 'validator' | 'migration' | 'objects';
+type ConfigSection = 'editor' | 'forms' | 'drafts' | 'validator' | 'migration' | 'objects';
 
 const CONFIG_SECTIONS: ReadonlyArray<{ id: ConfigSection; label: string }> = [
   { id: 'editor', label: 'File Editor' },
+  { id: 'forms', label: 'Object Forms' },
+  { id: 'drafts', label: 'Change Drafts' },
   { id: 'validator', label: 'Validator Sandbox' },
   { id: 'migration', label: 'Legacy Importer' },
   { id: 'objects', label: 'Compiled Objects' },
@@ -28,6 +32,8 @@ function parseInitialSection(raw: string | null): ConfigSection {
   if (raw === null) return 'editor';
   switch (raw) {
     case 'editor':
+    case 'forms':
+    case 'drafts':
     case 'validator':
     case 'migration':
     case 'objects':
@@ -158,6 +164,10 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           switch (activeSection) {
             case 'editor':
               return <ConfigFileEditor user={user} />;
+            case 'forms':
+              return <ObjectFormEditor onDraftCreated={() => setActiveSection('drafts')} />;
+            case 'drafts':
+              return <DraftWorkbench user={user} />;
             case 'validator':
               return <ValidatorSandbox />;
             case 'migration':

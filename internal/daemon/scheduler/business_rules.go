@@ -148,27 +148,11 @@ type ruleLookup struct {
 }
 
 func (l ruleLookup) HostState(name string) (domain.HostState, bool) {
-	h := l.hosts[name]
-	switch {
-	case h == nil:
-		return domain.HostPending, false
-	case h.StateType == domain.StateSoft:
-		return h.LastHardState, true
-	default:
-		return h.State, true
-	}
+	return bprule.EffectiveHostState(l.hosts[name])
 }
 
 func (l ruleLookup) ServiceState(host, desc string) (domain.ServiceState, bool) {
-	s := l.svcs[domain.ServiceKey{HostName: host, Description: desc}]
-	switch {
-	case s == nil:
-		return domain.ServicePending, false
-	case s.StateType == domain.StateSoft:
-		return s.LastHardState, true
-	default:
-		return s.State, true
-	}
+	return bprule.EffectiveServiceState(l.svcs[domain.ServiceKey{HostName: host, Description: desc}])
 }
 
 // state returns the state of an object as a service has it. It reports whether the object has one.

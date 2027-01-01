@@ -97,7 +97,7 @@ Les autres réglages viennent des [variables](./reference.md#variables) `SHINKEN
 | Triggers Python (`triggers.d`) | Réécrivez-les en [triggers](./extend.md#triggers) |
 | Modules Python de Shinken | Utilisez le [remplacement intégré](./migration.md#ce-qui-remplace-les-modules-de-shinken) |
 | LDAP et Active Directory | Utilisez la [connexion unique](./security.md#connexion-unique), ou un fichier `htpasswd` |
-| `satellitelinks` à plusieurs sauts, satellites `passive` | L'Arbiter doit joindre directement chaque démon |
+| `satellitelinks` à plusieurs sauts | Utilisez des Pollers et Reactionners DMZ avec `passive 1`, `--passive` et `--arbiter-url` |
 | Modules de Nagios (`broker_module`) | Ce sont des bibliothèques C liées à la mémoire de Nagios. Utilisez [Livestatus](./integrations.md#livestatus), les [fichiers](#fichiers-de-nagioscfg) ou le [Query Handler](./integrations.md#interfaces-de-nagios-4) |
 | `nagios -W` (un worker seul) | Ajoutez un [Poller](./scaling.md) |
 | Fichiers RRD binaires | Exportez-les avec `rrdtool dump` |
@@ -106,7 +106,7 @@ Les autres réglages viennent des [variables](./reference.md#variables) `SHINKEN
 Ces directives sont acceptées pour que vos fichiers se chargent, mais n'ont aucun effet :
 
 - `min_workers`, `max_workers`, `processes_by_worker` et `max_concurrent_checks` : un Poller [n'a pas de workers](./scaling.md#les-contrôles-exécutés-en-même-temps) ;
-- `passive`, `manage_arbiters` et `max_check_age` des démons ;
+- `manage_arbiters` et `max_check_age` des démons ;
 - `log_long_plugin_output`, et `escape_html_tags=0` hors de `cgi.cfg` ;
 - les directives de Shinken pour ce qui marche autrement ici, comme `time_to_orphanage` ou `custom_views`.
 

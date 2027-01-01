@@ -227,6 +227,9 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7771), "advertised port")
 	maxPlugins := addMaxPluginsFlag(fs)
 	tags := fs.String("tags", envStr("SHINKEN_TAGS", ""), "comma-separated poller_tag values (empty=untagged checks, Any=all)")
+	passive := fs.Bool("passive", false, "enable passive DMZ pull mode (outbound check-in to Arbiter; no inbound ports required)")
+	arbiterURL := fs.String("arbiter-url", envStr("SHINKEN_ARBITER_URL", ""), "comma-separated Arbiter URL(s) for passive DMZ outbound check-in")
+	spoolDir := fs.String("spool-dir", "", "optional local disk spool directory for check results during center link outages")
 	drainTimeout := fs.Duration("drain-timeout", envDuration("SHINKEN_DRAIN_TIMEOUT", 0), "graceful shutdown drain timeout (0=daemon default)")
 	rpcSec := addRPCSecurityFlags(fs)
 	plugCfg := addPluginExecutionFlags(fs)
@@ -276,6 +279,9 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		Realm:        *realm,
 		Address:      *advAddr,
 		Port:         *advPort,
+		Passive:      *passive,
+		ArbiterURLs:  splitCSV(*arbiterURL),
+		SpoolDir:     *spoolDir,
 		Token:        rpcSec.Token,
 		TLS:          *rpcSec.TLS,
 		AuthOptions:  authOpts,
@@ -297,6 +303,10 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
+	if *passive && (strings.TrimSpace(*listen) == "" || strings.EqualFold(strings.TrimSpace(*listen), "none")) {
+		logger.Info("starting passive DMZ poller without inbound RPC listener", "name", *name, "arbiters", splitCSV(*arbiterURL))
+		return poll.Run(ctx)
+	}
 	return serveDaemonWithContext(ctx, *listen, poll.Handler(), serverTLS, pprofCfg, auxListeners, poll.Run, nil, logger, "poller", *name)
 }
 
@@ -311,6 +321,8 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	maxAlerts := addMaxAlertsFlag(fs)
 	fs.IntVar(maxAlerts, "workers", *maxAlerts, "former name of --max-alerts")
 	tags := fs.String("tags", envStr("SHINKEN_TAGS", ""), "comma-separated reactionner_tag values (empty=untagged actions, Any=all)")
+	passive := fs.Bool("passive", false, "enable passive DMZ pull mode (outbound check-in to Arbiter; no inbound ports required)")
+	arbiterURL := fs.String("arbiter-url", envStr("SHINKEN_ARBITER_URL", ""), "comma-separated Arbiter URL(s) for passive DMZ outbound check-in")
 	drainTimeout := fs.Duration("drain-timeout", envDuration("SHINKEN_DRAIN_TIMEOUT", 0), "graceful shutdown drain timeout (0=daemon default)")
 	rpcSec := addRPCSecurityFlags(fs)
 	allowExt := fs.Bool("allow-external-plugins", envBool("SHINKEN_ALLOW_EXTERNAL_PLUGINS", false), "allow external notification/remediation binaries")
@@ -359,6 +371,8 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 		Realm:        *realm,
 		Address:      *advAddr,
 		Port:         *advPort,
+		Passive:      *passive,
+		ArbiterURLs:  splitCSV(*arbiterURL),
 		Token:        rpcSec.Token,
 		TLS:          *rpcSec.TLS,
 		AuthOptions:  authOpts,
@@ -374,6 +388,10 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
+	if *passive && (strings.TrimSpace(*listen) == "" || strings.EqualFold(strings.TrimSpace(*listen), "none")) {
+		logger.Info("starting passive DMZ reactionner without inbound RPC listener", "name", *name, "arbiters", splitCSV(*arbiterURL))
+		return react.Run(ctx)
+	}
 	return serveDaemonWithContext(ctx, *listen, react.Handler(), serverTLS, pprofCfg, nil, react.Run, nil, logger, "reactionner", *name)
 }
 

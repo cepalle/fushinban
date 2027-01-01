@@ -1060,6 +1060,9 @@ func planPhase2Jobs(in phase2PlanInput) phase2Plan {
 	holders := unknownHolders(in.satellites, in.prevHostOwners)
 	for _, name := range satNames {
 		sat := in.satellites[name]
+		if sat.cfg.Passive {
+			continue // passive DMZ satellites pull config outbound on /rpc/satellite/checkin
+		}
 		var (
 			rolePeers     rpc.PeerDirectory
 			rolePeersHash string

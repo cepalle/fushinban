@@ -93,6 +93,7 @@ type compiledSnapshot struct {
 	biMods           []domain.BusinessImpactModulation
 	macroMods        []domain.MacroModulation
 	discoveryRules   []domain.DiscoveryRule
+	collectorSources []domain.CollectorSource
 	notificationWays []domain.NotificationWay
 	triggers         []domain.Trigger
 }
@@ -255,6 +256,10 @@ func buildCompiledSnapshot(compiled *config.CompiledConfig, val config.Validatio
 	copy(discoveryRules, compiled.DiscoveryRules)
 	sort.Slice(discoveryRules, func(i, j int) bool { return discoveryRules[i].Name < discoveryRules[j].Name })
 
+	collectorSources := make([]domain.CollectorSource, len(compiled.CollectorSources))
+	copy(collectorSources, compiled.CollectorSources)
+	sort.Slice(collectorSources, func(i, j int) bool { return collectorSources[i].Name < collectorSources[j].Name })
+
 	notificationWays := make([]domain.NotificationWay, 0, len(compiled.NotificationWays))
 	for _, nw := range compiled.NotificationWays {
 		notificationWays = append(notificationWays, nw)
@@ -302,6 +307,7 @@ func buildCompiledSnapshot(compiled *config.CompiledConfig, val config.Validatio
 		biMods:           biMods,
 		macroMods:        macroMods,
 		discoveryRules:   discoveryRules,
+		collectorSources: collectorSources,
 		notificationWays: notificationWays,
 		triggers:         triggers,
 	}
@@ -839,6 +845,7 @@ func (d *Daemon) ConfigObjects() map[string]any {
 		"business_impact_modulations": snap.biMods,
 		"macro_modulations":           snap.macroMods,
 		"discovery_rules":             snap.discoveryRules,
+		"collector_sources":           snap.collectorSources,
 		"notification_ways":           snap.notificationWays,
 		"triggers":                    snap.triggers,
 	}

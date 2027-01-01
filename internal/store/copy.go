@@ -45,6 +45,10 @@ type CopyReport struct {
 	AuditEntries     int `json:"audit_entries"`
 	PerfdataPoints   int `json:"perfdata_points"`
 	DiscoveryRuns    int `json:"discovery_runs"`
+	SavedViews       int `json:"saved_views"`
+	SLADailyRollups  int `json:"sla_daily_rollups"`
+	ConfigDrafts     int `json:"config_drafts"`
+	CollectorRuns    int `json:"collector_runs"`
 }
 
 const (
@@ -95,6 +99,12 @@ func Copy(ctx context.Context, src, dst Store, opts CopyOptions) (CopyReport, er
 	}
 	if err := copyDiscovery(ctx, src, dst, &rep); err != nil {
 		return rep, fmt.Errorf("copy discovery runs: %w", err)
+	}
+	if err := copySavedViews(ctx, src, dst, &rep); err != nil {
+		return rep, fmt.Errorf("copy saved views: %w", err)
+	}
+	if err := copyEnterpriseLots(ctx, src, dst, &rep); err != nil {
+		return rep, fmt.Errorf("copy enterprise data: %w", err)
 	}
 	return rep, nil
 }
@@ -164,6 +174,11 @@ func copyUsers(ctx context.Context, src, dst Store, force bool, rep *CopyReport)
 		}
 		if full.ContactName != "" && created != nil && created.ContactName != full.ContactName {
 			if _, err := dst.SetUserContactName(ctx, created.ID, full.ContactName); err != nil {
+				return err
+			}
+		}
+		if full.CanManageConfig && created != nil && !created.CanManageConfig {
+			if _, err := dst.SetUserCanManageConfig(ctx, created.ID, true); err != nil {
 				return err
 			}
 		}
@@ -377,6 +392,55 @@ func copyDiscovery(ctx context.Context, src, dst Store, rep *CopyReport) error {
 			return err
 		}
 		rep.DiscoveryRuns++
+	}
+	return nil
+}
+
+func copySavedViews(ctx context.Context, src, dst Store, rep *CopyReport) error {
+	views, err := src.ListSavedViews(ctx, "", true)
+	if err != nil {
+		return err
+	}
+	for _, v := range views {
+		if _, err := dst.SaveSavedView(ctx, v); err != nil {
+			return err
+		}
+		rep.SavedViews++
+	}
+	return nil
+}
+
+func copyEnterpriseLots(ctx context.Context, src, dst Store, rep *CopyReport) error {
+	rollups, err := src.ListSLADailyRollups(ctx, "", "", time.Time{}, time.Time{})
+	if err != nil {
+		return err
+	}
+	if len(rollups) > 0 {
+		if err := dst.UpsertSLADailyRollups(ctx, rollups); err != nil {
+			return err
+		}
+		rep.SLADailyRollups = len(rollups)
+	}
+	drafts, err := src.ListConfigDrafts(ctx, "", "")
+	if err != nil {
+		return err
+	}
+	for _, d := range drafts {
+		if _, err := dst.SaveConfigDraft(ctx, d); err != nil {
+			return err
+		}
+		rep.ConfigDrafts++
+	}
+	cRuns, err := src.ListCollectorRuns(ctx, "", 500)
+	if err != nil {
+		return err
+	}
+	slices.Reverse(cRuns)
+	for _, r := range cRuns {
+		if err := dst.SaveCollectorRun(ctx, r); err != nil {
+			return err
+		}
+		rep.CollectorRuns++
 	}
 	return nil
 }

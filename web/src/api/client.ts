@@ -293,6 +293,14 @@ async function parseJsonBody(resp: Response, path: string): Promise<unknown> {
   }
 }
 
+export async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const resp = await performFetch(path, init);
+  if (resp.status === 204) {
+    return undefined as T;
+  }
+  return (await parseJsonBody(resp, path)) as T;
+}
+
 async function requestValidatedWithResponse<T>(
   path: string,
   schema: z.ZodType<T>,

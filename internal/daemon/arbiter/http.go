@@ -32,7 +32,93 @@ func (d *Daemon) Handler() http.Handler {
 	mux.Handle("GET /rpc/files", roleAuth(http.HandlerFunc(d.handleGetFiles)))
 	mux.Handle("PUT /rpc/files", roleAuth(http.HandlerFunc(d.handlePutFile)))
 	mux.Handle("DELETE /rpc/files", roleAuth(http.HandlerFunc(d.handleDeleteFile)))
+	passiveRoles := []string{string(domain.RolePoller), string(domain.RoleReactionner)}
+	mux.Handle("POST /rpc/satellite/checkin", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, passiveRoles...)(http.HandlerFunc(d.handleSatelliteCheckin)))
 	return rpc.RequestIDMiddleware(mux)
+}
+
+// handleSatelliteCheckin accepts outbound heartbeats from passive DMZ Pollers
+// and Reactionners and replies with their active role and active Scheduler peer
+// directory so the center never initiates inbound connections toward a DMZ.
+func (d *Daemon) handleSatelliteCheckin(w http.ResponseWriter, r *http.Request) {
+	var req rpc.SatelliteCheckinRequest
+	if err := rpc.DecodeJSON(r, &req); err != nil {
+		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	name := strings.TrimSpace(req.Info.Name)
+	if name == "" {
+		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "satellite name is required"})
+		return
+	}
+	now := d.clk.Now()
+	urls := d.peerURLConfig()
+	hbLeaseTTL := d.heartbeatLeaseTTL()
+
+	d.mu.Lock()
+	if !d.active {
+		d.mu.Unlock()
+		rpc.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "arbiter is in standby"})
+		return
+	}
+	sat, ok := d.satellites[name]
+	if !ok {
+		d.mu.Unlock()
+		rpc.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "satellite not registered in arbiter configuration"})
+		return
+	}
+	if req.Info.Role != "" && req.Info.Role != sat.cfg.Role {
+		d.mu.Unlock()
+		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "satellite role mismatch"})
+		return
+	}
+	sat.healthy = true
+	sat.everHealthy = true
+	sat.missed = 0
+	sat.healthyStreak++
+	if !sat.cfg.Spare {
+		sat.active = true
+	}
+	sat.info = req.Info
+	sat.info.Active = sat.active
+	sat.info.Healthy = true
+	sat.info.LastHeartbeat = now
+	sat.configHash = req.ConfigHash
+
+	leaderEpoch := d.leaderEpoch.Load()
+	schedEpoch := d.schedulerEpoch.Load()
+	cfgHash := ""
+	if d.cfg != nil {
+		cfgHash = d.cfg.Hash
+	}
+	peers := buildPeerDirectory(peerDirInput{
+		selfName:       d.opts.Name,
+		selfAddress:    d.opts.Address,
+		selfPort:       d.opts.Port,
+		selfSpare:      d.opts.Spare,
+		selfActive:     d.active,
+		urls:           urls,
+		arbiters:       snapshotSatStates(d.arbiters),
+		satellites:     snapshotSatStates(d.satellites),
+		hostedRealms:   d.placement.hostedRealms,
+		leaderEpoch:    leaderEpoch,
+		schedulerEpoch: schedEpoch,
+	})
+	pushCfg := rpc.PushConfigRequest{
+		ConfigHash:        cfgHash,
+		Active:            sat.active,
+		Modules:           cloneModuleNames(sat.cfg.Modules),
+		Peers:             peers,
+		HeartbeatLeaseTTL: hbLeaseTTL,
+		LeaderEpoch:       leaderEpoch,
+		SchedulerEpoch:    schedEpoch,
+	}
+	d.mu.Unlock()
+
+	rpc.WriteJSON(w, http.StatusOK, rpc.SatelliteCheckinResponse{
+		Active: sat.active,
+		Config: &pushCfg,
+	})
 }
 
 func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
@@ -172,6 +258,8 @@ func configFileErrorCode(err error) string {
 	switch {
 	case errors.Is(err, ErrReadOnly):
 		return "read_only"
+	case errors.Is(err, ErrForbidden):
+		return "delegation_scope_violation"
 	case errors.Is(err, errNotActiveLeader):
 		return "not_active_leader"
 	case errors.Is(err, ErrConflict):
@@ -191,7 +279,7 @@ func configFileErrorCode(err error) string {
 
 func configFileErrorStatus(err error) int {
 	switch {
-	case errors.Is(err, ErrReadOnly):
+	case errors.Is(err, ErrReadOnly), errors.Is(err, ErrForbidden):
 		return http.StatusForbidden
 	case errors.Is(err, errNotActiveLeader), errors.Is(err, ErrConflict):
 		return http.StatusConflict

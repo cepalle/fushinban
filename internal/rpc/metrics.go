@@ -73,6 +73,14 @@ var daemonMetrics = []daemonMetric{
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputDictTrainTotal) }},
 	{"shinken_output_dict_train_failures_total", "counter", "Failed output dictionary trainings.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputDictTrainFailures) }},
+	{"shinken_rpc_bytes_sent_total", "counter", "Compressed RPC wire bytes sent by this daemon.", nil,
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.BytesSent) }},
+	{"shinken_rpc_bytes_received_total", "counter", "Compressed RPC wire bytes received by this daemon.", nil,
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.BytesReceived) }},
+	{"shinken_rpc_raw_bytes_sent_total", "counter", "Uncompressed RPC payload bytes produced before compression.", nil,
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.RawBytesSent) }},
+	{"shinken_spool_pending_results", "gauge", "Check results queued in the local outage spool awaiting replay.", []domain.DaemonRole{domain.RolePoller},
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.SpoolPending) }},
 }
 
 // FormatMetrics writes what a daemon knows about itself in the Prometheus text format.

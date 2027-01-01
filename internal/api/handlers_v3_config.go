@@ -66,6 +66,17 @@ func (s *Server) handleListConfigFiles(w http.ResponseWriter, r *http.Request) {
 		s.writeBadGatewayError(w, r, "list config files failed", err)
 		return
 	}
+	if contact := delegatedContact(r); contact != "" {
+		scope := scopeOf(r)
+		filtered := make([]domain.ConfigFileEntry, 0, len(files))
+		for _, f := range files {
+			entry, getErr := cf.GetConfigFile(r.Context(), f.Path)
+			if getErr == nil && entry != nil && canDelegatedReadFile(f.Path, entry.Content, scope) {
+				filtered = append(filtered, f)
+			}
+		}
+		files = filtered
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"files": nonNilSlice(files),
 	})
@@ -97,6 +108,10 @@ func (s *Server) handleGetConfigFile(w http.ResponseWriter, r *http.Request) {
 	}
 	if entry == nil {
 		writeProblemReq(w, r, http.StatusNotFound, "not_found", "config file not found")
+		return
+	}
+	if delegatedContact(r) != "" && !canDelegatedReadFile(relPath, entry.Content, scopeOf(r)) {
+		writeProblemReq(w, r, http.StatusForbidden, "delegation_forbidden_file", "delegated users can only read configuration files whose objects are all within their contact scope")
 		return
 	}
 	if entry.SHA256 != "" {
@@ -133,11 +148,12 @@ func (s *Server) commitConfigFileWrite(w http.ResponseWriter, r *http.Request, c
 	}
 
 	resp, err := cf.SaveConfigFile(r.Context(), rpc.SaveConfigFileRequest{
-		Path:           in.Path,
-		Content:        in.Content,
-		Author:         in.Author,
-		Message:        in.Message,
-		ExpectedSHA256: expectedSHA,
+		Path:             in.Path,
+		Content:          in.Content,
+		Author:           in.Author,
+		Message:          in.Message,
+		ExpectedSHA256:   expectedSHA,
+		DelegatedContact: delegatedContact(r),
 	})
 	if err != nil || !resp.OK {
 		s.writeConfigRPCError(w, r, in.Path, err, resp.Message, fromHeader)
@@ -181,6 +197,15 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 	req.Path = strings.TrimSpace(req.Path)
 	if req.Path == "" {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "path is required")
+		return
+	}
+	var existingContent string
+	if delegatedContact(r) != "" {
+		if cur, getErr := cf.GetConfigFile(r.Context(), req.Path); getErr == nil && cur != nil {
+			existingContent = cur.Content
+		}
+	}
+	if !s.checkDelegatedWrite(w, r, req.Path, existingContent, req.Content) {
 		return
 	}
 
@@ -237,15 +262,22 @@ func (s *Server) handleDeleteConfigFile(w http.ResponseWriter, r *http.Request) 
 	if foundExisting {
 		prevContent = existing.Content
 	}
+	if delegatedContact(r) != "" {
+		if !foundExisting || !canDelegatedReadFile(relPath, prevContent, scopeOf(r)) {
+			writeProblemReq(w, r, http.StatusForbidden, "delegation_forbidden_file", "delegated users can only delete configuration files wholly within their contact scope")
+			return
+		}
+	}
 
 	actor := currentActor(r)
 	var delErr error
 	switch ext := cf.(type) {
 	case DeleteConfigFileRequestBroker:
 		delErr = ext.DeleteConfigFileWithRequest(r.Context(), rpc.DeleteConfigFileRequest{
-			Path:           relPath,
-			Author:         actor,
-			ExpectedSHA256: expectedSHA,
+			Path:             relPath,
+			Author:           actor,
+			ExpectedSHA256:   expectedSHA,
+			DelegatedContact: delegatedContact(r),
 		})
 	case SHAProtectedConfigFileBroker:
 		delErr = ext.DeleteConfigFileExpected(r.Context(), relPath, actor, expectedSHA)
@@ -337,6 +369,15 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 		}
 		if current.Content == rev.Content && rev.PreviousContent != "" {
 			targetContent = rev.PreviousContent
+		}
+	}
+	if delegatedContact(r) != "" {
+		curContent := ""
+		if foundCurrent {
+			curContent = current.Content
+		}
+		if !s.checkDelegatedWrite(w, r, rev.Path, curContent, targetContent) {
+			return
 		}
 	} else if rev.Content == "" && rev.PreviousContent != "" {
 		targetContent = rev.PreviousContent

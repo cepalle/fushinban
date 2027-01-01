@@ -152,6 +152,25 @@ func (s *Store) SetUserContactName(ctx context.Context, id int64, contactName st
 	return nil, store.ErrNotFound
 }
 
+func (s *Store) SetUserCanManageConfig(ctx context.Context, id int64, allowed bool) (*store.User, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
+	for uname, u := range s.users {
+		if u.ID == id {
+			u.CanManageConfig = allowed
+			u.UpdatedAt = time.Now().UTC()
+			s.users[uname] = u
+			s.changed(KindUser, uname)
+			cp := u
+			return &cp, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+
 func (s *Store) DeleteUser(ctx context.Context, id int64) error {
 	if err := checkCtx(ctx); err != nil {
 		return err

@@ -55,12 +55,14 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [newDisplayName, setNewDisplayName] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('viewer');
   const [newContactName, setNewContactName] = useState('');
+  const [newCanManageConfig, setNewCanManageConfig] = useState(false);
   const [newPassword, setNewPassword] = useState('');
 
   const [editing, setEditing] = useState<AuthUser | null>(null);
   const [editDisplayName, setEditDisplayName] = useState('');
   const [editRole, setEditRole] = useState<UserRole>('viewer');
   const [editContactName, setEditContactName] = useState('');
+  const [editCanManageConfig, setEditCanManageConfig] = useState(false);
   const [editPassword, setEditPassword] = useState('');
 
   const [deleting, setDeleting] = useState<AuthUser | null>(null);
@@ -91,6 +93,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     setNewDisplayName('');
     setNewRole('viewer');
     setNewContactName('');
+    setNewCanManageConfig(false);
     setNewPassword('');
     setModalError('');
     setCreateOpen(true);
@@ -101,6 +104,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     setEditDisplayName(target.display_name);
     setEditRole(target.role);
     setEditContactName(target.contact_name ?? '');
+    setEditCanManageConfig(Boolean(target.can_manage_config));
     setEditPassword('');
     setModalError('');
   };
@@ -120,6 +124,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         display_name: newDisplayName.trim() || newUsername.trim(),
         role: newRole,
         ...(newContactName.trim() ? { contact_name: newContactName.trim() } : {}),
+        ...(newCanManageConfig ? { can_manage_config: true } : {}),
         password: newPassword,
       });
       await qc.invalidateQueries({ queryKey: ['users'] });
@@ -143,6 +148,9 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         role: editRole,
         display_name: editDisplayName.trim(),
         ...(nextContact !== prevContact ? { contact_name: nextContact } : {}),
+        ...(editCanManageConfig !== Boolean(editing.can_manage_config)
+          ? { can_manage_config: editCanManageConfig }
+          : {}),
         ...(editPassword.trim() ? { password: editPassword } : {}),
       });
       await qc.invalidateQueries({ queryKey: ['users'] });
@@ -429,6 +437,21 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 </p>
               </div>
 
+              <label className="flex items-start gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs">
+                <input
+                  type="checkbox"
+                  checked={newCanManageConfig}
+                  onChange={(e) => setNewCanManageConfig(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  <span className="font-semibold">Delegated config editing</span>
+                  <span className="block text-[11px] text-slate-500">
+                    Allows this contact-scoped user to edit host and service .cfg files within their own contact scope.
+                  </span>
+                </span>
+              </label>
+
               <div>
                 <label htmlFor="new-password" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
                   Password
@@ -568,6 +591,21 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   Restrict visibility to hosts/services assigned to this Shinken contact.
                 </p>
               </div>
+
+              <label className="flex items-start gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs">
+                <input
+                  type="checkbox"
+                  checked={editCanManageConfig}
+                  onChange={(e) => setEditCanManageConfig(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  <span className="font-semibold">Delegated config editing</span>
+                  <span className="block text-[11px] text-slate-500">
+                    Allows this contact-scoped user to edit host and service .cfg files within their own contact scope.
+                  </span>
+                </span>
+              </label>
 
               <div>
                 <label htmlFor="edit-password" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">

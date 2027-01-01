@@ -169,6 +169,7 @@ func appendExternalSatellitesFile(dir, satFile string, raw *config.RawConfig) er
 // Typed sentinel errors returned by Arbiter config-file operations.
 var (
 	ErrReadOnly         = errors.New("arbiter config is read-only")
+	ErrForbidden        = errors.New("arbiter config operation forbidden")
 	ErrConflict         = errors.New("config file version conflict")
 	ErrValidation       = errors.New("config validation failed")
 	ErrStoreUnavailable = errors.New("canonical config store unavailable")
@@ -481,6 +482,18 @@ func (d *Daemon) saveConfigFileWithoutReconcile(ctx context.Context, absBase, cl
 			Message: vErr.Message,
 		}, vErr
 	}
+	if contact := strings.TrimSpace(req.DelegatedContact); contact != "" {
+		d.mu.RLock()
+		before := d.cfg
+		d.mu.RUnlock()
+		if delErr := config.CheckDelegatedChange(before, compiled, req.Content, previousContent, contact); delErr != nil {
+			return rpc.SaveConfigFileResponse{
+				OK:      false,
+				Path:    cleaned,
+				Message: delErr.Error(),
+			}, fmt.Errorf("%w: %w", ErrForbidden, delErr)
+		}
+	}
 
 	newBytes := []byte(req.Content)
 	newSHA := sha256Hex(newBytes)
@@ -616,7 +629,7 @@ func (d *Daemon) DeleteConfigFileWithRequest(ctx context.Context, req rpc.Delete
 		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
 	}
 
-	reloadResp, err := d.deleteConfigFileWithoutReconcile(ctx, absBase, cleaned, strings.TrimSpace(req.ExpectedSHA256), req.LeaderEpoch)
+	reloadResp, err := d.deleteConfigFileWithoutReconcile(ctx, absBase, cleaned, strings.TrimSpace(req.ExpectedSHA256), req.LeaderEpoch, strings.TrimSpace(req.DelegatedContact))
 	if err != nil {
 		return reloadResp, err
 	}
@@ -627,7 +640,7 @@ func (d *Daemon) DeleteConfigFileWithRequest(ctx context.Context, req rpc.Delete
 	return reloadResp, nil
 }
 
-func (d *Daemon) deleteConfigFileWithoutReconcile(ctx context.Context, absBase, cleaned, expectedSHA string, reqLeaderEpoch int64) (rpc.ReloadResponse, error) {
+func (d *Daemon) deleteConfigFileWithoutReconcile(ctx context.Context, absBase, cleaned, expectedSHA string, reqLeaderEpoch int64, delegatedContact string) (rpc.ReloadResponse, error) {
 	d.mutateMu.Lock()
 	defer d.mutateMu.Unlock()
 
@@ -695,6 +708,14 @@ func (d *Daemon) deleteConfigFileWithoutReconcile(ctx context.Context, absBase, 
 	if compileErr != nil || !val.Valid {
 		vErr := newValidationError(compileErr, val)
 		return rpc.ReloadResponse{OK: false, Message: vErr.Message}, vErr
+	}
+	if delegatedContact != "" {
+		d.mu.RLock()
+		before := d.cfg
+		d.mu.RUnlock()
+		if delErr := config.CheckDelegatedChange(before, compiled, "", "", delegatedContact); delErr != nil {
+			return rpc.ReloadResponse{OK: false, Message: delErr.Error()}, fmt.Errorf("%w: %w", ErrForbidden, delErr)
+		}
 	}
 
 	deletedCanonical := false

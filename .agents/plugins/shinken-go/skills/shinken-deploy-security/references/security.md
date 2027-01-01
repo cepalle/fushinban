@@ -27,6 +27,15 @@ For the [pages of Nagios](https://cepalle.github.io/shinken-go/docs/integrations
 
 Repeated sign-in failures from one address are slowed down.
 
+### Delegate part of the configuration
+
+In **Users**, an administrator can let an account linked to a contact change the configuration of its own hosts and services. This account:
+
+- only reads and changes files whose objects all belong to its contact;
+- cannot touch shared objects: templates, commands, contacts, groups, time periods, and the dependencies and escalations of others;
+- picks a `check_command` among the commands that already check something. To open a new one, use it yourself first. Its arguments remain free: do not use as a check a command whose arguments can do harm;
+- can neither change `event_handler`, `snapshot_command`, `maintenance_check_command`, `triggers`, `poller_tag`, `service_overrides` and modulations, nor use `$USERn$` macros, which often hold passwords.
+
 ## Single sign-on
 
 Shinken-Go works with OpenID Connect providers such as Keycloak, Okta, Entra ID or Authentik. Set these on the `broker`, or on `all-in-one`:
@@ -83,6 +92,19 @@ External programs are refused until you name their directory. See [your own plug
 
 - **JWT**: put the old value in `SHINKEN_JWT_PREVIOUS_SECRET` and the new one in `SHINKEN_JWT_SECRET`. Sessions stay open. Remove the old one later.
 - **RPC token**: change it on every daemon, then restart them.
+
+## Encrypt the database
+
+With `SHINKEN_DB_ENCRYPTION_KEY`, data is encrypted before it is written. PostgreSQL encrypts the configuration files and their versions, drafts, comments, the audit log and discoveries, and `SHINKEN_DB_ENCRYPT_OUTPUTS` adds the text of checks in the history. The current state, metrics and notifications remain in clear. The other databases encrypt the whole content of documents, but not their keys.
+
+Create a key with `openssl rand -hex 32`, and give the same one to all daemons. **Keep a copy away from the server: without it, encrypted data is lost**, backups included.
+
+To encrypt an existing database, or to change the key:
+
+1. Back up the database.
+2. Set the new key in `SHINKEN_DB_ENCRYPTION_KEY` and the old one, if any, in `SHINKEN_DB_PREVIOUS_ENCRYPTION_KEYS`, on all daemons. Restart them.
+3. Run `shinken db-encrypt` with the same variables. PostgreSQL lets the daemons run meanwhile. For the other databases, stop them first and wait a minute: the command refuses to start otherwise.
+4. Remove the old key once the command has succeeded. If it reports unreadable values, it left them untouched: an old key is missing.
 
 ## Verify what you install
 

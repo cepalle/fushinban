@@ -41,18 +41,30 @@ function formatBulkNotice(action: string, res: BulkResult): ToastNotice {
 
 export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [dateFormat] = useDateFormat();
   const canOperate = Boolean(user && (user.role === 'admin' || user.role === 'operator'));
 
-  const [q, setQ] = useState('');
-  const [state, setState] = useState('');
+  const [q, setQ] = useState(() => searchParams.get('q') ?? '');
+  const [state, setState] = useState(() => searchParams.get('state') ?? '');
   const [realm, setRealm] = useState(() => searchParams.get('realm') ?? '');
   const [hostgroup, setHostgroup] = useState(() => searchParams.get('hostgroup') ?? '');
-  const [unhandled, setUnhandled] = useState(false);
+  const [unhandled, setUnhandled] = useState(() => searchParams.get('unhandled') === 'true');
   const debouncedQ = useDebouncedValue(q, 250);
   const debouncedRealm = useDebouncedValue(realm.trim(), 250);
   const debouncedHostgroup = useDebouncedValue(hostgroup.trim(), 250);
+
+  useEffect(() => {
+    const next = new URLSearchParams();
+    if (debouncedQ.trim()) next.set('q', debouncedQ.trim());
+    if (state) next.set('state', state);
+    if (debouncedRealm) next.set('realm', debouncedRealm);
+    if (debouncedHostgroup) next.set('hostgroup', debouncedHostgroup);
+    if (unhandled) next.set('unhandled', 'true');
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [debouncedQ, state, debouncedRealm, debouncedHostgroup, unhandled, searchParams, setSearchParams]);
 
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [bulkModal, setBulkModal] = useState<BulkModalKind>(null);

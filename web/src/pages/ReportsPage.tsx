@@ -5,16 +5,27 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { BarChart3, Download, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
+import { enterpriseApi } from '../api/enterprise';
 import { QueryStateGuard } from '../components/QueryStateGuard';
-import { buildAvailabilityCsv, downloadCsvFile } from '../utils/bulkActions';
+import { buildAvailabilityCsv, buildSLAComplianceCsv, downloadCsvFile } from '../utils/bulkActions';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
-type ReportTab = 'availability' | 'summary' | 'histogram';
+type ReportTab = 'availability' | 'compliance' | 'summary' | 'histogram';
 
 const RANGES: ReadonlyArray<{ value: string; label: string }> = [
   { value: '24h', label: 'Last 24h' },
   { value: '7d', label: 'Last 7d' },
   { value: '30d', label: 'Last 30d' },
+];
+
+const SLA_WINDOWS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: '', label: 'Object default (sla_window)' },
+  { value: '24h', label: 'Rolling 24h' },
+  { value: '7d', label: 'Rolling 7d' },
+  { value: '30d', label: 'Rolling 30d' },
+  { value: 'month', label: 'This month (calendar)' },
+  { value: 'quarter', label: 'This quarter (calendar)' },
+  { value: 'year', label: 'This year (calendar)' },
 ];
 
 const HISTOGRAM_SERIES: ReadonlyArray<{ key: string; color: string; label: string }> = [
@@ -33,11 +44,37 @@ export const ReportsPage: React.FC = () => {
   const [range, setRange] = useState('24h');
   const [includeSoft, setIncludeSoft] = useState(false);
   const [bucket, setBucket] = useState<'hour' | 'day'>('hour');
+  const [slaWindow, setSlaWindow] = useState('');
+  const [simulateDefaultTarget, setSimulateDefaultTarget] = useState(false);
+  const [slaTargetPct, setSlaTargetPct] = useState(99.5);
+  const [selectedTrendTarget, setSelectedTrendTarget] = useState<{ host: string; service?: string } | null>(null);
 
   const availQuery = useQuery({
     queryKey: ['reports', 'availability', range, includeSoft],
     queryFn: () => api.availabilityReport({ from: range, include_soft: includeSoft }),
     enabled: tab === 'availability',
+  });
+
+  const complianceQuery = useQuery({
+    queryKey: ['reports', 'sla-compliance', slaWindow, simulateDefaultTarget, slaTargetPct, includeSoft],
+    queryFn: () =>
+      enterpriseApi.slaCompliance({
+        window: slaWindow || undefined,
+        target_pct: simulateDefaultTarget ? slaTargetPct : undefined,
+        include_soft: includeSoft,
+      }),
+    enabled: tab === 'compliance',
+  });
+
+  const trendQuery = useQuery({
+    queryKey: ['reports', 'sla-trend', slaWindow || '30d', selectedTrendTarget?.host ?? '', selectedTrendTarget?.service ?? ''],
+    queryFn: () =>
+      enterpriseApi.slaTrend({
+        window: slaWindow || '30d',
+        host: selectedTrendTarget?.host,
+        service: selectedTrendTarget?.service,
+      }),
+    enabled: tab === 'compliance',
   });
 
   const summaryQuery = useQuery({
@@ -59,9 +96,32 @@ export const ReportsPage: React.FC = () => {
 
   const handleRefresh = () => {
     if (tab === 'availability') void availQuery.refetch();
-    else if (tab === 'summary') void summaryQuery.refetch();
+    else if (tab === 'compliance') {
+      void complianceQuery.refetch();
+      void trendQuery.refetch();
+    } else if (tab === 'summary') void summaryQuery.refetch();
     else void histQuery.refetch();
   };
+
+  const dailyTrendSeries = (() => {
+    const pts = trendQuery.data?.points ?? [];
+    const byDay = new Map<string, { day: string; total: number; avail: number; unplanned: number }>();
+    for (const p of pts) {
+      const dayKey = p.day.slice(0, 10);
+      const cur = byDay.get(dayKey) ?? { day: dayKey, total: 0, avail: 0, unplanned: 0 };
+      cur.total += p.total_seconds;
+      cur.avail += p.available_seconds;
+      cur.unplanned += p.unplanned_downtime_seconds;
+      byDay.set(dayKey, cur);
+    }
+    return Array.from(byDay.values())
+      .sort((a, b) => a.day.localeCompare(b.day))
+      .map((d) => ({
+        day: d.day,
+        pct: d.total > 0 ? (d.avail / d.total) * 100 : 100,
+        unplanned: d.unplanned,
+      }));
+  })();
 
   return (
     <div className="space-y-5">
@@ -85,6 +145,7 @@ export const ReportsPage: React.FC = () => {
             {(
               [
                 ['availability', 'Availability / SLA'],
+                ['compliance', 'SLA Compliance'],
                 ['summary', 'Alert Summary'],
                 ['histogram', 'Histogram'],
               ] as const
@@ -104,18 +165,33 @@ export const ReportsPage: React.FC = () => {
             ))}
           </div>
 
-          <select
-            aria-label="Report range"
-            value={range}
-            onChange={(e) => setRange(e.target.value)}
-            className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
-          >
-            {RANGES.map((r) => (
-              <option key={r.value} value={r.value}>
-                {r.label}
-              </option>
-            ))}
-          </select>
+          {tab === 'compliance' ? (
+            <select
+              aria-label="SLA window"
+              value={slaWindow}
+              onChange={(e) => setSlaWindow(e.target.value)}
+              className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
+            >
+              {SLA_WINDOWS.map((w) => (
+                <option key={w.value || 'auto'} value={w.value}>
+                  {w.label}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <select
+              aria-label="Report range"
+              value={range}
+              onChange={(e) => setRange(e.target.value)}
+              className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
+            >
+              {RANGES.map((r) => (
+                <option key={r.value} value={r.value}>
+                  {r.label}
+                </option>
+              ))}
+            </select>
+          )}
 
           <button
             type="button"
@@ -126,6 +202,239 @@ export const ReportsPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {tab === 'compliance' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={simulateDefaultTarget}
+                  onChange={(e) => setSimulateDefaultTarget(e.target.checked)}
+                />
+                Simulate default target for unconfigured objects
+              </label>
+              {simulateDefaultTarget && (
+                <label className="inline-flex items-center gap-2 font-medium text-slate-600 dark:text-slate-300">
+                  Target (%)
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="1"
+                    max="100"
+                    value={slaTargetPct}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v) && v > 0 && v <= 100) setSlaTargetPct(v);
+                    }}
+                    className="w-20 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 font-mono"
+                  />
+                </label>
+              )}
+              <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-400">
+                <input
+                  type="checkbox"
+                  checked={includeSoft}
+                  onChange={(e) => setIncludeSoft(e.target.checked)}
+                />
+                Include SOFT states
+              </label>
+            </div>
+            <button
+              type="button"
+              disabled={!complianceQuery.data || complianceQuery.data.items.length === 0}
+              onClick={() => {
+                if (!complianceQuery.data) return;
+                downloadCsvFile(
+                  `shinken-sla-compliance-${slaWindow || 'default'}.csv`,
+                  buildSLAComplianceCsv(complianceQuery.data.items),
+                );
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export SLA CSV
+            </button>
+          </div>
+
+          <QueryStateGuard
+            isLoading={complianceQuery.isLoading}
+            isError={complianceQuery.isError}
+            error={complianceQuery.error}
+            hasData={Boolean(complianceQuery.data)}
+            loadingLabel="Evaluating SLA compliance…"
+            title="Unable to load SLA compliance"
+            onRetry={() => void complianceQuery.refetch()}
+          >
+            {complianceQuery.data && (
+              <div className="space-y-4">
+                <div className="grid gap-3 sm:grid-cols-4">
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4">
+                    <div className="text-[11px] uppercase text-slate-500">Tracked</div>
+                    <div className="mt-1 text-2xl font-bold font-mono">{complianceQuery.data.summary.total}</div>
+                  </div>
+                  <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4">
+                    <div className="text-[11px] uppercase text-emerald-600 dark:text-emerald-400">Met</div>
+                    <div className="mt-1 text-2xl font-bold font-mono text-emerald-600 dark:text-emerald-400">
+                      {complianceQuery.data.summary.met}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4">
+                    <div className="text-[11px] uppercase text-amber-600 dark:text-amber-400">At Risk</div>
+                    <div className="mt-1 text-2xl font-bold font-mono text-amber-600 dark:text-amber-400">
+                      {complianceQuery.data.summary.warning}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4">
+                    <div className="text-[11px] uppercase text-rose-600 dark:text-rose-400">Breached</div>
+                    <div className="mt-1 text-2xl font-bold font-mono text-rose-600 dark:text-rose-400">
+                      {complianceQuery.data.summary.breached}
+                    </div>
+                  </div>
+                </div>
+
+                {dailyTrendSeries.length > 0 && (
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-semibold">
+                        Daily SLA Trend &amp; Error Budget Burn-down
+                        {selectedTrendTarget
+                          ? ` — ${selectedTrendTarget.host}${selectedTrendTarget.service ? ` / ${selectedTrendTarget.service}` : ''}`
+                          : ' (All tracked objects)'}
+                      </div>
+                      {selectedTrendTarget && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTrendTarget(null)}
+                          className="text-[11px] text-sky-600 dark:text-sky-400 hover:underline"
+                        >
+                          Show all
+                        </button>
+                      )}
+                    </div>
+                    <svg
+                      viewBox={`0 0 ${Math.max(120, dailyTrendSeries.length * 24)} 96`}
+                      role="img"
+                      aria-label="Daily SLA availability trend"
+                      className="h-28 w-full"
+                      data-testid="sla-trend-svg"
+                    >
+                      {dailyTrendSeries.map((pt, idx) => {
+                        const x = idx * 24 + 4;
+                        const clamped = Math.max(0, Math.min(100, pt.pct));
+                        const barH = Math.max(2, (clamped / 100) * 78);
+                        const fill = clamped < 99 ? '#f43f5e' : clamped < 99.8 ? '#f59e0b' : '#10b981';
+                        return (
+                          <rect
+                            key={pt.day}
+                            x={x}
+                            y={86 - barH}
+                            width={16}
+                            height={barH}
+                            rx={2}
+                            fill={fill}
+                          >
+                            <title>{`${pt.day}: ${pt.pct.toFixed(2)}% (unplanned downtime: ${Math.round(pt.unplanned)}s)`}</title>
+                          </rect>
+                        );
+                      })}
+                    </svg>
+                  </div>
+                )}
+
+                {complianceQuery.data.alerts.length > 0 && (
+                  <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-xs space-y-1.5">
+                    <div className="font-semibold text-rose-600 dark:text-rose-400">
+                      Active SLA Alerts ({complianceQuery.data.alerts.length})
+                    </div>
+                    {complianceQuery.data.alerts.slice(0, 6).map((a) => (
+                      <div key={`${a.object_type}:${a.host_name}:${a.service_desc ?? ''}`} className="font-mono">
+                        [{a.severity.toUpperCase()}] {a.host_name}
+                        {a.service_desc ? ` / ${a.service_desc}` : ''}: {a.actual_pct.toFixed(2)}% vs {a.target_pct.toFixed(2)}% ({a.message})
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-500">
+                      <tr>
+                        <th className="px-3 py-2.5">Object</th>
+                        <th className="px-3 py-2.5">Window / Period</th>
+                        <th className="px-3 py-2.5">Status</th>
+                        <th className="px-3 py-2.5">Actual</th>
+                        <th className="px-3 py-2.5">Target</th>
+                        <th className="px-3 py-2.5">Margin</th>
+                        <th className="px-3 py-2.5">Error Budget Left (s)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                      {complianceQuery.data.items.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-10 text-center text-slate-500">
+                            No hosts or services declare an explicit <code className="font-mono">sla_target</code>. Enable simulation above or add <code className="font-mono">sla_target</code> in configuration.
+                          </td>
+                        </tr>
+                      ) : (
+                        complianceQuery.data.items.map((item) => {
+                          const badgeClass =
+                            item.status === 'breached'
+                              ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30'
+                              : item.status === 'warning'
+                                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30'
+                                : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30';
+                          return (
+                            <tr
+                              key={`${item.object_type}:${item.host_name}:${item.service_desc ?? ''}`}
+                              onClick={() =>
+                                setSelectedTrendTarget({
+                                  host: item.host_name,
+                                  service: item.service_desc,
+                                })
+                              }
+                              className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                            >
+                              <td className="px-3 py-2.5 font-mono">
+                                <span className="font-semibold">{item.host_name}</span>
+                                {item.service_desc ? <span className="text-slate-500"> / {item.service_desc}</span> : null}
+                              </td>
+                              <td className="px-3 py-2.5 font-mono text-[11px] text-slate-500">
+                                {item.window || '30d'}
+                                {item.period ? (
+                                  <span className="ml-1.5 rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-600 dark:text-sky-400">
+                                    {item.period}
+                                  </span>
+                                ) : null}
+                              </td>
+                              <td className="px-3 py-2.5">
+                                <span className={`inline-flex rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badgeClass}`}>
+                                  {item.status}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2.5 font-mono tabular-nums">{item.actual_pct.toFixed(2)}%</td>
+                              <td className="px-3 py-2.5 font-mono tabular-nums">
+                                {item.target_pct.toFixed(2)}%{item.configured ? ' ★' : ''}
+                              </td>
+                              <td className={`px-3 py-2.5 font-mono tabular-nums ${item.margin_pct < 0 ? 'text-rose-500' : 'text-emerald-500'}`}>
+                                {item.margin_pct >= 0 ? '+' : ''}
+                                {item.margin_pct.toFixed(2)}%
+                              </td>
+                              <td className="px-3 py-2.5 font-mono tabular-nums">
+                                {item.downtime_budget_remaining_seconds.toFixed(0)}s
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </QueryStateGuard>
+        </div>
+      )}
 
       {tab === 'availability' && (
         <div className="space-y-3">

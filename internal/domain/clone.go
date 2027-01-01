@@ -442,6 +442,7 @@ func (m MacroModulation) Clone() MacroModulation {
 func (r DiscoveryRule) Clone() DiscoveryRule {
 	cp := r
 	cp.MatchesPorts = CloneInts(r.MatchesPorts)
+	cp.MatchesLabels = CloneStrings(r.MatchesLabels)
 	cp.AddHostGroups = CloneStrings(r.AddHostGroups)
 	cp.AddServices = CloneStrings(r.AddServices)
 	cp.IsUp = CloneBoolPtr(r.IsUp)

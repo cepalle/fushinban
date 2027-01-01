@@ -439,6 +439,15 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	})
 
+	if d.store != nil {
+		wg.Go(func() {
+			d.runSLAEvaluator(ctx)
+		})
+		wg.Go(func() {
+			d.runCollectorScheduler(ctx)
+		})
+	}
+
 	if d.store != nil && d.opts.RetentionInterval > 0 {
 		wg.Go(func() {
 			retTicker := time.NewTicker(d.opts.RetentionInterval)

@@ -50,9 +50,10 @@ type objectBuilder struct {
 	hostExtBlocks  []*RawBlock
 	svcExtBlocks   []*RawBlock
 
-	seenDiscoveryRules map[string]bool
-	seenSatellites     map[string]bool
-	targetIdx          *hostTargetIndex
+	seenDiscoveryRules   map[string]bool
+	seenCollectorSources map[string]bool
+	seenSatellites       map[string]bool
+	targetIdx            *hostTargetIndex
 
 	flap commonFlapThresholds
 	// commandDefaults are what objects take from their check_command.
@@ -125,17 +126,18 @@ func newObjectBuilder(raw *RawConfig, hostTemplates map[string]bool) *objectBuil
 	}
 
 	b := &objectBuilder{
-		cfg:                cfg,
-		intervalUnit:       time.Second,
-		seenDiscoveryRules: make(map[string]bool),
-		seenSatellites:     make(map[string]bool),
-		commandDefaults:    make(map[string]commandDefaults),
-		serviceRules:       make(map[string]*hostServiceRules),
-		hostEscalations:    make(map[string][]string),
-		serviceEscalations: make(map[domain.ServiceKey][]string),
-		serviceMasters:     make(map[domain.ServiceKey][]string),
-		ruleOptions:        make(map[domain.ServiceKey]ruleNotificationOptions),
-		hostGroupRealms:    make(map[string]string),
+		cfg:                  cfg,
+		intervalUnit:         time.Second,
+		seenDiscoveryRules:   make(map[string]bool),
+		seenCollectorSources: make(map[string]bool),
+		seenSatellites:       make(map[string]bool),
+		commandDefaults:      make(map[string]commandDefaults),
+		serviceRules:         make(map[string]*hostServiceRules),
+		hostEscalations:      make(map[string][]string),
+		serviceEscalations:   make(map[domain.ServiceKey][]string),
+		serviceMasters:       make(map[domain.ServiceKey][]string),
+		ruleOptions:          make(map[domain.ServiceKey]ruleNotificationOptions),
+		hostGroupRealms:      make(map[string]string),
 	}
 
 	if raw.IntervalLength > 0 {

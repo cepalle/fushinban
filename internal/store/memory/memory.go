@@ -264,6 +264,10 @@ type Store struct {
 	snapshots            []domain.ConfigSnapshot
 	configRevisions      []domain.ConfigRevision
 	users                map[string]store.User
+	savedViews           map[string]store.SavedView
+	slaRollups           map[slaRollupKey]store.SLADailyRollup
+	configDrafts         map[string]store.ConfigDraft
+	collectorRuns        []store.CollectorRun
 	discoveryRuns        []domain.DiscoveryRun
 	oidcStates           map[string]store.OIDCState
 	sseTickets           map[string]store.SSETicket
@@ -304,6 +308,8 @@ var (
 	_ store.OutputDictionaryMetaStore = (*Store)(nil)
 	_ store.OutputCodecProvider       = (*Store)(nil)
 	_ store.CompactRetentionStore     = (*Store)(nil)
+	_ store.SavedViewStore            = (*Store)(nil)
+	_ store.UserDelegationStore       = (*Store)(nil)
 )
 
 func checkCtx(ctx context.Context) error {
@@ -443,6 +449,9 @@ func NewWithOptions(opts Options) *Store {
 		notifIdemp:       make(map[brokIdempKey]time.Time),
 		daemons:          make(map[string]domain.DaemonInfo),
 		users:            make(map[string]store.User),
+		savedViews:       make(map[string]store.SavedView),
+		slaRollups:       make(map[slaRollupKey]store.SLADailyRollup),
+		configDrafts:     make(map[string]store.ConfigDraft),
 		leases:           make(map[string]store.Lease),
 		brokCursors:      make(map[string]store.BrokCursor),
 		canonicalConfigs: make(map[string]store.CanonicalConfigFile),

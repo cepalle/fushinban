@@ -169,6 +169,10 @@ type Host struct {
 	HighFlapThreshold          float64           `json:"high_flap_threshold"`
 	BusinessImpact             BusinessImpact    `json:"business_impact"`
 	Importance                 int               `json:"importance,omitempty"`
+	SLATarget                  float64           `json:"sla_target,omitempty"`
+	SLAWarningMargin           float64           `json:"sla_warning_margin,omitempty"`
+	SLAWindow                  string            `json:"sla_window,omitempty"`
+	SLAPeriod                  string            `json:"sla_period,omitempty"`
 	Realm                      string            `json:"realm"`
 	EventHandler               string            `json:"event_handler,omitempty"`
 	EventHandlerEnabled        bool              `json:"event_handler_enabled"`
@@ -235,6 +239,10 @@ type Service struct {
 	HighFlapThreshold          float64           `json:"high_flap_threshold"`
 	BusinessImpact             BusinessImpact    `json:"business_impact"`
 	Importance                 int               `json:"importance,omitempty"`
+	SLATarget                  float64           `json:"sla_target,omitempty"`
+	SLAWarningMargin           float64           `json:"sla_warning_margin,omitempty"`
+	SLAWindow                  string            `json:"sla_window,omitempty"`
+	SLAPeriod                  string            `json:"sla_period,omitempty"`
 	Realm                      string            `json:"realm"`
 	EventHandler               string            `json:"event_handler,omitempty"`
 	EventHandlerEnabled        bool              `json:"event_handler_enabled"`
@@ -387,6 +395,7 @@ type SatelliteConfig struct {
 	Port            int           `json:"port"`
 	Realm           string        `json:"realm"`
 	Spare           bool          `json:"spare"`
+	Passive         bool          `json:"passive,omitempty"`
 	Modules         []string      `json:"modules,omitempty"`
 	ManageSubRealms bool          `json:"manage_sub_realms,omitempty"`
 	DataTimeout     time.Duration `json:"data_timeout,omitempty"`
@@ -428,13 +437,16 @@ type MacroModulation struct {
 	Macros           map[string]string `json:"macros"`
 }
 
-// DiscoveryRule maps observed open ports / HTTP banners to host templates and services.
+// DiscoveryRule maps observed open ports, banners, labels, folders, or hostnames to host templates and services.
 type DiscoveryRule struct {
 	Name         string `json:"name"`
 	MatchesPorts []int  `json:"matches_ports,omitempty"`
 	// PortsPattern is a regular expression that one of the open ports must match, instead of MatchesPorts.
 	PortsPattern  string   `json:"ports_pattern,omitempty"`
 	MatchesBanner string   `json:"matches_banner,omitempty"`
+	MatchesLabels []string `json:"matches_labels,omitempty"`
+	MatchesFolder string   `json:"matches_folder,omitempty"`
+	HostPattern   string   `json:"host_pattern,omitempty"`
 	HostTemplate  string   `json:"host_template,omitempty"`
 	AddHostGroups []string `json:"add_host_groups,omitempty"`
 	AddServices   []string `json:"add_services,omitempty"`
@@ -444,6 +456,22 @@ type DiscoveryRule struct {
 	NotOS         string   `json:"not_os,omitempty"`
 	IsUp          *bool    `json:"isup,omitempty"`
 	UseTemplates  []string `json:"use_templates,omitempty"`
+}
+
+// CollectorSource declares a scheduled inventory collector (`define source { ... }`)
+// for VMware, clouds, Kubernetes, CSV/HTTP APIs, chunked networks, or LDAP/AD inventory.
+type CollectorSource struct {
+	Name            string            `json:"name"`
+	SourceType      string            `json:"source_type"`
+	Address         string            `json:"address"`
+	CredentialsEnv  string            `json:"credentials_env,omitempty"`
+	CredentialsFile string            `json:"credentials_file,omitempty"`
+	Interval        time.Duration     `json:"interval"`
+	Rules           []string          `json:"rules,omitempty"`
+	OutputFile      string            `json:"output_file,omitempty"`
+	Realm           string            `json:"realm,omitempty"`
+	Enabled         bool              `json:"enabled"`
+	Options         map[string]string `json:"options,omitempty"`
 }
 
 // DiscoveryHostResult captures one discovered network host.

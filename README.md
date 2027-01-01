@@ -1,10 +1,14 @@
 # Shinken-Go
 
 [![CI](https://github.com/cepalle/shinken-go/actions/workflows/ci.yml/badge.svg)](https://github.com/cepalle/shinken-go/actions/workflows/ci.yml)
-[![Releases](https://img.shields.io/github/v/release/cepalle/shinken-go?display_name=tag&label=Release)](https://github.com/cepalle/shinken-go/releases)
+[![Releases](https://img.shields.io/github/v/release/cepalle/shinken-go?include_prereleases&display_name=tag&label=Release)](https://github.com/cepalle/shinken-go/releases)
+[![Status: Beta](https://img.shields.io/badge/Status-Beta%20%28In%20Development%29-orange.svg)](https://github.com/cepalle/shinken-go/releases)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](./LICENSE)
 
 [Version française](./README.fr.md) · [Website](https://cepalle.github.io/shinken-go/) · [Documentation](https://cepalle.github.io/shinken-go/docs/) · [AI skills](https://cepalle.github.io/shinken-go/skills/)
+
+> [!WARNING]
+> **Active development (Beta).** Shinken-Go is currently under active development and published as `v1.0.0-beta.x` pre-releases. Features, APIs, and database schemas may still change before `v1.0.0`. Test it side by side with your existing monitoring before using it in production.
 
 **Keep your Nagios configuration. Change the engine.** Shinken-Go loads Nagios 3/4 and Shinken 2.x files as they are, shows the cause of an outage before its consequences, and keeps checking when a server goes down.
 

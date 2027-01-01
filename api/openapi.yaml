@@ -870,6 +870,32 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /api/v1/perfdata/batch:
+    post:
+      tags:
+        - Monitoring
+      summary: Query multi-object performance data series in one scoped batch request
+      operationId: queryPerfdataBatch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Time range and array of named performance data series
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
   /api/v1/history:
     get:
       tags:
@@ -2087,6 +2113,244 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /api/v1/config/object-schema:
+    get:
+      tags:
+        - Config
+      summary: Return structured form field schemas and available templates/contacts for form-based configuration
+      operationId: getConfigObjectSchema
+      responses:
+        "200":
+          description: Form field schemas and template lists
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/provenance:
+    get:
+      tags:
+        - Config
+      summary: Inspect directive-by-directive inheritance provenance for a host, service, or object
+      operationId: getConfigProvenance
+      parameters:
+        - name: type
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: query
+          schema:
+            type: string
+        - name: host
+          in: query
+          schema:
+            type: string
+        - name: service
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Effective directives with template inheritance provenance
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/render-block:
+    post:
+      tags:
+        - Config
+      summary: Surgically render an object upsert or delete inside a .cfg file without saving
+      operationId: renderConfigBlock
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Rendered .cfg content and unified diff preview
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/drafts:
+    get:
+      tags:
+        - Config
+      summary: List staged configuration drafts
+      operationId: listConfigDrafts
+      responses:
+        "200":
+          description: List of staged configuration drafts
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+    post:
+      tags:
+        - Config
+      summary: Create a staged configuration draft
+      operationId: createConfigDraft
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "201":
+          description: Created configuration draft
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/drafts/bulk:
+    post:
+      tags:
+        - Config
+      summary: Stage a bulk attribute edit across multiple hosts or services into a draft
+      operationId: createBulkConfigDraft
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "201":
+          description: Created bulk configuration draft
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/drafts/{id}:
+    get:
+      tags:
+        - Config
+      summary: Get a configuration draft by ID
+      operationId: getConfigDraft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Configuration draft
+          content:
+            application/json:
+              schema:
+                type: object
+    put:
+      tags:
+        - Config
+      summary: Update a configuration draft
+      operationId: updateConfigDraft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Updated configuration draft
+          content:
+            application/json:
+              schema:
+                type: object
+    delete:
+      tags:
+        - Config
+      summary: Delete a configuration draft
+      operationId: deleteConfigDraft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Draft deleted
+
+  /api/v1/config/drafts/{id}/validate:
+    post:
+      tags:
+        - Config
+      summary: Validate all staged changes of a draft against the live configuration bundle in memory
+      operationId: validateConfigDraft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Validation issues and per-file unified diffs
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/drafts/{id}/submit:
+    post:
+      tags:
+        - Config
+      summary: Submit a configuration draft for administrator review and approval
+      operationId: submitConfigDraft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Updated draft in pending_review status
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/drafts/{id}/apply:
+    post:
+      tags:
+        - Config
+      summary: Validate and apply all staged changes of a configuration draft to disk and reload Arbiter
+      operationId: applyConfigDraft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Applied draft and written file paths
+          content:
+            application/json:
+              schema:
+                type: object
+
   /api/v1/packs:
     get:
       tags:
@@ -2693,6 +2957,309 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalError"
+
+  /api/v1/reports/sla-compliance:
+    get:
+      tags:
+        - Monitoring
+      summary: Evaluate SLA targets and breach alerts
+      operationId: getSLACompliance
+      responses:
+        "200":
+          description: SLA compliance summary, per-object metrics, and breach/warning alerts
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/reports/sla-trend:
+    get:
+      tags:
+        - Monitoring
+      summary: Daily SLA rollup and error budget trend
+      operationId: getSLATrend
+      responses:
+        "200":
+          description: Daily SLA rollups over the selected window
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/views:
+    get:
+      tags:
+        - Monitoring
+      summary: List user-owned and shared supervision views (portals, lists, event console, weather)
+      operationId: listSavedViews
+      responses:
+        "200":
+          description: List of saved views
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+    post:
+      tags:
+        - Monitoring
+      summary: Create a saved or shared supervision view
+      operationId: createSavedView
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "201":
+          description: Created saved view
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/views/default:
+    get:
+      tags:
+        - Monitoring
+      summary: Resolve the default team or user portal view for the current caller
+      operationId: getDefaultSavedView
+      responses:
+        "200":
+          description: Default saved view or null
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/views/{id}:
+    get:
+      tags:
+        - Monitoring
+      summary: Get a saved view by ID
+      operationId: getSavedView
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Saved view
+          content:
+            application/json:
+              schema:
+                type: object
+    put:
+      tags:
+        - Monitoring
+      summary: Update a saved view
+      operationId: updateSavedView
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Updated saved view
+          content:
+            application/json:
+              schema:
+                type: object
+    delete:
+      tags:
+        - Monitoring
+      summary: Delete a saved view
+      operationId: deleteSavedView
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Deleted
+
+  /api/v1/weather:
+    get:
+      tags:
+        - Monitoring
+      summary: Service weather tiles grouped by realm, hostgroup, servicegroup, or business impact
+      operationId: getServiceWeather
+      responses:
+        "200":
+          description: Service weather tiles
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/events:
+    get:
+      tags:
+        - Monitoring
+      summary: Unified event console feed (problems, state changes, notifications)
+      operationId: getEventConsole
+      responses:
+        "200":
+          description: Unified events list
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/bp-rules/preview:
+    post:
+      tags:
+        - Monitoring
+      summary: Validate and live-evaluate a bp_rule business indicator expression
+      operationId: previewBPRule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Live bp_rule evaluation and generated configuration block
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/discovery/rules:
+    get:
+      tags:
+        - Discovery
+      summary: List active auto-configuration discovery rules (admin)
+      operationId: listDiscoveryRules
+      responses:
+        "200":
+          description: Discovery rules
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+
+  /api/v1/discovery/analyze:
+    post:
+      tags:
+        - Discovery
+      summary: Auto-assign templates, groups, and services from external inventory JSON (admin)
+      operationId: analyzeDiscoveryInventory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Discovery run generated from inventory assets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DiscoveryRun"
+
+  /api/v1/discovery/host-analyze:
+    post:
+      tags:
+        - Discovery
+      summary: Inspect a single host over SNMPv2c or WinRM to propose disks, services, and monitoring packs (admin)
+      operationId: analyzeSingleHost
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Discovered host resources, recommended packs, and generated .cfg
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/sources:
+    get:
+      tags:
+        - Discovery
+      summary: List compiled scheduled collector sources (define source) with latest run status (admin)
+      operationId: listCollectorSources
+      responses:
+        "200":
+          description: List of configured sources and latest runs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+
+  /api/v1/sources/runs:
+    get:
+      tags:
+        - Discovery
+      summary: List scheduled collector execution history (admin)
+      operationId: listCollectorRuns
+      parameters:
+        - name: source
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Collector execution runs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+
+  /api/v1/sources/{name}/run:
+    post:
+      tags:
+        - Discovery
+      summary: Run a configured collector source now and stage any additions or changes into a ConfigDraft (admin)
+      operationId: runCollectorSource
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Sync outcome including added, changed, missing counts and staged draft
+          content:
+            application/json:
+              schema:
+                type: object
 
 components:
   securitySchemes:
@@ -4217,6 +4784,9 @@ components:
         contact_name:
           type: string
           description: Optional Shinken contact name restricting visibility and actions for non-admin users.
+        can_manage_config:
+          type: boolean
+          description: Allows a non-admin user linked to a contact to edit host/service config files inside their contact scope.
         auth_source:
           type: string
           enum:
@@ -4257,6 +4827,9 @@ components:
         contact_name:
           type: string
           description: Optional Shinken contact name restricting visibility and actions for non-admin users.
+        can_manage_config:
+          type: boolean
+          description: Allows a non-admin user linked to a contact to edit host/service config files inside their contact scope.
 
     LoginRequest:
       type: object
@@ -4400,6 +4973,18 @@ components:
           format: int64
           description: Alerts that may not have been sent, and were not sent again.
         passive_received:
+          type: integer
+          format: int64
+        bytes_sent:
+          type: integer
+          format: int64
+        bytes_received:
+          type: integer
+          format: int64
+        raw_bytes_sent:
+          type: integer
+          format: int64
+        spool_pending:
           type: integer
           format: int64
         broks_emitted:

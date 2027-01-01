@@ -36,21 +36,24 @@ type argsNotifier interface {
 
 // Options configures a Reactionner daemon.
 type Options struct {
-	Name         string
-	Realm        string
-	Tags         []string
-	Address      string
-	Port         int
-	Token        string
-	TLS          rpc.TLSConfig
-	AuthOptions  rpc.AuthOptions
-	Version      string
-	MaxAlerts    int // alerts sent at the same time, 0 for DefaultMaxAlerts
-	PollInterval time.Duration
-	DrainTimeout time.Duration
-	Notifier     plugins.Notifier
-	Clock        clock.Clock
-	Logger       *slog.Logger
+	Name            string
+	Realm           string
+	Tags            []string
+	Address         string
+	Port            int
+	Passive         bool
+	ArbiterURLs     []string // outbound check-in URLs for passive DMZ mode (zero inbound ports)
+	CheckinInterval time.Duration
+	Token           string
+	TLS             rpc.TLSConfig
+	AuthOptions     rpc.AuthOptions
+	Version         string
+	MaxAlerts       int // alerts sent at the same time, 0 for DefaultMaxAlerts
+	PollInterval    time.Duration
+	DrainTimeout    time.Duration
+	Notifier        plugins.Notifier
+	Clock           clock.Clock
+	Logger          *slog.Logger
 }
 
 // Daemon implements the Shinken Reactionner role: leases notification actions
@@ -105,6 +108,9 @@ func New(opts Options) (*Daemon, error) {
 	}
 	if opts.DrainTimeout <= 0 {
 		opts.DrainTimeout = defaultDrainTimeout
+	}
+	if opts.CheckinInterval <= 0 {
+		opts.CheckinInterval = 5 * time.Second
 	}
 	if opts.Notifier == nil {
 		opts.Notifier = plugins.NewMultiNotifier(opts.Logger)
@@ -233,6 +239,15 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.flusher.Store(flusher)
 	defer d.flusher.Store(nil)
 
+	var bgWG sync.WaitGroup
+	if len(d.opts.ArbiterURLs) > 0 {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			d.runPassiveCheckinLoop(ctx)
+		}()
+	}
+
 	satellite.NewPool(satellite.PoolConfig[actionJob]{
 		Slots:        d.opts.MaxAlerts,
 		TakesSlot:    func(actionJob) bool { return true },
@@ -249,7 +264,51 @@ func (d *Daemon) Run(ctx context.Context) error {
 		CloseFlusher: flusher.closeAndWait,
 		CancelFlush:  flushCancel,
 	}).Run(ctx)
+	bgWG.Wait()
 	return nil
+}
+
+// CheckinOnce performs one outbound check-in against configured Arbiters so a passive
+// DMZ Reactionner pulls Scheduler endpoints without exposing any inbound listener.
+func (d *Daemon) CheckinOnce(ctx context.Context) error {
+	if len(d.opts.ArbiterURLs) == 0 {
+		return nil
+	}
+	info := d.Info()
+	req := rpc.SatelliteCheckinRequest{Info: info, ConfigHash: info.ConfigHash}
+	var lastErr error
+	for _, arbURL := range d.opts.ArbiterURLs {
+		resp, err := d.client.CheckinSatellite(ctx, arbURL, req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.Config != nil {
+			_ = d.ApplyConfig(*resp.Config)
+		}
+		return nil
+	}
+	return lastErr
+}
+
+func (d *Daemon) runPassiveCheckinLoop(ctx context.Context) {
+	if err := d.CheckinOnce(ctx); err != nil && ctx.Err() == nil {
+		d.logger.Debug("initial passive reactionner checkin failed", "err", err)
+	}
+	ticker := time.NewTicker(d.opts.CheckinInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			if err := d.CheckinOnce(cCtx); err != nil && ctx.Err() == nil {
+				d.logger.Debug("passive reactionner checkin failed", "err", err)
+			}
+			cancel()
+		}
+	}
 }
 
 // returnUnsent gives an alert back to its Scheduler, which hands it to another Reactionner.
@@ -373,6 +432,7 @@ func (d *Daemon) leaseFrom(ctx context.Context, schedURL string, most int) []act
 func (d *Daemon) Info() domain.DaemonInfo {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
+	bytesSent, rawSent, bytesRecv := d.client.BandwidthStats()
 	return domain.DaemonInfo{
 		Name:          d.opts.Name,
 		Role:          domain.RoleReactionner,
@@ -386,8 +446,11 @@ func (d *Daemon) Info() domain.DaemonInfo {
 		LastHeartbeat: d.clk.Now(),
 		StartedAt:     d.startedAt,
 		Stats: domain.DaemonStats{
-			ActionsSent: d.sent.Load(),
-			Errors:      d.errors.Load(),
+			ActionsSent:   d.sent.Load(),
+			Errors:        d.errors.Load(),
+			BytesSent:     bytesSent,
+			BytesReceived: bytesRecv,
+			RawBytesSent:  rawSent,
 		},
 	}
 }
@@ -417,6 +480,15 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		satellite.WriteDecodeError(w, err)
 		return
 	}
+	if !d.ApplyConfig(req) {
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
+		return
+	}
+	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// ApplyConfig applies a pushed or pulled PushConfigRequest with leader-epoch monotonicity.
+func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) bool {
 	maxSchedEpoch := req.SchedulerEpoch
 	activeURLs := make(map[string]bool, len(req.Peers.Schedulers))
 	for _, s := range req.Peers.Schedulers {
@@ -432,8 +504,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	curLeader := d.leaderEpoch.Load()
 	if (curLeader > 0 && req.LeaderEpoch <= 0) || req.LeaderEpoch < curLeader {
 		d.mu.Unlock()
-		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
-		return
+		return false
 	}
 	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
 	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
@@ -453,5 +524,5 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		d.pruneMu.Unlock()
 	}
-	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	return true
 }

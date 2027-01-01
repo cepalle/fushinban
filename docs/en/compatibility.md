@@ -97,7 +97,7 @@ The other settings come from the `SHINKEN_*` [variables](./reference.md#variable
 | Python triggers (`triggers.d`) | Rewrite them as [triggers](./extend.md#triggers) |
 | Python modules of Shinken | Use the [built-in replacement](./migration.md#what-replaces-the-shinken-modules) |
 | LDAP and Active Directory | Use [single sign-on](./security.md#single-sign-on), or an `htpasswd` file |
-| `satellitelinks` over several hops, `passive` satellites | The Arbiter must reach every daemon directly |
+| `satellitelinks` over several hops | Use `passive 1` DMZ Pollers and Reactionners with `--passive` and `--arbiter-url` |
 | Modules of Nagios (`broker_module`) | They are C libraries tied to the memory of Nagios. Use [Livestatus](./integrations.md#livestatus), the [files](#files-of-nagioscfg) or the [Query Handler](./integrations.md#nagios-4-interfaces) |
 | `nagios -W` (a worker on its own) | Add a [Poller](./scaling.md) |
 | Binary RRD files | Export them with `rrdtool dump` |
@@ -106,7 +106,7 @@ The other settings come from the `SHINKEN_*` [variables](./reference.md#variable
 These directives are accepted so that your files load, but have no effect:
 
 - `min_workers`, `max_workers`, `processes_by_worker` and `max_concurrent_checks`: a Poller [has no workers](./scaling.md#checks-run-at-the-same-time);
-- `passive`, `manage_arbiters` and `max_check_age` of the daemons;
+- `manage_arbiters` and `max_check_age` of the daemons;
 - `log_long_plugin_output`, and `escape_html_tags=0` outside `cgi.cfg`;
 - the directives of Shinken for what works in another way here, such as `time_to_orphanage` or `custom_views`.
 

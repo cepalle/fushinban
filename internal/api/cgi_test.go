@@ -69,9 +69,14 @@ func expect(t *testing.T, v any, want string, path ...any) {
 
 func cgiServer(t *testing.T) (*Server, map[string]string) {
 	t.Helper()
+	return cgiServerAt(t, time.Now().UTC())
+}
+
+func cgiServerAt(t *testing.T, now time.Time) (*Server, map[string]string) {
+	t.Helper()
 	srv, st, br, tokens := setupContactScopeTestServer(t)
+	srv.nowFunc = func() time.Time { return now }
 	ctx := context.Background()
-	now := time.Now().UTC()
 	checked := now.Add(-2 * time.Minute)
 	started := now.Add(-3 * time.Hour).Truncate(time.Second)
 	must := func(err error) {
@@ -92,7 +97,7 @@ func cgiServer(t *testing.T) (*Server, map[string]string) {
 	}))
 	must(st.UpsertDowntime(ctx, domain.Downtime{
 		ID: "dt-old", ObjectType: domain.ObjectHost, HostName: "host-a", Author: "alice", Comment: "over", Fixed: true,
-		StartTime: now.Add(-3 * time.Hour), EndTime: now.Add(-2 * time.Hour), CreatedAt: now,
+		StartTime: now.Add(-5 * time.Hour), EndTime: now.Add(-4 * time.Hour), CreatedAt: now,
 	}))
 	must(st.UpsertDowntime(ctx, domain.Downtime{
 		ID: "dt-b", ObjectType: domain.ObjectHost, HostName: "host-b", Author: "bob", Comment: "maint-b", Fixed: true,

@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 
@@ -55,9 +56,17 @@ func addUser(t *testing.T, st store.AuthStore, name, role, contact string) {
 	}
 }
 
+func nagiosPagesNow() time.Time {
+	now := time.Now()
+	if now.Hour() < 1 || now.UTC().Hour() < 1 {
+		now = now.Add(2 * time.Hour)
+	}
+	return now
+}
+
 // The pages that hold what each of them is for, and nothing that a contact may not see.
 func TestNagiosPages(t *testing.T) {
-	srv, tokens := cgiServer(t)
+	srv, tokens := cgiServerAt(t, nagiosPagesNow())
 	for request, wants := range map[string][]string{
 		"tac.cgi":    {"Tactical Status Overview", "Network Health"},
 		"status.cgi": {"Service Status Details For All Hosts", "crit-a", "statusCRITICAL"},
@@ -143,7 +152,7 @@ func plain(page string) string {
 }
 
 func TestNagiosImages(t *testing.T) {
-	srv, tokens := cgiServer(t)
+	srv, tokens := cgiServerAt(t, nagiosPagesNow())
 	for _, request := range []string{
 		"trends.cgi?createimage&host=host-a&timeperiod=last24hours", "trends.cgi?createimage&smallimage&host=host-a&timeperiod=last24hours",
 		"trends.cgi?createimage&host=host-a&service=HTTP&timeperiod=last24hours",

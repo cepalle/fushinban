@@ -40,34 +40,39 @@ type externalRunner interface {
 
 // Options configures a Poller daemon.
 type Options struct {
-	Name         string
-	Realm        string
-	Tags         []string
-	Address      string
-	Port         int
-	Token        string
-	TLS          rpc.TLSConfig
-	AuthOptions  rpc.AuthOptions
-	Version      string
-	MaxPlugins   int // external plugins run at the same time, 0 for what suits the machine
-	PollInterval time.Duration
-	DrainTimeout time.Duration
-	Runner       plugins.Runner
-	Workers      *queryhandler.Workers // other programs that run checks, or nil
-	Clock        clock.Clock
-	Logger       *slog.Logger
+	Name            string
+	Realm           string
+	Tags            []string
+	Address         string
+	Port            int
+	Passive         bool
+	ArbiterURLs     []string // outbound check-in URLs for passive DMZ mode (zero inbound ports)
+	CheckinInterval time.Duration
+	SpoolDir        string // optional local outage spool directory preserving original CheckTime timestamps
+	Token           string
+	TLS             rpc.TLSConfig
+	AuthOptions     rpc.AuthOptions
+	Version         string
+	MaxPlugins      int // external plugins run at the same time, 0 for what suits the machine
+	PollInterval    time.Duration
+	DrainTimeout    time.Duration
+	Runner          plugins.Runner
+	Workers         *queryhandler.Workers // other programs that run checks, or nil
+	Clock           clock.Clock
+	Logger          *slog.Logger
 }
 
 // Daemon implements the Shinken Poller role: leases due checks from active
 // Schedulers concurrently with strict capacity accounting, runs each one in its
 // own goroutine, and returns results via per-scheduler independent
-// micro-batching flush queues.
+// micro-batching flush queues (with optional durable disk spooling for DMZ outages).
 type Daemon struct {
 	opts      Options
 	clk       clock.Clock
 	logger    *slog.Logger
 	runner    plugins.Runner
 	client    *rpc.Client
+	spool     *satellite.CheckResultSpool
 	startedAt time.Time
 
 	mu             sync.RWMutex
@@ -128,12 +133,25 @@ func New(opts Options) (*Daemon, error) {
 		return nil, fmt.Errorf("poller rpc tls client: %w", err)
 	}
 
+	var spool *satellite.CheckResultSpool
+	if opts.SpoolDir != "" {
+		var spErr error
+		spool, spErr = satellite.OpenCheckResultSpool(opts.SpoolDir, 0)
+		if spErr != nil {
+			return nil, fmt.Errorf("poller spool dir: %w", spErr)
+		}
+	}
+	if opts.CheckinInterval <= 0 {
+		opts.CheckinInterval = 5 * time.Second
+	}
+
 	return &Daemon{
 		opts:      opts,
 		clk:       opts.Clock,
 		logger:    logger,
 		runner:    opts.Runner,
 		client:    client,
+		spool:     spool,
 		startedAt: opts.Clock.Now(),
 	}, nil
 }
@@ -194,12 +212,20 @@ func newSchedulerResultHub(d *Daemon, runCtx, flushCtx context.Context, queueCap
 		},
 		Submit: func(ctx context.Context, schedURL string, batch []domain.CheckResult) error {
 			le, se := d.epochsForSchedulerURL(schedURL)
-			return d.client.SubmitResults(ctx, schedURL, rpc.SubmitResultsRequest{
+			err := d.client.SubmitResults(ctx, schedURL, rpc.SubmitResultsRequest{
 				PollerName:     d.opts.Name,
 				Results:        batch,
 				LeaderEpoch:    le,
 				SchedulerEpoch: se,
 			})
+			if err != nil && d.spool != nil {
+				if spErr := d.spool.Push(schedURL, batch); spErr == nil {
+					d.logger.Warn("scheduler unreachable; spooled check results locally for replay",
+						"scheduler", schedURL, "count", len(batch), "spool_pending", d.spool.Pending())
+					return nil
+				}
+			}
+			return err
 		},
 	})
 	return &schedulerResultHub{ResultHub: hub}
@@ -234,6 +260,22 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.flusher.Store(flusher)
 	defer d.flusher.Store(nil)
 
+	var bgWG sync.WaitGroup
+	if len(d.opts.ArbiterURLs) > 0 {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			d.runPassiveCheckinLoop(ctx)
+		}()
+	}
+	if d.spool != nil {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			d.runSpoolReplayLoop(ctx)
+		}()
+	}
+
 	satellite.NewPool(satellite.PoolConfig[job]{
 		Slots:        d.opts.MaxPlugins,
 		Others:       checks,
@@ -248,7 +290,106 @@ func (d *Daemon) Run(ctx context.Context) error {
 		CloseFlusher: flusher.closeAndWait,
 		CancelFlush:  flushCancel,
 	}).Run(ctx)
+	bgWG.Wait()
 	return nil
+}
+
+// CheckinOnce performs one outbound check-in against the configured Arbiters,
+// pulling active status and Scheduler endpoints without opening any inbound port.
+func (d *Daemon) CheckinOnce(ctx context.Context) error {
+	if len(d.opts.ArbiterURLs) == 0 {
+		return nil
+	}
+	info := d.Info()
+	req := rpc.SatelliteCheckinRequest{Info: info, ConfigHash: info.ConfigHash}
+	var lastErr error
+	for _, arbURL := range d.opts.ArbiterURLs {
+		resp, err := d.client.CheckinSatellite(ctx, arbURL, req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.Config != nil {
+			_ = d.ApplyConfig(*resp.Config)
+		}
+		return nil
+	}
+	return lastErr
+}
+
+func (d *Daemon) runPassiveCheckinLoop(ctx context.Context) {
+	if err := d.CheckinOnce(ctx); err != nil && ctx.Err() == nil {
+		d.logger.Debug("initial passive poller checkin failed", "err", err)
+	}
+	ticker := time.NewTicker(d.opts.CheckinInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			if err := d.CheckinOnce(cCtx); err != nil && ctx.Err() == nil {
+				d.logger.Debug("passive poller checkin failed", "err", err)
+			}
+			cancel()
+		}
+	}
+}
+
+// DrainSpoolOnce replays locally spooled check results (preserving original CheckTime)
+// to active Schedulers in strict FIFO order.
+func (d *Daemon) DrainSpoolOnce(ctx context.Context) (int, error) {
+	if d.spool == nil || d.spool.Pending() == 0 {
+		return 0, nil
+	}
+	return d.spool.Drain(func(schedURL string, batch []domain.CheckResult) error {
+		target := schedURL
+		if targets := d.activePollTargets(); len(targets) > 0 {
+			// Fall back to a live active Scheduler if the original URL was replaced during failover.
+			found := false
+			for _, t := range targets {
+				if t == schedURL {
+					found = true
+					break
+				}
+			}
+			if !found {
+				target = targets[0]
+			}
+		}
+		le, se := d.epochsForSchedulerURL(target)
+		return d.client.SubmitResults(ctx, target, rpc.SubmitResultsRequest{
+			PollerName:     d.opts.Name,
+			Results:        batch,
+			LeaderEpoch:    le,
+			SchedulerEpoch: se,
+		})
+	})
+}
+
+func (d *Daemon) runSpoolReplayLoop(ctx context.Context) {
+	interval := max(d.opts.PollInterval*2, 100*time.Millisecond)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if d.spool.Pending() == 0 {
+				continue
+			}
+			rCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			replayed, err := d.DrainSpoolOnce(rCtx)
+			cancel()
+			if replayed > 0 {
+				d.logger.Info("replayed spooled check results after link recovery", "replayed", replayed, "remaining", d.spool.Pending())
+			} else if err != nil && ctx.Err() == nil {
+				d.logger.Debug("spool replay still waiting on scheduler link", "pending", d.spool.Pending(), "err", err)
+			}
+		}
+	}
 }
 
 func (d *Daemon) isExternal(j job) bool {
@@ -360,6 +501,7 @@ func (d *Daemon) Info() domain.DaemonInfo {
 	if execCount > 0 {
 		avgMs = float64(d.totalNs.Load()) / float64(execCount) / 1e6
 	}
+	bytesSent, rawSent, bytesRecv := d.client.BandwidthStats()
 	return domain.DaemonInfo{
 		Name:          d.opts.Name,
 		Role:          domain.RolePoller,
@@ -377,6 +519,10 @@ func (d *Daemon) Info() domain.DaemonInfo {
 			ChecksInFlight: d.inFlight.Load(),
 			AvgExecMs:      avgMs,
 			Errors:         d.errors.Load(),
+			BytesSent:      bytesSent,
+			BytesReceived:  bytesRecv,
+			RawBytesSent:   rawSent,
+			SpoolPending:   d.spool.Pending(),
 		},
 	}
 }
@@ -406,6 +552,15 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		satellite.WriteDecodeError(w, err)
 		return
 	}
+	if !d.ApplyConfig(req) {
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
+		return
+	}
+	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// ApplyConfig applies a pushed or pulled PushConfigRequest with leader-epoch monotonicity.
+func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) bool {
 	maxSchedEpoch := req.SchedulerEpoch
 	activeURLs := make(map[string]bool, len(req.Peers.Schedulers))
 	for _, s := range req.Peers.Schedulers {
@@ -421,8 +576,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	curLeader := d.leaderEpoch.Load()
 	if (curLeader > 0 && req.LeaderEpoch <= 0) || req.LeaderEpoch < curLeader {
 		d.mu.Unlock()
-		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
-		return
+		return false
 	}
 	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
 	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
@@ -442,5 +596,5 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		d.pruneMu.Unlock()
 	}
-	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	return true
 }

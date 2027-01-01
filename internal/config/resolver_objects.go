@@ -55,6 +55,8 @@ func (b *objectBuilder) buildCoreObjects(blocks []*RawBlock) {
 			b.buildMacroModulation(blk)
 		case "discoveryrule":
 			b.buildDiscoveryRule(blk)
+		case "source":
+			b.buildCollectorSource(blk)
 		case "host":
 			b.hostBlocks = append(b.hostBlocks, blk)
 		case "service":
@@ -350,7 +352,6 @@ var satelliteDirectivesWithoutEffect = []directiveWithoutEffect{
 	{"min_workers", workersOption},
 	{"max_workers", workersOption},
 	{"processes_by_worker", workersOption},
-	{"passive", "Pollers and Reactionners always fetch their work from the Schedulers"},
 	{"manage_arbiters", "the Arbiter writes to the database itself"},
 	{"max_check_age", "a Scheduler hands over again the checks whose result does not come"},
 }
@@ -560,6 +561,9 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 		MatchesPorts:  ports,
 		PortsPattern:  portsPattern,
 		MatchesBanner: getStr(blk, "matches_banner"),
+		MatchesLabels: getList(blk, "matches_labels"),
+		MatchesFolder: getStr(blk, "matches_folder"),
+		HostPattern:   getStr(blk, "host_pattern"),
 		HostTemplate:  getStr(blk, "host_template"),
 		AddHostGroups: getList(blk, "add_host_groups"),
 		AddServices:   getList(blk, "add_services"),
@@ -569,6 +573,81 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 		NotOS:         getStr(blk, "!os"),
 		IsUp:          getBoolPtr(blk, "isup", drErr),
 		UseTemplates:  useTemplates,
+	})
+}
+
+var validCollectorSourceTypes = map[string]bool{
+	"vmware": true, "aws": true, "azure": true, "gcp": true,
+	"ovh": true, "scaleway": true, "kubernetes": true,
+	"csv": true, "http_json": true, "network": true, "ldap": true,
+}
+
+func (b *objectBuilder) buildCollectorSource(blk *RawBlock) {
+	name := getStr(blk, "source_name")
+	if name == "" {
+		name = getStr(blk, "name")
+	}
+	if name == "" {
+		b.addErr("source", blk, "missing source_name")
+		return
+	}
+	if b.seenCollectorSources[name] {
+		b.addErr("source:"+name, blk, fmt.Sprintf("duplicate source %q", name))
+		return
+	}
+	srcType := strings.ToLower(strings.TrimSpace(getStr(blk, "source_type")))
+	if !validCollectorSourceTypes[srcType] {
+		b.addErr("source:"+name, blk, fmt.Sprintf("unsupported source_type %q (supported: vmware, aws, azure, gcp, ovh, scaleway, kubernetes, csv, http_json, network, ldap)", srcType))
+		return
+	}
+	addr := strings.TrimSpace(getStr(blk, "address"))
+	if addr == "" {
+		b.addErr("source:"+name, blk, "missing address for collector source")
+		return
+	}
+	interval := time.Hour
+	if rawInt := strings.TrimSpace(getStr(blk, "interval")); rawInt != "" {
+		d, err := time.ParseDuration(rawInt)
+		if err != nil || d < time.Minute {
+			b.addErr("source:"+name, blk, fmt.Sprintf("invalid interval %q (must be a Go duration >= 1m, e.g. 15m, 1h)", rawInt))
+			return
+		}
+		interval = d
+	}
+	enabled := true
+	if rawEn := strings.TrimSpace(getStr(blk, "enabled")); rawEn != "" {
+		if v := strings.ToLower(rawEn); v == "0" || v == "false" || v == "no" {
+			enabled = false
+		}
+	}
+	outputFile := strings.TrimSpace(getStr(blk, "output_file"))
+	if outputFile == "" {
+		outputFile = "sources/" + name + ".cfg"
+	}
+	opts := make(map[string]string)
+	for _, optKey := range []string{"folder", "base_dn", "filter", "namespace", "community", "ports", "region", "project", "subscription", "insecure"} {
+		if v := strings.TrimSpace(getStr(blk, optKey)); v != "" {
+			opts[optKey] = v
+		}
+	}
+	for k, d := range blk.Directives {
+		if strings.HasPrefix(k, "_") && strings.TrimSpace(d.Value) != "" {
+			opts[k] = strings.TrimSpace(d.Value)
+		}
+	}
+	b.seenCollectorSources[name] = true
+	b.cfg.CollectorSources = append(b.cfg.CollectorSources, domain.CollectorSource{
+		Name:            name,
+		SourceType:      srcType,
+		Address:         addr,
+		CredentialsEnv:  strings.TrimSpace(getStr(blk, "credentials_env")),
+		CredentialsFile: strings.TrimSpace(getStr(blk, "credentials_file")),
+		Interval:        interval,
+		Rules:           getList(blk, "rules"),
+		OutputFile:      outputFile,
+		Realm:           strings.TrimSpace(getStr(blk, "realm")),
+		Enabled:         enabled,
+		Options:         opts,
 	})
 }
 
@@ -712,6 +791,10 @@ func (b *objectBuilder) buildHost(
 		HighFlapThreshold:          parseFloatDir(blk, "high_flap_threshold", b.flap.hostHigh, hostErr),
 		BusinessImpact:             domain.BusinessImpact(biVal).Clamp(),
 		Importance:                 parseIntDirAny(blk, []string{"importance", "hourly_value"}, 0, hostErr),
+		SLATarget:                  parseFloatDir(blk, "sla_target", 0, hostErr),
+		SLAWarningMargin:           parseFloatDir(blk, "sla_warning_margin", 0, hostErr),
+		SLAWindow:                  strings.TrimSpace(getStr(blk, "sla_window")),
+		SLAPeriod:                  strings.TrimSpace(getStr(blk, "sla_period")),
 		Realm:                      getStr(blk, "realm"),
 		EventHandler:               eventHandler,
 		EventHandlerEnabled:        getBool(blk, "event_handler_enabled", eventHandler != "", hostErr),
@@ -1108,6 +1191,7 @@ func parseSatelliteBlock(b *RawBlock, onErr func(msg string)) (domain.SatelliteC
 		Port:            port,
 		Realm:           defaultStr(getStr(b, "realm"), "All"),
 		Spare:           getBool(b, "spare", false, onErr),
+		Passive:         getBool(b, "passive", false, onErr),
 		Modules:         getList(b, "modules"),
 		ManageSubRealms: getBool(b, "manage_sub_realms", false, onErr),
 		DataTimeout:     parseDurationSecDir(b, "data_timeout", 0, onErr),

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -141,7 +142,41 @@ type Client struct {
 	disableOutputSidecar bool
 	httpClient           *http.Client
 	tlsRel               *ReloadableTLS
+	bytesSent            atomic.Int64
+	rawBytesSent         atomic.Int64
+	bytesReceived        atomic.Int64
 }
+
+// BandwidthStats returns cumulative RPC wire bytes sent, uncompressed bytes sent, and wire bytes received.
+func (c *Client) BandwidthStats() (sent, rawSent, received int64) {
+	if c == nil {
+		return 0, 0, 0
+	}
+	return c.bytesSent.Load(), c.rawBytesSent.Load(), c.bytesReceived.Load()
+}
+
+// CheckinSatellite sends an outbound heartbeat & config pull request from a passive DMZ
+// Poller or Reactionner to an Arbiter.
+func (c *Client) CheckinSatellite(ctx context.Context, arbiterURL string, req SatelliteCheckinRequest) (SatelliteCheckinResponse, error) {
+	var resp SatelliteCheckinResponse
+	err := c.doJSON(ctx, http.MethodPost, joinURL(arbiterURL, "/rpc/satellite/checkin"), req, &resp)
+	return resp, err
+}
+
+type countingReadCloser struct {
+	rc    io.ReadCloser
+	count *atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 {
+		c.count.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error { return c.rc.Close() }
 
 // NewClient constructs a high-throughput pooled RPC Client.
 func NewClient(token string, timeout time.Duration) *Client {
@@ -465,6 +500,7 @@ func (c *Client) encodeRequestBody(body any, gzipRequests bool, gzipMinBytes int
 		return nil, false, err
 	}
 	if gzipRequests && buf.Len() >= gzipMinBytes {
+		rawLen := int64(buf.Len())
 		gzBuf := rpcReqBufPool.Get().(*bytes.Buffer)
 		gzBuf.Reset()
 		gw := acquireGzipWriter(gzBuf)
@@ -480,8 +516,10 @@ func (c *Client) encodeRequestBody(body any, gzipRequests bool, gzipMinBytes int
 			recycleReqBuf(gzBuf)
 			return nil, false, closeErr
 		}
+		c.rawBytesSent.Add(rawLen)
 		return gzBuf, true, nil
 	}
+	c.rawBytesSent.Add(int64(buf.Len()))
 	return buf, false, nil
 }
 
@@ -559,6 +597,7 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body
 	}
 	if reqBuf != nil {
 		req.ContentLength = int64(reqBuf.Len())
+		c.bytesSent.Add(int64(reqBuf.Len()))
 		// Prevent http.Transport/Client from retaining or replaying the pooled
 		// buffer via GetBody on redirects or transport retries.
 		req.GetBody = nil
@@ -602,6 +641,7 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body
 	if err != nil {
 		return "", false, err
 	}
+	resp.Body = &countingReadCloser{rc: resp.Body, count: &c.bytesReceived}
 	defer resp.Body.Close()
 
 	respETag = strings.TrimSpace(resp.Header.Get("ETag"))

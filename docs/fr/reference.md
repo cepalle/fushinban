@@ -15,6 +15,7 @@ Commandes, API et variables d'environnement. `shinken <command> --help` donne to
 | `shinken discover` | [Analyser un réseau](./extend.md#découverte) |
 | `shinken migrate` | Créer ou mettre à jour les tables de la base |
 | `shinken db-copy` | [Copier les données](./storage.md#sauvegarder) d'une base prise en charge vers une autre |
+| `shinken db-encrypt` | [Chiffrer la base](./security.md#chiffrer-la-base), ou changer de clé |
 | `shinken objects-cache` | Écrire un fichier `objects.cache` |
 | `shinken nagios`, `shinken nagiostats` | [Prendre la place](./compatibility.md#programmes-de-nagios) des programmes de Nagios |
 | `shinken status-dat` | Expliquer comment écrire un fichier `status.dat` |
@@ -54,6 +55,9 @@ Sauf `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` et `SHINKEN_MEMLIMIT_RATIO`, chaq
 | --- | --- | --- |
 | `SHINKEN_CONFIG_DIR` | Dossier de configuration | `./configs/demo` |
 | `SHINKEN_DATABASE_URL` | Adresse de la [base de données](./storage.md#choisir-la-base). Vide : tout reste en mémoire | |
+| `SHINKEN_DB_ENCRYPTION_KEY` | Clé AES-256-GCM optionnelle sur 32 octets (hex ou base64) chiffrant les champs sensibles en base au repos | |
+| `SHINKEN_DB_PREVIOUS_ENCRYPTION_KEYS` | Anciennes clés de chiffrement (séparées par des virgules) conservées pour le déchiffrement lors d'une rotation | |
+| `SHINKEN_DB_ENCRYPT_OUTPUTS` | Optionnel (`true`/`false`, par défaut `false`) : chiffre aussi les messages de sortie des contrôles en base (désactive la recherche texte dans les sorties) | `false` |
 | `SHINKEN_STATE_DIR` | Alertes envoyées pendant une panne de la base, pour `all-in-one` | `.shinken` dans le dossier de configuration |
 | `SHINKEN_PACKS_DIR` | Dossier de vos propres packs | |
 | `SHINKEN_API_ADDR` | Adresse de l'API | `:8090` |

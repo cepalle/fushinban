@@ -11,6 +11,7 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/shinken-go/internal/sla"
 	"github.com/cepalle/shinken-go/internal/trigger"
 )
 
@@ -193,6 +194,20 @@ func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIs
 		if h.LowFlapThreshold < 0 || h.HighFlapThreshold < 0 || h.LowFlapThreshold > h.HighFlapThreshold {
 			pushErr("host:"+name, fmt.Sprintf("invalid flap thresholds (low=%g, high=%g): require 0 <= low <= high", h.LowFlapThreshold, h.HighFlapThreshold))
 		}
+		if h.SLATarget < 0 || h.SLATarget > 100 {
+			pushErr("host:"+name, fmt.Sprintf("invalid sla_target %g: must be between 0 and 100", h.SLATarget))
+		}
+		if h.SLAWarningMargin < 0 || h.SLAWarningMargin > 100 {
+			pushErr("host:"+name, fmt.Sprintf("invalid sla_warning_margin %g: must be between 0 and 100", h.SLAWarningMargin))
+		}
+		if err := sla.ValidateWindow(h.SLAWindow); err != nil {
+			pushErr("host:"+name, err.Error())
+		}
+		if h.SLAPeriod != "" {
+			if _, ok := cfg.TimePeriod[h.SLAPeriod]; !ok {
+				pushErr("host:"+name, fmt.Sprintf("unknown sla_period %q", h.SLAPeriod))
+			}
+		}
 		validateOptionLetters(h.NotificationOptions, validHostNotifOpts, "notification_options", func() string { return "host:" + name }, pushErr)
 		validateOptionLetters(h.FlapDetectionOptions, validHostStateOpts, "flap_detection_options", func() string { return "host:" + name }, pushErr)
 		validateStalkingOptionLetters(h.StalkingOptions, validHostStateOpts, "stalking_options", func() string { return "host:" + name }, pushErr)
@@ -326,6 +341,20 @@ func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]Validatio
 			}
 		} else if s.ActiveChecksEnabled {
 			pushWarn(getObj(), "active service has neither check_command nor bp_rule")
+		}
+		if s.SLATarget < 0 || s.SLATarget > 100 {
+			pushErr(getObj(), fmt.Sprintf("invalid sla_target %g: must be between 0 and 100", s.SLATarget))
+		}
+		if s.SLAWarningMargin < 0 || s.SLAWarningMargin > 100 {
+			pushErr(getObj(), fmt.Sprintf("invalid sla_warning_margin %g: must be between 0 and 100", s.SLAWarningMargin))
+		}
+		if err := sla.ValidateWindow(s.SLAWindow); err != nil {
+			pushErr(getObj(), err.Error())
+		}
+		if s.SLAPeriod != "" {
+			if _, ok := cfg.TimePeriod[s.SLAPeriod]; !ok {
+				pushErr(getObj(), fmt.Sprintf("unknown sla_period %q", s.SLAPeriod))
+			}
 		}
 		if s.CheckPeriod != "" {
 			if _, ok := cfg.TimePeriod[s.CheckPeriod]; !ok {

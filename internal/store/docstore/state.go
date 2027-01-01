@@ -410,6 +410,11 @@ func (s *Store) SetUserContactName(ctx context.Context, id int64, contactName st
 	return s.updateUser(ctx, func(m *memory.Store) (*store.User, error) { return m.SetUserContactName(ctx, id, contactName) })
 }
 
+// SetUserCanManageConfig implements store.UserDelegationStore.
+func (s *Store) SetUserCanManageConfig(ctx context.Context, id int64, allowed bool) (*store.User, error) {
+	return s.updateUser(ctx, func(m *memory.Store) (*store.User, error) { return m.SetUserCanManageConfig(ctx, id, allowed) })
+}
+
 // DeleteUser implements store.AuthStore.
 func (s *Store) DeleteUser(ctx context.Context, id int64) error {
 	return s.apply(ctx, func(m *memory.Store) error { return m.DeleteUser(ctx, id) })
