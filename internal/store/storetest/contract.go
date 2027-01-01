@@ -523,7 +523,9 @@ func testLeases(t *testing.T, st FullStore) {
 	}
 
 	// Takeover after release -> strictly monotonic epoch 2, with short TTL for expiry test.
-	l2, ok, err := st.AcquireOrRenewLease(ctx, key, "arbiter-2", 80*time.Millisecond)
+	// Use 400ms (instead of 80ms) so slower CI runners under -race (e.g. Windows SQLite) do
+	// not expire the lease between AcquireOrRenewLease and the immediate GetLease assertion.
+	l2, ok, err := st.AcquireOrRenewLease(ctx, key, "arbiter-2", 400*time.Millisecond)
 	if err != nil || !ok || l2.Holder != "arbiter-2" || l2.Epoch != 2 {
 		t.Fatalf("takeover after release mismatch: %+v ok=%v err=%v", l2, ok, err)
 	}
@@ -534,7 +536,7 @@ func testLeases(t *testing.T, st FullStore) {
 	}
 
 	// Wait for TTL expiry -> arbiter-1 reclaims with strictly monotonic epoch 3.
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(500 * time.Millisecond)
 	l3, ok, err := st.AcquireOrRenewLease(ctx, key, "arbiter-1", 5*time.Second)
 	if err != nil || !ok || l3.Holder != "arbiter-1" || l3.Epoch != 3 {
 		t.Fatalf("takeover after TTL expiry mismatch: %+v ok=%v err=%v", l3, ok, err)

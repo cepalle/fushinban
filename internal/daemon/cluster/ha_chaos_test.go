@@ -383,9 +383,9 @@ func TestHAChaos_DualArbiterLeaseFailoverAndCanonicalConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetLease(arbiter:leader): %v", err)
 	}
-	if lease.Holder != leader.name || lease.Epoch != initialEpoch {
-		t.Fatalf("ha_leases mismatch: got holder=%q epoch=%d, want holder=%q epoch=%d",
-			lease.Holder, lease.Epoch, leader.name, initialEpoch)
+	if !strings.HasPrefix(lease.Holder, leader.name+":") || lease.Epoch != initialEpoch {
+		t.Fatalf("ha_leases mismatch: got holder=%q epoch=%d, want prefix=%q epoch=%d",
+			lease.Holder, lease.Epoch, leader.name+":", initialEpoch)
 	}
 
 	newHostCfg := `
@@ -507,8 +507,8 @@ define host {
 	if err != nil {
 		t.Fatalf("GetLease after takeover: %v", err)
 	}
-	if leaseAfter.Holder != standby.name || leaseAfter.Epoch <= initialEpoch {
-		t.Fatalf("unexpected ha_leases after takeover: %+v (want holder=%q epoch>%d)", leaseAfter, standby.name, initialEpoch)
+	if !strings.HasPrefix(leaseAfter.Holder, standby.name+":") || leaseAfter.Epoch <= initialEpoch {
+		t.Fatalf("unexpected ha_leases after takeover: %+v (want prefix=%q epoch>%d)", leaseAfter, standby.name+":", initialEpoch)
 	}
 
 	// Verify the spare materialized the leader's edited .cfg onto its own local ConfigDir.
