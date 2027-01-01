@@ -208,8 +208,9 @@ func (d *Daemon) SendCommand(ctx context.Context, cmd domain.ExternalCommand) er
 	}
 
 	d.evictHostRoute(cmd.HostName, targetURL)
-	lastErr := err
-	for _, alt := range d.activeSchedulerURLs() {
+	activeURLs := d.activeSchedulerURLs()
+	triedErrs := []error{err}
+	for _, alt := range activeURLs {
 		if alt == "" || alt == targetURL {
 			continue
 		}
@@ -217,10 +218,10 @@ func (d *Daemon) SendCommand(ctx context.Context, cmd domain.ExternalCommand) er
 			d.updateHostRoute(cmd.HostName, alt)
 			return nil
 		} else {
-			lastErr = altErr
+			triedErrs = append(triedErrs, altErr)
 		}
 	}
-	return lastErr
+	return classifyHostRouteFailure(cmd.HostName, len(activeURLs), triedErrs)
 }
 
 // SubmitPassive routes a passive check via a Receiver if available, else directly to
@@ -237,11 +238,14 @@ func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest)
 		if !rv.Active || rv.BaseURL() == "" {
 			continue
 		}
-		if err := d.client.SubmitPassive(ctx, rv.BaseURL(), req); err == nil {
+		err := d.client.SubmitPassive(ctx, rv.BaseURL(), req)
+		if err == nil {
 			return nil
-		} else {
-			lastRecvErr = err
 		}
+		if !shouldFallbackFromReceiver(err) {
+			return err
+		}
+		lastRecvErr = err
 	}
 	targetURL, err := d.schedulerForHost(req.HostName)
 	if err != nil {
@@ -259,8 +263,9 @@ func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest)
 	}
 
 	d.evictHostRoute(req.HostName, targetURL)
-	lastErr := err
-	for _, alt := range d.activeSchedulerURLs() {
+	activeURLs := d.activeSchedulerURLs()
+	triedErrs := []error{err}
+	for _, alt := range activeURLs {
 		if alt == "" || alt == targetURL {
 			continue
 		}
@@ -270,10 +275,10 @@ func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest)
 			d.updateHostRoute(req.HostName, alt)
 			return nil
 		} else {
-			lastErr = altErr
+			triedErrs = append(triedErrs, altErr)
 		}
 	}
-	return lastErr
+	return classifyHostRouteFailure(req.HostName, len(activeURLs), triedErrs)
 }
 
 // GetTopology fetches live cluster topology from the active Arbiter (falling back to Store).

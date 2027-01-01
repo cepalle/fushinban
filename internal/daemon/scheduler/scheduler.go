@@ -109,6 +109,7 @@ type configCatalog struct {
 	svcEscs          map[domain.ServiceKey][]domain.ServiceEscalation
 	serviceParents   map[domain.ServiceKey][]domain.ServiceKey
 	hostChildren     map[string][]string
+	hostDepth        map[string]int
 	location         *time.Location // that use_timezone designates
 	checkMods        map[string]domain.CheckModulation
 	resultMods       map[string]domain.ResultModulation
@@ -156,6 +157,7 @@ type checkEngine struct {
 	lastSvcFreshnessRun  time.Time
 	lastNotifTimerCheck  time.Time
 	unservedWarnedAt     map[workRoute]time.Time
+	pendingParentHeld    map[string]struct{}
 	// blind are the objects checked without knowing their past, because neither the Brokers nor
 	// the register answered.
 	blind       map[checkKey]bool
@@ -383,6 +385,7 @@ func New(opts Options) (*Daemon, error) {
 			ids:                  newIDSequence(opts.Name),
 			lastFreshnessTrigger: make(map[checkKey]time.Time),
 			unservedWarnedAt:     make(map[workRoute]time.Time),
+			pendingParentHeld:    make(map[string]struct{}),
 			blind:                make(map[checkKey]bool),
 			checkWakeCh:          make(chan struct{}),
 		},
@@ -789,6 +792,7 @@ func (d *Daemon) demoteLocked() {
 	d.freshHosts = nil
 	d.freshSvcs = nil
 	d.lastFreshnessTrigger = make(map[checkKey]time.Time)
+	d.pendingParentHeld = make(map[string]struct{})
 
 	d.checkQueue, d.maintenanceChecks = newCheckQueue(), newCheckQueue()
 	d.alerts.clearWaiting()

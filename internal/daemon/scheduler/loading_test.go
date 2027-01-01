@@ -180,3 +180,68 @@ func TestFlappingEndsWithFlapDetection(t *testing.T) {
 		t.Fatalf("expected FLAPPING_DISABLED, got %v", got)
 	}
 }
+
+func TestColdBootSchedulesParentsBeforeChildrenAndHoldsUntilParentKnown(t *testing.T) {
+	makeSlice := func() *domain.RealmConfigSlice {
+		return &domain.RealmConfigSlice{
+			Realm: "All",
+			Commands: []domain.Command{
+				{Name: "chk", CommandLine: "builtin://check_dummy 0 OK"},
+				{Name: "notify", CommandLine: "builtin://notify_log"},
+			},
+			Contacts: []domain.Contact{{
+				Name:                     "sre",
+				HostNotificationsEnabled: true,
+				HostNotificationOptions:  []string{"d", "u", "r"},
+				HostNotificationCommands: []string{"notify"},
+			}},
+			Hosts: []domain.Host{
+				// Deliberately put child alphabetically before parent (just like checkout-worker-01 vs payment-gw-01).
+				{Name: "a-child", Parents: []string{"z-parent"}, CheckCommand: "chk", CheckInterval: 10 * time.Second, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true, NotificationOptions: []string{"d", "r"}, Contacts: []string{"sre"}, Realm: "All"},
+				{Name: "z-parent", CheckCommand: "chk", CheckInterval: 10 * time.Second, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true, NotificationOptions: []string{"d", "r"}, Contacts: []string{"sre"}, Realm: "All"},
+			},
+		}
+	}
+
+	// 1. Cold-boot startup schedule must queue parent strictly before child.
+	d, clk := newLoadedScheduler(t, testNow, makeSlice(), nil)
+	d.mu.Lock()
+	parentDue := d.queuedKeys[hostCheckKey("z-parent")].dueAt
+	childDue := d.queuedKeys[hostCheckKey("a-child")].dueAt
+	d.mu.Unlock()
+	if !parentDue.Before(childDue) {
+		t.Fatalf("expected parent due before child at cold boot, got parent=%v child=%v", parentDue, childDue)
+	}
+
+	// 2. Even if child finishes DOWN first while active parent is still PENDING, hold child's alert;
+	//    once parent finishes DOWN, ONLY parent alerts (zero premature alert for child).
+	d.SubmitResults([]domain.CheckResult{{
+		ObjectType: domain.ObjectHost, HostName: "a-child", ExitCode: 2, Output: "DOWN", CheckTime: clk.Now(), Passive: true,
+	}})
+	if acts := leaseAlerts(d); len(acts) != 0 {
+		t.Fatalf("expected child alert held while active parent is PENDING, got %+v", acts)
+	}
+	d.SubmitResults([]domain.CheckResult{{
+		ObjectType: domain.ObjectHost, HostName: "z-parent", ExitCode: 2, Output: "DOWN", CheckTime: clk.Now(), Passive: true,
+	}})
+	acts := leaseAlerts(d)
+	if len(acts) != 1 || acts[0].HostName != "z-parent" || acts[0].NotificationType != domain.NotificationProblem {
+		t.Fatalf("expected only parent PROBLEM alert after parent confirmed DOWN, got %+v", acts)
+	}
+
+	// 3. When parent resolves UP instead, the held child is immediately promoted and alerts DOWN.
+	d2, clk2 := newLoadedScheduler(t, testNow, makeSlice(), nil)
+	d2.SubmitResults([]domain.CheckResult{{
+		ObjectType: domain.ObjectHost, HostName: "a-child", ExitCode: 2, Output: "DOWN", CheckTime: clk2.Now(), Passive: true,
+	}})
+	if acts2 := leaseAlerts(d2); len(acts2) != 0 {
+		t.Fatalf("expected child alert held while parent PENDING, got %+v", acts2)
+	}
+	d2.SubmitResults([]domain.CheckResult{{
+		ObjectType: domain.ObjectHost, HostName: "z-parent", ExitCode: 0, Output: "UP", CheckTime: clk2.Now(), Passive: true,
+	}})
+	acts2 := leaseAlerts(d2)
+	if len(acts2) != 1 || acts2[0].HostName != "a-child" || acts2[0].NotificationType != domain.NotificationProblem {
+		t.Fatalf("expected held child PROBLEM alert once parent confirmed UP, got %+v", acts2)
+	}
+}

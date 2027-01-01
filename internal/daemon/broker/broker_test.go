@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -378,6 +379,64 @@ func TestBroker_CommandAndPassiveForwarding(t *testing.T) {
 		t.Fatalf("expected passive fallback to sched-a, got %+v", schedAPas)
 	}
 	mu.Unlock()
+}
+
+func TestBroker_UnknownHostReturnsNotFoundNot502(t *testing.T) {
+	const tok = "nf-tok"
+	ctx := context.Background()
+
+	schedA := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rpc.WriteJSON(w, http.StatusMisdirectedRequest, map[string]string{"error": "host not owned"})
+	})))
+	defer schedA.Close()
+	schedB := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rpc.WriteJSON(w, http.StatusMisdirectedRequest, map[string]string{"error": "host not owned"})
+	})))
+	defer schedB.Close()
+	recv := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rpc.WriteJSON(w, http.StatusMisdirectedRequest, map[string]string{"error": "host not owned"})
+	})))
+	defer recv.Close()
+
+	brk := mustNew(t, Options{
+		Name:   "broker-nf",
+		Token:  tok,
+		Store:  memory.New(),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	brkSrv := httptest.NewServer(brk.Handler())
+	defer brkSrv.Close()
+
+	ah, ap := hostPortOf(t, schedA)
+	bh, bp := hostPortOf(t, schedB)
+	rh, rp := hostPortOf(t, recv)
+
+	cli, err := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Role: string(domain.RoleArbiter)})
+	if err != nil {
+		t.Fatalf("NewClientWithOptions: %v", err)
+	}
+	if err := cli.PushConfig(ctx, brkSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "h-nf",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-a", Role: domain.RoleScheduler, Address: ah, Port: ap, Active: true},
+				{Name: "sched-b", Role: domain.RoleScheduler, Address: bh, Port: bp, Active: true},
+			},
+			Receivers: []rpc.PeerEndpoint{
+				{Name: "recv-1", Role: domain.RoleReceiver, Address: rh, Port: rp, Active: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	if err := brk.SubmitPassive(ctx, rpc.PassiveCheckRequest{HostName: "ghost-host", ExitCode: 0, Output: "OK"}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("SubmitPassive unknown host = %v, want domain.ErrNotFound", err)
+	}
+	if err := brk.SendCommand(ctx, domain.ExternalCommand{Kind: domain.CmdForceCheck, ObjectType: domain.ObjectHost, HostName: "ghost-host"}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("SendCommand unknown host = %v, want domain.ErrNotFound", err)
+	}
 }
 
 func TestBroker_TopologyFallbackAndDiscoveryRules(t *testing.T) {

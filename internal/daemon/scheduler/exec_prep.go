@@ -93,8 +93,14 @@ func (d *Daemon) finalizeCheckPipelineLocked(fx *effects) {
 		}
 	}
 	affected, promoted := d.analyzeImpactLocked(changed, fx.now)
+	for _, host := range d.releasePendingParentHeldLocked(fx.now) {
+		key := hostCheckKey(host)
+		if !slices.Contains(promoted, key) {
+			promoted = append(promoted, key)
+		}
+	}
 
-	keys := make([]checkKey, 0, len(fx.outcomes)+len(affected))
+	keys := make([]checkKey, 0, len(fx.outcomes)+len(affected)+len(promoted))
 	for i := range fx.outcomes {
 		d.notifyOutcomeLocked(fx.outcomes[i].key, fx.outcomes[i].outcome, fx)
 		keys = append(keys, fx.outcomes[i].key)
@@ -102,9 +108,45 @@ func (d *Daemon) finalizeCheckPipelineLocked(fx *effects) {
 	for _, key := range promoted {
 		if !slices.Contains(keys, key) {
 			d.notifyOutcomeLocked(key, fsm.CheckOutcome{Now: fx.now, HardChange: true}, fx)
+			keys = append(keys, key)
 		}
 	}
 	d.publishStatusesLocked(append(keys, affected...), fx)
+}
+
+func (d *Daemon) hasPendingActiveParentLocked(hostName string, now time.Time) bool {
+	if !d.opts.SuppressImpactAlerts || !d.program.ExecuteHostChecks {
+		return false
+	}
+	return hasPendingActiveParent(hostName, d.hostCfg, d.hosts, func(period string) bool {
+		return d.periods == nil || d.periods.IsActive(period, now)
+	})
+}
+
+// releasePendingParentHeldLocked checks hosts whose first PROBLEM notification was held
+// while an active parent was still PENDING. Once parents resolve, hosts that turned out to
+// be genuine root problems (not UNREACHABLE impacts) are returned for immediate notification.
+func (d *Daemon) releasePendingParentHeldLocked(now time.Time) []string {
+	if len(d.pendingParentHeld) == 0 {
+		return nil
+	}
+	var ready []string
+	for host := range d.pendingParentHeld {
+		st, ok := d.hosts[host]
+		if !ok || st == nil || !st.State.IsProblem() || st.StateType != domain.StateHard || st.IsImpact || st.NotificationNumber > 0 {
+			delete(d.pendingParentHeld, host)
+			continue
+		}
+		if d.hasPendingActiveParentLocked(host, now) {
+			continue
+		}
+		delete(d.pendingParentHeld, host)
+		if st.IsProblem {
+			ready = append(ready, host)
+		}
+	}
+	slices.Sort(ready)
+	return ready
 }
 
 // publishStatusesLocked publishes the status of each object once.

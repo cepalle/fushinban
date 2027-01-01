@@ -287,6 +287,14 @@ func TestParseExternalCommand_AllFamilies(t *testing.T) {
 		"[1700000000] SCHEDULE_SVC_DOWNTIME;web-01;HTTP;1700000100;1700003700;1;0;abc;alice;bad duration",
 		"[1700000000] SCHEDULE_CONTACT_DOWNTIME;oncall-sre;1700003700;1700000100;alice;inverted",
 		"[1700000000] ADD_HOST_COMMENT;web-01;1;alice;",
+		"[1700000000] ADD_HOST_COMMENT;web-01;1;alice;hi\nSHUTDOWN_PROGRAM",
+		"[1700000000] ADD_HOST_COMMENT;web-01;1;alice;hi\r\nSHUTDOWN_PROGRAM",
+		"[1700000000] ACKNOWLEDGE_HOST_PROBLEM;web-01;1;1;0;alice;line1\nline2",
+		"[1700000000] ENABLE_HOST_CHECK;web-01\nSHUTDOWN_PROGRAM",
+		"[1700000000] ADD_HOST_COMMENT;web-01;1;alice;null\x00byte",
+		"[1700000042] PROCESS_HOST_CHECK_RESULT;web-01\nSHUTDOWN_PROGRAM;0;OK",
+		"[1700000042] PROCESS_SERVICE_CHECK_RESULT;web-01;HTTP\nEVIL;0;OK",
+		"[1700000042] PROCESS_HOST_CHECK_RESULT;web-01;0;OK\x00nul",
 	}
 	for _, line := range badLines {
 		if _, err := ParseExternalCommand(line, "pipe"); err == nil {

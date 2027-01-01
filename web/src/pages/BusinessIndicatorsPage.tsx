@@ -19,7 +19,9 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
 
   const [hostName, setHostName] = useState('business-services');
   const [serviceDesc, setServiceDesc] = useState('E-Commerce-Platform');
-  const [expression, setExpression] = useState('(web-01,HTTP | web-02,HTTP) & (db-01,Postgres)');
+  const [expression, setExpression] = useState(
+    '(web-01,HTTP Latency | web-02,HTTP Latency) & db-primary,PostgreSQL Connections',
+  );
   const [impact, setImpact] = useState(5);
   const [interval, setInterval] = useState(60);
   const [preview, setPreview] = useState<BPRulePreviewResponse | null>(null);

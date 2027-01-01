@@ -45,6 +45,7 @@ type precompiledSlice struct {
 	svcEscs          map[domain.ServiceKey][]domain.ServiceEscalation
 	serviceParents   map[domain.ServiceKey][]domain.ServiceKey
 	hostChildren     map[string][]string
+	hostDepth        map[string]int
 	location         *time.Location
 	checkMods        map[string]domain.CheckModulation
 	resultMods       map[string]domain.ResultModulation
@@ -230,6 +231,7 @@ func (d *Daemon) precompileSlice(slice *domain.RealmConfigSlice) *precompiledSli
 	}
 	out.serviceParents = buildServiceParentsIndex(out.svcCfg)
 	out.hostChildren = buildHostChildren(out.sortedHosts, out.hostCfg)
+	out.hostDepth = computeHostTopoDepth(out.sortedHosts, out.hostCfg)
 	out.depGraph = graph.New(hostsList, svcsList, out.hostDeps, out.svcDeps, bpDeps)
 	out.depGraph.SetSoftStateDependencies(out.globalSettings.SoftStateDependencies)
 	return out
@@ -406,6 +408,11 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	d.refreshRuleMacrosLocked(fx)
 
 	d.loadStatusesLocked(req.Slice, ld, fx.now)
+	for h := range d.pendingParentHeld {
+		if _, ok := compiled.hostCfg[h]; !ok {
+			delete(d.pendingParentHeld, h)
+		}
+	}
 	d.pruneCompactedOutputsLocked(compiled.hostCfg, compiled.svcCfg)
 	d.pruneAnnotationsLocked(func(key checkKey) bool { _, ok := d.statusLocked(key); return ok })
 	if hydrated != nil {
@@ -480,6 +487,7 @@ func (d *Daemon) swapCompiledCatalogLocked(c *precompiledSlice) {
 	d.svcEscs = c.svcEscs
 	d.serviceParents = c.serviceParents
 	d.hostChildren = c.hostChildren
+	d.hostDepth = c.hostDepth
 	d.location = c.location
 	d.checkMods = c.checkMods
 	d.resultMods = c.resultMods

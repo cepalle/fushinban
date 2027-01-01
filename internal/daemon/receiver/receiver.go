@@ -1233,7 +1233,7 @@ func (d *Daemon) handlePassive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := d.SubmitPassive(r.Context(), req); err != nil {
-		rpc.WriteJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		rpc.WriteJSON(w, receiverRPCErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -1336,7 +1336,7 @@ func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := d.forwardCommand(r.Context(), req.ExternalCommand, req.LeaderEpoch, req.SchedulerEpoch); err != nil {
-		rpc.WriteJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		rpc.WriteJSON(w, receiverRPCErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
 	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -1416,7 +1416,7 @@ func (d *Daemon) handleRawCommand(w http.ResponseWriter, r *http.Request) {
 		err := d.ForwardCommand(r.Context(), cmd)
 		<-d.batchSem
 		if err != nil {
-			rpc.WriteJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			rpc.WriteJSON(w, receiverRPCErrorStatus(err), map[string]string{"error": err.Error()})
 			return
 		}
 	}

@@ -568,6 +568,7 @@ func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fr
 			d.removeScheduledItemLocked(key)
 		}
 	}
+	sortUnplannedChecks(unplanned, d.hostDepth)
 	for i, key := range unplanned {
 		cfg, _ := d.configLocked(key)
 		d.scheduleLocked(key, cfg.route, now.Add(startupDelay(i, len(unplanned), cfg.interval)), false)

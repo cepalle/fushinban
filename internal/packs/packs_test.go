@@ -641,6 +641,25 @@ define command {
 		t.Fatalf("expected ErrConflict on duplicate pack name in LoadDir, got %v", err)
 	}
 
+	// 2b. Colliding with an embedded built-in pack gives a clear built-in hint and deterministic error.
+	embReg, err := NewEmbeddedRegistry()
+	if err != nil {
+		t.Fatalf("NewEmbeddedRegistry: %v", err)
+	}
+	dupBuiltin := t.TempDir()
+	for _, n := range []string{"linux", "http"} {
+		pdir := filepath.Join(dupBuiltin, n)
+		if err := os.MkdirAll(pdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, "pack.json"), []byte(`{"name":"`+n+`","version":"1.0.0"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := embReg.LoadDir(dupBuiltin); !errors.Is(err, domain.ErrConflict) || !strings.Contains(err.Error(), `"http"`) || !strings.Contains(err.Error(), "built-in pack") {
+		t.Fatalf("expected deterministic built-in collision error for http, got %v", err)
+	}
+
 	// 3. Object/command collision in Install against an existing file in destDir must fail.
 	destDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(destDir, "existing.cfg"), []byte(`

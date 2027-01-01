@@ -38,14 +38,16 @@ type packMeta struct {
 // Registry stores monitoring packs loaded from embedded assets and/or on-disk
 // directories with thread-safe lookup, rendering, and installation.
 type Registry struct {
-	mu    sync.RWMutex
-	packs map[string]domain.PackManifest
+	mu       sync.RWMutex
+	packs    map[string]domain.PackManifest
+	embedded map[string]bool
 }
 
 // NewRegistry returns an empty composable monitoring pack Registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		packs: make(map[string]domain.PackManifest),
+		packs:    make(map[string]domain.PackManifest),
+		embedded: make(map[string]bool),
 	}
 }
 
@@ -53,7 +55,7 @@ func NewRegistry() *Registry {
 // monitoring packs without panicking on initialization errors.
 func NewEmbeddedRegistry() (*Registry, error) {
 	r := NewRegistry()
-	if err := r.loadFromFS(embeddedFS, "data"); err != nil {
+	if err := r.loadFromFS(embeddedFS, "data", true); err != nil {
 		return nil, fmt.Errorf("load embedded packs: %w", err)
 	}
 	return r, nil
@@ -82,7 +84,7 @@ func (r *Registry) LoadDir(dir string) error {
 		return fmt.Errorf("open packs root %q: %w", dir, err)
 	}
 	defer func() { _ = root.Close() }()
-	return r.loadFromFS(root.FS(), ".")
+	return r.loadFromFS(root.FS(), ".", false)
 }
 
 func readLimitedFile(fsys fs.FS, filePath string, maxBytes int64) ([]byte, error) {
@@ -101,7 +103,7 @@ func readLimitedFile(fsys fs.FS, filePath string, maxBytes int64) ([]byte, error
 	return data, nil
 }
 
-func (r *Registry) loadFromFS(fsys fs.FS, root string) error {
+func (r *Registry) loadFromFS(fsys fs.FS, root string, markEmbedded bool) error {
 	loaded := make(map[string]domain.PackManifest)
 	walkRoot := root
 	if walkRoot == "" {
@@ -210,12 +212,28 @@ func (r *Registry) loadFromFS(fsys fs.FS, root string) error {
 	if r.packs == nil {
 		r.packs = make(map[string]domain.PackManifest, len(loaded))
 	}
+	if r.embedded == nil {
+		r.embedded = make(map[string]bool)
+	}
+	names := make([]string, 0, len(loaded))
 	for k := range loaded {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
 		if _, exists := r.packs[k]; exists {
+			if r.embedded[k] {
+				return fmt.Errorf("pack name collision: %q is already registered as a built-in pack (FUSHINBAN_PACKS_DIR / --packs-dir is only for custom packs; built-in packs are already embedded): %w", k, domain.ErrConflict)
+			}
 			return fmt.Errorf("pack name collision: %q is already registered: %w", k, domain.ErrConflict)
 		}
 	}
 	maps.Copy(r.packs, loaded)
+	if markEmbedded {
+		for _, k := range names {
+			r.embedded[k] = true
+		}
+	}
 	return nil
 }
 

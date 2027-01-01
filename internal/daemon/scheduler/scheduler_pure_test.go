@@ -854,3 +854,110 @@ func TestPartitionReplayedResults(t *testing.T) {
 		})
 	}
 }
+
+func TestComputeHostTopoDepthAndSortUnplannedChecks(t *testing.T) {
+	hostCfg := map[string]domain.Host{
+		"core":    {Name: "core"},
+		"edge-a":  {Name: "edge-a", Parents: []string{"core"}},
+		"edge-b":  {Name: "edge-b", Parents: []string{"core"}},
+		"app-01":  {Name: "app-01", Parents: []string{"edge-a", "edge-b"}},
+		"worker":  {Name: "worker", Parents: []string{"app-01"}},
+		"cyc-a":   {Name: "cyc-a", Parents: []string{"cyc-b"}},
+		"cyc-b":   {Name: "cyc-b", Parents: []string{"cyc-a"}},
+		"ext-par": {Name: "ext-par", Parents: []string{"outside-slice"}},
+	}
+	sorted := []string{"app-01", "core", "cyc-a", "cyc-b", "edge-a", "edge-b", "ext-par", "worker"}
+	depth := computeHostTopoDepth(sorted, hostCfg)
+
+	if depth["core"] != 0 || depth["ext-par"] != 0 {
+		t.Fatalf("expected root depth 0, got core=%d ext-par=%d", depth["core"], depth["ext-par"])
+	}
+	if depth["edge-a"] != 1 || depth["edge-b"] != 1 {
+		t.Fatalf("expected depth 1 for edges, got %v", depth)
+	}
+	if depth["app-01"] != 2 || depth["worker"] != 3 {
+		t.Fatalf("expected app-01=2 worker=3, got %v", depth)
+	}
+
+	unplanned := []checkKey{
+		makeCheckKey(domain.ObjectService, "core", "Ping"),
+		hostCheckKey("worker"),
+		hostCheckKey("app-01"),
+		makeCheckKey(domain.ObjectService, "worker", "Queue"),
+		hostCheckKey("edge-b"),
+		hostCheckKey("core"),
+		hostCheckKey("edge-a"),
+	}
+	sortUnplannedChecks(unplanned, depth)
+
+	want := []checkKey{
+		hostCheckKey("core"),
+		hostCheckKey("edge-a"),
+		hostCheckKey("edge-b"),
+		hostCheckKey("app-01"),
+		hostCheckKey("worker"),
+		makeCheckKey(domain.ObjectService, "core", "Ping"),
+		makeCheckKey(domain.ObjectService, "worker", "Queue"),
+	}
+	if !slices.Equal(unplanned, want) {
+		t.Fatalf("sortUnplannedChecks =\n%v\nwant\n%v", unplanned, want)
+	}
+}
+
+func TestHasPendingActiveParent(t *testing.T) {
+	hostCfg := map[string]domain.Host{
+		"gw":      {Name: "gw", CheckCommand: "chk", CheckPeriod: "24x7"},
+		"gw2":     {Name: "gw2", CheckCommand: "chk", CheckPeriod: "24x7"},
+		"passive": {Name: "passive", CheckCommand: ""},
+		"child":   {Name: "child", Parents: []string{"gw"}},
+		"dual":    {Name: "dual", Parents: []string{"gw", "gw2"}},
+		"pchild":  {Name: "pchild", Parents: []string{"passive"}},
+	}
+	alwaysActive := func(string) bool { return true }
+	neverActive := func(string) bool { return false }
+
+	t.Run("single active pending parent returns true", func(t *testing.T) {
+		hosts := map[string]*domain.HostStatus{
+			"gw":    {Name: "gw", State: domain.HostPending, ActiveChecksEnabled: true},
+			"child": {Name: "child", State: domain.HostDown},
+		}
+		if !hasPendingActiveParent("child", hostCfg, hosts, alwaysActive) {
+			t.Fatal("expected hold while sole active parent is PENDING")
+		}
+		if hasPendingActiveParent("child", hostCfg, hosts, neverActive) {
+			t.Fatal("must not hold when parent check period is inactive")
+		}
+	})
+
+	t.Run("dual parent with one UP returns false", func(t *testing.T) {
+		hosts := map[string]*domain.HostStatus{
+			"gw":   {Name: "gw", State: domain.HostUp, ActiveChecksEnabled: true},
+			"gw2":  {Name: "gw2", State: domain.HostPending, ActiveChecksEnabled: true},
+			"dual": {Name: "dual", State: domain.HostDown},
+		}
+		if hasPendingActiveParent("dual", hostCfg, hosts, alwaysActive) {
+			t.Fatal("must not hold when another parent is already UP")
+		}
+	})
+
+	t.Run("dual parent with one DOWN and one PENDING returns true", func(t *testing.T) {
+		hosts := map[string]*domain.HostStatus{
+			"gw":   {Name: "gw", State: domain.HostDown, ActiveChecksEnabled: true},
+			"gw2":  {Name: "gw2", State: domain.HostPending, ActiveChecksEnabled: true},
+			"dual": {Name: "dual", State: domain.HostDown},
+		}
+		if !hasPendingActiveParent("dual", hostCfg, hosts, alwaysActive) {
+			t.Fatal("expected hold when one parent is DOWN and the other is PENDING")
+		}
+	})
+
+	t.Run("passive-only pending parent returns false", func(t *testing.T) {
+		hosts := map[string]*domain.HostStatus{
+			"passive": {Name: "passive", State: domain.HostPending, ActiveChecksEnabled: false},
+			"pchild":  {Name: "pchild", State: domain.HostDown},
+		}
+		if hasPendingActiveParent("pchild", hostCfg, hosts, alwaysActive) {
+			t.Fatal("must not hold for passive-only parent")
+		}
+	})
+}

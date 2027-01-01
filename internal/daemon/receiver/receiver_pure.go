@@ -250,6 +250,34 @@ func isInvalidStatusErr(err error) bool {
 		rpc.IsHTTPStatus(err, http.StatusUnprocessableEntity)
 }
 
+// receiverRPCErrorStatus maps errors returned by SubmitPassive / ForwardCommand to an
+// appropriate HTTP status code on the Receiver RPC server so downstream client/routing
+// statuses (400, 404, 409, 421, 422, 503) are preserved instead of masked as 502.
+func receiverRPCErrorStatus(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	switch {
+	case errors.Is(err, domain.ErrProcessFileSource), errors.Is(err, domain.ErrValidation):
+		return http.StatusBadRequest
+	case errors.Is(err, domain.ErrNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, domain.ErrConflict):
+		return http.StatusConflict
+	}
+	switch code := rpc.HTTPStatusCode(err); code {
+	case http.StatusBadRequest,
+		http.StatusNotFound,
+		http.StatusConflict,
+		http.StatusMisdirectedRequest,
+		http.StatusUnprocessableEntity,
+		http.StatusServiceUnavailable:
+		return code
+	default:
+		return http.StatusBadGateway
+	}
+}
+
 func validatePassiveCheck(req rpc.PassiveCheckRequest) error {
 	if strings.TrimSpace(req.HostName) == "" {
 		return errors.New("host_name is required")

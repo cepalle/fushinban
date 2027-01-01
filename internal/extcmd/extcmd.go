@@ -30,14 +30,34 @@ func ParseExternalCommandWithTime(line string, defaultAuthor string, now time.Ti
 	if err != nil {
 		return domain.ExternalCommand{}, err
 	}
+	if strings.IndexByte(body, 0) >= 0 {
+		return domain.ExternalCommand{}, fmt.Errorf("external command must not contain NUL bytes")
+	}
 	parts := strings.Split(body, ";")
 	name := strings.ToUpper(strings.TrimSpace(parts[0]))
 	if name == "" {
 		return domain.ExternalCommand{}, fmt.Errorf("missing command name")
 	}
+	if strings.ContainsAny(parts[0], "\r\n") {
+		return domain.ExternalCommand{}, fmt.Errorf("external command must be a single line")
+	}
 	spec, ok := commands[name]
 	if !ok {
 		return domain.ExternalCommand{}, fmt.Errorf("unsupported external command %q", name)
+	}
+	if spec.cmd.Kind != domain.CmdPassiveCheckResult {
+		if strings.ContainsAny(body, "\r\n") {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: external command must be a single line", name)
+		}
+	} else {
+		// Passive check results allow multiline plugin_output (Output + LongOutput),
+		// but target and status fields before plugin_output must stay single-line.
+		nonOutputCount := len(spec.args) - 1
+		for i := 1; i < len(parts) && i <= nonOutputCount; i++ {
+			if strings.ContainsAny(parts[i], "\r\n") {
+				return domain.ExternalCommand{}, fmt.Errorf("%s: target and status arguments must be single-line", name)
+			}
+		}
 	}
 	cmd := spec.cmd
 	cmd.Author, cmd.Timestamp = defaultAuthor, ts

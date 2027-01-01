@@ -3,7 +3,9 @@
 package scheduler
 
 import (
+	"cmp"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
@@ -258,4 +260,104 @@ func partitionReplayedResults(results []domain.CheckResult, inflight map[string]
 		}
 	}
 	return onTime, late
+}
+
+// computeHostTopoDepth computes the topological parent depth of every host in hostCfg
+// (0 for root hosts without in-slice parents, 1+max(parent depth) for descendants).
+// Cycles are broken safely without recursing infinitely.
+func computeHostTopoDepth(sortedHosts []string, hostCfg map[string]domain.Host) map[string]int {
+	if len(sortedHosts) == 0 {
+		return nil
+	}
+	depth := make(map[string]int, len(sortedHosts))
+	visiting := make(map[string]bool)
+	var visit func(name string) int
+	visit = func(name string) int {
+		if d, ok := depth[name]; ok {
+			return d
+		}
+		if visiting[name] {
+			return 0
+		}
+		visiting[name] = true
+		maxParent := -1
+		if cfg, ok := hostCfg[name]; ok {
+			for _, p := range cfg.Parents {
+				if p == name {
+					continue
+				}
+				if _, exists := hostCfg[p]; !exists {
+					continue
+				}
+				if pd := visit(p); pd > maxParent {
+					maxParent = pd
+				}
+			}
+		}
+		delete(visiting, name)
+		d := maxParent + 1
+		depth[name] = d
+		return d
+	}
+	for _, name := range sortedHosts {
+		visit(name)
+	}
+	return depth
+}
+
+// sortUnplannedChecks orders initial/unplanned checks so hosts run before services and
+// parent hosts run before their children (ascending topological depth, deterministic name tie-break).
+func sortUnplannedChecks(unplanned []checkKey, hostDepth map[string]int) {
+	slices.SortFunc(unplanned, func(a, b checkKey) int {
+		aHost, bHost := a.isHost(), b.isHost()
+		if aHost != bHost {
+			if aHost {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(
+			cmp.Compare(hostDepth[a.hostName], hostDepth[b.hostName]),
+			cmp.Compare(a.hostName, b.hostName),
+			cmp.Compare(a.svcDesc, b.svcDesc),
+		)
+	})
+}
+
+// hasPendingActiveParent reports whether hostName cannot yet be distinguished between
+// DOWN and UNREACHABLE because every parent is either already in a problem state or is
+// still PENDING with an active check scheduled in an active check period (with at least
+// one parent still PENDING).
+func hasPendingActiveParent(
+	hostName string,
+	hostCfg map[string]domain.Host,
+	hosts map[string]*domain.HostStatus,
+	activePeriod func(string) bool,
+) bool {
+	cfg, ok := hostCfg[hostName]
+	if !ok || len(cfg.Parents) == 0 {
+		return false
+	}
+	hasPending := false
+	for _, parent := range cfg.Parents {
+		if parent == hostName {
+			continue
+		}
+		pCfg, okC := hostCfg[parent]
+		pSt, okS := hosts[parent]
+		if !okC || !okS || pSt == nil {
+			return false
+		}
+		if pSt.State.IsProblem() {
+			continue
+		}
+		if pSt.State == domain.HostPending && pSt.ActiveChecksEnabled && pCfg.CheckCommand != "" &&
+			(activePeriod == nil || activePeriod(pCfg.CheckPeriod)) {
+			hasPending = true
+			continue
+		}
+		// At least one parent is already UP (or passive/inactive), so the host is reachable or parent won't run.
+		return false
+	}
+	return hasPending
 }

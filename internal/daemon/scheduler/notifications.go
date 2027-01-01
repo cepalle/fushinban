@@ -35,6 +35,17 @@ func (d *Daemon) notifyOutcomeLocked(key checkKey, outcome fsm.CheckOutcome, fx 
 	ctx := d.buildFSMEvalContextLocked(fx.now, nil, nil)
 	ctx.ProblemsHeldUntil = d.problemsHeldUntilLocked(key)
 	ctx.HoldProblems = d.causesHandledLocked(key)
+	if key.isHost() {
+		if !ctx.HoldProblems && st.problem && !st.soft && *st.notificationNumber == 0 && d.hasPendingActiveParentLocked(key.hostName, fx.now) {
+			ctx.HoldProblems = true
+			if d.pendingParentHeld == nil {
+				d.pendingParentHeld = make(map[string]struct{}, 4)
+			}
+			d.pendingParentHeld[key.hostName] = struct{}{}
+		} else {
+			delete(d.pendingParentHeld, key.hostName)
+		}
+	}
 	var events []fsm.NotificationEvent
 	if key.isHost() {
 		events = fsm.EvaluateHostNotifications(st.host, d.hostCfg[key.hostName], outcome, d.hostEscs[key.hostName], ctx)
@@ -55,6 +66,12 @@ func (d *Daemon) checkNotificationTimersLocked(fx *effects) {
 		return
 	}
 	d.lastNotifTimerCheck = fx.now
+	for _, host := range d.releasePendingParentHeldLocked(fx.now) {
+		key := hostCheckKey(host)
+		if d.notifyOutcomeLocked(key, fsm.CheckOutcome{Now: fx.now, HardChange: true}, fx) {
+			d.publishStatusLocked(key, fx)
+		}
+	}
 	for name := range d.dirtyGraphHosts {
 		d.remindLocked(hostCheckKey(name), fx)
 	}
