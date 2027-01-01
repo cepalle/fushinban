@@ -1,24 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useRef, useState } from 'react';
+import { useEffect, useReducer, useRef } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Eye, FileDiff, Layers, Plus, Search, Sparkles } from 'lucide-react';
-import {
-  enterpriseApi,
-  type ObjectProvenance,
-  type RenderBlockResponse,
-} from '../../api/enterprise';
+import { enterpriseApi } from '../../api/enterprise';
+import { queryKeys } from '../../api/queryKeys';
 import type { AuthUser } from '../../api/types';
-import { ToastBanner, type ToastNotice } from '../ToastBanner';
-
-const OBJECT_TYPES = [
-  { id: 'host', label: 'Host', defaultPath: 'hosts.cfg' },
-  { id: 'service', label: 'Service', defaultPath: 'services.cfg' },
-  { id: 'template', label: 'Template (register 0)', defaultPath: 'templates.cfg' },
-  { id: 'hostgroup', label: 'Host Group', defaultPath: 'hostgroups.cfg' },
-  { id: 'contact', label: 'Contact', defaultPath: 'contacts.cfg' },
-] as const;
+import { QueryStateGuard } from '../QueryStateGuard';
+import { ToastBanner } from '../ToastBanner';
+import {
+  OBJECT_TYPES,
+  createInitialObjectFormModel,
+  getFreshPreview,
+  isRenderingPreview,
+  isStagingDraft,
+  parseBulkTargetNames,
+  updateObjectForm,
+} from './objectFormMachine';
 
 export const ObjectFormEditor: React.FC<{
   user?: AuthUser;
@@ -28,164 +27,137 @@ export const ObjectFormEditor: React.FC<{
   const isAdmin = user === undefined ? true : user.role === 'admin';
   const canEditConfig =
     user === undefined ? true : user.role === 'admin' || user.can_manage_config === true;
-  const [objectType, setObjectType] = useState<string>('host');
-  const [targetPath, setTargetPath] = useState('hosts.cfg');
-  const [fields, setFields] = useState<Record<string, string>>({});
-  const [draftTitle, setDraftTitle] = useState('');
-  const [rendered, setRendered] = useState<RenderBlockResponse | null>(null);
-  const [provName, setProvName] = useState('');
-  const [provHost, setProvHost] = useState('');
-  const [provenance, setProvenance] = useState<ObjectProvenance | null>(null);
-  const [bulkTargets, setBulkTargets] = useState('');
-  const [bulkKey, setBulkKey] = useState('fushinban_sla_target');
-  const [bulkVal, setBulkVal] = useState('99.9');
-  const [notice, setNotice] = useState<ToastNotice | null>(null);
 
-  // A preview is only good for what it was made from, because the draft takes its content. The
-  // version tells that the form changed while the preview was on its way.
-  const formVersion = useRef(0);
-  const forgetPreview = () => {
-    formVersion.current += 1;
-    setRendered(null);
-  };
+  const [model, dispatch] = useReducer(
+    updateObjectForm,
+    undefined,
+    createInitialObjectFormModel,
+  );
+  const onDraftCreatedRef = useRef(onDraftCreated);
+  useEffect(() => {
+    onDraftCreatedRef.current = onDraftCreated;
+  }, [onDraftCreated]);
 
   const schemaQuery = useQuery({
-    queryKey: ['config-object-schema'],
+    queryKey: queryKeys.configObjectSchema,
     queryFn: () => enterpriseApi.configObjectSchema(),
     enabled: canEditConfig,
   });
 
-  const activeSchema = schemaQuery.data?.schemas[objectType] ?? [];
-  const templateSuggestions =
-    objectType === 'service'
-      ? (schemaQuery.data?.templates.service ?? [])
-      : objectType === 'contact'
-        ? (schemaQuery.data?.templates.contact ?? [])
-        : (schemaQuery.data?.templates.host ?? []);
-
-  const renderMutation = useMutation({
-    mutationFn: async () => {
-      const version = formVersion.current;
-      const cfgType = objectType === 'template' ? 'host' : objectType;
-      const directives: Record<string, string> = {};
-      for (const [k, v] of Object.entries(fields)) {
-        if (v.trim()) directives[k] = v.trim();
-      }
-      if (objectType === 'template' && !directives.register) {
-        directives.register = '0';
-      }
-      const preview = await enterpriseApi.renderConfigBlock({
-        path: targetPath.trim() || 'hosts.cfg',
-        action: 'upsert',
-        object_type: cfgType,
-        name: directives.host_name || directives.name || directives.hostgroup_name || directives.contact_name || '',
-        host_name: directives.host_name || '',
-        service_description: directives.service_description || '',
-        directives,
+  // Execute render preview effect driven purely by model.preview === 'rendering'.
+  useEffect(() => {
+    if (model.preview.tag !== 'rendering') return;
+    const { version, request } = model.preview;
+    let cancelled = false;
+    void enterpriseApi
+      .renderConfigBlock({
+        ...request,
+        directives: { ...request.directives },
+      })
+      .then((data) => {
+        if (cancelled) return;
+        dispatch({ type: 'render_succeeded', version, data });
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        dispatch({
+          type: 'render_failed',
+          version,
+          message: err instanceof Error ? err.message : 'Render preview failed',
+        });
       });
-      if (formVersion.current === version) setRendered(preview);
-      return preview;
-    },
-    onSuccess: () => setNotice(null),
-    onError: (err) => {
-      setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Render preview failed' });
-    },
-  });
+    return () => {
+      cancelled = true;
+    };
+  }, [model.preview]);
 
-  const stageDraftMutation = useMutation({
-    mutationFn: async () => {
-      const preview = rendered ?? (await renderMutation.mutateAsync());
-      const objLabel =
-        fields.host_name || fields.service_description || fields.name || fields.hostgroup_name || fields.contact_name || objectType;
-      return enterpriseApi.createConfigDraft({
-        title: draftTitle.trim() || `${preview.matched ? 'Update' : 'Add'} ${objectType} ${objLabel}`,
-        changes: [
-          {
-            path: preview.path,
-            action: 'upsert',
-            content: preview.content,
-            previous_content: preview.previous_content,
-            expected_sha256: preview.expected_sha256,
-            summary: `Form edit ${objectType} ${objLabel}`,
-          },
-        ],
+  // Execute draft staging effect driven purely by model.staging === 'creating_draft'.
+  useEffect(() => {
+    if (model.staging.tag !== 'creating_draft') return;
+    const { version, payload } = model.staging;
+    let cancelled = false;
+    void enterpriseApi
+      .createConfigDraft({
+        title: payload.title,
+        changes: [...payload.changes],
+      })
+      .then((draft) => {
+        void qc.invalidateQueries({ queryKey: queryKeys.configDrafts });
+        if (cancelled) return;
+        dispatch({
+          type: 'stage_draft_succeeded',
+          version,
+          draftId: draft.id,
+          title: draft.title,
+        });
+        onDraftCreatedRef.current?.(draft.id);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        dispatch({
+          type: 'stage_draft_failed',
+          version,
+          message: err instanceof Error ? err.message : 'Failed to stage draft',
+        });
       });
-    },
-    onSuccess: (draft) => {
-      setNotice({ kind: 'success', message: `Staged draft "${draft.title}" (${draft.id}).` });
-      void qc.invalidateQueries({ queryKey: ['config-drafts'] });
-      onDraftCreated?.(draft.id);
-    },
-    onError: (err) => {
-      setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Failed to stage draft' });
-    },
-  });
+    return () => {
+      cancelled = true;
+    };
+  }, [model.staging, qc]);
 
   const provMutation = useMutation({
     mutationFn: () =>
       enterpriseApi.configProvenance({
-        type: objectType === 'service' ? 'service' : 'host',
-        name: objectType === 'service' ? undefined : provName.trim(),
-        host: objectType === 'service' ? provHost.trim() : undefined,
-        service: objectType === 'service' ? provName.trim() : undefined,
+        type: model.objectType === 'service' ? 'service' : 'host',
+        name: model.objectType === 'service' ? undefined : model.provName.trim(),
+        host: model.objectType === 'service' ? model.provHost.trim() : undefined,
+        service: model.objectType === 'service' ? model.provName.trim() : undefined,
       }),
-    onSuccess: (p) => {
-      setProvenance(p);
-      forgetPreview();
-      setTargetPath(p.file);
-      const localFields: Record<string, string> = {};
-      for (const f of p.fields) {
-        if (f.source_type === 'local') localFields[f.key] = f.value;
-      }
-      setFields(localFields);
-      setNotice(null);
+    onSuccess: (provenance) => {
+      dispatch({ type: 'provenance_loaded', provenance });
     },
     onError: (err) => {
-      setProvenance(null);
-      setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Object not found' });
+      dispatch({
+        type: 'provenance_failed',
+        message: err instanceof Error ? err.message : 'Object not found',
+      });
     },
   });
 
   const bulkMutation = useMutation({
     mutationFn: () => {
-      const targets = bulkTargets
-        .split(/\r?\n|,/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((name) => ({ name }));
+      const targets = parseBulkTargetNames(model.bulkTargets).map((name) => ({ name }));
       return enterpriseApi.createBulkConfigDraft({
-        title: `Bulk set ${bulkKey.trim()}=${bulkVal.trim()} on ${targets.length} host(s)`,
+        title: `Bulk set ${model.bulkKey.trim()}=${model.bulkVal.trim()} on ${targets.length} host(s)`,
         object_type: 'host',
         targets,
-        set_directives: { [bulkKey.trim()]: bulkVal.trim() },
+        set_directives: { [model.bulkKey.trim()]: model.bulkVal.trim() },
       });
     },
     onSuccess: (draft) => {
-      setBulkTargets('');
-      setNotice({ kind: 'success', message: `Bulk draft "${draft.title}" created.` });
-      void qc.invalidateQueries({ queryKey: ['config-drafts'] });
-      onDraftCreated?.(draft.id);
+      dispatch({ type: 'bulk_draft_succeeded', title: draft.title });
+      void qc.invalidateQueries({ queryKey: queryKeys.configDrafts });
+      onDraftCreatedRef.current?.(draft.id);
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Bulk draft failed' });
+      dispatch({
+        type: 'bulk_draft_failed',
+        message: err instanceof Error ? err.message : 'Bulk draft failed',
+      });
     },
   });
 
-  const editFields = (update: (prev: Record<string, string>) => Record<string, string>) => {
-    forgetPreview();
-    setFields(update);
-  };
+  const activeSchema = schemaQuery.data?.schemas[model.objectType] ?? [];
+  const templateSuggestions =
+    model.objectType === 'service'
+      ? (schemaQuery.data?.templates.service ?? [])
+      : model.objectType === 'contact'
+        ? (schemaQuery.data?.templates.contact ?? [])
+        : (schemaQuery.data?.templates.host ?? []);
 
-  const appendTemplate = (tpl: string) => {
-    editFields((prev) => {
-      const cur = (prev.use ?? '')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (cur.includes(tpl)) return prev;
-      return { ...prev, use: [...cur, tpl].join(',') };
-    });
-  };
+  const rendered = getFreshPreview(model);
+  const rendering = isRenderingPreview(model);
+  const staging = isStagingDraft(model);
 
   if (!canEditConfig) {
     return (
@@ -197,7 +169,9 @@ export const ObjectFormEditor: React.FC<{
 
   return (
     <div className="space-y-5">
-      {notice && <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />}
+      {model.notice && (
+        <ToastBanner notice={model.notice} onDismiss={() => dispatch({ type: 'dismiss_notice' })} />
+      )}
       {!isAdmin && (
         <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-700 dark:text-sky-300">
           Delegated editor mode — staged drafts are scoped to your assigned contact objects and can be submitted for admin review.
@@ -218,14 +192,9 @@ export const ObjectFormEditor: React.FC<{
                 <button
                   key={ot.id}
                   type="button"
-                  onClick={() => {
-                    setObjectType(ot.id);
-                    setTargetPath(ot.defaultPath);
-                    setFields(ot.id === 'template' ? { register: '0' } : {});
-                    forgetPreview();
-                  }}
+                  onClick={() => dispatch({ type: 'select_object_type', objectType: ot.id })}
                   className={`rounded-lg px-2.5 py-1 text-xs font-medium ${
-                    objectType === ot.id
+                    model.objectType === ot.id
                       ? 'bg-sky-600 text-white'
                       : 'border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                   }`}
@@ -241,11 +210,8 @@ export const ObjectFormEditor: React.FC<{
               <span className="font-medium text-slate-600 dark:text-slate-300">Target .cfg file</span>
               <input
                 type="text"
-                value={targetPath}
-                onChange={(e) => {
-                  forgetPreview();
-                  setTargetPath(e.target.value);
-                }}
+                value={model.targetPath}
+                onChange={(e) => dispatch({ type: 'set_target_path', path: e.target.value })}
                 aria-label="Target config file"
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 font-mono"
               />
@@ -254,71 +220,85 @@ export const ObjectFormEditor: React.FC<{
               <span className="font-medium text-slate-600 dark:text-slate-300">Draft title (optional)</span>
               <input
                 type="text"
-                value={draftTitle}
-                onChange={(e) => setDraftTitle(e.target.value)}
+                value={model.draftTitle}
+                onChange={(e) => dispatch({ type: 'set_draft_title', title: e.target.value })}
                 placeholder="e.g. Provision web-03 with SLA"
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5"
               />
             </label>
           </div>
 
-          {templateSuggestions.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <span className="text-slate-500 inline-flex items-center gap-1">
-                <Layers className="h-3 w-3" aria-hidden="true" /> Available templates:
-              </span>
-              {templateSuggestions.slice(0, 12).map((tpl) => (
-                <button
-                  key={tpl}
-                  type="button"
-                  onClick={() => appendTemplate(tpl)}
-                  className="rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-sky-700 dark:text-sky-300 hover:bg-sky-500/20"
-                >
-                  + {tpl}
-                </button>
+          <QueryStateGuard
+            isLoading={schemaQuery.isLoading}
+            isError={schemaQuery.isError}
+            error={schemaQuery.error}
+            hasData={Boolean(schemaQuery.data)}
+            loadingLabel="Loading object form schema…"
+            title="Unable to load object form schema"
+            onRetry={() => void schemaQuery.refetch()}
+          >
+            {templateSuggestions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-slate-500 inline-flex items-center gap-1">
+                  <Layers className="h-3 w-3" aria-hidden="true" /> Available templates:
+                </span>
+                {templateSuggestions.slice(0, 12).map((tpl) => (
+                  <button
+                    key={tpl}
+                    type="button"
+                    onClick={() => dispatch({ type: 'append_template', template: tpl })}
+                    className="rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-sky-700 dark:text-sky-300 hover:bg-sky-500/20"
+                  >
+                    + {tpl}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              {activeSchema.map((f) => (
+                <label key={f.key} className="space-y-1 text-xs">
+                  <span className="font-medium text-slate-600 dark:text-slate-300">
+                    {f.label}
+                    {f.required ? <span className="text-rose-500"> *</span> : null}
+                  </span>
+                  {f.kind === 'select' && f.options ? (
+                    <select
+                      aria-label={f.label}
+                      value={model.fields[f.key] ?? ''}
+                      onChange={(e) =>
+                        dispatch({ type: 'set_field', key: f.key, value: e.target.value })
+                      }
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5"
+                    >
+                      {f.options.map((opt) => (
+                        <option key={opt || 'empty'} value={opt}>
+                          {opt || '— default —'}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      aria-label={f.label}
+                      value={model.fields[f.key] ?? ''}
+                      placeholder={f.placeholder}
+                      onChange={(e) =>
+                        dispatch({ type: 'set_field', key: f.key, value: e.target.value })
+                      }
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 font-mono"
+                    />
+                  )}
+                </label>
               ))}
             </div>
-          )}
-
-          <div className="grid gap-3 sm:grid-cols-2">
-            {activeSchema.map((f) => (
-              <label key={f.key} className="space-y-1 text-xs">
-                <span className="font-medium text-slate-600 dark:text-slate-300">
-                  {f.label}
-                  {f.required ? <span className="text-rose-500"> *</span> : null}
-                </span>
-                {f.kind === 'select' && f.options ? (
-                  <select
-                    aria-label={f.label}
-                    value={fields[f.key] ?? ''}
-                    onChange={(e) => editFields((prev) => ({ ...prev, [f.key]: e.target.value }))}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5"
-                  >
-                    {f.options.map((opt) => (
-                      <option key={opt || 'empty'} value={opt}>
-                        {opt || '— default —'}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    type="text"
-                    aria-label={f.label}
-                    value={fields[f.key] ?? ''}
-                    placeholder={f.placeholder}
-                    onChange={(e) => editFields((prev) => ({ ...prev, [f.key]: e.target.value }))}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 font-mono"
-                  />
-                )}
-              </label>
-            ))}
-          </div>
+          </QueryStateGuard>
 
           <div className="flex flex-wrap items-center gap-2 pt-2">
             <button
               type="button"
-              disabled={renderMutation.isPending}
-              onClick={() => renderMutation.mutate()}
+              disabled={rendering}
+              onClick={() => dispatch({ type: 'request_preview' })}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <Eye className="h-3.5 w-3.5" aria-hidden="true" />
@@ -326,8 +306,8 @@ export const ObjectFormEditor: React.FC<{
             </button>
             <button
               type="button"
-              disabled={stageDraftMutation.isPending}
-              onClick={() => stageDraftMutation.mutate()}
+              disabled={staging}
+              onClick={() => dispatch({ type: 'request_stage_draft' })}
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -357,11 +337,11 @@ export const ObjectFormEditor: React.FC<{
             <p className="text-xs text-slate-500">
               Load an existing object to inspect which template supplies each directive.
             </p>
-            {objectType === 'service' && (
+            {model.objectType === 'service' && (
               <input
                 type="text"
-                value={provHost}
-                onChange={(e) => setProvHost(e.target.value)}
+                value={model.provHost}
+                onChange={(e) => dispatch({ type: 'set_prov_host', value: e.target.value })}
                 placeholder="Host name (e.g. web-01)"
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono"
               />
@@ -369,14 +349,14 @@ export const ObjectFormEditor: React.FC<{
             <div className="flex gap-2">
               <input
                 type="text"
-                value={provName}
-                onChange={(e) => setProvName(e.target.value)}
-                placeholder={objectType === 'service' ? 'Service description' : 'Host name (e.g. web-01)'}
+                value={model.provName}
+                onChange={(e) => dispatch({ type: 'set_prov_name', value: e.target.value })}
+                placeholder={model.objectType === 'service' ? 'Service description' : 'Host name (e.g. web-01)'}
                 className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono"
               />
               <button
                 type="button"
-                disabled={provMutation.isPending || !provName.trim()}
+                disabled={provMutation.isPending || !model.provName.trim()}
                 onClick={() => provMutation.mutate()}
                 className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-700 disabled:opacity-40"
               >
@@ -384,13 +364,15 @@ export const ObjectFormEditor: React.FC<{
               </button>
             </div>
 
-            {provenance && (
+            {model.provenance && (
               <div className="space-y-1.5 max-h-64 overflow-y-auto text-[11px] font-mono">
                 <div className="text-slate-500">
-                  {provenance.file}:{provenance.line}
-                  {provenance.templates.length > 0 ? ` · templates: ${provenance.templates.join(' → ')}` : ''}
+                  {model.provenance.file}:{model.provenance.line}
+                  {model.provenance.templates.length > 0
+                    ? ` · templates: ${model.provenance.templates.join(' → ')}`
+                    : ''}
                 </div>
-                {provenance.fields.map((f) => (
+                {model.provenance.fields.map((f) => (
                   <div
                     key={f.key}
                     className="flex items-center justify-between gap-2 rounded bg-slate-50 dark:bg-slate-950/60 px-2 py-1"
@@ -423,8 +405,8 @@ export const ObjectFormEditor: React.FC<{
             </p>
             <textarea
               rows={2}
-              value={bulkTargets}
-              onChange={(e) => setBulkTargets(e.target.value)}
+              value={model.bulkTargets}
+              onChange={(e) => dispatch({ type: 'set_bulk_targets', value: e.target.value })}
               placeholder="web-01, web-02, app-01"
               aria-label="Bulk host targets"
               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent p-2 text-xs font-mono"
@@ -432,16 +414,16 @@ export const ObjectFormEditor: React.FC<{
             <div className="grid grid-cols-2 gap-2">
               <input
                 type="text"
-                value={bulkKey}
-                onChange={(e) => setBulkKey(e.target.value)}
+                value={model.bulkKey}
+                onChange={(e) => dispatch({ type: 'set_bulk_key', value: e.target.value })}
                 aria-label="Bulk directive key"
                 placeholder="fushinban_sla_target"
                 className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono"
               />
               <input
                 type="text"
-                value={bulkVal}
-                onChange={(e) => setBulkVal(e.target.value)}
+                value={model.bulkVal}
+                onChange={(e) => dispatch({ type: 'set_bulk_val', value: e.target.value })}
                 aria-label="Bulk directive value"
                 placeholder="99.9"
                 className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono"
@@ -449,7 +431,7 @@ export const ObjectFormEditor: React.FC<{
             </div>
             <button
               type="button"
-              disabled={bulkMutation.isPending || !bulkTargets.trim() || !bulkKey.trim()}
+              disabled={bulkMutation.isPending || !model.bulkTargets.trim() || !model.bulkKey.trim()}
               onClick={() => bulkMutation.mutate()}
               className="w-full rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 disabled:opacity-40"
             >

@@ -337,7 +337,9 @@ export async function apiRequest<T = unknown>(
   return raw as T;
 }
 
-function buildQuery(entries: Record<string, string | number | boolean | undefined>): string {
+export function buildQuery(
+  entries: Record<string, string | number | boolean | undefined>,
+): string {
   const qs = new URLSearchParams();
   for (const [key, value] of Object.entries(entries)) {
     if (value === undefined || value === '' || value === false) continue;

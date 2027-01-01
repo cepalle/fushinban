@@ -1,16 +1,37 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { BarChart3, Download, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
-import { enterpriseApi } from '../api/enterprise';
+import { enterpriseApi, type SLAComplianceStatus } from '../api/enterprise';
+import { queryKeys } from '../api/queryKeys';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { assertNever } from '../utils/assertNever';
 import { buildAvailabilityCsv, buildSLAComplianceCsv, downloadCsvFile } from '../utils/bulkActions';
+import { aggregateDailySlaTrend, finiteMinMax } from '../utils/chartGeometry';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 type ReportTab = 'availability' | 'compliance' | 'summary' | 'histogram';
+type HistogramBucketSize = 'hour' | 'day';
+
+function isHistogramBucketSize(value: string): value is HistogramBucketSize {
+  return value === 'hour' || value === 'day';
+}
+
+function slaStatusBadgeClass(status: SLAComplianceStatus): string {
+  switch (status) {
+    case 'breached':
+      return 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30';
+    case 'warning':
+      return 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30';
+    case 'met':
+      return 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30';
+    default:
+      return assertNever(status, 'SLAComplianceStatus');
+  }
+}
 
 const RANGES: ReadonlyArray<{ value: string; label: string }> = [
   { value: '24h', label: 'Last 24h' },
@@ -43,7 +64,7 @@ export const ReportsPage: React.FC = () => {
   const [tab, setTab] = useState<ReportTab>('availability');
   const [range, setRange] = useState('24h');
   const [includeSoft, setIncludeSoft] = useState(false);
-  const [bucket, setBucket] = useState<'hour' | 'day'>('hour');
+  const [bucket, setBucket] = useState<HistogramBucketSize>('hour');
   const [slaWindow, setSlaWindow] = useState('');
   const [simulateDefaultTarget, setSimulateDefaultTarget] = useState(false);
   const [slaTargetPct, setSlaTargetPct] = useState(99.5);
@@ -56,7 +77,7 @@ export const ReportsPage: React.FC = () => {
   });
 
   const complianceQuery = useQuery({
-    queryKey: ['reports', 'sla-compliance', slaWindow, simulateDefaultTarget, slaTargetPct, includeSoft],
+    queryKey: [...queryKeys.slaCompliance, slaWindow, simulateDefaultTarget, slaTargetPct, includeSoft],
     queryFn: () =>
       enterpriseApi.slaCompliance({
         window: slaWindow || undefined,
@@ -67,7 +88,7 @@ export const ReportsPage: React.FC = () => {
   });
 
   const trendQuery = useQuery({
-    queryKey: ['reports', 'sla-trend', slaWindow || '30d', selectedTrendTarget?.host ?? '', selectedTrendTarget?.service ?? ''],
+    queryKey: [...queryKeys.slaTrend, slaWindow || '30d', selectedTrendTarget?.host ?? '', selectedTrendTarget?.service ?? ''],
     queryFn: () =>
       enterpriseApi.slaTrend({
         window: slaWindow || '30d',
@@ -89,39 +110,37 @@ export const ReportsPage: React.FC = () => {
     enabled: tab === 'histogram',
   });
 
-  const maxBucketTotal = Math.max(
-    1,
-    ...(histQuery.data?.buckets.map((b) => b.total) ?? [0]),
-  );
+  const maxBucketTotal = useMemo(() => {
+    const buckets = histQuery.data?.buckets;
+    if (!buckets || buckets.length === 0) return 1;
+    const bounds = finiteMinMax(buckets.map((b) => b.total));
+    return Math.max(1, bounds?.max ?? 0);
+  }, [histQuery.data?.buckets]);
 
   const handleRefresh = () => {
-    if (tab === 'availability') void availQuery.refetch();
-    else if (tab === 'compliance') {
-      void complianceQuery.refetch();
-      void trendQuery.refetch();
-    } else if (tab === 'summary') void summaryQuery.refetch();
-    else void histQuery.refetch();
+    switch (tab) {
+      case 'availability':
+        void availQuery.refetch();
+        return;
+      case 'compliance':
+        void complianceQuery.refetch();
+        void trendQuery.refetch();
+        return;
+      case 'summary':
+        void summaryQuery.refetch();
+        return;
+      case 'histogram':
+        void histQuery.refetch();
+        return;
+      default:
+        return assertNever(tab, 'ReportTab');
+    }
   };
 
-  const dailyTrendSeries = (() => {
-    const pts = trendQuery.data?.points ?? [];
-    const byDay = new Map<string, { day: string; total: number; avail: number; unplanned: number }>();
-    for (const p of pts) {
-      const dayKey = p.day.slice(0, 10);
-      const cur = byDay.get(dayKey) ?? { day: dayKey, total: 0, avail: 0, unplanned: 0 };
-      cur.total += p.total_seconds;
-      cur.avail += p.available_seconds;
-      cur.unplanned += p.unplanned_downtime_seconds;
-      byDay.set(dayKey, cur);
-    }
-    return Array.from(byDay.values())
-      .sort((a, b) => a.day.localeCompare(b.day))
-      .map((d) => ({
-        day: d.day,
-        pct: d.total > 0 ? (d.avail / d.total) * 100 : 100,
-        unplanned: d.unplanned,
-      }));
-  })();
+  const dailyTrendSeries = useMemo(
+    () => aggregateDailySlaTrend(trendQuery.data?.points ?? []),
+    [trendQuery.data?.points],
+  );
 
   return (
     <div className="space-y-5">
@@ -378,12 +397,7 @@ export const ReportsPage: React.FC = () => {
                         </tr>
                       ) : (
                         complianceQuery.data.items.map((item) => {
-                          const badgeClass =
-                            item.status === 'breached'
-                              ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30'
-                              : item.status === 'warning'
-                                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30'
-                                : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30';
+                          const badgeClass = slaStatusBadgeClass(item.status);
                           return (
                             <tr
                               key={`${item.object_type}:${item.host_name}:${item.service_desc ?? ''}`}
@@ -640,7 +654,11 @@ export const ReportsPage: React.FC = () => {
             <select
               aria-label="Histogram bucket size"
               value={bucket}
-              onChange={(e) => setBucket(e.target.value as 'hour' | 'day')}
+              onChange={(e) => {
+                if (isHistogramBucketSize(e.target.value)) {
+                  setBucket(e.target.value);
+                }
+              }}
               className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs"
             >
               <option value="hour">Hour</option>

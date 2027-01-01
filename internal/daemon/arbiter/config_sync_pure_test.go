@@ -3,9 +3,12 @@
 package arbiter
 
 import (
+	"errors"
 	"maps"
 	"slices"
 	"testing"
+
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 func TestContentHash_NormalizesLineEndings(t *testing.T) {
@@ -490,6 +493,188 @@ func TestSelectOldBackupDirs(t *testing.T) {
 			}
 			if !slices.Equal(tc.names, orig) {
 				t.Fatalf("input names mutated: %v vs %v", tc.names, orig)
+			}
+		})
+	}
+}
+
+func TestValidateBatchFileChanges(t *testing.T) {
+	ex := buildCanonicalExclusions("satellites.cfg", []string{"local/secret.cfg", "ignored.cfg"})
+
+	tests := []struct {
+		name            string
+		changes         []rpc.ConfigFileChange
+		caseInsensitive bool
+		wantErr         error
+	}{
+		{
+			name:    "empty batch rejected",
+			changes: nil,
+			wantErr: errInvalidConfigPath,
+		},
+		{
+			name: "valid multi-file batch with delete and update",
+			changes: []rpc.ConfigFileChange{
+				{Path: "shinken.cfg", Content: "cfg_dir=hosts\n"},
+				{Path: "hosts/a.cfg", Content: "define host {}\n"},
+				{Path: "hosts/old.cfg", Delete: true},
+			},
+			wantErr: nil,
+		},
+		{
+			name: "empty path rejected",
+			changes: []rpc.ConfigFileChange{
+				{Path: "   ", Content: "x"},
+			},
+			wantErr: errInvalidConfigPath,
+		},
+		{
+			name: "excluded basename rejected",
+			changes: []rpc.ConfigFileChange{
+				{Path: "hosts/a.cfg", Content: "x"},
+				{Path: "sub/satellites.cfg", Content: "x"},
+			},
+			wantErr: errInvalidConfigPath,
+		},
+		{
+			name: "excluded exact relative path rejected",
+			changes: []rpc.ConfigFileChange{
+				{Path: "local/secret.cfg", Content: "x"},
+			},
+			wantErr: errInvalidConfigPath,
+		},
+		{
+			name: "deleting shinken.cfg rejected case-insensitively",
+			changes: []rpc.ConfigFileChange{
+				{Path: "SHINKEN.CFG", Delete: true},
+			},
+			wantErr: errInvalidConfigPath,
+		},
+		{
+			name: "exact duplicate path rejected on case-sensitive fs",
+			changes: []rpc.ConfigFileChange{
+				{Path: "hosts/a.cfg", Content: "v1"},
+				{Path: "hosts/a.cfg", Content: "v2"},
+			},
+			caseInsensitive: false,
+			wantErr:         errInvalidConfigPath,
+		},
+		{
+			name: "case-only duplicate allowed on case-sensitive fs",
+			changes: []rpc.ConfigFileChange{
+				{Path: "hosts/a.cfg", Content: "v1"},
+				{Path: "hosts/A.cfg", Content: "v2"},
+			},
+			caseInsensitive: false,
+			wantErr:         nil,
+		},
+		{
+			name: "case-only duplicate rejected on case-insensitive fs",
+			changes: []rpc.ConfigFileChange{
+				{Path: "hosts/a.cfg", Content: "v1"},
+				{Path: "hosts/A.cfg", Delete: true},
+			},
+			caseInsensitive: true,
+			wantErr:         errInvalidConfigPath,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateBatchFileChanges(tc.changes, ex, tc.caseInsensitive)
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckExpectedSHA(t *testing.T) {
+	sha := sha256Hex([]byte("hello"))
+
+	tests := []struct {
+		name      string
+		expected  string
+		existed   bool
+		actualSHA string
+		wantErr   error
+	}{
+		{
+			name:      "empty expected skips check for existing file",
+			expected:  "",
+			existed:   true,
+			actualSHA: sha,
+		},
+		{
+			name:      "whitespace expected skips check for missing file",
+			expected:  "   ",
+			existed:   false,
+			actualSHA: "",
+		},
+		{
+			name:      "wildcard skips check",
+			expected:  " * ",
+			existed:   true,
+			actualSHA: sha,
+		},
+		{
+			name:      "NoFileSHA256 passes when file does not exist",
+			expected:  rpc.NoFileSHA256,
+			existed:   false,
+			actualSHA: "",
+		},
+		{
+			name:      "NoFileSHA256 conflicts when file already exists",
+			expected:  rpc.NoFileSHA256,
+			existed:   true,
+			actualSHA: sha,
+			wantErr:   ErrConflict,
+		},
+		{
+			name:      "matching hex digest passes case-insensitively with trimmed spaces",
+			expected:  "  " + sha + " ",
+			existed:   true,
+			actualSHA: sha,
+		},
+		{
+			name:      "uppercase matching hex digest passes",
+			expected:  "ABCDEF0123456789",
+			existed:   true,
+			actualSHA: "abcdef0123456789",
+		},
+		{
+			name:      "mismatched hex digest conflicts",
+			expected:  sha256Hex([]byte("other")),
+			existed:   true,
+			actualSHA: sha,
+			wantErr:   ErrConflict,
+		},
+		{
+			name:      "expected digest on missing file conflicts",
+			expected:  sha,
+			existed:   false,
+			actualSHA: "",
+			wantErr:   ErrConflict,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkExpectedSHA(tc.expected, tc.existed, tc.actualSHA, "hosts/a.cfg")
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
 		})
 	}

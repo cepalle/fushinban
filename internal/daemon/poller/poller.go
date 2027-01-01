@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -237,29 +236,6 @@ func newSchedulerResultHub(d *Daemon, runCtx, flushCtx context.Context, queueCap
 	return &schedulerResultHub{ResultHub: hub}
 }
 
-func isSpoolableSubmitError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if satellite.IsTransientSubmitError(err) {
-		return true
-	}
-	return rpc.IsHTTPStatus(err, http.StatusConflict)
-}
-
-func isPermanentSpooledError(err error) bool {
-	switch rpc.HTTPStatusCode(err) {
-	case http.StatusBadRequest,
-		http.StatusUnauthorized,
-		http.StatusForbidden,
-		http.StatusNotFound,
-		http.StatusUnprocessableEntity:
-		return true
-	default:
-		return false
-	}
-}
-
 func (h *schedulerResultHub) enqueue(schedURL string, res domain.CheckResult) bool {
 	return h.Enqueue(schedURL, res)
 }
@@ -343,12 +319,7 @@ func (d *Daemon) DrainSpoolOnce(ctx context.Context) (int, error) {
 		if len(batch) == 0 {
 			return nil
 		}
-		targets := []string{schedURL}
-		if active := d.activePollTargets(); len(active) > 0 && !slices.Contains(active, schedURL) {
-			// The Scheduler was replaced. Any of the others may have its hosts: each keeps the results
-			// of its own ones.
-			targets = active
-		}
+		targets := resolveReplayTargets(schedURL, d.activePollTargets())
 		key := replayKey{batch[0].RequestID, batch[0].CheckTime}
 		if d.replay.key != key {
 			d.replay.key, d.replay.sent = key, make(map[string]bool)
@@ -384,37 +355,40 @@ func (d *Daemon) submitReplayedBatch(ctx context.Context, target string, batch [
 		SchedulerEpoch: se,
 		Replayed:       true,
 	})
-	if err == nil {
+	switch classifyReplaySubmitError(err, len(batch)) {
+	case replayDone:
 		return nil
-	}
-	if rpc.IsHTTPStatus(err, http.StatusRequestEntityTooLarge) {
-		if len(batch) > 1 {
-			mid := len(batch) / 2
-			leftErr := d.submitReplayedBatch(ctx, target, batch[:mid])
-			if leftErr != nil && !errors.Is(leftErr, satellite.ErrQuarantineBatch) {
-				return leftErr
-			}
-			rightErr := d.submitReplayedBatch(ctx, target, batch[mid:])
-			if rightErr != nil && !errors.Is(rightErr, satellite.ErrQuarantineBatch) {
-				return rightErr
-			}
-			if leftErr != nil {
-				return leftErr
-			}
+	case replayBisect:
+		mid := len(batch) / 2
+		leftErr := d.submitReplayedBatch(ctx, target, batch[:mid])
+		if leftErr != nil && !errors.Is(leftErr, satellite.ErrQuarantineBatch) {
+			return leftErr
+		}
+		rightErr := d.submitReplayedBatch(ctx, target, batch[mid:])
+		if rightErr != nil && !errors.Is(rightErr, satellite.ErrQuarantineBatch) {
 			return rightErr
 		}
+		if leftErr != nil {
+			return leftErr
+		}
+		return rightErr
+	case replayQuarantine:
 		d.errors.Add(1)
-		d.logger.Warn("quarantining oversized single spooled check result (HTTP 413)",
-			"scheduler", target, "request_id", batch[0].RequestID, "err", err)
+		if rpc.IsHTTPStatus(err, http.StatusRequestEntityTooLarge) {
+			var reqID string
+			if len(batch) > 0 {
+				reqID = batch[0].RequestID
+			}
+			d.logger.Warn("quarantining oversized single spooled check result (HTTP 413)",
+				"scheduler", target, "request_id", reqID, "err", err)
+		} else {
+			d.logger.Warn("quarantining permanently rejected spooled check batch",
+				"scheduler", target, "count", len(batch), "status", rpc.HTTPStatusCode(err), "err", err)
+		}
 		return satellite.ErrQuarantineBatch
+	default:
+		return err
 	}
-	if isPermanentSpooledError(err) {
-		d.errors.Add(1)
-		d.logger.Warn("quarantining permanently rejected spooled check batch",
-			"scheduler", target, "count", len(batch), "status", rpc.HTTPStatusCode(err), "err", err)
-		return satellite.ErrQuarantineBatch
-	}
-	return err
 }
 
 // replayProgress remembers which Schedulers have the oldest batch of the spool.

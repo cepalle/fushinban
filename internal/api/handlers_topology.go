@@ -525,6 +525,10 @@ type configSnapshot struct {
 	settingsOnce sync.Once
 	settings     nagfmt.Settings
 	settingsErr  error
+
+	objectsOnce sync.Once
+	objects     *parsedConfigObjects
+	objectsErr  error
 }
 
 // objectSettings returns the settings of hosts and services that the state does not repeat.

@@ -230,3 +230,32 @@ func planClaimOutcomes(in *claimReconcileInput) claimOutcomePlan {
 	}
 	return plan
 }
+
+// resultMatchesLease reports whether res answers lease, guarding against request-ID reuse
+// across restarts while allowing up to clockSkew backward drift on the Poller's clock.
+func resultMatchesLease(res *domain.CheckResult, lease *inflightLease, clockSkew time.Duration) bool {
+	return lease != nil &&
+		lease.req.ObjectType == res.ObjectType &&
+		lease.req.HostName == res.HostName &&
+		lease.req.ServiceDesc == res.ServiceDesc &&
+		!res.CheckTime.Before(lease.leasedAt.Add(-clockSkew))
+}
+
+// partitionReplayedResults splits replayed check results into onTime (passive checks or
+// active checks backed by a matching live lease) and late (stale/unleased active checks
+// whose state must not overwrite current status and only perfdata should be retained).
+// Non-host ObjectType values are normalized to ObjectService. Neither results nor inflight
+// is mutated.
+func partitionReplayedResults(results []domain.CheckResult, inflight map[string]*inflightLease, clockSkew time.Duration) (onTime, late []domain.CheckResult) {
+	for _, res := range results {
+		if res.ObjectType != domain.ObjectHost {
+			res.ObjectType = domain.ObjectService
+		}
+		if res.Passive || resultMatchesLease(&res, inflight[res.RequestID], clockSkew) {
+			onTime = append(onTime, res)
+		} else {
+			late = append(late, res)
+		}
+	}
+	return onTime, late
+}

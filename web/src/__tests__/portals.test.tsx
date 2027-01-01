@@ -3,9 +3,10 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import { enterpriseApi } from '../api/enterprise';
+import { HostsPage } from '../pages/HostsPage';
 import { PortalsPage } from '../pages/PortalsPage';
 import { WeatherPage } from '../pages/WeatherPage';
 import { EventConsolePage } from '../pages/EventConsolePage';
@@ -281,5 +282,128 @@ describe('Lot 3 — Multi-Widget Portals, Weather & Event Console URL sync', () 
     );
     expect(spy.mock.calls.length).toBe(callsBefore + 1);
     expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ q: 'db-primary' }));
+  });
+
+  it('supports two-way URL filter sync across <Link> navigation and browser Back/Forward on WeatherPage, EventConsolePage, and HostsPage', async () => {
+    const NavControls: React.FC<{ linkTo: string; linkLabel: string }> = ({
+      linkTo,
+      linkLabel,
+    }) => {
+      const location = useLocation();
+      const navigate = useNavigate();
+      return (
+        <div>
+          <output data-testid="current-url">{location.pathname + location.search}</output>
+          <Link to={linkTo}>{linkLabel}</Link>
+          <button type="button" onClick={() => void navigate(-1)}>
+            History Back
+          </button>
+          <button type="button" onClick={() => void navigate(1)}>
+            History Forward
+          </button>
+        </div>
+      );
+    };
+
+    const weatherSpy = vi.spyOn(enterpriseApi, 'weather').mockImplementation((groupBy) =>
+      Promise.resolve({
+        group_by: groupBy,
+        generated_at: '2027-01-01T00:00:00Z',
+        tiles: [],
+      }),
+    );
+
+    const weatherView = renderAt(
+      <>
+        <NavControls linkTo="/weather?group_by=servicegroup" linkLabel="Go Servicegroup" />
+        <WeatherPage />
+      </>,
+      '/weather?group_by=hostgroup',
+    );
+    await waitFor(() => expect(weatherSpy).toHaveBeenCalledWith('hostgroup'));
+    expect(screen.getByLabelText('Group weather tiles by')).toHaveValue('hostgroup');
+
+    fireEvent.click(screen.getByRole('link', { name: 'Go Servicegroup' }));
+    await waitFor(() => expect(weatherSpy).toHaveBeenCalledWith('servicegroup'));
+    expect(screen.getByLabelText('Group weather tiles by')).toHaveValue('servicegroup');
+    expect(screen.getByTestId('current-url')).toHaveTextContent('/weather?group_by=servicegroup');
+
+    fireEvent.click(screen.getByRole('button', { name: 'History Back' }));
+    expect(screen.getByLabelText('Group weather tiles by')).toHaveValue('hostgroup');
+    expect(screen.getByTestId('current-url')).toHaveTextContent('/weather?group_by=hostgroup');
+
+    fireEvent.click(screen.getByRole('button', { name: 'History Forward' }));
+    expect(screen.getByLabelText('Group weather tiles by')).toHaveValue('servicegroup');
+    weatherView.unmount();
+
+    const eventsSpy = vi.spyOn(enterpriseApi, 'events').mockResolvedValue({
+      total: 0,
+      open_problems_count: 0,
+      events: [],
+    });
+
+    const eventsView = renderAt(
+      <>
+        <NavControls
+          linkTo="/events?kind=notification&state=WARNING"
+          linkLabel="Go Warnings"
+        />
+        <EventConsolePage user={adminUser} />
+      </>,
+      '/events?state=DOWN&unhandled=true',
+    );
+    await waitFor(() =>
+      expect(eventsSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ state: 'DOWN', unhandled: true }),
+      ),
+    );
+    expect(screen.getByLabelText('Event state')).toHaveValue('DOWN');
+
+    fireEvent.click(screen.getByRole('link', { name: 'Go Warnings' }));
+    await waitFor(() =>
+      expect(eventsSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'notification', state: 'WARNING', unhandled: undefined }),
+      ),
+    );
+    expect(screen.getByLabelText('Event kind')).toHaveValue('notification');
+    expect(screen.getByLabelText('Event state')).toHaveValue('WARNING');
+    expect(screen.getByTestId('current-url')).toHaveTextContent(
+      '/events?kind=notification&state=WARNING',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'History Back' }));
+    expect(screen.getByLabelText('Event kind')).toHaveValue('');
+    expect(screen.getByLabelText('Event state')).toHaveValue('DOWN');
+    eventsView.unmount();
+
+    const hostsSpy = vi.spyOn(api, 'hostsPage').mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 100,
+    });
+
+    renderAt(
+      <>
+        <NavControls linkTo="/hosts?state=UP&unhandled=true" linkLabel="Go UP Hosts" />
+        <HostsPage user={adminUser} />
+      </>,
+      '/hosts?state=DOWN',
+    );
+    await waitFor(() =>
+      expect(hostsSpy).toHaveBeenCalledWith(expect.objectContaining({ state: 'DOWN' })),
+    );
+    expect(screen.getByLabelText('Filter hosts by state')).toHaveValue('DOWN');
+
+    fireEvent.click(screen.getByRole('link', { name: 'Go UP Hosts' }));
+    await waitFor(() =>
+      expect(hostsSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ state: 'UP', unhandled: true }),
+      ),
+    );
+    expect(screen.getByLabelText('Filter hosts by state')).toHaveValue('UP');
+
+    fireEvent.click(screen.getByRole('button', { name: 'History Back' }));
+    expect(screen.getByLabelText('Filter hosts by state')).toHaveValue('DOWN');
+    expect(screen.getByTestId('current-url')).toHaveTextContent('/hosts?state=DOWN');
   });
 });

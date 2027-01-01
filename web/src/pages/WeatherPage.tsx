@@ -1,13 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { Clock, Cloud, CloudLightning, CloudSun, RefreshCw, Sun } from 'lucide-react';
 import { enterpriseApi, type WeatherGroupBy, type WeatherTile } from '../api/enterprise';
+import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
+import { assertNever } from '../utils/assertNever';
+
+const WEATHER_GROUP_VALUES = [
+  'realm',
+  'hostgroup',
+  'servicegroup',
+  'business_impact',
+] as const satisfies readonly WeatherGroupBy[];
+
+const WEATHER_FILTER_SCHEMA = {
+  groupBy: {
+    kind: 'enum',
+    param: 'group_by',
+    values: WEATHER_GROUP_VALUES,
+    defaultValue: 'realm',
+  },
+  realm: { kind: 'string' },
+} as const satisfies UrlFilterSchema;
 
 const GROUP_OPTIONS: ReadonlyArray<{ value: WeatherGroupBy; label: string }> = [
   { value: 'realm', label: 'By Realm (Multi-Site)' },
@@ -16,11 +35,13 @@ const GROUP_OPTIONS: ReadonlyArray<{ value: WeatherGroupBy; label: string }> = [
   { value: 'business_impact', label: 'By Business Impact' },
 ];
 
-function parseGroupBy(raw: string | null): WeatherGroupBy {
-  if (raw === 'hostgroup' || raw === 'servicegroup' || raw === 'business_impact' || raw === 'realm') {
-    return raw;
-  }
-  return 'realm';
+function isWeatherGroupBy(value: string): value is WeatherGroupBy {
+  return (
+    value === 'realm' ||
+    value === 'hostgroup' ||
+    value === 'servicegroup' ||
+    value === 'business_impact'
+  );
 }
 
 function weatherMeta(weather: WeatherTile['weather']) {
@@ -65,33 +86,34 @@ function weatherMeta(weather: WeatherTile['weather']) {
         iconColor: 'text-emerald-500',
         bar: 'bg-emerald-500',
       };
+    default:
+      return assertNever(weather, 'WeatherTile.weather');
   }
 }
 
 function tileTargetLink(tile: WeatherTile): string {
-  if (tile.group_by === 'realm') return `/hosts?realm=${encodeURIComponent(tile.key)}`;
-  if (tile.group_by === 'hostgroup') return `/hosts?hostgroup=${encodeURIComponent(tile.key)}`;
-  if (tile.group_by === 'servicegroup') return `/services?servicegroup=${encodeURIComponent(tile.key)}`;
-  return '/problems';
+  switch (tile.group_by) {
+    case 'realm':
+      return `/hosts?realm=${encodeURIComponent(tile.key)}`;
+    case 'hostgroup':
+      return `/hosts?hostgroup=${encodeURIComponent(tile.key)}`;
+    case 'servicegroup':
+      return `/services?servicegroup=${encodeURIComponent(tile.key)}`;
+    case 'business_impact':
+      return '/problems';
+    default:
+      return assertNever(tile.group_by, 'WeatherTile.group_by');
+  }
 }
 
 export const WeatherPage: React.FC = () => {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const [groupBy, setGroupBy] = useState<WeatherGroupBy>(() => parseGroupBy(searchParams.get('group_by')));
-  const realmFilter = (searchParams.get('realm') ?? '').trim().toLowerCase();
+  const { filters, setFilter } = useUrlSyncedFilters(WEATHER_FILTER_SCHEMA);
+  const { groupBy } = filters;
+  const realmFilter = filters.realm.trim().toLowerCase();
   const refetchInterval = useFallbackRefetchInterval(15_000);
 
-  useEffect(() => {
-    const next = new URLSearchParams(searchParams);
-    if (groupBy === 'realm') next.delete('group_by');
-    else next.set('group_by', groupBy);
-    if (next.toString() !== searchParams.toString()) {
-      setSearchParams(next, { replace: true });
-    }
-  }, [groupBy, searchParams, setSearchParams]);
-
   const query = useQuery({
-    queryKey: ['weather', groupBy],
+    queryKey: [...queryKeys.weather, groupBy],
     queryFn: () => enterpriseApi.weather(groupBy),
     refetchInterval,
   });
@@ -117,7 +139,11 @@ export const WeatherPage: React.FC = () => {
           <select
             aria-label="Group weather tiles by"
             value={groupBy}
-            onChange={(e) => setGroupBy(e.target.value as WeatherGroupBy)}
+            onChange={(e) => {
+              if (isWeatherGroupBy(e.target.value)) {
+                setFilter('groupBy', e.target.value);
+              }
+            }}
             className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
           >
             {GROUP_OPTIONS.map((opt) => (

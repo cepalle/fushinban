@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { assertNever } from '../utils/assertNever';
+import { queryKeys } from './queryKeys';
 import type { StreamEvent } from './types';
 
 export type StreamStatus =
@@ -23,28 +24,28 @@ export const BASE_BACKOFF_MS = 1000;
 export const MAX_BACKOFF_MS = 30_000;
 
 export const RESYNC_QUERY_KEYS: readonly (readonly string[])[] = [
-  ['overview'],
-  ['problems'],
-  ['hosts'],
-  ['host'],
-  ['services'],
-  ['service'],
-  ['history'],
-  ['impact-graph'],
-  ['topology'],
-  ['downtimes'],
-  ['comments'],
-  ['acknowledgements'],
-  ['contact-downtimes'],
-  ['config'],
-  ['perfdata'],
-  ['weather'],
-  ['event-console'],
-  ['portal-weather'],
-  ['portal-problems'],
-  ['portal-events'],
-  ['portal-perfdata-batch'],
-  ['portal-sla'],
+  queryKeys.overview,
+  queryKeys.problems,
+  queryKeys.hosts,
+  queryKeys.host(),
+  queryKeys.services,
+  queryKeys.service(),
+  queryKeys.history,
+  queryKeys.impactGraph,
+  queryKeys.topology,
+  queryKeys.downtimes,
+  queryKeys.comments,
+  queryKeys.acknowledgements,
+  queryKeys.contactDowntimes,
+  queryKeys.config,
+  queryKeys.perfdata(),
+  queryKeys.weather,
+  queryKeys.eventConsole,
+  queryKeys.portalWeather,
+  queryKeys.portalProblems,
+  queryKeys.portalEvents,
+  queryKeys.portalPerfdataBatch,
+  queryKeys.portalSla,
 ];
 
 export interface PendingUpdateNode {
@@ -142,21 +143,29 @@ export type SseEffect =
   | { readonly type: 'close_source' }
   | { readonly type: 'check_session'; readonly epoch: number }
   | { readonly type: 'schedule_timer'; readonly timer: SseTimerKind; readonly delayMs: number }
+  | {
+      readonly type: 'schedule_jittered_timer';
+      readonly timer: SseTimerKind;
+      readonly minMs: number;
+      readonly maxMs: number;
+    }
   | { readonly type: 'cancel_timer'; readonly timer: SseTimerKind }
   | { readonly type: 'clear_all_timers' }
+  | { readonly type: 'set_drop_updates'; readonly drop: boolean }
   | { readonly type: 'apply_stream_batch'; readonly events: readonly StreamEvent[] }
   | { readonly type: 'invalidate_queries'; readonly queryKeys: readonly (readonly string[])[] }
   | { readonly type: 'handle_unauthorized' }
   | { readonly type: 'notify_status' }
   | { readonly type: 'notify_events' };
 
-export interface SseUpdateDeps {
-  readonly rng?: () => number;
-}
-
 export interface SseTransition {
   readonly model: SseModel;
   readonly effects: readonly SseEffect[];
+}
+
+export interface BackoffRange {
+  readonly minMs: number;
+  readonly maxMs: number;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -168,9 +177,21 @@ function extractDataRecord(value: unknown): Record<string, unknown> {
 }
 
 /**
- * Exponential backoff (1s -> 30s) with +/-25% jitter to avoid thundering-herd reconnects.
+ * Deterministic +/-25% exponential backoff range (1s -> 30s) for a reconnect attempt.
  */
-export function computeBackoffMs(attempt: number, rng: () => number = Math.random): number {
+export function computeBackoffRange(attempt: number): BackoffRange {
+  const safeAttempt = Math.max(0, Math.min(attempt, 10));
+  const base = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** safeAttempt);
+  return {
+    minMs: Math.max(BASE_BACKOFF_MS, Math.min(MAX_BACKOFF_MS, Math.round(base * 0.75))),
+    maxMs: Math.max(BASE_BACKOFF_MS, Math.min(MAX_BACKOFF_MS, Math.round(base * 1.25))),
+  };
+}
+
+/**
+ * Exponential backoff (1s -> 30s) with +/-25% jitter using an explicit RNG.
+ */
+export function computeBackoffMs(attempt: number, rng: () => number): number {
   const safeAttempt = Math.max(0, Math.min(attempt, 10));
   const base = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** safeAttempt);
   const jitterFactor = 0.75 + rng() * 0.5; // [0.75, 1.25]
@@ -178,12 +199,39 @@ export function computeBackoffMs(attempt: number, rng: () => number = Math.rando
 }
 
 /**
- * Bounded resync jitter delay [100ms, 500ms] to spread out simultaneous full-cache invalidations.
+ * Bounded resync jitter delay [100ms, 500ms] using an explicit RNG.
  */
-export function computeResyncDelayMs(rng: () => number = Math.random): number {
+export function computeResyncDelayMs(rng: () => number): number {
   const span = RESYNC_JITTER_MAX_MS - RESYNC_JITTER_MIN_MS + 1;
   const raw = RESYNC_JITTER_MIN_MS + Math.floor(rng() * span);
   return Math.max(RESYNC_JITTER_MIN_MS, Math.min(RESYNC_JITTER_MAX_MS, raw));
+}
+
+/**
+ * Pure HTTP status classifier for stream ticket requests.
+ */
+export function classifyTicketError(
+  status?: number,
+): 'ticket_unauthorized' | 'ticket_fallback_cookie' | 'ticket_failed' {
+  if (status === 401) {
+    return 'ticket_unauthorized';
+  }
+  if (status === 404 || status === 405 || status === 501) {
+    return 'ticket_fallback_cookie';
+  }
+  return 'ticket_failed';
+}
+
+/**
+ * Pure HTTP status classifier for cookie-fallback session checks.
+ */
+export function classifySessionError(
+  status?: number,
+): 'session_check_unauthorized' | 'session_check_failed' {
+  if (status === 401) {
+    return 'session_check_unauthorized';
+  }
+  return 'session_check_failed';
 }
 
 /**
@@ -311,8 +359,11 @@ function applyUnauthorized(model: SseModel): SseTransition {
   const effects: SseEffect[] = [
     { type: 'clear_all_timers' },
     { type: 'close_source' },
-    { type: 'notify_events' },
   ];
+  if (model.resyncTimerActive) {
+    effects.push({ type: 'set_drop_updates', drop: false });
+  }
+  effects.push({ type: 'notify_events' });
   if (model.status !== 'unauthorized') {
     effects.push({ type: 'notify_status' });
   }
@@ -341,7 +392,6 @@ function applyUnauthorized(model: SseModel): SseTransition {
 
 function applyScheduleReconnect(
   model: SseModel,
-  rng: () => number,
   leadingEffects: readonly SseEffect[] = [],
 ): SseTransition {
   if (model.closed) {
@@ -351,8 +401,8 @@ function applyScheduleReconnect(
   if (model.reconnectTimerActive) {
     effects.push({ type: 'cancel_timer', timer: 'reconnect' });
   }
-  const delayMs = computeBackoffMs(model.attempt, rng);
-  effects.push({ type: 'schedule_timer', timer: 'reconnect', delayMs });
+  const { minMs, maxMs } = computeBackoffRange(model.attempt);
+  effects.push({ type: 'schedule_jittered_timer', timer: 'reconnect', minMs, maxMs });
   if (model.status !== 'reconnecting') {
     effects.push({ type: 'notify_status' });
   }
@@ -405,15 +455,9 @@ function flushCoalescedInvalidations(
 }
 
 /**
- * Pure Elm-style state machine transition function for the real-time SSE engine.
+ * Pure, strictly deterministic Elm-style state machine transition function for the real-time SSE engine.
  */
-export function updateSseModel(
-  model: SseModel,
-  msg: SseMsg,
-  deps?: SseUpdateDeps,
-): SseTransition {
-  const rng = deps?.rng ?? Math.random;
-
+export function updateSseModel(model: SseModel, msg: SseMsg): SseTransition {
   switch (msg.type) {
     case 'start': {
       const nextSubscribers = model.activeSubscribers + 1;
@@ -469,8 +513,11 @@ export function updateSseModel(
       const effects: SseEffect[] = [
         { type: 'clear_all_timers' },
         { type: 'close_source' },
-        { type: 'notify_events' },
       ];
+      if (model.resyncTimerActive) {
+        effects.push({ type: 'set_drop_updates', drop: false });
+      }
+      effects.push({ type: 'notify_events' });
       if (model.status !== 'disconnected') {
         effects.push({ type: 'notify_status' });
       }
@@ -497,12 +544,16 @@ export function updateSseModel(
     }
 
     case 'reset': {
+      const effects: SseEffect[] = [{ type: 'clear_all_timers' }, { type: 'close_source' }];
+      if (model.resyncTimerActive) {
+        effects.push({ type: 'set_drop_updates', drop: false });
+      }
       return {
         model: {
           ...createInitialSseModel(),
           connectEpoch: model.connectEpoch + 1,
         },
-        effects: [{ type: 'clear_all_timers' }, { type: 'close_source' }],
+        effects,
       };
     }
 
@@ -551,7 +602,7 @@ export function updateSseModel(
       if (model.closed || msg.epoch !== model.connectEpoch) {
         return { model, effects: [] };
       }
-      return applyScheduleReconnect(model, rng);
+      return applyScheduleReconnect(model);
     }
 
     case 'source_connected': {
@@ -656,10 +707,12 @@ export function updateSseModel(
       if (model.pendingUpdates.length >= MAX_PENDING_UPDATES) {
         const effects: SseEffect[] = [
           { type: 'cancel_timer', timer: 'batch' },
+          { type: 'set_drop_updates', drop: true },
           {
-            type: 'schedule_timer',
+            type: 'schedule_jittered_timer',
             timer: 'resync',
-            delayMs: computeResyncDelayMs(rng),
+            minMs: RESYNC_JITTER_MIN_MS,
+            maxMs: RESYNC_JITTER_MAX_MS,
           },
         ];
         if (statusChanged) {
@@ -715,11 +768,15 @@ export function updateSseModel(
       let nextResyncTimerActive = model.resyncTimerActive;
       if (!model.resyncTimerActive) {
         nextResyncTimerActive = true;
-        effects.push({
-          type: 'schedule_timer',
-          timer: 'resync',
-          delayMs: computeResyncDelayMs(rng),
-        });
+        effects.push(
+          { type: 'set_drop_updates', drop: true },
+          {
+            type: 'schedule_jittered_timer',
+            timer: 'resync',
+            minMs: RESYNC_JITTER_MIN_MS,
+            maxMs: RESYNC_JITTER_MAX_MS,
+          },
+        );
       }
 
       if (statusChanged) {
@@ -761,7 +818,7 @@ export function updateSseModel(
           effects: [{ type: 'close_source' }, { type: 'check_session', epoch: msg.epoch }],
         };
       }
-      return applyScheduleReconnect(model, rng, [{ type: 'close_source' }]);
+      return applyScheduleReconnect(model, [{ type: 'close_source' }]);
     }
 
     case 'session_check_authenticated':
@@ -769,7 +826,7 @@ export function updateSseModel(
       if (model.closed || msg.epoch !== model.connectEpoch) {
         return { model, effects: [] };
       }
-      return applyScheduleReconnect(model, rng);
+      return applyScheduleReconnect(model);
     }
 
     case 'session_check_unauthorized': {
@@ -856,7 +913,10 @@ export function updateSseModel(
           ...model,
           resyncTimerActive: false,
         },
-        effects: [{ type: 'invalidate_queries', queryKeys: RESYNC_QUERY_KEYS }],
+        effects: [
+          { type: 'set_drop_updates', drop: false },
+          { type: 'invalidate_queries', queryKeys: RESYNC_QUERY_KEYS },
+        ],
       };
     }
 
@@ -889,7 +949,7 @@ export function updateSseModel(
     }
 
     case 'reconnect_requested':
-      return applyScheduleReconnect(model, rng);
+      return applyScheduleReconnect(model);
 
     default:
       return assertNever(msg, 'updateSseModel');

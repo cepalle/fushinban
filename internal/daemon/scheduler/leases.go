@@ -231,32 +231,15 @@ func (d *Daemon) SubmitReplayedResults(results []domain.CheckResult) {
 		return
 	}
 	fx := &effects{now: d.clk.Now()}
-	var onTime []domain.CheckResult
-	var late int64
-	for _, res := range results {
-		if res.ObjectType != domain.ObjectHost {
-			res.ObjectType = domain.ObjectService
-		}
-		if res.Passive || d.leasedLocked(&res) {
-			onTime = append(onTime, res)
-			continue
-		}
-		late++
-		d.keepLatePerfdataLocked(&res, fx)
+	onTime, late := partitionReplayedResults(results, d.inflight, leaseClockSkew)
+	for i := range late {
+		d.keepLatePerfdataLocked(&late[i], fx)
 	}
-	d.statStaleResults.Add(late)
+	d.statStaleResults.Add(int64(len(late)))
 	d.concludeAndUnlock(fx)
 	if len(onTime) > 0 {
 		d.SubmitResults(onTime)
 	}
-}
-
-// leasedLocked reports whether res answers a lease that still runs. A Scheduler numbers its requests
-// from 1 each time it starts, so the same number may belong to another check.
-func (d *Daemon) leasedLocked(res *domain.CheckResult) bool {
-	lease := d.inflight[res.RequestID]
-	return lease != nil && lease.req.ObjectType == res.ObjectType && lease.req.HostName == res.HostName &&
-		lease.req.ServiceDesc == res.ServiceDesc && !res.CheckTime.Before(lease.leasedAt.Add(-leaseClockSkew))
 }
 
 // leaseClockSkew is how far the clock of a Poller may be behind the one of the Scheduler.

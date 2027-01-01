@@ -3,9 +3,10 @@
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { Check, ChevronDown, ChevronRight, Clock, Download, Maximize2, Minimize2, RefreshCw, Search } from 'lucide-react';
 import { api } from '../api/client';
+import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuthUser, ProblemSummary } from '../api/types';
 import { BusinessImpactBar, ImpactTag, StateBadge, StateTypePill } from '../components/StateBadge';
@@ -14,6 +15,7 @@ import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
+import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
 import { useWallMode } from '../hooks/useWallMode';
 import { buildProblemsCsv, downloadCsvFile } from '../utils/bulkActions';
@@ -21,22 +23,16 @@ import { buildProblemsCsv, downloadCsvFile } from '../utils/bulkActions';
 const DEFAULT_PAGE_SIZE = 100;
 const getProblemKey = (p: ProblemSummary) => `${p.object_type}:${p.host_name}/${p.service_desc || ''}`;
 
+const PROBLEMS_FILTER_SCHEMA = {
+  realm: { kind: 'string' },
+  q: { kind: 'string' },
+} as const satisfies UrlFilterSchema;
+
 export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
-  const [searchParams, setSearchParams] = useSearchParams();
   const { wallMode, toggleWallMode } = useWallMode();
-  const [realmFilter, setRealmFilter] = useState(() => searchParams.get('realm') ?? '');
-  const [qFilter, setQFilter] = useState(() => searchParams.get('q') ?? '');
+  const { filters, setFilter } = useUrlSyncedFilters(PROBLEMS_FILTER_SCHEMA);
   const refetchInterval = useFallbackRefetchInterval(15_000);
-
-  useEffect(() => {
-    const next = new URLSearchParams();
-    if (realmFilter.trim()) next.set('realm', realmFilter.trim());
-    if (qFilter.trim()) next.set('q', qFilter.trim());
-    if (next.toString() !== searchParams.toString()) {
-      setSearchParams(next, { replace: true });
-    }
-  }, [realmFilter, qFilter, searchParams, setSearchParams]);
 
   const {
     data,
@@ -50,7 +46,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     fetchNextPage,
     refetch,
   } = useInfiniteQuery({
-    queryKey: ['problems', { limit: DEFAULT_PAGE_SIZE }],
+    queryKey: [...queryKeys.problems, { limit: DEFAULT_PAGE_SIZE }],
     initialPageParam: '',
     queryFn: ({ pageParam }) =>
       api.problemsPage({ limit: DEFAULT_PAGE_SIZE, cursor: pageParam || undefined }),
@@ -82,8 +78,8 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   });
 
   const problems = useMemo(() => {
-    const r = realmFilter.trim().toLowerCase();
-    const q = qFilter.trim().toLowerCase();
+    const r = filters.realm.trim().toLowerCase();
+    const q = filters.q.trim().toLowerCase();
     if (!r && !q) return allProblems;
     return allProblems.filter((p) => {
       if (r && p.realm.toLowerCase() !== r) return false;
@@ -93,7 +89,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       }
       return true;
     });
-  }, [allProblems, realmFilter, qFilter]);
+  }, [allProblems, filters.realm, filters.q]);
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [modal, setModal] = useState<{ kind: ModalKind; target: ProblemSummary } | null>(null);
@@ -102,8 +98,8 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const didMountRef = useRef(false);
 
   const refresh = () => {
-    void qc.invalidateQueries({ queryKey: ['problems'] });
-    void qc.invalidateQueries({ queryKey: ['overview'] });
+    void qc.invalidateQueries({ queryKey: queryKeys.problems });
+    void qc.invalidateQueries({ queryKey: queryKeys.overview });
   };
 
   const forceCheckMutation = useMutation({
@@ -188,16 +184,16 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
           <input
             type="search"
-            value={qFilter}
-            onChange={(e) => setQFilter(e.target.value)}
+            value={filters.q}
+            onChange={(e) => setFilter('q', e.target.value)}
             placeholder="Filter root problems by host, service, output…"
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent py-1.5 pl-8 pr-3 text-xs"
           />
         </div>
         <input
           type="text"
-          value={realmFilter}
-          onChange={(e) => setRealmFilter(e.target.value)}
+          value={filters.realm}
+          onChange={(e) => setFilter('realm', e.target.value)}
           aria-label="Filter problems by realm"
           placeholder="Realm filter…"
           className="w-40 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs"

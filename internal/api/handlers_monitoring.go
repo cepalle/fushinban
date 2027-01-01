@@ -556,23 +556,6 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-const maxPerfdataBatchTargets = 16
-
-type perfdataBatchTarget struct {
-	Host    string `json:"host"`
-	Service string `json:"service,omitempty"`
-	Metric  string `json:"metric,omitempty"`
-	Label   string `json:"label,omitempty"`
-}
-
-type perfdataBatchSeries struct {
-	Host    string                 `json:"host"`
-	Service string                 `json:"service,omitempty"`
-	Metric  string                 `json:"metric"`
-	Label   string                 `json:"label"`
-	Points  []domain.PerfdataPoint `json:"points"`
-}
-
 // handlePerfdataBatch queries time-series performance data across multiple
 // hosts/services/metrics in a single scoped request for multi-object portal charts.
 func (s *Server) handlePerfdataBatch(w http.ResponseWriter, r *http.Request) {
@@ -580,73 +563,21 @@ func (s *Server) handlePerfdataBatch(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
 		return
 	}
-	var req struct {
-		From    string                `json:"from"`
-		To      string                `json:"to"`
-		Points  int                   `json:"points"`
-		Targets []perfdataBatchTarget `json:"targets"`
-	}
+	var req perfdataBatchRequest
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
 		writeDecodeError(w, r, err)
 		return
 	}
-	if len(req.Targets) == 0 || len(req.Targets) > maxPerfdataBatchTargets {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "targets must contain between 1 and 16 entries")
+	prep, status, code, detail := preparePerfdataBatch(req, scopeOf(r), s.nowTime().UTC())
+	if status != 0 {
+		writeProblemReq(w, r, status, code, detail)
 		return
-	}
-	to := s.nowTime().UTC()
-	from := to.Add(-1 * time.Hour)
-	if v := strings.TrimSpace(req.To); v != "" {
-		parsed, err := time.Parse(time.RFC3339, v)
-		if err != nil {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid 'to' timestamp; expected RFC3339 format")
-			return
-		}
-		to = parsed.UTC()
-	}
-	if v := strings.TrimSpace(req.From); v != "" {
-		if parsed, err := time.Parse(time.RFC3339, v); err == nil {
-			from = parsed.UTC()
-		} else if d, errD := parseRelativeDuration(v); errD == nil {
-			from = to.Add(-d)
-		} else {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid 'from' timestamp; expected RFC3339 or relative duration")
-			return
-		}
-	}
-	if to.Before(from) {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", "'to' must not be before 'from'")
-		return
-	}
-	maxPts := req.Points
-	if maxPts < 0 || maxPts > 1000 {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "points must be between 0 and 1000")
-		return
-	}
-	if maxPts == 0 {
-		maxPts = 200
 	}
 
-	scope := scopeOf(r)
-	for i := range req.Targets {
-		req.Targets[i].Host = strings.TrimSpace(req.Targets[i].Host)
-		req.Targets[i].Service = strings.TrimSpace(req.Targets[i].Service)
-		req.Targets[i].Metric = strings.TrimSpace(req.Targets[i].Metric)
-		req.Targets[i].Label = strings.TrimSpace(req.Targets[i].Label)
-		if req.Targets[i].Host == "" {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "each target must specify host")
-			return
-		}
-		if !scope.Allows(domain.ObjectHost, req.Targets[i].Host, req.Targets[i].Service) {
-			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "target is outside your contact scope")
-			return
-		}
-	}
-
-	series := make([]perfdataBatchSeries, len(req.Targets))
+	series := make([]perfdataBatchSeries, len(prep.Targets))
 	g, gCtx := errgroup.WithContext(r.Context())
 	g.SetLimit(4)
-	for i, tgt := range req.Targets {
+	for i, tgt := range prep.Targets {
 		idx := i
 		t := tgt
 		g.Go(func() error {
@@ -667,30 +598,19 @@ func (s *Server) handlePerfdataBatch(w http.ResponseWriter, r *http.Request) {
 					HostName:    t.Host,
 					ServiceDesc: t.Service,
 					Metric:      metric,
-					From:        from,
-					To:          to,
-					MaxPoints:   maxPts,
+					From:        prep.From,
+					To:          prep.To,
+					MaxPoints:   prep.MaxPoints,
 				})
 				if err != nil {
 					return err
-				}
-			}
-			label := t.Label
-			if label == "" {
-				if t.Service != "" {
-					label = t.Host + " / " + t.Service
-				} else {
-					label = t.Host
-				}
-				if metric != "" {
-					label += " (" + metric + ")"
 				}
 			}
 			series[idx] = perfdataBatchSeries{
 				Host:    t.Host,
 				Service: t.Service,
 				Metric:  metric,
-				Label:   label,
+				Label:   formatPerfdataSeriesLabel(t, metric),
 				Points:  nonNilSlice(pts),
 			}
 			return nil
@@ -701,8 +621,8 @@ func (s *Server) handlePerfdataBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"from":   from,
-		"to":     to,
+		"from":   prep.From,
+		"to":     prep.To,
 		"series": series,
 	})
 }

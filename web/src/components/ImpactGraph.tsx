@@ -7,7 +7,22 @@ import { AlertTriangle, List, Maximize2, ZoomIn, ZoomOut } from 'lucide-react';
 import type { ImpactGraphData, ImpactGraphNode } from '../api/types';
 import { StateBadge } from './StateBadge';
 import { useVirtualList } from '../hooks/useVirtualList';
-import { computeZoomAroundPointer, screenToWorldCoords } from './impactGraphMath';
+import {
+  computeImpactGraphLayout,
+  computeViewportHeight,
+  computeWorldFrustum,
+  getRelatedNodeIds,
+  hitTestLayoutAtClientPoint,
+  isColumnVisible,
+  isEdgeVisible,
+  isRectVisible,
+  applyPanDelta,
+  clampPan,
+  resetViewport,
+  stepZoom,
+  zoomAroundClientPoint,
+  type ViewportState,
+} from './impactGraphLayout';
 
 export interface ImpactGraphFilterState {
   root: string;
@@ -20,21 +35,6 @@ interface Props {
   filter?: ImpactGraphFilterState;
   onFilterChange?: (next: ImpactGraphFilterState) => void;
 }
-
-interface NodeRect {
-  node: ImpactGraphNode;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-const NODE_W = 192;
-const NODE_H = 44;
-const ROW_STEP = 58;
-const COL_START_X = 36;
-const COL_GAP = 232;
-const MAX_TOPO_DEPTH = 12;
 
 function nodeColor(state: string, isProblem: boolean): string {
   if (isProblem) return '#f43f5e';
@@ -99,7 +99,7 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
   const [isDark, setIsDark] = useState(() =>
     typeof document !== 'undefined' ? document.documentElement.classList.contains('dark') : true,
   );
-  const viewRef = useRef({ zoom: 1, pan: { x: 0, y: 0 } });
+  const viewRef = useRef<ViewportState>(resetViewport());
   const sizeRef = useRef({ canvasWidth: 980, viewportHeight: 420 });
   const hoveredIdRef = useRef<string | null>(null);
   const drawFnRef = useRef<(() => void) | null>(null);
@@ -174,149 +174,9 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
   }, []);
 
   // O(N + E) topological depth layering supporting arbitrary multi-hop hierarchies.
-  const layout = useMemo(() => {
-    const nodeById = new Map<string, ImpactGraphNode>();
-    const outgoing = new Map<string, string[]>();
-    const inDegree = new Map<string, number>();
-    const adjacency = new Map<string, Set<string>>();
+  const layout = useMemo(() => computeImpactGraphLayout(data), [data]);
 
-    for (const n of data.nodes) {
-      nodeById.set(n.id, n);
-      inDegree.set(n.id, 0);
-    }
-
-    for (const e of data.edges) {
-      let fromNeighbors = adjacency.get(e.from);
-      if (!fromNeighbors) {
-        fromNeighbors = new Set<string>();
-        adjacency.set(e.from, fromNeighbors);
-      }
-      fromNeighbors.add(e.to);
-
-      let toNeighbors = adjacency.get(e.to);
-      if (!toNeighbors) {
-        toNeighbors = new Set<string>();
-        adjacency.set(e.to, toNeighbors);
-      }
-      toNeighbors.add(e.from);
-
-      if (e.from !== e.to && nodeById.has(e.from) && nodeById.has(e.to)) {
-        let out = outgoing.get(e.from);
-        if (!out) {
-          out = [];
-          outgoing.set(e.from, out);
-        }
-        out.push(e.to);
-        inDegree.set(e.to, (inDegree.get(e.to) ?? 0) + 1);
-      }
-    }
-
-    // Kahn topological depth pass (longest path from roots, cycle-safe).
-    const depthById = new Map<string, number>();
-    const queue: string[] = [];
-    for (const n of data.nodes) {
-      if ((inDegree.get(n.id) ?? 0) === 0) {
-        depthById.set(n.id, n.is_bp_rule ? 2 : n.object_type === 'service' ? 1 : 0);
-        queue.push(n.id);
-      }
-    }
-
-    const processed = new Set<string>();
-    let head = 0;
-    while (head < queue.length) {
-      const id = queue[head++];
-      if (id === undefined) continue;
-      processed.add(id);
-      const curDepth = depthById.get(id) ?? 0;
-      const children = outgoing.get(id);
-      if (!children) continue;
-      for (const next of children) {
-        const nextNode = nodeById.get(next);
-        const minRoleDepth = nextNode?.is_bp_rule ? 2 : nextNode?.object_type === 'service' ? 1 : 0;
-        const candidate = Math.min(MAX_TOPO_DEPTH, Math.max(curDepth + 1, minRoleDepth));
-        if (candidate > (depthById.get(next) ?? 0)) {
-          depthById.set(next, candidate);
-        }
-        const rem = (inDegree.get(next) ?? 1) - 1;
-        inDegree.set(next, rem);
-        if (rem === 0) {
-          queue.push(next);
-        }
-      }
-    }
-
-    // Fallback depth for nodes participating in cycles.
-    for (const n of data.nodes) {
-      if (!processed.has(n.id) && !depthById.has(n.id)) {
-        depthById.set(n.id, n.is_bp_rule ? 2 : n.object_type === 'service' ? 1 : 0);
-      }
-    }
-
-    const byDepth = new Map<number, ImpactGraphNode[]>();
-    let maxDepth = 0;
-    for (const n of data.nodes) {
-      const d = depthById.get(n.id) ?? 0;
-      if (d > maxDepth) maxDepth = d;
-      let bucket = byDepth.get(d);
-      if (!bucket) {
-        bucket = [];
-        byDepth.set(d, bucket);
-      }
-      bucket.push(n);
-    }
-
-    const byImpact = (a: ImpactGraphNode, b: ImpactGraphNode) =>
-      b.effective_business_impact - a.effective_business_impact || a.label.localeCompare(b.label);
-
-    const activeDepths = Array.from(byDepth.keys()).sort((a, b) => a - b);
-    const columnTitleFor = (depth: number, nodes: ImpactGraphNode[]): string => {
-      if (nodes.every((n) => n.is_bp_rule)) return 'BP Rules';
-      if (nodes.every((n) => n.object_type === 'host')) {
-        return depth === 0 ? 'Core Hosts' : `Tier ${depth} Hosts`;
-      }
-      if (nodes.every((n) => n.object_type === 'service' && !n.is_bp_rule)) return 'Services';
-      return `Layer ${depth + 1}`;
-    };
-
-    const columns = activeDepths.map((depth, colIdx) => {
-      const nodes = byDepth.get(depth) ?? [];
-      nodes.sort(byImpact);
-      return {
-        title: columnTitleFor(depth, nodes),
-        nodes,
-        x: COL_START_X + colIdx * COL_GAP,
-      };
-    });
-
-    const positions = new Map<string, NodeRect>();
-    const rects: NodeRect[] = [];
-    let worldHeight = 420;
-    for (const col of columns) {
-      for (let idx = 0; idx < col.nodes.length; idx += 1) {
-        const node = col.nodes[idx];
-        if (!node) continue;
-        const y = 52 + idx * ROW_STEP;
-        const rect: NodeRect = { node, x: col.x, y, w: NODE_W, h: NODE_H };
-        positions.set(node.id, rect);
-        rects.push(rect);
-        if (y + NODE_H + 40 > worldHeight) {
-          worldHeight = y + NODE_H + 40;
-        }
-      }
-    }
-
-    return {
-      columns,
-      positions,
-      rects,
-      adjacency,
-      worldWidth: Math.max(980, COL_START_X + Math.max(columns.length, 1) * COL_GAP),
-      worldHeight,
-      maxDepth,
-    };
-  }, [data]);
-
-  const viewportHeight = Math.min(Math.max(layout.worldHeight, 420), 640);
+  const viewportHeight = computeViewportHeight(layout.worldHeight);
   useEffect(() => {
     sizeRef.current = { canvasWidth, viewportHeight };
   }, [canvasWidth, viewportHeight]);
@@ -381,53 +241,29 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
       ctx.scale(curZoom, curZoom);
 
       // Compute visible world frustum with margin for bezier curves and borders.
-      const cullMargin = 48;
-      const viewLeft = -curPan.x / curZoom - cullMargin;
-      const viewTop = -curPan.y / curZoom - cullMargin;
-      const viewRight = (canvasWidth - curPan.x) / curZoom + cullMargin;
-      const viewBottom = (viewportHeight - curPan.y) / curZoom + cullMargin;
+      const frustum = computeWorldFrustum(curPan, curZoom, canvasWidth, viewportHeight);
 
       // Subtle column guides
       ctx.font = '600 11px ui-sans-serif, system-ui, sans-serif';
       ctx.fillStyle = palette.header;
       for (const col of layout.columns) {
-        if (col.x + NODE_W < viewLeft || col.x > viewRight) continue;
+        if (!isColumnVisible(col.x, frustum)) continue;
         ctx.fillText(`${col.title.toUpperCase()} (${col.nodes.length})`, col.x, 28);
       }
 
-      const relatedSet = new Set<string>();
-      if (activeHoverId) {
-        relatedSet.add(activeHoverId);
-        const neighbors = layout.adjacency.get(activeHoverId);
-        if (neighbors) {
-          for (const nb of neighbors) {
-            relatedSet.add(nb);
-          }
-        }
-      }
+      const relatedSet = getRelatedNodeIds(layout.adjacency, activeHoverId);
 
       // Draw visible edges
       for (const e of data.edges) {
         const from = layout.positions.get(e.from);
         const to = layout.positions.get(e.to);
         if (!from || !to) continue;
+        if (!isEdgeVisible(from, to, frustum)) continue;
 
         const x1 = from.x + from.w;
         const y1 = from.y + from.h / 2;
         const x2 = to.x;
         const y2 = to.y + to.h / 2;
-        const edgeMinX = Math.min(x1, x2);
-        const edgeMaxX = Math.max(x1, x2);
-        const edgeMinY = Math.min(y1, y2);
-        const edgeMaxY = Math.max(y1, y2);
-        if (
-          edgeMaxX < viewLeft ||
-          edgeMinX > viewRight ||
-          edgeMaxY < viewTop ||
-          edgeMinY > viewBottom
-        ) {
-          continue;
-        }
 
         const highlighted =
           activeHoverId !== null && (e.from === activeHoverId || e.to === activeHoverId);
@@ -457,7 +293,7 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
       // Draw visible nodes
       for (const rect of layout.rects) {
         const { node, x, y, w, h } = rect;
-        if (x + w < viewLeft || x > viewRight || y + h < viewTop || y > viewBottom) {
+        if (!isRectVisible(rect, frustum)) {
           continue;
         }
         const color = nodeColor(node.state, node.is_problem);
@@ -519,20 +355,13 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
       e.preventDefault();
       const bounds = canvas.getBoundingClientRect();
       const { canvasWidth: cw, viewportHeight: vh } = sizeRef.current;
-      const { canvasX, canvasY } = screenToWorldCoords(
+      const next = zoomAroundClientPoint(
         e.clientX,
         e.clientY,
         bounds,
         cw,
         vh,
-        viewRef.current.pan,
-        viewRef.current.zoom,
-      );
-      const next = computeZoomAroundPointer(
-        canvasX,
-        canvasY,
-        viewRef.current.zoom,
-        viewRef.current.pan,
+        viewRef.current,
         e.deltaY,
       );
       viewRef.current = next;
@@ -557,29 +386,17 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
     (clientX: number, clientY: number): ImpactGraphNode | null => {
       const canvas = canvasRef.current;
       if (!canvas) return null;
-      const bounds = canvas.getBoundingClientRect();
-      const { worldX, worldY } = screenToWorldCoords(
+      return hitTestLayoutAtClientPoint(
+        layout,
         clientX,
         clientY,
-        bounds,
+        canvas.getBoundingClientRect(),
         canvasWidth,
         viewportHeight,
-        viewRef.current.pan,
-        viewRef.current.zoom,
+        viewRef.current,
       );
-      // O(1) column/row bucket lookup matching layout grid geometry.
-      const colIdx = Math.floor((worldX - COL_START_X) / COL_GAP);
-      if (colIdx < 0 || colIdx >= layout.columns.length) return null;
-      const col = layout.columns[colIdx];
-      if (!col || worldX < col.x || worldX > col.x + NODE_W) return null;
-      const rowOffset = worldY - 52;
-      if (rowOffset < 0) return null;
-      const rowIdx = Math.floor(rowOffset / ROW_STEP);
-      if (rowIdx < 0 || rowIdx >= col.nodes.length) return null;
-      if (rowOffset - rowIdx * ROW_STEP > NODE_H) return null;
-      return col.nodes[rowIdx] ?? null;
     },
-    [canvasWidth, viewportHeight, layout.columns],
+    [canvasWidth, viewportHeight, layout],
   );
 
   // Clean up any pending rAF + window pointer listeners on unmount.
@@ -632,9 +449,18 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
           setHoveredId(null);
         }
       }
+      const { canvasWidth: cw, viewportHeight: vh } = sizeRef.current;
+      const nextPan = clampPan(
+        applyPanDelta({ x: dragRef.current.origX, y: dragRef.current.origY }, dx, dy),
+        viewRef.current.zoom,
+        layout.worldWidth,
+        layout.worldHeight,
+        cw,
+        vh,
+      );
       viewRef.current = {
         zoom: viewRef.current.zoom,
-        pan: { x: dragRef.current.origX + dx, y: dragRef.current.origY + dy },
+        pan: nextPan,
       };
       scheduleDragDraw();
     };
@@ -670,8 +496,9 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
   };
 
   const resetView = () => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
+    const initial = resetViewport();
+    setZoom(initial.zoom);
+    setPan(initial.pan);
   };
 
   const rootCandidates = useMemo(() => {
@@ -778,7 +605,7 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
           <button
             type="button"
             aria-label="Zoom out"
-            onClick={() => setZoom((z) => Math.max(0.35, Number((z * 0.85).toFixed(2))))}
+            onClick={() => setZoom((z) => stepZoom(z, 0.85))}
             className="rounded-md border border-slate-300 dark:border-slate-700 p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <ZoomOut className="h-3.5 w-3.5" />
@@ -789,7 +616,7 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
           <button
             type="button"
             aria-label="Zoom in"
-            onClick={() => setZoom((z) => Math.min(2.5, Number((z * 1.15).toFixed(2))))}
+            onClick={() => setZoom((z) => stepZoom(z, 1.15))}
             className="rounded-md border border-slate-300 dark:border-slate-700 p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <ZoomIn className="h-3.5 w-3.5" />

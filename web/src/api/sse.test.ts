@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
 import { ApiError, api, clearSession } from './client';
+import { invalidateAfterCommand, invalidateAfterConfigChange, queryKeys } from './queryKeys';
 import { liveStreamStore, patchCacheFromStreamEvent } from './sse';
 import { MAX_PENDING_UPDATES, RESYNC_QUERY_KEYS } from './sseMachine';
 import type { HostStatus, ServiceStatus, StreamEvent } from './types';
@@ -510,6 +511,109 @@ describe('LiveStreamStore effect interpreter', () => {
     ]) {
       expect(RESYNC_QUERY_KEYS).toContainEqual(key);
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: key, refetchType: 'active' });
+    }
+  });
+
+  it('uses a non-re-entrant dispatch trampoline so outer effects complete before queued messages execute', async () => {
+    vi.useFakeTimers();
+    const qc = new QueryClient();
+    const invalidateSpy = vi.spyOn(qc, 'invalidateQueries').mockResolvedValue(undefined);
+    vi.spyOn(api, 'createStreamTicket').mockResolvedValue({ ticket: 'tkt-trampoline' });
+
+    const observed: string[] = [];
+    const unsubEvents = liveStreamStore.subscribeEvents(() => {
+      observed.push(`events:${liveStreamStore.getEvents().length}`);
+      // Synchronously stop inside a listener during notify_events:
+      // must queue behind the outer effect loop without corrupting state.
+      if (liveStreamStore.getEvents().length === 1) {
+        liveStreamStore.stop();
+      }
+    });
+    const unsubStatus = liveStreamStore.subscribeStatus(() => {
+      observed.push(`status:${liveStreamStore.getStatus()}`);
+    });
+
+    try {
+      liveStreamStore.start(qc);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const es = MockEventSource.instances[0];
+      expect(es).toBeDefined();
+
+      es?.emit(
+        'update',
+        JSON.stringify({
+          type: 'host_status',
+          source: 'sched-1',
+          timestamp: '2027-01-01T10:00:00Z',
+          data: { name: 'web-01', state: 1, transitioned: true },
+        }),
+        '1',
+      );
+
+      // Outer source_update completed (notify_events ran with 1 event), then queued invalidation_keys_queued
+      // and queued stop() drained cleanly leaving the store disconnected and closed.
+      expect(observed).toContain('events:1');
+      expect(liveStreamStore.getStatus()).toBe('disconnected');
+      expect(liveStreamStore.getEvents()).toHaveLength(0);
+      expect(es?.closed).toBe(true);
+
+      // Because stop() cleared all timers, no delayed invalidation fires after stop.
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(invalidateSpy).not.toHaveBeenCalled();
+    } finally {
+      unsubEvents();
+      unsubStatus();
+    }
+  });
+});
+
+describe('queryKeys centralized invalidation helpers', () => {
+  it('invalidates enterprise, weather, event console, and portal keys after commands', async () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, 'invalidateQueries').mockResolvedValue(undefined);
+    await invalidateAfterCommand(qc);
+
+    for (const expectedKey of [
+      queryKeys.overview,
+      queryKeys.hosts,
+      queryKeys.services,
+      queryKeys.problems,
+      queryKeys.history,
+      queryKeys.contactDowntimes,
+      queryKeys.eventConsole,
+      queryKeys.weather,
+      queryKeys.portalWeather,
+      queryKeys.portalProblems,
+      queryKeys.portalEvents,
+      queryKeys.portalSla,
+    ]) {
+      expect(spy).toHaveBeenCalledWith({ queryKey: expectedKey });
+    }
+  });
+
+  it('invalidates drafts, schema, discovery rules, collectors, weather, and portal weather after config changes', async () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, 'invalidateQueries').mockResolvedValue(undefined);
+    await invalidateAfterConfigChange(qc, { includePacks: true, includeRuntime: true });
+
+    for (const expectedKey of [
+      queryKeys.configFiles,
+      queryKeys.config,
+      queryKeys.topology,
+      queryKeys.configDrafts,
+      queryKeys.configObjectSchema,
+      queryKeys.discoveryRules,
+      queryKeys.collectorSources,
+      queryKeys.weather,
+      queryKeys.portalWeather,
+      queryKeys.configRevisions(),
+      queryKeys.packs,
+      queryKeys.overview,
+      queryKeys.hosts,
+      queryKeys.services,
+    ]) {
+      expect(spy).toHaveBeenCalledWith({ queryKey: expectedKey });
     }
   });
 });

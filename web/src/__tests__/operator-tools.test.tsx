@@ -6,6 +6,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ApiError, api } from '../api/client';
+import { enterpriseApi } from '../api/enterprise';
 import type { AuthUser, ConfigObjectsResponse, DiscoveryRun } from '../api/types';
 import { ObjectBrowser } from '../components/config/ObjectBrowser';
 import { HostsPage } from '../pages/HostsPage';
@@ -423,6 +424,7 @@ describe('CommandModal & RuntimeControlsStrip extended controls', () => {
 
 describe('PerfdataPanel zoom and CSV export', () => {
   it('steps time range with zoom buttons and triggers CSV download', () => {
+    vi.useFakeTimers();
     const onSelectRange = vi.fn();
     const origCreateObjectURL = Reflect.get(URL, 'createObjectURL') as unknown;
     const origRevokeObjectURL = Reflect.get(URL, 'revokeObjectURL') as unknown;
@@ -466,7 +468,11 @@ describe('PerfdataPanel zoom and CSV export', () => {
       fireEvent.click(screen.getByRole('button', { name: /Export perfdata CSV/i }));
       expect(createObjSpy).toHaveBeenCalledTimes(1);
       expect(clickSpy).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(1000);
+      expect(revokeSpy).toHaveBeenCalledWith('blob:mock');
     } finally {
+      vi.useRealTimers();
       Object.defineProperty(URL, 'createObjectURL', {
         value: origCreateObjectURL,
         configurable: true,
@@ -602,6 +608,8 @@ describe('DiscoveryPage apply generated config', () => {
       completed_at: '2026-12-30T10:00:01Z',
     };
     vi.spyOn(api, 'listDiscoveryRuns').mockResolvedValue([run]);
+    vi.spyOn(enterpriseApi, 'listDiscoveryRules').mockResolvedValue([]);
+    vi.spyOn(enterpriseApi, 'listSources').mockResolvedValue([]);
     vi.spyOn(api, 'validateConfig').mockResolvedValue({
       valid: true,
       hash: 'cfg-hash-1',

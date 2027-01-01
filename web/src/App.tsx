@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+} from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ApiError, api, clearSession, getSessionUser, setSession } from './api/client';
@@ -8,6 +16,14 @@ import { useLiveStream } from './api/sse';
 import type { AuthUser } from './api/types';
 import { Layout } from './components/Layout';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import {
+  createInitialAuthState,
+  updateAuthModel,
+  type AuthEffect,
+  type AuthModel,
+  type AuthMsg,
+} from './state/authMachine';
+import { assertNever } from './utils/assertNever';
 import {
   clearOidcReturnTo,
   consumeOidcReturnTo,
@@ -114,60 +130,64 @@ const LoginRoute: React.FC<{ user: AuthUser | null; onLogin: (user: AuthUser) =>
 };
 
 const RequireAuth: React.FC<{
-  checkingSession: boolean;
-  sessionError: string | null;
-  user: AuthUser | null;
-  signedOut: boolean;
+  model: AuthModel;
   onRetrySession: () => void;
   onLogout: () => Promise<void>;
-}> = ({ checkingSession, sessionError, user, signedOut, onRetrySession, onLogout }) => {
+}> = ({ model, onRetrySession, onLogout }) => {
   const location = useLocation();
-  if (sessionError && !user) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-950 p-4 text-slate-100">
-        <div
-          role="alert"
-          data-testid="api-unavailable-banner"
-          className="w-full max-w-md space-y-4 rounded-2xl border border-amber-500/40 bg-slate-900/90 p-6 shadow-2xl"
-        >
-          <div className="space-y-1.5">
-            <h1 className="text-base font-semibold text-amber-300">
-              API temporarily unavailable
-            </h1>
-            <p className="text-xs text-slate-300">
-              Reconnecting to the Fushinban Broker. Your session will resume automatically as soon
-              as the API responds.
-            </p>
-            <p className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono text-[11px] text-amber-200/90">
-              {sessionError}
-            </p>
-          </div>
-          <button
-            type="button"
-            disabled={checkingSession}
-            onClick={onRetrySession}
-            className="inline-flex items-center justify-center rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+  switch (model.tag) {
+    case 'api_unavailable':
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-slate-950 p-4 text-slate-100">
+          <div
+            role="alert"
+            data-testid="api-unavailable-banner"
+            className="w-full max-w-md space-y-4 rounded-2xl border border-amber-500/40 bg-slate-900/90 p-6 shadow-2xl"
           >
-            {checkingSession ? 'Reconnecting…' : 'Retry now'}
-          </button>
+            <div className="space-y-1.5">
+              <h1 className="text-base font-semibold text-amber-300">
+                API temporarily unavailable
+              </h1>
+              <p className="text-xs text-slate-300">
+                Reconnecting to the Fushinban Broker. Your session will resume automatically as soon
+                as the API responds.
+              </p>
+              <p className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono text-[11px] text-amber-200/90">
+                {model.error}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={model.retrying}
+              onClick={onRetrySession}
+              className="inline-flex items-center justify-center rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+            >
+              {model.retrying ? 'Reconnecting…' : 'Retry now'}
+            </button>
+          </div>
         </div>
-      </div>
-    );
+      );
+
+    case 'checking':
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-slate-950 text-sm text-slate-400">
+          Restoring session…
+        </div>
+      );
+
+    case 'unauthenticated': {
+      // An expired session comes back to the same page. After a sign-out, the next user starts at
+      // the overview, not on the page the previous one left.
+      const state = model.signedOut ? undefined : { from: location.pathname + location.search };
+      return <Navigate to="/login" replace state={state} />;
+    }
+
+    case 'authenticated':
+      return <AppShell user={model.user} onLogout={onLogout} />;
+
+    default:
+      return assertNever(model, 'RequireAuth');
   }
-  if (checkingSession) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-950 text-sm text-slate-400">
-        Restoring session…
-      </div>
-    );
-  }
-  if (!user) {
-    // An expired session comes back to the same page. After a sign-out, the next user starts at
-    // the overview, not on the page the previous one left.
-    const state = signedOut ? undefined : { from: location.pathname + location.search };
-    return <Navigate to="/login" replace state={state} />;
-  }
-  return <AppShell user={user} onLogout={onLogout} />;
 };
 
 const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
@@ -233,7 +253,7 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
           path="business-indicators"
           element={
             <RouteGuard>
-              <BusinessIndicatorsPage />
+              <BusinessIndicatorsPage user={user} />
             </RouteGuard>
           }
         />
@@ -363,75 +383,115 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
   );
 };
 
+interface AuthRuntimeState {
+  readonly model: AuthModel;
+  readonly pendingEffects: readonly AuthEffect[];
+  readonly effectBatchId: number;
+}
+
+function initAuthRuntimeState(initialUser: AuthUser | null): AuthRuntimeState {
+  const initial = createInitialAuthState(initialUser);
+  return {
+    model: initial.model,
+    pendingEffects: initial.effects,
+    effectBatchId: 0,
+  };
+}
+
+function authRuntimeReducer(state: AuthRuntimeState, msg: AuthMsg): AuthRuntimeState {
+  const next = updateAuthModel(state.model, msg);
+  if (next.model === state.model && next.effects.length === 0) {
+    return state;
+  }
+  return {
+    model: next.model,
+    pendingEffects: next.effects,
+    effectBatchId: state.effectBatchId + 1,
+  };
+}
+
 export const AppRoutes: React.FC = () => {
-  const [user, setUser] = useState<AuthUser | null>(() => getSessionUser());
-  const [checkingSession, setCheckingSession] = useState<boolean>(() => getSessionUser() === null);
-  const [sessionError, setSessionError] = useState<string | null>(null);
-  const [signedOut, setSignedOut] = useState(false);
-  const [sessionCheckNonce, setSessionCheckNonce] = useState(0);
+  const [authState, dispatch] = useReducer(authRuntimeReducer, undefined, () =>
+    initAuthRuntimeState(getSessionUser()),
+  );
+  const retryTimerRef = useRef<number | null>(null);
 
-  const retrySessionCheck = useCallback(() => {
-    setCheckingSession(true);
-    setSessionCheckNonce((n) => n + 1);
-  }, []);
-
-  useEffect(() => {
+  // Run auth effects in useLayoutEffect so synchronous session/cache transitions
+  // (persist_session, clear_session, clear_query_cache) commit before child passive effects
+  // or DOM observers read session state.
+  useLayoutEffect(() => {
     let cancelled = false;
-    // Restore HttpOnly cookie session cleanly via GET /api/v1/auth/session on boot/reload
-    // without triggering browser 401 console errors on unauthenticated /login visits.
-    void api
-      .session()
-      .then((res) => {
-        if (cancelled) return;
-        setSessionError(null);
-        if (res.authenticated && res.user) {
-          setSession(res.user);
-          setUser(res.user);
-        } else {
+
+    const cancelRetryTimer = () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+
+    for (const effect of authState.pendingEffects) {
+      switch (effect.type) {
+        case 'check_session': {
+          const { nonce } = effect;
+          // Restore HttpOnly cookie session cleanly via GET /api/v1/auth/session on boot/reload
+          // without triggering browser 401 console errors on unauthenticated /login visits.
+          void api
+            .session()
+            .then((res) => {
+              if (cancelled) return;
+              dispatch({
+                type: 'session_check_succeeded',
+                nonce,
+                user: res.authenticated && res.user ? res.user : null,
+              });
+            })
+            .catch((err: unknown) => {
+              if (cancelled) return;
+              dispatch({
+                type: 'session_check_failed',
+                nonce,
+                status: err instanceof ApiError ? err.status : undefined,
+                message: err instanceof Error ? err.message : undefined,
+              });
+            });
+          break;
+        }
+        case 'schedule_retry':
+          cancelRetryTimer();
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            dispatch({ type: 'retry_timer_fired' });
+          }, effect.delayMs);
+          break;
+        case 'cancel_retry':
+          cancelRetryTimer();
+          break;
+        case 'persist_session':
+          setSession(effect.user);
+          break;
+        case 'clear_session':
           clearSession();
-          setUser(null);
-        }
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        if (err instanceof ApiError && err.status === 401) {
-          setSessionError(null);
-          clearSession();
-          setUser(null);
-          return;
-        }
-        // Distinguish transient 502/503/network errors from genuine 401 unauthenticated state.
-        setSessionError(
-          err instanceof Error && err.message ? err.message : 'Unable to reach Fushinban API',
-        );
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setCheckingSession(false);
-        }
-      });
+          break;
+        case 'clear_oidc_return_to':
+          clearOidcReturnTo();
+          break;
+        case 'clear_query_cache':
+          queryClient.clear();
+          break;
+        default:
+          assertNever(effect, 'AppRoutes auth effect');
+      }
+    }
 
     return () => {
       cancelled = true;
+      cancelRetryTimer();
     };
-  }, [sessionCheckNonce]);
-
-  useEffect(() => {
-    if (!sessionError || checkingSession || user !== null) return;
-    const timer = window.setTimeout(() => {
-      setCheckingSession(true);
-      setSessionCheckNonce((n) => n + 1);
-    }, 5000);
-    return () => window.clearTimeout(timer);
-  }, [sessionError, checkingSession, user]);
+  }, [authState.effectBatchId, authState.pendingEffects]);
 
   useEffect(() => {
     const onUnauth = () => {
-      clearSession();
-      clearOidcReturnTo();
-      queryClient.clear();
-      setSessionError(null);
-      setUser(null);
+      dispatch({ type: 'unauthorized_event' });
     };
     window.addEventListener('fushinban:unauthorized', onUnauth);
     return () => {
@@ -439,12 +499,12 @@ export const AppRoutes: React.FC = () => {
     };
   }, []);
 
+  const retrySessionCheck = useCallback(() => {
+    dispatch({ type: 'retry_requested' });
+  }, []);
+
   const handleLogin = useCallback((loggedInUser: AuthUser) => {
-    clearOidcReturnTo();
-    setUser(loggedInUser);
-    setSignedOut(false);
-    setSessionError(null);
-    setCheckingSession(false);
+    dispatch({ type: 'logged_in', user: loggedInUser });
   }, []);
 
   const handleLogout = useCallback(async () => {
@@ -453,13 +513,10 @@ export const AppRoutes: React.FC = () => {
     } catch {
       // Clear local session state even if network request fails.
     }
-    clearSession();
-    clearOidcReturnTo();
-    queryClient.clear();
-    setSessionError(null);
-    setSignedOut(true);
-    setUser(null);
+    dispatch({ type: 'logged_out' });
   }, []);
+
+  const user = authState.model.tag === 'authenticated' ? authState.model.user : null;
 
   return (
     <Suspense fallback={<RouteLoadingFallback />}>
@@ -469,10 +526,7 @@ export const AppRoutes: React.FC = () => {
           path="/*"
           element={
             <RequireAuth
-              checkingSession={checkingSession}
-              sessionError={sessionError}
-              user={user}
-              signedOut={signedOut}
+              model={authState.model}
               onRetrySession={retrySessionCheck}
               onLogout={handleLogout}
             />

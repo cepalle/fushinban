@@ -3,7 +3,6 @@
 package broker
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -28,16 +27,6 @@ const (
 
 // SLAPassiveSubmitter submits synthesized SLA check results to the Scheduler.
 type SLAPassiveSubmitter func(ctx context.Context, req rpc.PassiveCheckRequest) error
-
-type slaObjectConfig struct {
-	ObjectType    domain.ObjectType
-	HostName      string
-	ServiceDesc   string
-	TargetPct     float64
-	WarningMargin float64
-	Window        string
-	Period        string
-}
 
 // runSLAEvaluator periodically computes daily SLA rollups and evaluates every
 // host/service that defines fushinban_sla_target > 0, emitting passive check results to
@@ -108,7 +97,7 @@ func (d *Daemon) EvaluateSLAOnce(ctx context.Context, now time.Time, submit SLAP
 	defer saveRollups()
 
 	// A run that lacks time goes on at the next one where it stopped.
-	first, _ := slices.BinarySearchFunc(targets, d.slaNext, compareSLATargets)
+	first, _ := slices.BinarySearchFunc(targets, d.slaNext, sla.CompareConfiguredTargets)
 	for n := range targets {
 		t := targets[(first+n)%len(targets)]
 		win, err := sla.ResolveWindow(t.Window, now)
@@ -133,12 +122,9 @@ func (d *Daemon) EvaluateSLAOnce(ctx context.Context, now time.Time, submit SLAP
 			continue
 		}
 
-		key := sla.Object{Type: t.ObjectType, HostName: t.HostName, ServiceDesc: t.ServiceDesc}
+		key := t.Object()
 		evalRes := sla.EvaluateCompliance(win, []sla.Availability{*measured}, map[sla.Object]sla.Target{
-			key: {
-				ObjectType: t.ObjectType, HostName: t.HostName, ServiceDesc: t.ServiceDesc,
-				TargetPct: t.TargetPct, WarningMargin: t.WarningMargin, Window: t.Window, Period: t.Period,
-			},
+			key: t.Target(),
 		}, 0, sla.DefaultWarningMarginPct)
 		if len(evalRes.Items) == 0 {
 			continue
@@ -146,28 +132,8 @@ func (d *Daemon) EvaluateSLAOnce(ctx context.Context, now time.Time, submit SLAP
 		comp := evalRes.Items[0]
 		results = append(results, comp)
 
-		// 3. Submit passive check result to the synthesized SLA service on the Scheduler.
-		exitCode := 0
-		prefix := "SLA OK"
-		switch comp.Status {
-		case sla.ComplianceMet:
-			// Keep default OK exitCode/prefix.
-		case sla.ComplianceWarning:
-			exitCode = 1
-			prefix = "SLA WARNING"
-		case sla.ComplianceBreached:
-			exitCode = 2
-			prefix = "SLA CRITICAL"
-		}
-		winLabel := t.Window
-		if winLabel == "" {
-			winLabel = "30d"
-		}
-		output := fmt.Sprintf("%s - %.2f%% availability vs %.2f%% target (%s window, budget remaining: %.0fs)",
-			prefix, comp.ActualPct, comp.TargetPct, winLabel, comp.DowntimeBudgetRemainingSecs)
-		perf := fmt.Sprintf("availability=%.2f%%;%.2f:;%.2f:;0;100 budget_remaining=%.0fs;;; unplanned_downtime=%.0fs;;;0",
-			comp.ActualPct, comp.WarningThresholdPct, comp.TargetPct, comp.DowntimeBudgetRemainingSecs, comp.UnplannedDowntimeSeconds)
-
+		// Submit passive check result to the synthesized SLA service on the Scheduler.
+		exitCode, output, perf := sla.FormatPassiveCheck(t, comp)
 		if subErr := submit(ctx, rpc.PassiveCheckRequest{
 			HostName:    t.HostName,
 			ServiceDesc: sla.SLAServiceDescription(t.ServiceDesc),
@@ -187,89 +153,73 @@ func (d *Daemon) EvaluateSLAOnce(ctx context.Context, now time.Time, submit SLAP
 // the history. It also returns the rollups of the completed days that had none, so that a long SLA
 // stays exact once the history of these days is pruned: yesterday, and the days that no Broker rolled
 // up.
-func (d *Daemon) measureSLA(ctx context.Context, t slaObjectConfig, win sla.Period, now time.Time, tpEval *timeperiod.Evaluator) (*sla.Availability, []store.SLADailyRollup, error) {
-	const day = 24 * time.Hour
-	today := now.UTC().Truncate(day)
-	yesterday := today.Add(-day)
-	firstFullDay := win.From.UTC().Truncate(day)
-	if firstFullDay.Before(win.From.UTC()) {
-		firstFullDay = firstFullDay.Add(day)
-	}
-	from := firstFullDay
-	if yesterday.Before(from) {
-		from = yesterday
-	}
-	stored, err := d.store.ListSLADailyRollups(ctx, t.HostName, t.ServiceDesc, from, yesterday)
+func (d *Daemon) measureSLA(ctx context.Context, t sla.ConfiguredTarget, win sla.Period, now time.Time, tpEval *timeperiod.Evaluator) (*sla.Availability, []store.SLADailyRollup, error) {
+	queryFrom, queryTo, _ := sla.RollupQueryRange(win, now, true)
+	stored, err := d.store.ListSLADailyRollups(ctx, t.HostName, t.ServiceDesc, queryFrom, queryTo)
 	if err != nil {
 		return nil, nil, fmt.Errorf("list rollups: %w", err)
 	}
-	byDay := make(map[int64]sla.DailyRollup, len(stored))
-	firstRolled := yesterday
-	for _, r := range stored {
-		if r.ObjectType != t.ObjectType || r.TimePeriod != t.Period {
-			continue
-		}
-		byDay[r.Day.Unix()] = sla.DailyRollup(r)
-		if r.Day.Before(firstRolled) {
-			firstRolled = r.Day
-		}
+	storedRollups := make([]sla.DailyRollup, len(stored))
+	for i, r := range stored {
+		storedRollups[i] = sla.DailyRollup(r)
 	}
 
+	obj := t.Object()
+	plan := sla.PlanWindowRollups(win, now, storedRollups, obj, t.Period, true)
+
 	var added []store.SLADailyRollup
-	for at := firstRolled; at.Before(today); at = at.Add(day) {
-		if _, ok := byDay[at.Unix()]; ok {
-			continue
-		}
-		a, err := d.measureOneObject(ctx, t, sla.Period{From: at, To: at.Add(day)}, tpEval)
+	var days []sla.DailyRollup
+	for _, day := range plan.MissingRollupDays {
+		a, err := d.measureOneObject(ctx, t, sla.Period{From: day, To: day.Add(24 * time.Hour)}, tpEval)
 		if err != nil {
 			return nil, added, err
 		}
 		if a == nil {
 			return nil, added, nil // the object has no state yet
 		}
-		r := sla.RollupFromAvailability(at, t.Period, *a)
-		byDay[at.Unix()] = r
+		r := sla.RollupFromAvailability(day, t.Period, *a)
 		added = append(added, store.SLADailyRollup(r))
+		if !day.Before(plan.WindowFullStart) && day.Before(plan.WindowFullEnd) {
+			days = append(days, r)
+		}
 	}
 
-	// What no rollup covers: the part of the window before the first one, and today.
-	o := sla.Object{Type: t.ObjectType, HostName: t.HostName, ServiceDesc: t.ServiceDesc}
-	var days []sla.DailyRollup
-	rolledFrom := max(firstRolled.Unix(), firstFullDay.Unix())
-	if leadTo := time.Unix(min(rolledFrom, today.Unix()), 0).UTC(); win.From.Before(leadTo) {
-		lead, err := d.measureOneObject(ctx, t, sla.Period{From: win.From, To: leadTo}, tpEval)
+	if plan.LeadSegment != nil {
+		lead, err := d.measureOneObject(ctx, t, *plan.LeadSegment, tpEval)
 		if err != nil {
 			return nil, added, err
 		}
 		if lead != nil {
-			days = append(days, sla.RollupFromAvailability(win.From.UTC().Truncate(day), t.Period, *lead))
+			days = append(days, sla.RollupFromAvailability(plan.LeadSegment.From, t.Period, *lead))
 		}
 	}
-	for at := rolledFrom; at < today.Unix(); at += int64(day / time.Second) {
-		days = append(days, byDay[at])
+
+	days = append(days, plan.CoveredRollups...)
+
+	for _, gap := range plan.GapSegments {
+		g, err := d.measureOneObject(ctx, t, gap, tpEval)
+		if err != nil {
+			return nil, added, err
+		}
+		if g != nil {
+			days = append(days, sla.RollupFromAvailability(gap.From, t.Period, *g))
+		}
 	}
-	liveFrom := today
-	if win.From.After(liveFrom) {
-		liveFrom = win.From
-	}
+
 	var live *sla.Availability
-	if now.After(liveFrom) {
-		if live, err = d.measureOneObject(ctx, t, sla.Period{From: liveFrom, To: now}, tpEval); err != nil {
+	if plan.LiveSegment != nil {
+		if live, err = d.measureOneObject(ctx, t, *plan.LiveSegment, tpEval); err != nil {
 			return nil, added, err
 		}
 	}
 	if len(days) == 0 && live == nil {
 		return nil, added, nil
 	}
-	measured := sla.MergeRollupsAndLive(o, days, live)
+	measured := sla.MergeRollupsAndLive(obj, days, live)
 	return &measured, added, nil
 }
 
-func compareSLATargets(a, b slaObjectConfig) int {
-	return cmp.Or(cmp.Compare(a.HostName, b.HostName), cmp.Compare(a.ServiceDesc, b.ServiceDesc), cmp.Compare(a.ObjectType, b.ObjectType))
-}
-
-func (d *Daemon) loadSLATargetConfigs(ctx context.Context) ([]slaObjectConfig, *timeperiod.Evaluator, error) {
+func (d *Daemon) loadSLATargetConfigs(ctx context.Context) ([]sla.ConfiguredTarget, *timeperiod.Evaluator, error) {
 	rawBytes, err := d.ConfigObjectsJSON(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -282,30 +232,11 @@ func (d *Daemon) loadSLATargetConfigs(ctx context.Context) ([]slaObjectConfig, *
 	if err := json.Unmarshal(rawBytes, &parsed); err != nil {
 		return nil, nil, err
 	}
-	var targets []slaObjectConfig
-	for _, h := range parsed.Hosts {
-		if h.SLATarget > 0 {
-			targets = append(targets, slaObjectConfig{
-				ObjectType: domain.ObjectHost, HostName: h.Name,
-				TargetPct: h.SLATarget, WarningMargin: h.SLAWarningMargin,
-				Window: h.SLAWindow, Period: h.SLAPeriod,
-			})
-		}
-	}
-	for _, s := range parsed.Services {
-		if s.SLATarget > 0 && s.CustomVars[config.VarSLAManaged] != "1" {
-			targets = append(targets, slaObjectConfig{
-				ObjectType: domain.ObjectService, HostName: s.HostName, ServiceDesc: s.Description,
-				TargetPct: s.SLATarget, WarningMargin: s.SLAWarningMargin,
-				Window: s.SLAWindow, Period: s.SLAPeriod,
-			})
-		}
-	}
-	slices.SortFunc(targets, compareSLATargets)
+	targets := sla.ExtractConfiguredTargets(parsed.Hosts, parsed.Services, "", "", "", "", config.VarSLAManaged)
 	return targets, timeperiod.NewEvaluator(parsed.TimePeriods), nil
 }
 
-func (d *Daemon) measureOneObject(ctx context.Context, t slaObjectConfig, p sla.Period, tpEval *timeperiod.Evaluator) (*sla.Availability, error) {
+func (d *Daemon) measureOneObject(ctx context.Context, t sla.ConfiguredTarget, p sla.Period, tpEval *timeperiod.Evaluator) (*sla.Availability, error) {
 	meter := sla.NewMeter(p, false)
 	if t.Period != "" && tpEval != nil {
 		meter.Within(sla.Parts(tpEval, t.Period, p))
@@ -314,7 +245,7 @@ func (d *Daemon) measureOneObject(ctx context.Context, t slaObjectConfig, p sla.
 	if err != nil {
 		return nil, err
 	}
-	o := sla.Object{Type: t.ObjectType, HostName: t.HostName, ServiceDesc: t.ServiceDesc}
+	o := t.Object()
 	if t.ObjectType == domain.ObjectHost {
 		h, err := d.store.GetHost(ctx, t.HostName)
 		if err != nil || h == nil {

@@ -228,114 +228,6 @@ func (r *alertRegister) add(ops ...registerOp) {
 	}
 }
 
-// compactRegisterOps compacts ops in place to at most limit entries using four passes:
-//  1. Coalescing redundant ops per alert ID (opEnqueue superseded by opDispatched/opReplaced,
-//     repeated opRetry collapsed to the latest attempt).
-//  2. Dropping oldest opEnqueue ops (claiming records them anyway).
-//  3. Dropping oldest terminal ops that were actually persisted to the local disk journal
-//     (never dropping pre-outage unjournaled terminal ops).
-//  4. Trimming oldest ops as a last-resort hard memory ceiling.
-//
-// Dropped backing-array tail slots are cleared after every shrinking pass so dropped pointers
-// become immediately eligible for garbage collection.
-func compactRegisterOps(ops []registerOp, limit int, journalSafe bool) (compacted []registerOp, dropped int64, hitHardCap bool) {
-	compacted, dropped, _, hitHardCap = compactRegisterOpsTracked(ops, limit, journalSafe)
-	return compacted, dropped, hitHardCap
-}
-
-func compactRegisterOpsTracked(ops []registerOp, limit int, journalSafe bool) (compacted []registerOp, dropped int64, droppedJournaled bool, hitHardCap bool) {
-	if limit < 0 {
-		limit = 0
-	}
-	if len(ops) <= limit {
-		return ops, 0, false, false
-	}
-
-	// Pass 1: coalesce redundant per-ID ops.
-	hasLaterDispatchOrReplace := make(map[string]bool)
-	lastRetryIdx := make(map[string]int)
-	for i := range ops {
-		op := &ops[i]
-		switch op.kind {
-		case opDispatched, opReplaced:
-			hasLaterDispatchOrReplace[op.id] = true
-		case opRetry:
-			lastRetryIdx[op.id] = i
-		default:
-		}
-	}
-	out := ops[:0]
-	for i := range ops {
-		op := &ops[i]
-		if op.kind == opEnqueue && hasLaterDispatchOrReplace[op.id] {
-			continue
-		}
-		if op.kind == opRetry && lastRetryIdx[op.id] != i {
-			continue
-		}
-		out = append(out, ops[i])
-	}
-	clear(ops[len(out):])
-	ops = out
-	if len(ops) <= limit {
-		return ops, dropped, false, false
-	}
-
-	// Pass 2: drop opEnqueue entries first.
-	excess := len(ops) - limit
-	out = ops[:0]
-	for i := range ops {
-		if excess > 0 && ops[i].kind == opEnqueue {
-			excess--
-			dropped++
-			continue
-		}
-		out = append(out, ops[i])
-	}
-	clear(ops[len(out):])
-	ops = out
-	if len(ops) <= limit {
-		return ops, dropped, false, false
-	}
-
-	// Pass 3: drop oldest terminal ops ONLY if they were actually persisted to the disk journal.
-	if journalSafe {
-		excess = len(ops) - limit
-		out = ops[:0]
-		for i := range ops {
-			if excess > 0 && ops[i].onJournal && ops[i].kind.isTerminal(ops[i].deadLetter) {
-				excess--
-				dropped++
-				droppedJournaled = true
-				continue
-			}
-			out = append(out, ops[i])
-		}
-		clear(ops[len(out):])
-		ops = out
-		if len(ops) <= limit {
-			return ops, dropped, droppedJournaled, false
-		}
-	}
-
-	// Pass 4: hard ceiling so in-memory ops never grow unbounded during extreme outages.
-	drop := len(ops) - limit
-	if drop > 0 {
-		for i := range drop {
-			if ops[i].onJournal {
-				droppedJournaled = true
-				break
-			}
-		}
-		copy(ops, ops[drop:])
-		clear(ops[len(ops)-drop:])
-		ops = ops[:limit]
-		dropped += int64(drop)
-		return ops, dropped, droppedJournaled, true
-	}
-	return ops, dropped, droppedJournaled, false
-}
-
 // compactOpsLocked runs compactRegisterOpsTracked under r.mu and records dropped counts.
 // Callers emit the hard-capacity warning via warnHardCap after releasing r.mu.
 func (r *alertRegister) compactOpsLocked(limit int, journalSafe bool) (dropped int64, hitHardCap bool) {
@@ -548,39 +440,15 @@ func (r *alertRegister) replayJournal(ctx context.Context) bool {
 	}
 
 	for i := range records {
-		rec := &records[i]
+		rec := records[i]
 		if rec.Dispatch == nil {
 			continue
 		}
-		if !writeOp(registerOp{
-			kind:           opDispatched,
-			id:             rec.Dispatch.ID,
-			entry:          rec.Dispatch,
-			bypassHostTerm: recIDs[rec.Dispatch.ID],
-		}) {
-			return false
-		}
-		var outcomeOp registerOp
-		hasOutcome := true
-		switch rec.Status {
-		case domain.OutboxDelivered:
-			outcomeOp = registerOp{kind: opDelivered, id: rec.Dispatch.ID, attempt: rec.Attempt, reason: rec.Error}
-		case domain.OutboxPending, domain.OutboxDeadLetter:
-			outcomeOp = registerOp{
-				kind:       opRetry,
-				id:         rec.Dispatch.ID,
-				attempt:    rec.Attempt,
-				reason:     rec.Error,
-				deadLetter: rec.Status == domain.OutboxDeadLetter,
+		ops, _ := journalRecordToRegisterOps(rec, recIDs[rec.Dispatch.ID], false)
+		for _, op := range ops {
+			if !writeOp(op) {
+				return false
 			}
-		case domain.OutboxUnconfirmed:
-			outcomeOp = registerOp{kind: opUnconfirmed, id: rec.Dispatch.ID, attempt: rec.Attempt, reason: rec.Error}
-		default:
-			// Still in-flight (OutboxDispatched) in this live process; do not close it prematurely.
-			hasOutcome = false
-		}
-		if hasOutcome && !writeOp(outcomeOp) {
-			return false
 		}
 	}
 
@@ -683,23 +551,15 @@ func (r *alertRegister) recover(left []journalRecord) (unconfirmed []domain.Outb
 		r.recoveredIDs = make(map[string]bool, len(left))
 	}
 	for _, rec := range left {
-		r.recoveredIDs[rec.Dispatch.ID] = true
-		r.add(registerOp{kind: opDispatched, id: rec.Dispatch.ID, entry: rec.Dispatch, onJournal: true, bypassHostTerm: true})
-		op := registerOp{id: rec.Dispatch.ID, attempt: rec.Attempt, reason: rec.Error, onJournal: true}
-		switch rec.Status {
-		case domain.OutboxDelivered:
-			op.kind = opDelivered
-		case domain.OutboxPending, domain.OutboxDeadLetter:
-			op.kind = opRetry
-			op.deadLetter = rec.Status == domain.OutboxDeadLetter
-		case domain.OutboxUnconfirmed:
-			op.kind = opUnconfirmed
-		default:
-			op.kind = opUnconfirmed
-			op.reason = store.OutboxOwnerLostReason
-			unconfirmed = append(unconfirmed, *rec.Dispatch)
+		if rec.Dispatch == nil {
+			continue
 		}
-		r.add(op)
+		r.recoveredIDs[rec.Dispatch.ID] = true
+		ops, unc := journalRecordToRegisterOps(rec, true, true)
+		r.add(ops...)
+		if unc != nil {
+			unconfirmed = append(unconfirmed, *unc)
+		}
 	}
 	r.logger.Info("recovering alerts from the local journal", "alerts", len(left))
 	return unconfirmed

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest';
+import { queryKeys } from './queryKeys';
 import {
   BASE_BACKOFF_MS,
   COALESCE_DEBOUNCE_MS,
@@ -13,8 +14,11 @@ import {
   RESYNC_QUERY_KEYS,
   UPDATE_BATCH_MS,
   buildStreamUrlPath,
+  classifySessionError,
+  classifyTicketError,
   coalesceStreamBatch,
   computeBackoffMs,
+  computeBackoffRange,
   computeResyncDelayMs,
   createInitialSseModel,
   updateSseModel,
@@ -77,7 +81,18 @@ function connectLive(initial: SseModel = createInitialSseModel(), ticket = 'tkt-
 }
 
 describe('sseMachine pure helpers', () => {
-  it('computes bounded exponential backoff with deterministic jitter', () => {
+  it('computes deterministic exponential backoff ranges without ambient randomness', () => {
+    expect(computeBackoffRange(-3)).toEqual({ minMs: BASE_BACKOFF_MS, maxMs: 1250 });
+    expect(computeBackoffRange(0)).toEqual({ minMs: 1000, maxMs: 1250 });
+    expect(computeBackoffRange(1)).toEqual({ minMs: 1500, maxMs: 2500 });
+    expect(computeBackoffRange(2)).toEqual({ minMs: 3000, maxMs: 5000 });
+    expect(computeBackoffRange(3)).toEqual({ minMs: 6000, maxMs: 10_000 });
+    expect(computeBackoffRange(4)).toEqual({ minMs: 12_000, maxMs: 20_000 });
+    expect(computeBackoffRange(5)).toEqual({ minMs: 22_500, maxMs: MAX_BACKOFF_MS });
+    expect(computeBackoffRange(99)).toEqual({ minMs: 22_500, maxMs: MAX_BACKOFF_MS });
+  });
+
+  it('computes bounded exponential backoff with explicit RNG', () => {
     expect(computeBackoffMs(-3, () => 0.5)).toBe(BASE_BACKOFF_MS);
     expect(computeBackoffMs(0, () => 0.5)).toBe(1000);
     expect(computeBackoffMs(1, () => 0.5)).toBe(2000);
@@ -94,11 +109,39 @@ describe('sseMachine pure helpers', () => {
     expect(computeBackoffMs(0, () => 0)).toBe(BASE_BACKOFF_MS);
   });
 
-  it('computes resync jitter bounded within [100ms, 500ms]', () => {
+  it('computes resync jitter bounded within [100ms, 500ms] with explicit RNG', () => {
     expect(computeResyncDelayMs(() => 0)).toBe(RESYNC_JITTER_MIN_MS);
     expect(computeResyncDelayMs(() => 0.5)).toBe(300);
     expect(computeResyncDelayMs(() => 0.9999)).toBe(RESYNC_JITTER_MAX_MS);
     expect(computeResyncDelayMs(() => 1)).toBe(RESYNC_JITTER_MAX_MS);
+  });
+
+  it('classifies ticket and session HTTP error status codes purely', () => {
+    expect(classifyTicketError(401)).toBe('ticket_unauthorized');
+    expect(classifyTicketError(404)).toBe('ticket_fallback_cookie');
+    expect(classifyTicketError(405)).toBe('ticket_fallback_cookie');
+    expect(classifyTicketError(501)).toBe('ticket_fallback_cookie');
+    expect(classifyTicketError(503)).toBe('ticket_failed');
+    expect(classifyTicketError(undefined)).toBe('ticket_failed');
+
+    expect(classifySessionError(401)).toBe('session_check_unauthorized');
+    expect(classifySessionError(502)).toBe('session_check_failed');
+    expect(classifySessionError(undefined)).toBe('session_check_failed');
+  });
+
+  it('derives RESYNC_QUERY_KEYS directly from centralized queryKeys', () => {
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.overview);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.weather);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.eventConsole);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.portalWeather);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.portalProblems);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.portalEvents);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.portalPerfdataBatch);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.portalSla);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.impactGraph);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.downtimes);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.comments);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.acknowledgements);
   });
 
   it('builds stream URL paths with optional last_event_id and ticket', () => {
@@ -288,7 +331,7 @@ describe('updateSseModel transitions', () => {
     }
   });
 
-  it('handles ticket auth success, HTTP 401 unauthorized, 404/405/501 cookie fallback, and ticket failures', () => {
+  it('handles ticket auth success, HTTP 401 unauthorized, 404/405/501 cookie fallback, and deterministic jittered reconnect', () => {
     const sStart = updateSseModel(createInitialSseModel(), { type: 'start' });
 
     // Ticket success
@@ -330,17 +373,13 @@ describe('updateSseModel transitions', () => {
       { type: 'open_source', epoch: 1, url: '/api/v1/stream' },
     ]);
 
-    // Ticket network/5xx failure schedules reconnect
-    const sFail = updateSseModel(
-      sStart.model,
-      { type: 'ticket_failed', epoch: 1 },
-      { rng: () => 0.5 },
-    );
+    // Ticket network/5xx failure schedules deterministic jittered reconnect range
+    const sFail = updateSseModel(sStart.model, { type: 'ticket_failed', epoch: 1 });
     expect(sFail.model.status).toBe('reconnecting');
     expect(sFail.model.attempt).toBe(1);
     expect(sFail.model.reconnectTimerActive).toBe(true);
     expect(sFail.effects).toEqual([
-      { type: 'schedule_timer', timer: 'reconnect', delayMs: 1000 },
+      { type: 'schedule_jittered_timer', timer: 'reconnect', minMs: 1000, maxMs: 1250 },
       { type: 'notify_status' },
     ]);
   });
@@ -437,7 +476,6 @@ describe('updateSseModel transitions', () => {
       data: { metric: 'rta' },
     };
 
-    // Unbuffered perfdata omits lastEventId -> does not overwrite prior lastEventId or touch events ring
     const tSeed = updateSseModel(model, {
       type: 'source_update',
       epoch: model.connectEpoch,
@@ -527,7 +565,6 @@ describe('updateSseModel transitions', () => {
   it('coalesces invalidation keys with 500ms debounce and 2000ms maxWait ceiling', () => {
     const live = connectLive();
 
-    // First queue schedules both debounce and max_wait
     const t1 = updateSseModel(live, {
       type: 'invalidation_keys_queued',
       keys: [['overview'], ['hosts'], ['overview']],
@@ -540,7 +577,6 @@ describe('updateSseModel transitions', () => {
       { type: 'schedule_timer', timer: 'max_wait', delayMs: COALESCE_MAX_WAIT_MS },
     ]);
 
-    // Second queue resets debounce but keeps max_wait running
     const t2 = updateSseModel(t1.model, {
       type: 'invalidation_keys_queued',
       keys: [['hosts'], ['history']],
@@ -551,7 +587,6 @@ describe('updateSseModel transitions', () => {
       { type: 'schedule_timer', timer: 'debounce', delayMs: COALESCE_DEBOUNCE_MS },
     ]);
 
-    // Debounce firing flushes deduplicated keys and cancels max_wait
     const tDebounce = updateSseModel(t2.model, { type: 'debounce_timer_fired' });
     expect(tDebounce.model.debounceTimerActive).toBe(false);
     expect(tDebounce.model.maxWaitTimerActive).toBe(false);
@@ -561,7 +596,6 @@ describe('updateSseModel transitions', () => {
       { type: 'invalidate_queries', queryKeys: [['overview'], ['hosts'], ['history']] },
     ]);
 
-    // MaxWait firing flushes deduplicated keys and cancels debounce
     const tMaxWait = updateSseModel(t2.model, { type: 'max_wait_timer_fired' });
     expect(tMaxWait.model.debounceTimerActive).toBe(false);
     expect(tMaxWait.model.maxWaitTimerActive).toBe(false);
@@ -571,11 +605,10 @@ describe('updateSseModel transitions', () => {
       { type: 'invalidate_queries', queryKeys: [['overview'], ['hosts'], ['history']] },
     ]);
 
-    // Duplicate timer firing after flush is a no-op
     expect(updateSseModel(tDebounce.model, { type: 'max_wait_timer_fired' }).effects).toEqual([]);
   });
 
-  it('handles source_resync with jittered resync invalidation and flushes pending burst', () => {
+  it('handles source_resync with deterministic jittered timer, set_drop_updates, and pending burst flush', () => {
     const live = connectLive();
     const t1 = updateSseModel(live, {
       type: 'source_update',
@@ -590,11 +623,7 @@ describe('updateSseModel transitions', () => {
       lastEventId: '51',
     });
 
-    const tResync = updateSseModel(
-      t2.model,
-      { type: 'source_resync', epoch: live.connectEpoch },
-      { rng: () => 0.5 },
-    );
+    const tResync = updateSseModel(t2.model, { type: 'source_resync', epoch: live.connectEpoch });
     expect(tResync.model.lastEventId).toBe('');
     expect(tResync.model.batchTimerActive).toBe(false);
     expect(tResync.model.pendingUpdates).toHaveLength(0);
@@ -602,22 +631,28 @@ describe('updateSseModel transitions', () => {
     expect(tResync.effects).toEqual([
       { type: 'cancel_timer', timer: 'batch' },
       { type: 'apply_stream_batch', events: [makeHostEvent('web-02')] },
-      { type: 'schedule_timer', timer: 'resync', delayMs: 300 },
+      { type: 'set_drop_updates', drop: true },
+      {
+        type: 'schedule_jittered_timer',
+        timer: 'resync',
+        minMs: RESYNC_JITTER_MIN_MS,
+        maxMs: RESYNC_JITTER_MAX_MS,
+      },
       { type: 'notify_events' },
     ]);
 
     // Duplicate resync while resync timer active does not schedule a second timer
-    const tResync2 = updateSseModel(
-      tResync.model,
-      { type: 'source_resync', epoch: live.connectEpoch },
-      { rng: () => 0 },
-    );
+    const tResync2 = updateSseModel(tResync.model, {
+      type: 'source_resync',
+      epoch: live.connectEpoch,
+    });
     expect(tResync2.effects).toEqual([]);
 
-    // Resync timer fires -> invalidates RESYNC_QUERY_KEYS (covering detail, topology, config, contact-downtimes, and perfdata views)
+    // Resync timer fires -> clears dropUpdates and invalidates RESYNC_QUERY_KEYS
     const tFired = updateSseModel(tResync.model, { type: 'resync_timer_fired' });
     expect(tFired.model.resyncTimerActive).toBe(false);
     expect(tFired.effects).toEqual([
+      { type: 'set_drop_updates', drop: false },
       { type: 'invalidate_queries', queryKeys: RESYNC_QUERY_KEYS },
     ]);
     for (const expectedKey of [
@@ -643,12 +678,22 @@ describe('updateSseModel transitions', () => {
     ]) {
       expect(RESYNC_QUERY_KEYS).toContainEqual(expectedKey);
     }
+
+    // Stopping, resetting, or becoming unauthorized during resync clears dropUpdates
+    const stoppedDuringResync = updateSseModel(tResync.model, { type: 'stop' });
+    expect(stoppedDuringResync.effects).toContainEqual({ type: 'set_drop_updates', drop: false });
+    const resetDuringResync = updateSseModel(tResync.model, { type: 'reset' });
+    expect(resetDuringResync.effects).toContainEqual({ type: 'set_drop_updates', drop: false });
+    const expiredDuringResync = updateSseModel(tResync.model, {
+      type: 'source_session_expired',
+      epoch: tResync.model.connectEpoch,
+    });
+    expect(expiredDuringResync.effects).toContainEqual({ type: 'set_drop_updates', drop: false });
   });
 
   it('trips jittered resync circuit breaker when a 150ms burst exceeds MAX_PENDING_UPDATES', () => {
     let model = connectLive();
 
-    // Leading-edge event opens the 150ms batch window
     model = updateSseModel(model, {
       type: 'source_update',
       epoch: model.connectEpoch,
@@ -658,7 +703,6 @@ describe('updateSseModel transitions', () => {
     expect(model.batchTimerActive).toBe(true);
     expect(model.pendingUpdates).toHaveLength(0);
 
-    // Fill pendingUpdates up to MAX_PENDING_UPDATES without tripping resync
     for (let i = 1; i <= MAX_PENDING_UPDATES; i += 1) {
       const step = updateSseModel(model, {
         type: 'source_update',
@@ -672,24 +716,26 @@ describe('updateSseModel transitions', () => {
     expect(model.pendingUpdates).toHaveLength(MAX_PENDING_UPDATES);
     expect(model.resyncTimerActive).toBe(false);
 
-    // Overflowing event clears pendingUpdates, cancels batch timer, and schedules jittered resync
-    const overflow = updateSseModel(
-      model,
-      {
-        type: 'source_update',
-        epoch: model.connectEpoch,
-        event: makeHostEvent('host-overflow'),
-        lastEventId: String(MAX_PENDING_UPDATES + 1),
-      },
-      { rng: () => 0.5 },
-    );
+    // Overflowing event clears pendingUpdates, cancels batch timer, arms dropUpdates, and schedules jittered resync
+    const overflow = updateSseModel(model, {
+      type: 'source_update',
+      epoch: model.connectEpoch,
+      event: makeHostEvent('host-overflow'),
+      lastEventId: String(MAX_PENDING_UPDATES + 1),
+    });
     expect(overflow.model.pendingUpdates).toHaveLength(0);
     expect(overflow.model.batchTimerActive).toBe(false);
     expect(overflow.model.resyncTimerActive).toBe(true);
     expect(overflow.model.lastEventId).toBe(String(MAX_PENDING_UPDATES + 1));
     expect(overflow.effects).toEqual([
       { type: 'cancel_timer', timer: 'batch' },
-      { type: 'schedule_timer', timer: 'resync', delayMs: 300 },
+      { type: 'set_drop_updates', drop: true },
+      {
+        type: 'schedule_jittered_timer',
+        timer: 'resync',
+        minMs: RESYNC_JITTER_MIN_MS,
+        maxMs: RESYNC_JITTER_MAX_MS,
+      },
     ]);
 
     // Subsequent storm events while resyncTimerActive is true do not re-arm batching or apply
@@ -704,10 +750,11 @@ describe('updateSseModel transitions', () => {
     expect(duringCooldown.model.pendingUpdates).toHaveLength(0);
     expect(duringCooldown.model.lastEventId).toBe(String(MAX_PENDING_UPDATES + 2));
 
-    // Once resync fires, resyncTimerActive clears and live batching resumes
+    // Once resync fires, resyncTimerActive and dropUpdates clear and live batching resumes
     const resynced = updateSseModel(duringCooldown.model, { type: 'resync_timer_fired' });
     expect(resynced.model.resyncTimerActive).toBe(false);
     expect(resynced.effects).toEqual([
+      { type: 'set_drop_updates', drop: false },
       { type: 'invalidate_queries', queryKeys: RESYNC_QUERY_KEYS },
     ]);
 
@@ -724,33 +771,24 @@ describe('updateSseModel transitions', () => {
     });
   });
 
-  it('handles source_error backoff/reconnect and cookie-fallback session verification', () => {
-    // Non-cookie-fallback error -> immediate backoff reconnect
+  it('handles source_error backoff/reconnect and cookie-fallback session verification deterministically', () => {
     const live = connectLive();
-    const err1 = updateSseModel(
-      live,
-      { type: 'source_error', epoch: live.connectEpoch },
-      { rng: () => 0.5 },
-    );
+    const err1 = updateSseModel(live, { type: 'source_error', epoch: live.connectEpoch });
     expect(err1.model.status).toBe('reconnecting');
     expect(err1.model.attempt).toBe(1);
     expect(err1.model.reconnectTimerActive).toBe(true);
     expect(err1.effects).toEqual([
       { type: 'close_source' },
-      { type: 'schedule_timer', timer: 'reconnect', delayMs: 1000 },
+      { type: 'schedule_jittered_timer', timer: 'reconnect', minMs: 1000, maxMs: 1250 },
       { type: 'notify_status' },
     ]);
 
-    // Repeated reconnect request replaces timer instead of duplicating
-    const errDup = updateSseModel(
-      err1.model,
-      { type: 'reconnect_requested' },
-      { rng: () => 0.5 },
-    );
+    // Repeated reconnect request replaces timer with doubled backoff range
+    const errDup = updateSseModel(err1.model, { type: 'reconnect_requested' });
     expect(errDup.model.attempt).toBe(2);
     expect(errDup.effects).toEqual([
       { type: 'cancel_timer', timer: 'reconnect' },
-      { type: 'schedule_timer', timer: 'reconnect', delayMs: 2000 },
+      { type: 'schedule_jittered_timer', timer: 'reconnect', minMs: 1500, maxMs: 2500 },
     ]);
 
     // Reconnect timer fires -> increments epoch, requests fresh ticket, stays in reconnecting
@@ -758,9 +796,7 @@ describe('updateSseModel transitions', () => {
     expect(reconn.model.reconnectTimerActive).toBe(false);
     expect(reconn.model.status).toBe('reconnecting');
     expect(reconn.model.connectEpoch).toBe(live.connectEpoch + 1);
-    expect(reconn.effects).toEqual([
-      { type: 'request_ticket', epoch: live.connectEpoch + 1 },
-    ]);
+    expect(reconn.effects).toEqual([{ type: 'request_ticket', epoch: live.connectEpoch + 1 }]);
 
     // Cookie-fallback error -> triggers check_session instead of immediate reconnect
     const sStart = updateSseModel(createInitialSseModel(), { type: 'start' });
@@ -775,23 +811,21 @@ describe('updateSseModel transitions', () => {
     ]);
 
     // Session authenticated -> schedules reconnect
-    const sessAuth = updateSseModel(
-      cookieErr.model,
-      { type: 'session_check_authenticated', epoch: 1 },
-      { rng: () => 0.5 },
-    );
+    const sessAuth = updateSseModel(cookieErr.model, {
+      type: 'session_check_authenticated',
+      epoch: 1,
+    });
     expect(sessAuth.model.status).toBe('reconnecting');
     expect(sessAuth.effects).toEqual([
-      { type: 'schedule_timer', timer: 'reconnect', delayMs: 1000 },
+      { type: 'schedule_jittered_timer', timer: 'reconnect', minMs: 1000, maxMs: 1250 },
       { type: 'notify_status' },
     ]);
 
     // Session check network failure -> also schedules reconnect
-    const sessFail = updateSseModel(
-      cookieErr.model,
-      { type: 'session_check_failed', epoch: 1 },
-      { rng: () => 0.5 },
-    );
+    const sessFail = updateSseModel(cookieErr.model, {
+      type: 'session_check_failed',
+      epoch: 1,
+    });
     expect(sessFail.model.status).toBe('reconnecting');
 
     // Session unauthorized -> terminates with handle_unauthorized
@@ -831,7 +865,6 @@ describe('updateSseModel transitions', () => {
       { type: 'handle_unauthorized' },
     ]);
 
-    // Reset restores clean initial state while still advancing connectEpoch and skipping listener notifications
     const reset = updateSseModel(withEvent, { type: 'reset' });
     expect(reset.model.status).toBe('disconnected');
     expect(reset.model.closed).toBe(true);

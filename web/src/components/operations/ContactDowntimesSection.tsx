@@ -5,16 +5,31 @@ import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Clock, UserX, XCircle } from 'lucide-react';
 import { ApiError, api } from '../../api/client';
+import { queryKeys } from '../../api/queryKeys';
 import { useFallbackRefetchInterval } from '../../api/sse';
 import type { AuthUser } from '../../api/types';
+import { assertNever } from '../../utils/assertNever';
+import {
+  classifyDowntimeStatus,
+  resolveDowntimePreset,
+  toLocalDateTimeInput,
+  type DowntimeDisplayStatus,
+} from '../../utils/commandBuilder';
 
 type DurationPreset = '0.5' | '2' | '8' | '24' | 'custom';
 
-function toLocalDateTimeInput(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(
-    date.getMinutes(),
-  )}`;
+function downtimeStatusClass(status: DowntimeDisplayStatus): string {
+  switch (status) {
+    case 'CANCELLED':
+    case 'ENDED':
+      return 'bg-slate-500/15 text-slate-500';
+    case 'ACTIVE':
+      return 'bg-amber-500/20 text-amber-700 dark:text-amber-300';
+    case 'SCHEDULED':
+      return 'bg-sky-500/20 text-sky-700 dark:text-sky-300';
+    default:
+      return assertNever(status, 'DowntimeDisplayStatus');
+  }
 }
 
 export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) => {
@@ -29,7 +44,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
     error: downtimesError,
     refetch: refetchDowntimes,
   } = useQuery({
-    queryKey: ['contact-downtimes'],
+    queryKey: queryKeys.contactDowntimes,
     queryFn: api.listContactDowntimes,
     refetchInterval,
   });
@@ -50,9 +65,9 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
 
   const [contactName, setContactName] = useState('');
   const [durationPreset, setDurationPreset] = useState<DurationPreset>('2');
-  const [customStart, setCustomStart] = useState(() => toLocalDateTimeInput(new Date()));
+  const [customStart, setCustomStart] = useState(() => toLocalDateTimeInput(Date.now()));
   const [customEnd, setCustomEnd] = useState(() =>
-    toLocalDateTimeInput(new Date(Date.now() + 2 * 3600 * 1000)),
+    toLocalDateTimeInput(Date.now() + 2 * 3600 * 1000),
   );
   const [dtComment, setDtComment] = useState('');
   const [dtBusy, setDtBusy] = useState(false);
@@ -72,18 +87,10 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
       return;
     }
 
-    let start: Date;
-    let end: Date;
-    if (durationPreset === 'custom') {
-      start = new Date(customStart);
-      end = new Date(customEnd);
-      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
-        setDtError('End time must be after start time.');
-        return;
-      }
-    } else {
-      start = new Date();
-      end = new Date(start.getTime() + Number(durationPreset) * 3600 * 1000);
+    const windowRes = resolveDowntimePreset(durationPreset, customStart, customEnd, Date.now());
+    if (!windowRes.ok) {
+      setDtError(windowRes.error);
+      return;
     }
 
     setDtBusy(true);
@@ -91,12 +98,12 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
       await api.scheduleContactDowntime({
         contact_name: targetContact,
         comment: dtComment.trim() || 'Scheduled contact downtime',
-        start_time: start.toISOString(),
-        end_time: end.toISOString(),
+        start_time: windowRes.value.startTime,
+        end_time: windowRes.value.endTime,
       });
       setDtSuccess(`Scheduled downtime for contact ${targetContact}.`);
       setDtComment('');
-      await qc.invalidateQueries({ queryKey: ['contact-downtimes'] });
+      await qc.invalidateQueries({ queryKey: queryKeys.contactDowntimes });
     } catch (err) {
       setDtError(err instanceof Error ? err.message : 'Failed to schedule contact downtime');
     } finally {
@@ -111,7 +118,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
     try {
       await api.cancelContactDowntime(id);
       setDtSuccess(`Cancelled contact downtime ${id}.`);
-      await qc.invalidateQueries({ queryKey: ['contact-downtimes'] });
+      await qc.invalidateQueries({ queryKey: queryKeys.contactDowntimes });
     } catch (err) {
       setDtError(err instanceof Error ? err.message : 'Failed to cancel contact downtime');
     } finally {
@@ -340,20 +347,8 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
               </tr>
             ) : (
               contactDowntimes.map((dt) => {
-                const statusLabel = dt.cancelled
-                  ? 'CANCELLED'
-                  : dt.active
-                    ? 'ACTIVE'
-                    : new Date(dt.end_time).getTime() > Date.now()
-                      ? 'SCHEDULED'
-                      : 'ENDED';
-                const statusCls = dt.cancelled
-                  ? 'bg-slate-500/15 text-slate-500'
-                  : dt.active
-                    ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
-                    : statusLabel === 'SCHEDULED'
-                      ? 'bg-sky-500/20 text-sky-700 dark:text-sky-300'
-                      : 'bg-slate-500/15 text-slate-500';
+                const statusLabel = classifyDowntimeStatus(dt, Date.now());
+                const statusCls = downtimeStatusClass(statusLabel);
                 return (
                   <tr key={dt.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                     <td className="px-4 py-2.5 font-mono font-semibold text-sky-600 dark:text-sky-400">

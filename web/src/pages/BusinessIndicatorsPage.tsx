@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useState } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useEffect, useRef, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Check, Copy, FilePlus2, Layers, Play } from 'lucide-react';
 import { api } from '../api/client';
 import { enterpriseApi, type BPRulePreviewResponse } from '../api/enterprise';
-import { serviceStateName } from '../api/types';
+import { queryKeys } from '../api/queryKeys';
+import { serviceStateName, type AuthUser } from '../api/types';
+import { QueryStateGuard } from '../components/QueryStateGuard';
 import { StateBadge } from '../components/StateBadge';
 
-export const BusinessIndicatorsPage: React.FC = () => {
+export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
+  const qc = useQueryClient();
+  const canEditConfig =
+    user === undefined ? true : user.role === 'admin' || user.can_manage_config === true;
+
   const [hostName, setHostName] = useState('business-services');
   const [serviceDesc, setServiceDesc] = useState('E-Commerce-Platform');
   const [expression, setExpression] = useState('(web-01,HTTP | web-02,HTTP) & (db-01,Postgres)');
@@ -19,10 +25,24 @@ export const BusinessIndicatorsPage: React.FC = () => {
   const [preview, setPreview] = useState<BPRulePreviewResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState('');
   const [draftMsg, setDraftMsg] = useState('');
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const stageDraftMutation = useMutation({
     mutationFn: async () => {
+      if (!canEditConfig) {
+        throw new Error('Administrator or delegated config editor access is required to stage drafts.');
+      }
       if (!preview) throw new Error('Run preview first');
       const rendered = await enterpriseApi.renderConfigBlock({
         path: 'business-indicators.cfg',
@@ -55,6 +75,7 @@ export const BusinessIndicatorsPage: React.FC = () => {
     onSuccess: (d) => {
       setErrorMsg('');
       setDraftMsg(`Staged into draft ${d.id}.`);
+      void qc.invalidateQueries({ queryKey: queryKeys.configDrafts });
     },
     onError: (err) => {
       setDraftMsg('');
@@ -63,7 +84,7 @@ export const BusinessIndicatorsPage: React.FC = () => {
   });
 
   const bpServicesQuery = useQuery({
-    queryKey: ['services', { bp_only: true }],
+    queryKey: [...queryKeys.services, { bp_only: true }],
     queryFn: () => api.servicesPage({ bp_only: true, limit: 100 }),
   });
 
@@ -78,6 +99,7 @@ export const BusinessIndicatorsPage: React.FC = () => {
       }),
     onSuccess: (res) => {
       setErrorMsg('');
+      setCopyError('');
       setPreview(res);
     },
     onError: (err) => {
@@ -88,9 +110,33 @@ export const BusinessIndicatorsPage: React.FC = () => {
 
   const copyCfg = async () => {
     if (!preview) return;
-    await navigator.clipboard.writeText(preview.generated_cfg);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    setCopyError('');
+    try {
+      const clipboard: unknown = Reflect.get(navigator, 'clipboard');
+      if (
+        typeof clipboard !== 'object' ||
+        clipboard === null ||
+        typeof Reflect.get(clipboard, 'writeText') !== 'function'
+      ) {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(preview.generated_cfg);
+      setCopied(true);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1500);
+    } catch (err) {
+      setCopied(false);
+      setCopyError(
+        err instanceof Error
+          ? `Unable to copy to clipboard: ${err.message}`
+          : 'Unable to copy to clipboard. Please copy the generated .cfg manually.',
+      );
+    }
   };
 
   const insertSnippet = (snippet: string) => {
@@ -181,7 +227,10 @@ export const BusinessIndicatorsPage: React.FC = () => {
           </div>
 
           {errorMsg && (
-            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400"
+            >
               {errorMsg}
             </div>
           )}
@@ -202,80 +251,115 @@ export const BusinessIndicatorsPage: React.FC = () => {
             <h2 className="text-base font-semibold">Live Result &amp; Generated Config</h2>
             {preview && <StateBadge state={preview.state} />}
           </div>
-          {!preview ? (
-            <div className="py-12 text-center text-xs text-slate-500">
-              Click “Evaluate Live Preview” to test your cluster expression against live states.
-            </div>
-          ) : (
-            <div className="space-y-3 text-xs">
-              <div className="rounded-lg bg-slate-50 dark:bg-slate-950/60 p-3 font-mono">
-                <div className="text-[10px] uppercase text-slate-500">Normalized Expression</div>
-                <div className="mt-0.5">{preview.normalized}</div>
+          <QueryStateGuard
+            isLoading={previewMutation.isPending}
+            isError={previewMutation.isError}
+            error={previewMutation.error}
+            hasData={preview !== null}
+            loadingLabel="Evaluating cluster expression…"
+            title="Unable to evaluate cluster expression"
+            onRetry={() => {
+              if (expression.trim()) previewMutation.mutate();
+            }}
+          >
+            {!preview ? (
+              <div className="py-12 text-center text-xs text-slate-500">
+                Click “Evaluate Live Preview” to test your cluster expression against live states.
               </div>
-              <div className="rounded-lg bg-slate-50 dark:bg-slate-950/60 p-3">
-                <div className="text-[10px] uppercase text-slate-500">Explanation</div>
-                <div className="mt-0.5 font-mono">{preview.explanation || '—'}</div>
-              </div>
-              <div>
-                <div className="mb-1.5 flex items-center justify-between">
-                  <span className="text-[10px] uppercase text-slate-500">Generated .cfg block</span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={stageDraftMutation.isPending}
-                      onClick={() => stageDraftMutation.mutate()}
-                      className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300"
-                    >
-                      <FilePlus2 className="h-3 w-3" aria-hidden="true" />
-                      Stage to Draft
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void copyCfg()}
-                      className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2 py-0.5 text-[11px]"
-                    >
-                      {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-                      {copied ? 'Copied' : 'Copy'}
-                    </button>
-                  </div>
+            ) : (
+              <div className="space-y-3 text-xs">
+                <div className="rounded-lg bg-slate-50 dark:bg-slate-950/60 p-3 font-mono">
+                  <div className="text-[10px] uppercase text-slate-500">Normalized Expression</div>
+                  <div className="mt-0.5">{preview.normalized}</div>
                 </div>
-                {draftMsg && (
-                  <div className="mb-2 rounded border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-700 dark:text-emerald-300">
-                    {draftMsg}{' '}
-                    <Link to="/config?section=drafts" className="underline font-semibold">
-                      Open Change Drafts
-                    </Link>
+                <div className="rounded-lg bg-slate-50 dark:bg-slate-950/60 p-3">
+                  <div className="text-[10px] uppercase text-slate-500">Explanation</div>
+                  <div className="mt-0.5 font-mono">{preview.explanation || '—'}</div>
+                </div>
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="text-[10px] uppercase text-slate-500">Generated .cfg block</span>
+                    <div className="flex items-center gap-1.5">
+                      {canEditConfig && (
+                        <button
+                          type="button"
+                          disabled={stageDraftMutation.isPending}
+                          onClick={() => stageDraftMutation.mutate()}
+                          className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300 disabled:opacity-50"
+                        >
+                          <FilePlus2 className="h-3 w-3" aria-hidden="true" />
+                          Stage to Draft
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void copyCfg()}
+                        className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2 py-0.5 text-[11px]"
+                      >
+                        {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                        {copied ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
                   </div>
-                )}
-                <pre className="overflow-x-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
-                  {preview.generated_cfg}
-                </pre>
+                  {copyError && (
+                    <div
+                      role="alert"
+                      className="mb-2 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-800 dark:text-amber-300"
+                    >
+                      {copyError}
+                    </div>
+                  )}
+                  {draftMsg && (
+                    <div
+                      role="status"
+                      className="mb-2 rounded border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-700 dark:text-emerald-300"
+                    >
+                      {draftMsg}{' '}
+                      <Link to="/config?section=drafts" className="underline font-semibold">
+                        Open Change Drafts
+                      </Link>
+                    </div>
+                  )}
+                  <pre className="overflow-x-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
+                    {preview.generated_cfg}
+                  </pre>
+                </div>
               </div>
-            </div>
-          )}
+            )}
+          </QueryStateGuard>
         </div>
       </div>
 
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
         <h2 className="mb-3 text-base font-semibold">Active Business Indicators ({bpServices.length})</h2>
-        {bpServices.length === 0 ? (
-          <p className="text-xs text-slate-500">No bp_rule services configured yet.</p>
-        ) : (
-          <div className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
-            {bpServices.map((svc) => (
-              <div key={`${svc.host_name}/${svc.description}`} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
-                <div>
-                  <span className="font-mono font-semibold">{svc.host_name}</span>
-                  <span className="text-slate-500"> / {svc.description}</span>
-                  {svc.bp_rule && (
-                    <div className="font-mono text-[11px] text-slate-500">{svc.bp_rule}</div>
-                  )}
+        <QueryStateGuard
+          isLoading={bpServicesQuery.isLoading}
+          isError={bpServicesQuery.isError}
+          error={bpServicesQuery.error}
+          hasData={bpServicesQuery.data !== undefined}
+          loadingLabel="Loading active business indicators…"
+          title="Unable to load active business indicators"
+          onRetry={() => void bpServicesQuery.refetch()}
+        >
+          {bpServices.length === 0 ? (
+            <p className="text-xs text-slate-500">No bp_rule services configured yet.</p>
+          ) : (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
+              {bpServices.map((svc) => (
+                <div key={`${svc.host_name}/${svc.description}`} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                  <div>
+                    <span className="font-mono font-semibold">{svc.host_name}</span>
+                    <span className="text-slate-500"> / {svc.description}</span>
+                    {svc.bp_rule && (
+                      <div className="font-mono text-[11px] text-slate-500">{svc.bp_rule}</div>
+                    )}
+                  </div>
+                  <StateBadge state={serviceStateName(svc.state)} />
                 </div>
-                <StateBadge state={serviceStateName(svc.state)} />
-              </div>
-            ))}
-          </div>
-        )}
+              ))}
+            </div>
+          )}
+        </QueryStateGuard>
       </div>
     </div>
   );

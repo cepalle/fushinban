@@ -8,7 +8,13 @@ import type { ObjectType } from '../api/types';
 import { api } from '../api/client';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { assertNever } from '../utils/assertNever';
-import { sanitizeCommandField } from '../utils/bulkActions';
+import {
+  buildAcknowledgeExpireCommand,
+  buildCustomNotificationCommand,
+  resolveDowntimePreset,
+  toLocalDateTimeInput,
+  validateFutureTimestamp,
+} from '../utils/commandBuilder';
 
 export type ModalKind = 'ack' | 'downtime' | 'comment' | 'passive' | 'custom_notification' | null;
 
@@ -23,13 +29,6 @@ interface Props {
 }
 
 type DowntimePreset = '0.5' | '2' | '6' | '24' | 'custom';
-
-function toLocalDateTimeInput(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
-    date.getHours(),
-  )}:${pad(date.getMinutes())}`;
-}
 
 export const CommandModal: React.FC<Props> = ({
   kind,
@@ -50,9 +49,9 @@ export const CommandModal: React.FC<Props> = ({
   const [broadcast, setBroadcast] = useState(false);
   const [forced, setForced] = useState(false);
   const [durationPreset, setDurationPreset] = useState<DowntimePreset>('2');
-  const [customStart, setCustomStart] = useState(() => toLocalDateTimeInput(new Date()));
+  const [customStart, setCustomStart] = useState(() => toLocalDateTimeInput(Date.now()));
   const [customEnd, setCustomEnd] = useState(() =>
-    toLocalDateTimeInput(new Date(Date.now() + 2 * 3600 * 1000)),
+    toLocalDateTimeInput(Date.now() + 2 * 3600 * 1000),
   );
   const [validationError, setValidationError] = useState('');
   const [exitCode, setExitCode] = useState(0);
@@ -66,27 +65,29 @@ export const CommandModal: React.FC<Props> = ({
       if (!kind) {
         throw new Error('CommandModal submitted without an active kind');
       }
+      const nowMs = Date.now();
       switch (kind) {
         case 'ack': {
           const note = comment || 'Acknowledged via NOC console';
           if (ackExpire.trim()) {
-            const expireDate = new Date(ackExpire);
-            if (Number.isNaN(expireDate.getTime()) || expireDate.getTime() <= Date.now()) {
-              throw new Error('Expiration time must be in the future.');
+            const cmd = buildAcknowledgeExpireCommand(
+              {
+                objectType,
+                hostName,
+                serviceDesc,
+                sticky,
+                notify,
+                persistent,
+                expireAt: ackExpire,
+                author,
+                comment: note,
+              },
+              nowMs,
+            );
+            if (!cmd.ok) {
+              throw new Error(cmd.error);
             }
-            const expUnix = Math.floor(expireDate.getTime() / 1000);
-            const stickyCode = sticky ? 2 : 1;
-            const notifyCode = notify ? 1 : 0;
-            const persistCode = persistent ? 1 : 0;
-            const safeAuthor = sanitizeCommandField(author) || 'console';
-            const safeComment = sanitizeCommandField(note) || 'Acknowledged via NOC console';
-            const safeHost = sanitizeCommandField(hostName);
-            const safeSvc = sanitizeCommandField(serviceDesc ?? '');
-            const line =
-              objectType === 'service' && safeSvc
-                ? `[${Math.floor(Date.now() / 1000)}] ACKNOWLEDGE_SVC_PROBLEM_EXPIRE;${safeHost};${safeSvc};${stickyCode};${notifyCode};${persistCode};${expUnix};${safeAuthor};${safeComment}`
-                : `[${Math.floor(Date.now() / 1000)}] ACKNOWLEDGE_HOST_PROBLEM_EXPIRE;${safeHost};${stickyCode};${notifyCode};${persistCode};${expUnix};${safeAuthor};${safeComment}`;
-            return api.sendRawCommand(line);
+            return api.sendRawCommand(cmd.value);
           }
           return api.acknowledge({
             object_type: objectType,
@@ -99,25 +100,17 @@ export const CommandModal: React.FC<Props> = ({
           });
         }
         case 'downtime': {
-          let start: Date;
-          let end: Date;
-          if (durationPreset === 'custom') {
-            start = new Date(customStart);
-            end = new Date(customEnd);
-            if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
-              throw new Error('End time must be after start time.');
-            }
-          } else {
-            start = new Date();
-            end = new Date(start.getTime() + Number(durationPreset) * 3600 * 1000);
+          const windowRes = resolveDowntimePreset(durationPreset, customStart, customEnd, nowMs);
+          if (!windowRes.ok) {
+            throw new Error(windowRes.error);
           }
           return api.scheduleDowntime({
             object_type: objectType,
             host_name: hostName,
             service_desc: serviceDesc,
             comment: comment || 'Scheduled maintenance',
-            start_time: start.toISOString(),
-            end_time: end.toISOString(),
+            start_time: windowRes.value.startTime,
+            end_time: windowRes.value.endTime,
           });
         }
         case 'comment':
@@ -129,19 +122,22 @@ export const CommandModal: React.FC<Props> = ({
             persistent,
           });
         case 'custom_notification': {
-          const safeComment = sanitizeCommandField(comment);
-          if (!safeComment) {
-            throw new Error('Comment is required for custom notifications.');
+          const cmd = buildCustomNotificationCommand(
+            {
+              objectType,
+              hostName,
+              serviceDesc,
+              broadcast,
+              forced,
+              author,
+              comment,
+            },
+            nowMs,
+          );
+          if (!cmd.ok) {
+            throw new Error(cmd.error);
           }
-          const opts = (broadcast ? 1 : 0) | (forced ? 2 : 0);
-          const safeAuthor = sanitizeCommandField(author) || 'console';
-          const safeHost = sanitizeCommandField(hostName);
-          const safeSvc = sanitizeCommandField(serviceDesc ?? '');
-          const line =
-            objectType === 'service' && safeSvc
-              ? `[${Math.floor(Date.now() / 1000)}] SEND_CUSTOM_SVC_NOTIFICATION;${safeHost};${safeSvc};${opts};${safeAuthor};${safeComment}`
-              : `[${Math.floor(Date.now() / 1000)}] SEND_CUSTOM_HOST_NOTIFICATION;${safeHost};${opts};${safeAuthor};${safeComment}`;
-          return api.sendRawCommand(line);
+          return api.sendRawCommand(cmd.value);
         }
         case 'passive':
           return api.submitPassive({
@@ -168,18 +164,18 @@ export const CommandModal: React.FC<Props> = ({
   const submit = (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setValidationError('');
+    const nowMs = Date.now();
     if (kind === 'downtime' && durationPreset === 'custom') {
-      const start = new Date(customStart);
-      const end = new Date(customEnd);
-      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
-        setValidationError('End time must be after start time.');
+      const res = resolveDowntimePreset('custom', customStart, customEnd, nowMs);
+      if (!res.ok) {
+        setValidationError(res.error);
         return;
       }
     }
     if (kind === 'ack' && ackExpire.trim()) {
-      const expireDate = new Date(ackExpire);
-      if (Number.isNaN(expireDate.getTime()) || expireDate.getTime() <= Date.now()) {
-        setValidationError('Expiration time must be in the future.');
+      const res = validateFutureTimestamp(ackExpire, nowMs);
+      if (!res.ok) {
+        setValidationError(res.error);
         return;
       }
     }

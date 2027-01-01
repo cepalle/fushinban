@@ -484,23 +484,15 @@ func (d *Daemon) applyPingOutcomes(outcomes []pingOutcome) (leaderEpoch int64, f
 	leaderEpoch = d.leaderEpoch.Load()
 
 	// Expire passive DMZ satellites whose outbound check-in heartbeat has gone stale.
-	passiveExpiry := max(time.Duration(d.opts.MaxMissed)*d.opts.HeartbeatInterval, 15*time.Second)
-	for _, sat := range d.satellites {
-		if !sat.cfg.Passive {
-			continue
-		}
-		limit := passiveExpiry
-		if sat.cfg.DataTimeout > limit {
-			limit = sat.cfg.DataTimeout
-		}
-		if sat.healthy && !sat.info.LastHeartbeat.IsZero() && now.Sub(sat.info.LastHeartbeat) > limit {
-			sat.healthy = false
-			sat.healthyStreak = 0
-			sat.missed = d.opts.MaxMissed
+	satsSnap := snapshotSatStates(d.satellites)
+	satsSnap, expiredEvents := expirePassiveSatellites(satsSnap, d.opts.MaxMissed, d.opts.HeartbeatInterval, now)
+	for _, ev := range expiredEvents {
+		if sat, ok := d.satellites[ev.satellite]; ok {
+			*sat = satsSnap[ev.satellite]
 		}
 	}
+	pingEvents = append(pingEvents, expiredEvents...)
 
-	satsSnap := snapshotSatStates(d.satellites)
 	nextSats, failover, failoverEvents := evaluateFailover(satsSnap, d.cfg, d.opts.MaxMissed)
 	for _, ev := range failoverEvents {
 		if sat, ok := d.satellites[ev.name]; ok {

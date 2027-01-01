@@ -23,6 +23,7 @@ import (
 	"github.com/cepalle/fushinban/internal/outputcodec"
 	"github.com/cepalle/fushinban/internal/queryhandler"
 	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/sla"
 	"github.com/cepalle/fushinban/internal/store"
 )
 
@@ -119,7 +120,7 @@ type Daemon struct {
 	store           store.Store
 	client          *rpc.Client
 	startedAt       time.Time
-	slaNext         slaObjectConfig // where EvaluateSLAOnce goes on; it does not run twice at the same time
+	slaNext         sla.ConfiguredTarget // where EvaluateSLAOnce goes on; it does not run twice at the same time
 
 	mu                sync.RWMutex
 	active            bool

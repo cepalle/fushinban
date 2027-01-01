@@ -738,3 +738,119 @@ func TestPlanClaimOutcomes(t *testing.T) {
 		})
 	}
 }
+
+func TestPartitionReplayedResults(t *testing.T) {
+	leasedAt := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	skew := 5 * time.Second
+
+	inflight := map[string]*inflightLease{
+		"req-svc": {
+			req:      domain.CheckRequest{ID: "req-svc", ObjectType: domain.ObjectService, HostName: "h1", ServiceDesc: "HTTP"},
+			leasedAt: leasedAt,
+		},
+		"req-host": {
+			req:      domain.CheckRequest{ID: "req-host", ObjectType: domain.ObjectHost, HostName: "h1"},
+			leasedAt: leasedAt,
+		},
+		"req-nil": nil,
+	}
+
+	reqIDs := func(rs []domain.CheckResult) []string {
+		out := make([]string, len(rs))
+		for i, r := range rs {
+			out[i] = r.RequestID
+		}
+		return out
+	}
+
+	tests := []struct {
+		name       string
+		results    []domain.CheckResult
+		wantOnTime []string
+		wantLate   []string
+	}{
+		{
+			name:       "empty results returns nil slices",
+			results:    nil,
+			wantOnTime: nil,
+			wantLate:   nil,
+		},
+		{
+			name: "passive check without lease is always onTime and normalizes empty ObjectType to service",
+			results: []domain.CheckResult{
+				{RequestID: "passive-1", HostName: "h1", ServiceDesc: "HTTP", Passive: true, CheckTime: leasedAt.Add(-time.Hour)},
+			},
+			wantOnTime: []string{"passive-1"},
+			wantLate:   nil,
+		},
+		{
+			name: "matching active host and service leases including exact skew boundary are onTime",
+			results: []domain.CheckResult{
+				{RequestID: "req-host", ObjectType: domain.ObjectHost, HostName: "h1", CheckTime: leasedAt},
+				{RequestID: "req-svc", ObjectType: "", HostName: "h1", ServiceDesc: "HTTP", CheckTime: leasedAt.Add(-skew)},
+			},
+			wantOnTime: []string{"req-host", "req-svc"},
+			wantLate:   nil,
+		},
+		{
+			name: "check time older than leasedAt minus clockSkew is late",
+			results: []domain.CheckResult{
+				{RequestID: "req-svc", ObjectType: domain.ObjectService, HostName: "h1", ServiceDesc: "HTTP", CheckTime: leasedAt.Add(-skew - time.Nanosecond)},
+			},
+			wantOnTime: nil,
+			wantLate:   []string{"req-svc"},
+		},
+		{
+			name: "request ID reuse mismatch on ObjectType, HostName, ServiceDesc, missing or nil lease is late",
+			results: []domain.CheckResult{
+				{RequestID: "req-host", ObjectType: domain.ObjectService, HostName: "h1", CheckTime: leasedAt},
+				{RequestID: "req-svc", ObjectType: domain.ObjectService, HostName: "h2", ServiceDesc: "HTTP", CheckTime: leasedAt},
+				{RequestID: "req-svc", ObjectType: domain.ObjectService, HostName: "h1", ServiceDesc: "SSH", CheckTime: leasedAt},
+				{RequestID: "req-missing", ObjectType: domain.ObjectService, HostName: "h1", ServiceDesc: "HTTP", CheckTime: leasedAt},
+				{RequestID: "req-nil", ObjectType: domain.ObjectService, HostName: "h1", ServiceDesc: "HTTP", CheckTime: leasedAt},
+			},
+			wantOnTime: nil,
+			wantLate:   []string{"req-host", "req-svc", "req-svc", "req-missing", "req-nil"},
+		},
+		{
+			name: "mixed batch preserves relative order in both partitions",
+			results: []domain.CheckResult{
+				{RequestID: "late-1", HostName: "h1", ServiceDesc: "HTTP", CheckTime: leasedAt},
+				{RequestID: "req-svc", HostName: "h1", ServiceDesc: "HTTP", CheckTime: leasedAt},
+				{RequestID: "late-2", ObjectType: domain.ObjectHost, HostName: "h1", CheckTime: leasedAt},
+				{RequestID: "req-host", ObjectType: domain.ObjectHost, HostName: "h1", CheckTime: leasedAt.Add(time.Second)},
+			},
+			wantOnTime: []string{"req-svc", "req-host"},
+			wantLate:   []string{"late-1", "late-2"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := slices.Clone(tc.results)
+			onTime, late := partitionReplayedResults(tc.results, inflight, skew)
+			if !slices.Equal(reqIDs(onTime), tc.wantOnTime) {
+				t.Fatalf("onTime = %v, want %v", reqIDs(onTime), tc.wantOnTime)
+			}
+			if !slices.Equal(reqIDs(late), tc.wantLate) {
+				t.Fatalf("late = %v, want %v", reqIDs(late), tc.wantLate)
+			}
+			// Input slice elements must not be mutated (e.g. ObjectType normalization stays in outputs).
+			for i := range orig {
+				if tc.results[i].ObjectType != orig[i].ObjectType {
+					t.Fatalf("input results[%d].ObjectType mutated: got %q, want %q", i, tc.results[i].ObjectType, orig[i].ObjectType)
+				}
+			}
+			for _, r := range onTime {
+				if r.ObjectType != domain.ObjectHost && r.ObjectType != domain.ObjectService {
+					t.Fatalf("unnormalized ObjectType in onTime: %q", r.ObjectType)
+				}
+			}
+			for _, r := range late {
+				if r.ObjectType != domain.ObjectHost && r.ObjectType != domain.ObjectService {
+					t.Fatalf("unnormalized ObjectType in late: %q", r.ObjectType)
+				}
+			}
+		})
+	}
+}

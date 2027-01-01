@@ -5,6 +5,7 @@ package arbiter
 import (
 	"encoding/json"
 	"maps"
+	"net/http"
 	"net/url"
 	"slices"
 	"sort"
@@ -379,6 +380,132 @@ func applySatellitePingOutcome(prev satState, oc pingOutcome, maxMissed int, now
 		seenLeaderEpoch: oc.resp.LeaderEpoch,
 		seenSchedEpoch:  oc.resp.SchedulerEpoch,
 	}
+}
+
+// checkinDecision is the pure validation and state transition result for a passive
+// DMZ Poller or Reactionner outbound check-in.
+type checkinDecision struct {
+	state      satState
+	event      satPingEvent
+	httpStatus int
+	errMsg     string
+}
+
+// applySatelliteCheckin validates a passive DMZ satellite check-in and computes its next
+// satState without mutating prev. It enforces passive poller/reactionner eligibility,
+// non-empty role match, authoritative prev.cfg field preservation, restart/boot-ID detection,
+// and primaryFailbackHysteresis matching evaluateFailover invariants.
+func applySatelliteCheckin(prev satState, req rpc.SatelliteCheckinRequest, now time.Time) checkinDecision {
+	if !prev.cfg.Passive || (prev.cfg.Role != domain.RolePoller && prev.cfg.Role != domain.RoleReactionner) {
+		return checkinDecision{
+			state:      prev,
+			httpStatus: http.StatusForbidden,
+			errMsg:     "satellite is not configured as a passive poller or reactionner",
+		}
+	}
+	if req.Info.Role == "" || req.Info.Role != prev.cfg.Role {
+		return checkinDecision{
+			state:      prev,
+			httpStatus: http.StatusBadRequest,
+			errMsg:     "satellite role mismatch",
+		}
+	}
+
+	next := prev
+	wasUnhealthy := !prev.healthy
+	var reqBootID string
+	if !req.Info.StartedAt.IsZero() {
+		reqBootID = req.Info.StartedAt.UTC().Format(time.RFC3339Nano)
+	}
+	restarted := (prev.bootID != "" && reqBootID != "" && prev.bootID != reqBootID) ||
+		(!prev.info.StartedAt.IsZero() && !req.Info.StartedAt.IsZero() && !prev.info.StartedAt.Equal(req.Info.StartedAt)) ||
+		(prev.pushed != nil && prev.pushed.hash != "" && req.ConfigHash == "") ||
+		(prev.configHash != "" && req.ConfigHash == "")
+	if reqBootID != "" {
+		next.bootID = reqBootID
+	}
+
+	next.healthy = true
+	next.everHealthy = true
+	next.missed = 0
+	next.healthyStreak++
+	if !next.cfg.Spare && !next.active && next.healthyStreak >= primaryFailbackHysteresis {
+		next.active = true
+	}
+	next.working = req.Info.Active
+
+	info := req.Info
+	info.Name = next.cfg.Name
+	info.Role = next.cfg.Role
+	info.Realm = next.cfg.Realm
+	info.Address = next.cfg.Address
+	info.Port = next.cfg.Port
+	info.Spare = next.cfg.Spare
+	info.Active = next.active
+	info.Healthy = true
+	info.LastHeartbeat = now
+	info.Stats.MissedHeartbeats = 0
+	next.info = info
+	next.configHash = req.ConfigHash
+
+	var ev satPingEvent
+	if wasUnhealthy || restarted {
+		if restarted {
+			ev = satPingEvent{
+				kind:      satPingEventRestarted,
+				satellite: prev.cfg.Name,
+				role:      prev.cfg.Role,
+				bootID:    reqBootID,
+			}
+		}
+		next.clearPushed()
+	}
+
+	return checkinDecision{
+		state:      next,
+		event:      ev,
+		httpStatus: http.StatusOK,
+	}
+}
+
+// expirePassiveSatellites marks passive DMZ satellites unhealthy when their last outbound
+// check-in heartbeat is older than max(maxMissed*hbInterval, 15s, sat.cfg.DataTimeout).
+// It does not mutate sats and emits deterministic satPingEventUnreachable events sorted by name.
+func expirePassiveSatellites(sats map[string]satState, maxMissed int, hbInterval time.Duration, now time.Time) (next map[string]satState, events []satPingEvent) {
+	next = maps.Clone(sats)
+	if len(sats) == 0 {
+		return next, nil
+	}
+
+	passiveExpiry := max(time.Duration(maxMissed)*hbInterval, 15*time.Second)
+	names := make([]string, 0, len(sats))
+	for name := range sats {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		sat := next[name]
+		if !sat.cfg.Passive {
+			continue
+		}
+		limit := max(passiveExpiry, sat.cfg.DataTimeout)
+		if sat.healthy && !sat.info.LastHeartbeat.IsZero() && now.Sub(sat.info.LastHeartbeat) > limit {
+			sat.healthy = false
+			sat.healthyStreak = 0
+			sat.missed = maxMissed
+			sat.info.Healthy = false
+			sat.info.Stats.MissedHeartbeats = maxMissed
+			next[name] = sat
+			events = append(events, satPingEvent{
+				kind:      satPingEventUnreachable,
+				satellite: sat.cfg.Name,
+				role:      sat.cfg.Role,
+				missed:    sat.missed,
+			})
+		}
+	}
+	return next, events
 }
 
 func normalizedRealm(cfg *config.CompiledConfig, realm string) string {

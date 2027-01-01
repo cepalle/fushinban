@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { requestJson, requestValidated } from './client';
+import { buildQuery, requestJson, requestValidated } from './client';
 import type { components } from './openapi.generated';
 import {
   ApplyConfigDraftResponseSchema,
@@ -204,17 +204,15 @@ export const enterpriseApi = {
     warning_margin_pct?: number;
     include_soft?: boolean;
   }): Promise<SLAComplianceResponse> => {
-    const qs = new URLSearchParams();
-    if (params.from) qs.set('from', params.from);
-    if (params.window) qs.set('window', params.window);
-    if (params.target_pct !== undefined) qs.set('target_pct', String(params.target_pct));
-    if (params.warning_margin_pct !== undefined) {
-      qs.set('warning_margin_pct', String(params.warning_margin_pct));
-    }
-    if (params.include_soft) qs.set('include_soft', 'true');
-    const s = qs.toString();
+    const qs = buildQuery({
+      from: params.from,
+      window: params.window,
+      target_pct: params.target_pct,
+      warning_margin_pct: params.warning_margin_pct,
+      include_soft: params.include_soft,
+    });
     return requestValidated(
-      `/api/v1/reports/sla-compliance${s ? `?${s}` : ''}`,
+      `/api/v1/reports/sla-compliance${qs ? `?${qs}` : ''}`,
       SLAComplianceResponseSchema,
     );
   },
@@ -223,22 +221,22 @@ export const enterpriseApi = {
     host?: string;
     service?: string;
   }): Promise<SLATrendResponse> => {
-    const qs = new URLSearchParams();
-    if (params.window) qs.set('window', params.window);
-    if (params.host) qs.set('host', params.host);
-    if (params.service) qs.set('service', params.service);
-    const s = qs.toString();
+    const qs = buildQuery({
+      window: params.window,
+      host: params.host,
+      service: params.service,
+    });
     return requestValidated(
-      `/api/v1/reports/sla-trend${s ? `?${s}` : ''}`,
+      `/api/v1/reports/sla-trend${qs ? `?${qs}` : ''}`,
       SLATrendResponseSchema,
     );
   },
   listViews: (params?: { kind?: SavedViewKind; team?: string }): Promise<SavedView[]> => {
-    const qs = new URLSearchParams();
-    if (params?.kind) qs.set('kind', params.kind);
-    if (params?.team) qs.set('team', params.team);
-    const s = qs.toString();
-    return requestValidated(`/api/v1/views${s ? `?${s}` : ''}`, SavedViewListSchema);
+    const qs = buildQuery({
+      kind: params?.kind,
+      team: params?.team,
+    });
+    return requestValidated(`/api/v1/views${qs ? `?${qs}` : ''}`, SavedViewListSchema);
   },
   defaultView: (): Promise<DefaultSavedViewResponse> =>
     requestValidated('/api/v1/views/default', DefaultSavedViewResponseSchema),
@@ -259,8 +257,10 @@ export const enterpriseApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  weather: (groupBy: WeatherGroupBy): Promise<WeatherResponse> =>
-    requestValidated(`/api/v1/weather?group_by=${encodeURIComponent(groupBy)}`, WeatherResponseSchema),
+  weather: (groupBy: WeatherGroupBy): Promise<WeatherResponse> => {
+    const qs = buildQuery({ group_by: groupBy });
+    return requestValidated(`/api/v1/weather${qs ? `?${qs}` : ''}`, WeatherResponseSchema);
+  },
   events: (params: {
     kind?: string;
     state?: string;
@@ -269,15 +269,15 @@ export const enterpriseApi = {
     limit?: number;
     cursor?: string;
   }): Promise<EventConsoleResponse> => {
-    const qs = new URLSearchParams();
-    if (params.kind) qs.set('kind', params.kind);
-    if (params.state) qs.set('state', params.state);
-    if (params.q) qs.set('q', params.q);
-    if (params.unhandled) qs.set('unhandled', 'true');
-    if (params.limit) qs.set('limit', String(params.limit));
-    if (params.cursor) qs.set('cursor', params.cursor);
-    const s = qs.toString();
-    return requestValidated(`/api/v1/events${s ? `?${s}` : ''}`, EventConsoleResponseSchema);
+    const qs = buildQuery({
+      kind: params.kind,
+      state: params.state,
+      q: params.q,
+      unhandled: params.unhandled,
+      limit: params.limit || undefined,
+      cursor: params.cursor,
+    });
+    return requestValidated(`/api/v1/events${qs ? `?${qs}` : ''}`, EventConsoleResponseSchema);
   },
   previewBPRule: (payload: Schemas['BPRulePreviewRequest']): Promise<BPRulePreviewResponse> =>
     requestValidated('/api/v1/bp-rules/preview', BPRulePreviewResponseSchema, {
@@ -299,22 +299,23 @@ export const enterpriseApi = {
     host?: string;
     service?: string;
   }): Promise<ObjectProvenance> => {
-    const qs = new URLSearchParams({ type: params.type });
-    if (params.name) qs.set('name', params.name);
-    if (params.host) qs.set('host', params.host);
-    if (params.service) qs.set('service', params.service);
-    return requestValidated(`/api/v1/config/provenance?${qs.toString()}`, ObjectProvenanceSchema);
+    const qs = buildQuery({
+      type: params.type,
+      name: params.name,
+      host: params.host,
+      service: params.service,
+    });
+    return requestValidated(`/api/v1/config/provenance?${qs}`, ObjectProvenanceSchema);
   },
   renderConfigBlock: (payload: Schemas['RenderConfigBlockRequest']): Promise<RenderBlockResponse> =>
     requestValidated('/api/v1/config/render-block', RenderBlockResponseSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  listConfigDrafts: (status?: string): Promise<ConfigDraft[]> =>
-    requestValidated(
-      `/api/v1/config/drafts${status ? `?status=${encodeURIComponent(status)}` : ''}`,
-      ConfigDraftListSchema,
-    ),
+  listConfigDrafts: (status?: string): Promise<ConfigDraft[]> => {
+    const qs = buildQuery({ status });
+    return requestValidated(`/api/v1/config/drafts${qs ? `?${qs}` : ''}`, ConfigDraftListSchema);
+  },
   createConfigDraft: (
     payload: Omit<Schemas['CreateConfigDraftRequest'], 'changes'> & {
       changes: ConfigDraftChange[];
@@ -358,11 +359,10 @@ export const enterpriseApi = {
     ),
   listSources: (): Promise<SourceListItem[]> =>
     requestValidated('/api/v1/sources', SourceListSchema),
-  listSourceRuns: (source?: string): Promise<CollectorRun[]> =>
-    requestValidated(
-      `/api/v1/sources/runs${source ? `?source=${encodeURIComponent(source)}` : ''}`,
-      CollectorRunListSchema,
-    ),
+  listSourceRuns: (source?: string): Promise<CollectorRun[]> => {
+    const qs = buildQuery({ source });
+    return requestValidated(`/api/v1/sources/runs${qs ? `?${qs}` : ''}`, CollectorRunListSchema);
+  },
   runSource: (name: string): Promise<SourceSyncOutcome> =>
     requestValidated(`/api/v1/sources/${encodeURIComponent(name)}/run`, SourceSyncOutcomeSchema, {
       method: 'POST',

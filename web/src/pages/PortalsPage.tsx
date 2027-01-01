@@ -13,10 +13,24 @@ import {
   type ShareAccess,
   type ShareScope,
 } from '../api/enterprise';
+import { queryKeys } from '../api/queryKeys';
 import type { AuthUser } from '../api/types';
 import { PortalDashboard } from '../components/portal/PortalDashboard';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { assertNever } from '../utils/assertNever';
+
+function isSavedViewKind(value: string): value is SavedViewKind {
+  return value === 'portal' || value === 'weather' || value === 'events' || value === 'list';
+}
+
+function isShareScope(value: string): value is ShareScope {
+  return value === 'private' || value === 'groups' || value === 'all';
+}
+
+function isShareAccess(value: string): value is ShareAccess {
+  return value === 'view' || value === 'edit';
+}
 
 function launchPathFor(view: SavedView): string {
   const f = view.filters;
@@ -34,18 +48,38 @@ function launchPathFor(view: SavedView): string {
       return `/services${suffix}`;
     case 'portal':
       return `/portals?view=${encodeURIComponent(view.id)}`;
+    default:
+      return assertNever(view.kind, 'PortalsPage SavedViewKind');
+  }
+}
+
+function shareAccessLabel(access: ShareAccess): string {
+  switch (access) {
+    case 'view':
+      return 'view';
+    case 'edit':
+      return 'edit';
+    default:
+      return assertNever(access, 'PortalsPage ShareAccess');
   }
 }
 
 function shareBadgeText(view: SavedView): string {
-  const scope = view.share_scope ?? (view.shared ? 'all' : 'private');
-  if (scope === 'private') return 'Private';
-  const access = view.share_access === 'edit' ? 'edit' : 'view';
-  if (scope === 'groups') {
-    const groups = (view.share_groups ?? []).join(', ');
-    return `Groups: ${groups || 'team'} (${access})`;
+  const scope: ShareScope = view.share_scope ?? (view.shared ? 'all' : 'private');
+  const access: ShareAccess = view.share_access ?? 'view';
+  const accessText = shareAccessLabel(access);
+  switch (scope) {
+    case 'private':
+      return 'Private';
+    case 'groups': {
+      const groups = (view.share_groups ?? []).join(', ');
+      return `Groups: ${groups || 'team'} (${accessText})`;
+    }
+    case 'all':
+      return `All teams (${accessText})`;
+    default:
+      return assertNever(scope, 'PortalsPage ShareScope');
   }
-  return `All teams (${access})`;
 }
 
 export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
@@ -65,7 +99,7 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
   const query = useQuery({
-    queryKey: ['saved-views'],
+    queryKey: queryKeys.savedViews,
     queryFn: () => enterpriseApi.listViews(),
   });
 
@@ -99,7 +133,7 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       setShareGroupsInput('');
       setDefaultForTeam(false);
       setNotice({ kind: 'success', message: 'Portal / view saved.' });
-      void qc.invalidateQueries({ queryKey: ['saved-views'] });
+      void qc.invalidateQueries({ queryKey: queryKeys.savedViews });
       if (created.kind === 'portal') {
         setSearchParams({ view: created.id }, { replace: true });
       }
@@ -114,7 +148,7 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       enterpriseApi.updateView(id, { layout: { widgets } }),
     onSuccess: () => {
       setNotice({ kind: 'success', message: 'Portal widget layout saved.' });
-      void qc.invalidateQueries({ queryKey: ['saved-views'] });
+      void qc.invalidateQueries({ queryKey: queryKeys.savedViews });
     },
     onError: (err) => {
       setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Failed to save layout' });
@@ -126,7 +160,7 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     onSuccess: (_res, id) => {
       if (activeViewId === id) setSearchParams({}, { replace: true });
       setNotice({ kind: 'success', message: 'View removed.' });
-      void qc.invalidateQueries({ queryKey: ['saved-views'] });
+      void qc.invalidateQueries({ queryKey: queryKeys.savedViews });
     },
     onError: (err) => {
       setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Delete failed' });
@@ -175,7 +209,7 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             )}
           </div>
           <PortalDashboard
-            key={activePortal.id + ':' + activePortal.updated_at}
+            key={activePortal.id}
             view={activePortal}
             canEdit={canEditView(activePortal)}
             saving={saveLayoutMutation.isPending}
@@ -204,7 +238,9 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <select
           aria-label="View kind"
           value={kind}
-          onChange={(e) => setKind(e.target.value as SavedViewKind)}
+          onChange={(e) => {
+            if (isSavedViewKind(e.target.value)) setKind(e.target.value);
+          }}
           className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
         >
           <option value="portal">Multi-Widget Portal</option>
@@ -245,7 +281,9 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <select
           aria-label="Share scope"
           value={shareScope}
-          onChange={(e) => setShareScope(e.target.value as ShareScope)}
+          onChange={(e) => {
+            if (isShareScope(e.target.value)) setShareScope(e.target.value);
+          }}
           className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
         >
           <option value="private">Private (only me)</option>
@@ -267,7 +305,9 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <select
           aria-label="Share access"
           value={shareAccess}
-          onChange={(e) => setShareAccess(e.target.value as ShareAccess)}
+          onChange={(e) => {
+            if (isShareAccess(e.target.value)) setShareAccess(e.target.value);
+          }}
           disabled={shareScope === 'private'}
           className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs disabled:opacity-50"
         >

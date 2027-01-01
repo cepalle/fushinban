@@ -89,12 +89,18 @@ type Server struct {
 	authStore            store.AuthStore
 	stateStore           store.StateStore
 	historyStore         store.HistoryStore
+	historyKeysetStore   store.HistoryKeysetStore
 	perfdataStore        store.PerfdataStore
 	opStore              store.OperationStore
 	discoveryStore       store.DiscoveryStore
 	contactDTStore       store.ContactDowntimeStore
 	configRevStore       store.ConfigRevisionStore
 	maintStore           store.MaintenanceStore
+	savedViewStore       store.SavedViewStore
+	slaRollupStore       store.SLARollupStore
+	configDraftStore     store.ConfigDraftStore
+	collectorRunStore    store.CollectorRunStore
+	delegationStore      store.UserDelegationStore
 	retentionPolicy      store.RetentionPolicy
 	dictStore            store.OutputDictionaryStore
 	packs                *packs.Registry
@@ -395,6 +401,7 @@ func NewServer(opts Options) *Server {
 	if st != nil {
 		s.stateStore = st
 		s.historyStore = st
+		s.historyKeysetStore = st
 		s.perfdataStore = st
 		s.opStore = st
 		s.discoveryStore = st
@@ -402,6 +409,15 @@ func NewServer(opts Options) *Server {
 		s.configRevStore = st
 		s.maintStore = st
 		s.dictStore = st
+		s.savedViewStore = st
+		s.slaRollupStore = st
+		s.configDraftStore = st
+		s.collectorRunStore = st
+	}
+	if authSt != nil {
+		if ds, ok := authSt.(store.UserDelegationStore); ok {
+			s.delegationStore = ds
+		}
 	}
 
 	if !isNilInterface(opts.Broker) {

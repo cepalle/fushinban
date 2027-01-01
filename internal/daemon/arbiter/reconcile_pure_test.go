@@ -4,6 +4,8 @@ package arbiter
 
 import (
 	"errors"
+	"maps"
+	"net/http"
 	"reflect"
 	"slices"
 	"testing"
@@ -1287,4 +1289,341 @@ func TestCommitPhase2Caches_ReloadAndStepDown(t *testing.T) {
 			t.Fatalf("unexpected committed caches: placement=%+v peerCache=%+v", d.placement, d.peerCache)
 		}
 	})
+}
+
+func TestApplySatelliteCheckin(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	boot1 := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	boot2 := time.Date(2027, 1, 1, 11, 55, 0, 0, time.UTC)
+	prevPushed := &pushedConfig{hash: "h-1", peersHash: "p-1", active: true}
+
+	passivePollerCfg := domain.SatelliteConfig{
+		Name: "poller-dmz", Role: domain.RolePoller, Realm: "DMZ", Address: "10.9.0.1", Port: 7771, Passive: true, Spare: false,
+	}
+	passiveSpareCfg := domain.SatelliteConfig{
+		Name: "poller-dmz-spare", Role: domain.RolePoller, Realm: "DMZ", Address: "10.9.0.2", Port: 7771, Passive: true, Spare: true,
+	}
+	passiveReactCfg := domain.SatelliteConfig{
+		Name: "react-dmz", Role: domain.RoleReactionner, Realm: "DMZ", Address: "10.9.0.3", Port: 7769, Passive: true, Spare: false,
+	}
+
+	tests := []struct {
+		name           string
+		prev           satState
+		req            rpc.SatelliteCheckinRequest
+		wantStatus     int
+		wantErr        bool
+		wantActive     bool
+		wantHealthy    bool
+		wantStreak     int
+		wantMissed     int
+		wantPushedNil  bool
+		wantEventKind  satPingEventKind
+		wantBootID     string
+		wantConfigHash string
+	}{
+		{
+			name: "rejects non-passive poller with 403",
+			prev: satState{
+				cfg: domain.SatelliteConfig{Name: "p1", Role: domain.RolePoller, Passive: false},
+			},
+			req:        rpc.SatelliteCheckinRequest{Info: domain.DaemonInfo{Name: "p1", Role: domain.RolePoller}},
+			wantStatus: http.StatusForbidden,
+			wantErr:    true,
+		},
+		{
+			name: "rejects passive scheduler with 403",
+			prev: satState{
+				cfg: domain.SatelliteConfig{Name: "s1", Role: domain.RoleScheduler, Passive: true},
+			},
+			req:        rpc.SatelliteCheckinRequest{Info: domain.DaemonInfo{Name: "s1", Role: domain.RoleScheduler}},
+			wantStatus: http.StatusForbidden,
+			wantErr:    true,
+		},
+		{
+			name:       "rejects empty role with 400",
+			prev:       satState{cfg: passivePollerCfg},
+			req:        rpc.SatelliteCheckinRequest{Info: domain.DaemonInfo{Name: "poller-dmz", Role: ""}},
+			wantStatus: http.StatusBadRequest,
+			wantErr:    true,
+		},
+		{
+			name:       "rejects mismatched role with 400",
+			prev:       satState{cfg: passivePollerCfg},
+			req:        rpc.SatelliteCheckinRequest{Info: domain.DaemonInfo{Name: "poller-dmz", Role: domain.RoleReactionner}},
+			wantStatus: http.StatusBadRequest,
+			wantErr:    true,
+		},
+		{
+			name: "recovering inactive primary holds active=false on 1st checkin and preserves authoritative cfg",
+			prev: satState{
+				cfg: passivePollerCfg, healthy: false, everHealthy: true, active: false, healthyStreak: 0, missed: 3, pushed: prevPushed,
+			},
+			req: rpc.SatelliteCheckinRequest{
+				Info: domain.DaemonInfo{
+					Name: "poller-dmz", Role: domain.RolePoller, Realm: "SPOOF", Address: "192.0.2.99", Port: 9999, Spare: true,
+					StartedAt: boot1, Active: false, Stats: domain.DaemonStats{ChecksExecuted: 7, MissedHeartbeats: 5},
+				},
+				ConfigHash: "h-1",
+			},
+			wantStatus:     http.StatusOK,
+			wantActive:     false,
+			wantHealthy:    true,
+			wantStreak:     1,
+			wantMissed:     0,
+			wantPushedNil:  true,
+			wantEventKind:  satPingEventNone,
+			wantBootID:     boot1.UTC().Format(time.RFC3339Nano),
+			wantConfigHash: "h-1",
+		},
+		{
+			name: "recovering inactive primary activates on 2nd checkin reaching primaryFailbackHysteresis",
+			prev: satState{
+				cfg: passivePollerCfg, healthy: true, everHealthy: true, active: false, healthyStreak: 1,
+				bootID: boot1.UTC().Format(time.RFC3339Nano), configHash: "h-1",
+				info: domain.DaemonInfo{StartedAt: boot1},
+			},
+			req: rpc.SatelliteCheckinRequest{
+				Info:       domain.DaemonInfo{Name: "poller-dmz", Role: domain.RolePoller, StartedAt: boot1},
+				ConfigHash: "h-1",
+			},
+			wantStatus:     http.StatusOK,
+			wantActive:     true,
+			wantHealthy:    true,
+			wantStreak:     2,
+			wantMissed:     0,
+			wantPushedNil:  true,
+			wantEventKind:  satPingEventNone,
+			wantBootID:     boot1.UTC().Format(time.RFC3339Nano),
+			wantConfigHash: "h-1",
+		},
+		{
+			name: "passive spare does not self-activate on checkin even past hysteresis",
+			prev: satState{
+				cfg: passiveSpareCfg, healthy: true, everHealthy: true, active: false, healthyStreak: 5,
+				bootID: boot1.UTC().Format(time.RFC3339Nano), configHash: "h-1", pushed: prevPushed,
+				info: domain.DaemonInfo{StartedAt: boot1},
+			},
+			req: rpc.SatelliteCheckinRequest{
+				Info:       domain.DaemonInfo{Name: "poller-dmz-spare", Role: domain.RolePoller, StartedAt: boot1},
+				ConfigHash: "h-1",
+			},
+			wantStatus:     http.StatusOK,
+			wantActive:     false,
+			wantHealthy:    true,
+			wantStreak:     6,
+			wantMissed:     0,
+			wantPushedNil:  false,
+			wantEventKind:  satPingEventNone,
+			wantBootID:     boot1.UTC().Format(time.RFC3339Nano),
+			wantConfigHash: "h-1",
+		},
+		{
+			name: "passive reactionner restart detected via changed StartedAt emits restarted event and clears pushed",
+			prev: satState{
+				cfg: passiveReactCfg, healthy: true, everHealthy: true, active: true, healthyStreak: 4,
+				bootID: boot1.UTC().Format(time.RFC3339Nano), configHash: "h-1", pushed: prevPushed,
+				info: domain.DaemonInfo{StartedAt: boot1},
+			},
+			req: rpc.SatelliteCheckinRequest{
+				Info:       domain.DaemonInfo{Name: "react-dmz", Role: domain.RoleReactionner, StartedAt: boot2, Active: true},
+				ConfigHash: "h-1",
+			},
+			wantStatus:     http.StatusOK,
+			wantActive:     true,
+			wantHealthy:    true,
+			wantStreak:     5,
+			wantMissed:     0,
+			wantPushedNil:  true,
+			wantEventKind:  satPingEventRestarted,
+			wantBootID:     boot2.UTC().Format(time.RFC3339Nano),
+			wantConfigHash: "h-1",
+		},
+		{
+			name: "restart detected via empty ConfigHash when previously configured",
+			prev: satState{
+				cfg: passivePollerCfg, healthy: true, everHealthy: true, active: true, healthyStreak: 3,
+				configHash: "h-1", pushed: prevPushed,
+			},
+			req: rpc.SatelliteCheckinRequest{
+				Info:       domain.DaemonInfo{Name: "poller-dmz", Role: domain.RolePoller},
+				ConfigHash: "",
+			},
+			wantStatus:     http.StatusOK,
+			wantActive:     true,
+			wantHealthy:    true,
+			wantStreak:     4,
+			wantMissed:     0,
+			wantPushedNil:  true,
+			wantEventKind:  satPingEventRestarted,
+			wantConfigHash: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := tc.prev
+			dec := applySatelliteCheckin(tc.prev, tc.req, now)
+			if !reflect.DeepEqual(tc.prev, orig) {
+				t.Fatalf("input satState mutated: got %+v, want %+v", tc.prev, orig)
+			}
+			if dec.httpStatus != tc.wantStatus {
+				t.Fatalf("httpStatus = %d, want %d (errMsg=%q)", dec.httpStatus, tc.wantStatus, dec.errMsg)
+			}
+			if (dec.errMsg != "") != tc.wantErr {
+				t.Fatalf("errMsg = %q, wantErr=%v", dec.errMsg, tc.wantErr)
+			}
+			if tc.wantErr {
+				if !reflect.DeepEqual(dec.state, orig) {
+					t.Fatalf("rejected checkin altered state: got %+v, want %+v", dec.state, orig)
+				}
+				return
+			}
+			got := dec.state
+			if got.active != tc.wantActive || got.healthy != tc.wantHealthy || !got.everHealthy ||
+				got.healthyStreak != tc.wantStreak || got.missed != tc.wantMissed ||
+				(got.pushed == nil) != tc.wantPushedNil || got.bootID != tc.wantBootID ||
+				got.configHash != tc.wantConfigHash {
+				t.Fatalf("unexpected state: got=%+v", got)
+			}
+			if dec.event.kind != tc.wantEventKind {
+				t.Fatalf("event = %+v, want kind=%v", dec.event, tc.wantEventKind)
+			}
+			if got.info.Name != tc.prev.cfg.Name || got.info.Role != tc.prev.cfg.Role ||
+				got.info.Realm != tc.prev.cfg.Realm || got.info.Address != tc.prev.cfg.Address ||
+				got.info.Port != tc.prev.cfg.Port || got.info.Spare != tc.prev.cfg.Spare ||
+				got.info.Active != tc.wantActive || !got.info.Healthy ||
+				!got.info.LastHeartbeat.Equal(now) || got.info.Stats.MissedHeartbeats != 0 {
+				t.Fatalf("authoritative info fields not enforced: %+v", got.info)
+			}
+		})
+	}
+}
+
+func TestExpirePassiveSatellites(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name       string
+		sats       map[string]satState
+		maxMissed  int
+		hbInterval time.Duration
+		wantDown   map[string]bool
+		wantEvents []satPingEvent
+	}{
+		{
+			name:       "empty map returns nil events",
+			sats:       nil,
+			maxMissed:  3,
+			hbInterval: 5 * time.Second,
+			wantDown:   map[string]bool{},
+		},
+		{
+			name: "expires only stale healthy passive satellites and updates info + emits sorted events",
+			sats: map[string]satState{
+				"active-poller": {
+					cfg:     domain.SatelliteConfig{Name: "active-poller", Role: domain.RolePoller, Passive: false},
+					healthy: true, healthyStreak: 5,
+					info: domain.DaemonInfo{Healthy: true, LastHeartbeat: now.Add(-time.Hour)},
+				},
+				"passive-fresh": {
+					cfg:     domain.SatelliteConfig{Name: "passive-fresh", Role: domain.RolePoller, Passive: true},
+					healthy: true, healthyStreak: 4,
+					info: domain.DaemonInfo{Healthy: true, LastHeartbeat: now.Add(-15 * time.Second)}, // exact boundary -> still healthy
+				},
+				"passive-zero-hb": {
+					cfg:     domain.SatelliteConfig{Name: "passive-zero-hb", Role: domain.RolePoller, Passive: true},
+					healthy: true, healthyStreak: 1,
+					info: domain.DaemonInfo{Healthy: true},
+				},
+				"passive-already-down": {
+					cfg:     domain.SatelliteConfig{Name: "passive-already-down", Role: domain.RolePoller, Passive: true},
+					healthy: false, missed: 3,
+					info: domain.DaemonInfo{Healthy: false, LastHeartbeat: now.Add(-time.Minute), Stats: domain.DaemonStats{MissedHeartbeats: 3}},
+				},
+				"passive-custom-timeout-ok": {
+					cfg:     domain.SatelliteConfig{Name: "passive-custom-timeout-ok", Role: domain.RolePoller, Passive: true, DataTimeout: 45 * time.Second},
+					healthy: true, healthyStreak: 2,
+					info: domain.DaemonInfo{Healthy: true, LastHeartbeat: now.Add(-30 * time.Second)},
+				},
+				"passive-z-stale": {
+					cfg:     domain.SatelliteConfig{Name: "passive-z-stale", Role: domain.RoleReactionner, Passive: true},
+					healthy: true, healthyStreak: 7,
+					info: domain.DaemonInfo{Healthy: true, LastHeartbeat: now.Add(-15*time.Second - time.Nanosecond)},
+				},
+				"passive-a-stale": {
+					cfg:     domain.SatelliteConfig{Name: "passive-a-stale", Role: domain.RolePoller, Passive: true, DataTimeout: 20 * time.Second},
+					healthy: true, healthyStreak: 3,
+					info: domain.DaemonInfo{Healthy: true, LastHeartbeat: now.Add(-25 * time.Second)},
+				},
+			},
+			maxMissed:  3,
+			hbInterval: 2 * time.Second, // 3*2s=6s -> floored to 15s
+			wantDown: map[string]bool{
+				"active-poller":             false,
+				"passive-fresh":             false,
+				"passive-zero-hb":           false,
+				"passive-already-down":      true,
+				"passive-custom-timeout-ok": false,
+				"passive-z-stale":           true,
+				"passive-a-stale":           true,
+			},
+			wantEvents: []satPingEvent{
+				{kind: satPingEventUnreachable, satellite: "passive-a-stale", role: domain.RolePoller, missed: 3},
+				{kind: satPingEventUnreachable, satellite: "passive-z-stale", role: domain.RoleReactionner, missed: 3},
+			},
+		},
+		{
+			name: "hbInterval*maxMissed above 15s governs expiry window",
+			sats: map[string]satState{
+				"p-within": {
+					cfg:     domain.SatelliteConfig{Name: "p-within", Role: domain.RolePoller, Passive: true},
+					healthy: true, healthyStreak: 2,
+					info: domain.DaemonInfo{Healthy: true, LastHeartbeat: now.Add(-25 * time.Second)},
+				},
+				"p-expired": {
+					cfg:     domain.SatelliteConfig{Name: "p-expired", Role: domain.RolePoller, Passive: true},
+					healthy: true, healthyStreak: 2,
+					info: domain.DaemonInfo{Healthy: true, LastHeartbeat: now.Add(-31 * time.Second)},
+				},
+			},
+			maxMissed:  3,
+			hbInterval: 10 * time.Second, // 30s > 15s
+			wantDown: map[string]bool{
+				"p-within":  false,
+				"p-expired": true,
+			},
+			wantEvents: []satPingEvent{
+				{kind: satPingEventUnreachable, satellite: "p-expired", role: domain.RolePoller, missed: 3},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := maps.Clone(tc.sats)
+			next, events := expirePassiveSatellites(tc.sats, tc.maxMissed, tc.hbInterval, now)
+			if !reflect.DeepEqual(tc.sats, orig) {
+				t.Fatalf("input sats map mutated")
+			}
+			if !slices.Equal(events, tc.wantEvents) {
+				t.Fatalf("events = %+v, want %+v", events, tc.wantEvents)
+			}
+			for name, wantDown := range tc.wantDown {
+				got := next[name]
+				if got.healthy == wantDown {
+					t.Errorf("%s healthy = %v, want %v", name, got.healthy, !wantDown)
+				}
+				if got.info.Healthy == wantDown {
+					t.Errorf("%s info.Healthy = %v, want %v", name, got.info.Healthy, !wantDown)
+				}
+				if wantDown {
+					if got.healthyStreak != 0 || got.missed != tc.maxMissed || got.info.Stats.MissedHeartbeats != tc.maxMissed {
+						t.Errorf("%s expired fields inconsistent: streak=%d missed=%d infoMissed=%d",
+							name, got.healthyStreak, got.missed, got.info.Stats.MissedHeartbeats)
+					}
+				}
+			}
+		})
+	}
 }

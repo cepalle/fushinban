@@ -62,6 +62,8 @@ It is also [on the website](https://cepalle.github.io/fushinban/docs/), with a s
 
 ## Contribute
 
+Read [CONTRIBUTING.md](./CONTRIBUTING.md) for the architecture contract, Functional Core / Imperative Shell and Elm Architecture patterns, engineering invariants, and pre-PR checklist. Coding agents should also follow [AGENTS.md](./AGENTS.md).
+
 ```bash
 go test ./...                        # the engine
 npm --prefix web ci && npm --prefix web test   # the Web Console

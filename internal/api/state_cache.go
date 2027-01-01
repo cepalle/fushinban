@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/timeperiod"
 )
 
 const defaultStateSnapshotTTL = 5 * time.Second
@@ -78,4 +80,36 @@ func (c *stateSnapshotCache) load(ctx context.Context, st store.StateStore, now 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// parsedConfigObjects caches lazily-unmarshaled typed sub-collections from an
+// immutable configSnapshot so handlers (SLA, BP rule preview, collector sources,
+// object schema) never re-unmarshal snap.adminBody on every HTTP request.
+type parsedConfigObjects struct {
+	Hosts            []domain.Host            `json:"hosts"`
+	Services         []domain.Service         `json:"services"`
+	HostGroups       []domain.HostGroup       `json:"host_groups"`
+	ServiceGroups    []domain.ServiceGroup    `json:"service_groups"`
+	TimePeriods      []domain.TimePeriod      `json:"time_periods"`
+	Realms           []domain.Realm           `json:"realms"`
+	CollectorSources []domain.CollectorSource `json:"collector_sources"`
+	DiscoveryRules   []domain.DiscoveryRule   `json:"discovery_rules"`
+
+	tpEval *timeperiod.Evaluator
+}
+
+func (c *configSnapshot) parsedObjects() (*parsedConfigObjects, error) {
+	if c == nil {
+		return nil, nil
+	}
+	c.objectsOnce.Do(func() {
+		var parsed parsedConfigObjects
+		if err := json.Unmarshal(c.adminBody, &parsed); err != nil {
+			c.objectsErr = err
+			return
+		}
+		parsed.tpEval = timeperiod.NewEvaluator(parsed.TimePeriods)
+		c.objects = &parsed
+	})
+	return c.objects, c.objectsErr
 }

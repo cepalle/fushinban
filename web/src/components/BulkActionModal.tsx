@@ -4,6 +4,7 @@ import type React from 'react';
 import { useId, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import { resolveDowntimePreset, toLocalDateTimeInput } from '../utils/commandBuilder';
 
 export type BulkModalKind = 'ack' | 'downtime' | null;
 
@@ -30,13 +31,6 @@ interface Props {
   onSubmitDowntime: (params: BulkDowntimeParams) => void;
 }
 
-function toLocalDateTimeInput(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
-    date.getHours(),
-  )}:${pad(date.getMinutes())}`;
-}
-
 export const BulkActionModal: React.FC<Props> = ({
   kind,
   count,
@@ -53,9 +47,9 @@ export const BulkActionModal: React.FC<Props> = ({
   const [persistent, setPersistent] = useState(false);
   const [notify, setNotify] = useState(true);
   const [durationPreset, setDurationPreset] = useState<'0.5' | '2' | '6' | '24' | 'custom'>('2');
-  const [customStart, setCustomStart] = useState(() => toLocalDateTimeInput(new Date()));
+  const [customStart, setCustomStart] = useState(() => toLocalDateTimeInput(Date.now()));
   const [customEnd, setCustomEnd] = useState(() =>
-    toLocalDateTimeInput(new Date(Date.now() + 2 * 3600 * 1000)),
+    toLocalDateTimeInput(Date.now() + 2 * 3600 * 1000),
   );
   const [formError, setFormError] = useState('');
 
@@ -76,24 +70,16 @@ export const BulkActionModal: React.FC<Props> = ({
       return;
     }
 
-    let start: Date;
-    let end: Date;
-    if (durationPreset === 'custom') {
-      start = new Date(customStart);
-      end = new Date(customEnd);
-      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
-        setFormError('End time must be after start time.');
-        return;
-      }
-    } else {
-      start = new Date();
-      end = new Date(start.getTime() + Number(durationPreset) * 3600 * 1000);
+    const windowRes = resolveDowntimePreset(durationPreset, customStart, customEnd, Date.now());
+    if (!windowRes.ok) {
+      setFormError(windowRes.error);
+      return;
     }
 
     onSubmitDowntime({
       comment: comment.trim() || 'Bulk scheduled maintenance',
-      startTime: start.toISOString(),
-      endTime: end.toISOString(),
+      startTime: windowRes.value.startTime,
+      endTime: windowRes.value.endTime,
     });
   };
 

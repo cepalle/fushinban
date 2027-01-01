@@ -38,6 +38,13 @@ type AnalyzeRequest struct {
 // assets to auto-assign templates, hostgroups, services, and realms, returning validated
 // Nagios/Shinken configuration ready to preview or apply.
 func AnalyzeInventory(req AnalyzeRequest) (domain.DiscoveryRun, error) {
+	return AnalyzeInventoryAt(req, "inv-"+uuid.New().String(), time.Now().UTC())
+}
+
+// AnalyzeInventoryAt is the deterministic pure functional core of AnalyzeInventory:
+// given an explicit runID and timestamp, it applies Shinken discovery rules to
+// inventory assets without touching system clocks or random UUID generators.
+func AnalyzeInventoryAt(req AnalyzeRequest, runID string, now time.Time) (domain.DiscoveryRun, error) {
 	if len(req.Assets) == 0 {
 		return domain.DiscoveryRun{}, fmt.Errorf("at least one inventory asset is required")
 	}
@@ -45,7 +52,7 @@ func AnalyzeInventory(req AnalyzeRequest) (domain.DiscoveryRun, error) {
 		return domain.DiscoveryRun{}, fmt.Errorf("asset count exceeds maximum of %d", MaxTargets)
 	}
 
-	now := time.Now().UTC()
+	now = now.UTC()
 	compiledRules := CompileRules(req.Rules)
 	discovered := make([]discoveredHost, 0, len(req.Assets))
 	portSet := make(map[int]bool)
@@ -120,7 +127,7 @@ func AnalyzeInventory(req AnalyzeRequest) (domain.DiscoveryRun, error) {
 	sort.Ints(allPorts)
 
 	return domain.DiscoveryRun{
-		ID:           "inv-" + uuid.New().String(),
+		ID:           runID,
 		Targets:      fmt.Sprintf("inventory:%d assets", len(results)),
 		Ports:        allPorts,
 		TriggeredBy:  req.TriggeredBy,

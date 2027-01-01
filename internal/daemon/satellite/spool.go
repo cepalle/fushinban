@@ -129,27 +129,22 @@ func (s *CheckResultSpool) Push(schedURL string, results []domain.CheckResult) e
 
 	// Evict oldest spool files if we would exceed maxBytes or maxBatches,
 	// never evicting the file currently in flight inside Drain.
-	files, err := s.sortedFilesLocked()
+	metas, err := s.sortedFileMetasLocked()
 	if err != nil {
 		return err
 	}
-	fileCount := len(files)
-	for (fileCount >= s.maxBatches || s.diskSize+int64(len(payload)) > s.maxBytes) && len(files) > 0 {
-		oldest := files[0]
-		files = files[1:]
-		if oldest == s.inFlight {
-			continue
-		}
+	for _, ev := range selectSpoolEvictions(metas, s.diskSize, int64(len(payload)), s.maxBytes, s.maxBatches, s.inFlight) {
 		var batchLen int64
-		if b, rErr := readSpoolFile(oldest); rErr == nil {
+		if b, rErr := readSpoolFile(ev.path); rErr == nil {
 			batchLen = int64(len(b.Results))
 		}
-		var fileSize int64
-		if st, sErr := os.Stat(oldest); sErr == nil {
-			fileSize = st.Size()
+		fileSize := ev.size
+		if fileSize <= 0 {
+			if st, sErr := os.Stat(ev.path); sErr == nil {
+				fileSize = st.Size()
+			}
 		}
-		if rmErr := os.Remove(oldest); rmErr == nil {
-			fileCount--
+		if rmErr := os.Remove(ev.path); rmErr == nil {
 			if fileSize > 0 {
 				s.diskSize -= fileSize
 				if s.diskSize < 0 {
@@ -271,17 +266,38 @@ func (s *CheckResultSpool) pruneQuarantineLocked(qDir string) {
 	if err != nil || len(entries) <= defaultSpoolMaxQuarantined {
 		return
 	}
-	var names []string
+	names := make([]string, 0, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() {
 			names = append(names, filepath.Join(qDir, e.Name()))
 		}
 	}
-	sort.Strings(names)
-	for len(names) > defaultSpoolMaxQuarantined {
-		_ = os.Remove(names[0]) //nolint:errcheck // best-effort pruning of old quarantined batches
-		names = names[1:]
+	for _, old := range selectOldQuarantineFiles(names, defaultSpoolMaxQuarantined) {
+		_ = os.Remove(old) //nolint:errcheck // best-effort pruning of old quarantined batches
 	}
+}
+
+func (s *CheckResultSpool) sortedFileMetasLocked() ([]spoolFileMeta, error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	metas := make([]spoolFileMeta, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".spool.json") {
+			continue
+		}
+		var sz int64
+		if info, iErr := e.Info(); iErr == nil {
+			sz = info.Size()
+		}
+		metas = append(metas, spoolFileMeta{
+			path: filepath.Join(s.dir, e.Name()),
+			size: sz,
+		})
+	}
+	sort.Slice(metas, func(i, j int) bool { return metas[i].path < metas[j].path })
+	return metas, nil
 }
 
 func (s *CheckResultSpool) sortedFilesLocked() ([]string, error) {

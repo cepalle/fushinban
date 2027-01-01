@@ -68,36 +68,13 @@ func (d *Daemon) handleSatelliteCheckin(w http.ResponseWriter, r *http.Request) 
 		rpc.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "satellite not registered in arbiter configuration"})
 		return
 	}
-	if !sat.cfg.Passive || (sat.cfg.Role != domain.RolePoller && sat.cfg.Role != domain.RoleReactionner) {
+	dec := applySatelliteCheckin(*sat, req, now)
+	if dec.errMsg != "" {
 		d.mu.Unlock()
-		rpc.WriteJSON(w, http.StatusForbidden, map[string]string{"error": "satellite is not configured as a passive poller or reactionner"})
+		rpc.WriteJSON(w, dec.httpStatus, map[string]string{"error": dec.errMsg})
 		return
 	}
-	if req.Info.Role == "" || req.Info.Role != sat.cfg.Role {
-		d.mu.Unlock()
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "satellite role mismatch"})
-		return
-	}
-	sat.healthy = true
-	sat.everHealthy = true
-	sat.missed = 0
-	sat.healthyStreak++
-	if !sat.cfg.Spare && !sat.active && sat.healthyStreak >= primaryFailbackHysteresis {
-		sat.active = true
-	}
-	info := req.Info
-	info.Name = sat.cfg.Name
-	info.Role = sat.cfg.Role
-	info.Realm = sat.cfg.Realm
-	info.Address = sat.cfg.Address
-	info.Port = sat.cfg.Port
-	info.Spare = sat.cfg.Spare
-	info.Active = sat.active
-	info.Healthy = true
-	info.LastHeartbeat = now
-	info.Stats.MissedHeartbeats = 0
-	sat.info = info
-	sat.configHash = req.ConfigHash
+	*sat = dec.state
 
 	satActive := sat.active
 	satModules := cloneModuleNames(sat.cfg.Modules)
@@ -130,6 +107,10 @@ func (d *Daemon) handleSatelliteCheckin(w http.ResponseWriter, r *http.Request) 
 		hostedRealms = d.placement.hostedRealms
 	}
 	d.mu.Unlock()
+
+	if dec.event.kind != satPingEventNone {
+		d.logPingEvents([]satPingEvent{dec.event})
+	}
 
 	if !haveCachedPeers {
 		peers = buildPeerDirectory(peerDirInput{

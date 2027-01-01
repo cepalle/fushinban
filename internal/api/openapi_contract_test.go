@@ -381,7 +381,7 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 	assertSchemaMatchesStruct("ObjectProvenance", config.ObjectProvenance{})
 	assertSchemaMatchesStruct("FieldProvenance", config.FieldProvenance{})
 	assertSchemaMatchesStruct("BlockKey", config.BlockKey{})
-	assertSchemaMatchesStruct("FormFieldSchema", formFieldSchema{})
+	assertSchemaMatchesStruct("FormFieldSchema", config.FormFieldSchema{})
 	assertSchemaMatchesStruct("DiscoveryRule", domain.DiscoveryRule{})
 	assertSchemaMatchesStruct("InventoryAsset", discovery.InventoryAsset{})
 	assertSchemaMatchesStruct("HostAnalyzeRequest", collectors.HostAnalyzeRequest{})

@@ -3,10 +3,12 @@
 package arbiter
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
 
+	"github.com/cepalle/fushinban/internal/rpc"
 	"github.com/cepalle/fushinban/internal/textenc"
 )
 
@@ -130,4 +132,54 @@ func selectOldBackupDirs(names []string, keep int) []string {
 	sorted := slices.Clone(names)
 	slices.Sort(sorted)
 	return sorted[:len(sorted)-keep]
+}
+
+// validateBatchFileChanges checks pure batch preconditions on already-confined config file
+// paths: non-empty batch, canonical exclusion rules, forbidden deletion of shinken.cfg, and
+// duplicate target paths (case-insensitive when caseInsensitive is true).
+func validateBatchFileChanges(changes []rpc.ConfigFileChange, excluded canonicalExclusions, caseInsensitive bool) error {
+	if len(changes) == 0 {
+		return fmt.Errorf("%w: no file to change", errInvalidConfigPath)
+	}
+	seen := make(map[string]struct{}, len(changes))
+	for _, ch := range changes {
+		if strings.TrimSpace(ch.Path) == "" {
+			return fmt.Errorf("%w: path is required", errInvalidConfigPath)
+		}
+		if isExcludedCanonicalPath(ch.Path, excluded) {
+			return fmt.Errorf("%w: %s is excluded from canonical config management", errInvalidConfigPath, ch.Path)
+		}
+		if ch.Delete && strings.EqualFold(ch.Path, "shinken.cfg") {
+			return fmt.Errorf("%w: cannot delete shinken.cfg", errInvalidConfigPath)
+		}
+		key := ch.Path
+		if caseInsensitive {
+			key = strings.ToLower(key)
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("%w: %s is changed twice", errInvalidConfigPath, ch.Path)
+		}
+		seen[key] = struct{}{}
+	}
+	return nil
+}
+
+// checkExpectedSHA validates optimistic concurrency preconditions against the current on-disk
+// file existence and SHA-256 digest. Empty or "*" skips the check, rpc.NoFileSHA256 requires
+// the file not to exist yet, and any other digest requires the file to exist with a matching
+// (case-insensitive) SHA-256 hex digest.
+func checkExpectedSHA(expected string, existed bool, actualSHA string, path string) error {
+	switch expected = strings.TrimSpace(expected); {
+	case expected == "" || expected == "*":
+		return nil
+	case expected == rpc.NoFileSHA256:
+		if existed {
+			return fmt.Errorf("%w: %s was created in the meantime", ErrConflict, path)
+		}
+		return nil
+	case !existed || !strings.EqualFold(actualSHA, expected):
+		return fmt.Errorf("%w: %s: expected sha256 %s, current %s", ErrConflict, path, expected, actualSHA)
+	default:
+		return nil
+	}
 }

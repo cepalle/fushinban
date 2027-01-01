@@ -6,6 +6,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { api } from '../api/client';
+import { enterpriseApi } from '../api/enterprise';
 import type { AuthUser, ConfigObjectsResponse, DiscoveryRun } from '../api/types';
 import { UsersPage } from '../pages/UsersPage';
 import { DiscoveryPage } from '../pages/DiscoveryPage';
@@ -199,6 +200,8 @@ describe('DiscoveryPage (Network Discovery)', () => {
 
   it('launches a scan, renders discovered hosts & cfg, validates inline, and switches history', async () => {
     vi.spyOn(api, 'listDiscoveryRuns').mockResolvedValue([historicalRun]);
+    vi.spyOn(enterpriseApi, 'listDiscoveryRules').mockResolvedValue([]);
+    vi.spyOn(enterpriseApi, 'listSources').mockResolvedValue([]);
     const scanSpy = vi.spyOn(api, 'runDiscovery').mockResolvedValue(freshRun);
     const valSpy = vi.spyOn(api, 'validateConfig').mockResolvedValueOnce({
       valid: true,
@@ -263,17 +266,23 @@ describe('DiscoveryPage (Network Discovery)', () => {
 
   it('disables Run Scan and skips listDiscoveryRuns for operator and viewer users (admin-only gate), and cleans up clipboard timer', async () => {
     const listSpy = vi.spyOn(api, 'listDiscoveryRuns').mockResolvedValue([historicalRun]);
+    const rulesSpy = vi.spyOn(enterpriseApi, 'listDiscoveryRules').mockResolvedValue([]);
+    const sourcesSpy = vi.spyOn(enterpriseApi, 'listSources').mockResolvedValue([]);
     const { unmount } = renderWithProviders(<DiscoveryPage user={operatorUser} />);
 
     expect(screen.getByRole('button', { name: /Run Scan/i })).toBeDisabled();
     expect(screen.getByText(/Admin role required to run scans/i)).toBeInTheDocument();
     expect(listSpy).not.toHaveBeenCalled();
+    expect(rulesSpy).not.toHaveBeenCalled();
+    expect(sourcesSpy).not.toHaveBeenCalled();
     unmount();
 
     const viewerView = renderWithProviders(<DiscoveryPage user={viewerUser} />);
     expect(screen.getByRole('button', { name: /Run Scan/i })).toBeDisabled();
     expect(screen.getByText(/Admin role required to run scans/i)).toBeInTheDocument();
     expect(listSpy).not.toHaveBeenCalled();
+    expect(rulesSpy).not.toHaveBeenCalled();
+    expect(sourcesSpy).not.toHaveBeenCalled();
     viewerView.unmount();
 
     const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
@@ -287,6 +296,8 @@ describe('DiscoveryPage (Network Discovery)', () => {
       expect(screen.getByText('db-legacy-01')).toBeInTheDocument();
     });
     expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(rulesSpy).toHaveBeenCalledTimes(1);
+    expect(sourcesSpy).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('button', { name: /^Copy$/i }));
     await waitFor(() => expect(writeText).toHaveBeenCalled());
     adminView.unmount();
@@ -295,6 +306,8 @@ describe('DiscoveryPage (Network Discovery)', () => {
 
   it('shows QueryStateGuard error banner when discovery history fails to load', async () => {
     vi.spyOn(api, 'listDiscoveryRuns').mockRejectedValue(new Error('discovery backend down'));
+    vi.spyOn(enterpriseApi, 'listDiscoveryRules').mockResolvedValue([]);
+    vi.spyOn(enterpriseApi, 'listSources').mockResolvedValue([]);
     renderWithProviders(<DiscoveryPage user={adminUser} />);
 
     await waitFor(() => {

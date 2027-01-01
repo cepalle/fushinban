@@ -4,7 +4,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -15,13 +14,6 @@ import (
 	"github.com/cepalle/fushinban/internal/netguard"
 	"github.com/cepalle/fushinban/internal/store"
 )
-
-func (s *Server) collectorRunStore() store.CollectorRunStore {
-	if cs, ok := any(s.store).(store.CollectorRunStore); ok {
-		return cs
-	}
-	return nil
-}
 
 func (s *Server) effectiveDiscoveryPolicy() netguard.Policy {
 	if s.discoveryPolicy.AllowLoopback || s.discoveryPolicy.AllowPrivate || s.discoveryPolicy.AllowLinkLocal ||
@@ -51,14 +43,11 @@ func (s *Server) loadCompiledSourcesAndRules(ctx context.Context) ([]domain.Coll
 	if err != nil || snap == nil {
 		return nil, nil, err
 	}
-	var parsed struct {
-		Sources []domain.CollectorSource `json:"collector_sources"`
-		Rules   []domain.DiscoveryRule   `json:"discovery_rules"`
-	}
-	if err := json.Unmarshal(snap.adminBody, &parsed); err != nil {
+	objs, err := snap.parsedObjects()
+	if err != nil || objs == nil {
 		return nil, nil, err
 	}
-	return parsed.Sources, parsed.Rules, nil
+	return objs.CollectorSources, objs.DiscoveryRules, nil
 }
 
 // handleListSources lists compiled `define fushinban_source` collectors paired with their last run status.
@@ -68,7 +57,7 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 		s.writeInternalError(w, r, "load collector sources failed", err)
 		return
 	}
-	cs := s.collectorRunStore()
+	cs := s.collectorRunStore
 	type sourceView struct {
 		Source  domain.CollectorSource `json:"source"`
 		LastRun *store.CollectorRun    `json:"last_run,omitempty"`
@@ -89,7 +78,7 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 
 // handleListCollectorRuns returns historical executions of scheduled collectors.
 func (s *Server) handleListCollectorRuns(w http.ResponseWriter, r *http.Request) {
-	cs := s.collectorRunStore()
+	cs := s.collectorRunStore
 	if cs == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "collector run store is not available")
 		return
@@ -171,12 +160,12 @@ func (s *Server) handleRunSource(w http.ResponseWriter, r *http.Request) {
 
 	actor := currentActor(r)
 	outcome, syncErr := collectors.SyncSource(r.Context(), *target, col, files, rules, actor)
-	if ds := s.configDraftStore(); ds != nil {
+	if ds := s.configDraftStore; ds != nil {
 		if err := collectors.SaveDraft(r.Context(), ds, target.Name, &outcome); err != nil {
 			s.logger.Warn("save collector draft failed", "source", target.Name, "err", err)
 		}
 	}
-	if cs := s.collectorRunStore(); cs != nil {
+	if cs := s.collectorRunStore; cs != nil {
 		if saveErr := cs.SaveCollectorRun(r.Context(), outcome.Run); saveErr != nil {
 			s.logger.Warn("save collector run failed", "source", target.Name, "err", saveErr)
 		}

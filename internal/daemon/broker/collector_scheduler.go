@@ -93,19 +93,17 @@ func (d *Daemon) RunDueCollectorsOnce(ctx context.Context, now time.Time, reg *c
 		}
 	}
 
+	lastCompleted := make(map[string]time.Time, len(parsed.Sources))
 	for _, src := range parsed.Sources {
 		if !src.Enabled {
 			continue
 		}
-		interval := src.Interval
-		if interval < time.Minute {
-			interval = time.Hour
-		}
 		if prevRuns, rErr := d.store.ListCollectorRuns(ctx, src.Name, 1); rErr == nil && len(prevRuns) > 0 {
-			if now.Sub(prevRuns[0].CompletedAt) < interval {
-				continue
-			}
+			lastCompleted[src.Name] = prevRuns[0].CompletedAt
 		}
+	}
+
+	for _, src := range selectDueCollectorSources(parsed.Sources, lastCompleted, now) {
 		col, fErr := reg.For(src.SourceType)
 		if fErr != nil {
 			continue

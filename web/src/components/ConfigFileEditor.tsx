@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useReducer, useRef } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
@@ -18,126 +18,19 @@ import {
 } from 'lucide-react';
 import { ApiError, api } from '../api/client';
 import { invalidateAfterConfigChange, queryKeys } from '../api/queryKeys';
-import type { AuthUser, ConfigRevision, ValidationIssue } from '../api/types';
+import type { AuthUser } from '../api/types';
 import { useVirtualList } from '../hooks/useVirtualList';
 import { assertNever } from '../utils/assertNever';
-
-interface DiffLine {
-  kind: 'same' | 'add' | 'del';
-  text: string;
-}
-
-function diffLinePresentation(kind: DiffLine['kind']): { className: string; prefix: string } {
-  switch (kind) {
-    case 'add':
-      return { className: 'bg-emerald-500/15 text-emerald-300', prefix: '+ ' };
-    case 'del':
-      return { className: 'bg-rose-500/15 text-rose-300', prefix: '- ' };
-    case 'same':
-      return { className: 'text-slate-400', prefix: '  ' };
-    default:
-      return assertNever(kind, 'ConfigFileEditor diff line kind');
-  }
-}
-
-function computeLineDiff(before: string, after: string): DiffLine[] {
-  const a = before ? before.replace(/\r\n/g, '\n').split('\n') : [];
-  const b = after ? after.replace(/\r\n/g, '\n').split('\n') : [];
-
-  if (a.length === 0 && b.length === 0) return [];
-  if (a.length === 0) return b.map((text) => ({ kind: 'add', text }));
-  if (b.length === 0) return a.map((text) => ({ kind: 'del', text }));
-
-  // Trim shared leading/trailing lines so the LCS matrix only spans the changed hunk.
-  let prefix = 0;
-  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) {
-    prefix += 1;
-  }
-  let suffix = 0;
-  while (
-    suffix < a.length - prefix &&
-    suffix < b.length - prefix &&
-    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
-  ) {
-    suffix += 1;
-  }
-
-  const aMid = a.slice(prefix, a.length - suffix);
-  const bMid = b.slice(prefix, b.length - suffix);
-  const prefixLines: DiffLine[] = a.slice(0, prefix).map((text) => ({ kind: 'same', text }));
-  const suffixLines: DiffLine[] =
-    suffix > 0 ? a.slice(a.length - suffix).map((text) => ({ kind: 'same', text })) : [];
-
-  if (aMid.length === 0 && bMid.length === 0) {
-    return prefixLines;
-  }
-  if (aMid.length === 0) {
-    return [...prefixLines, ...bMid.map((text) => ({ kind: 'add' as const, text })), ...suffixLines];
-  }
-  if (bMid.length === 0) {
-    return [...prefixLines, ...aMid.map((text) => ({ kind: 'del' as const, text })), ...suffixLines];
-  }
-
-  if (aMid.length * bMid.length > 250_000) {
-    return [
-      ...prefixLines,
-      ...aMid.map((text) => ({ kind: 'del' as const, text })),
-      ...bMid.map((text) => ({ kind: 'add' as const, text })),
-      ...suffixLines,
-    ];
-  }
-
-  const m = aMid.length;
-  const n = bMid.length;
-  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
-  for (let i = m - 1; i >= 0; i -= 1) {
-    const row = dp[i];
-    const nextRow = dp[i + 1];
-    if (!row || !nextRow) continue;
-    for (let j = n - 1; j >= 0; j -= 1) {
-      if (aMid[i] === bMid[j]) {
-        row[j] = (nextRow[j + 1] ?? 0) + 1;
-      } else {
-        row[j] = Math.max(nextRow[j] ?? 0, row[j + 1] ?? 0);
-      }
-    }
-  }
-
-  const out: DiffLine[] = [...prefixLines];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    const ai = aMid[i] ?? '';
-    const bj = bMid[j] ?? '';
-    if (ai === bj) {
-      out.push({ kind: 'same', text: ai });
-      i += 1;
-      j += 1;
-    } else if ((dp[i + 1]?.[j] ?? 0) >= (dp[i]?.[j + 1] ?? 0)) {
-      out.push({ kind: 'del', text: ai });
-      i += 1;
-    } else {
-      out.push({ kind: 'add', text: bj });
-      j += 1;
-    }
-  }
-  while (i < m) {
-    out.push({ kind: 'del', text: aMid[i] ?? '' });
-    i += 1;
-  }
-  while (j < n) {
-    out.push({ kind: 'add', text: bMid[j] ?? '' });
-    j += 1;
-  }
-  return [...out, ...suffixLines];
-}
-
-const newFileTemplate = `# Custom configuration
-define command {
-    command_name check_custom_dummy
-    command_line builtin://check_dummy 0 "OK - Custom check"
-}
-`;
+import { computeLineDiff, diffLinePresentation, type DiffLine } from '../utils/lineDiff';
+import {
+  activeTargetPath,
+  createInitialConfigEditorModel,
+  hasLoadedSelectedFile,
+  isConfigEditorDirty,
+  isConflictErrorCode,
+  pendingIntentLabel,
+  updateConfigEditor,
+} from './config/configEditorMachine';
 
 const LineNumberGutter = memo(function LineNumberGutter({
   lineCount,
@@ -210,6 +103,14 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const isAdmin = user.role === 'admin';
   const canEditConfig = isAdmin || user.can_manage_config === true;
 
+  const [model, dispatch] = useReducer(
+    updateConfigEditor,
+    undefined,
+    createInitialConfigEditorModel,
+  );
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const gutterRef = useRef<HTMLDivElement | null>(null);
+
   const {
     data: filesResp,
     isLoading: loadingFiles,
@@ -223,60 +124,24 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const files = useMemo(() => filesResp?.files ?? [], [filesResp]);
 
-  const [selectedPath, setSelectedPath] = useState<string>('');
-  const [loadedPath, setLoadedPath] = useState<string>('');
-  const [creatingNew, setCreatingNew] = useState(false);
-  const [newFilePath, setNewFilePath] = useState('');
-  const [editorContent, setEditorContent] = useState('');
-  const [savedContent, setSavedContent] = useState('');
-  const [loadedSha, setLoadedSha] = useState('');
-  const [loadedUpdatedAt, setLoadedUpdatedAt] = useState('');
-  const [commitMessage, setCommitMessage] = useState('');
-  const [loadingFile, setLoadingFile] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [saveSuccess, setSaveSuccess] = useState('');
-  const [saveError, setSaveError] = useState('');
-  const [saveErrorCode, setSaveErrorCode] = useState('');
-  const [saveIssues, setSaveIssues] = useState<ValidationIssue[]>([]);
-
-  const [filterRevsBySelected, setFilterRevsBySelected] = useState(false);
-  const [expandedDiffId, setExpandedDiffId] = useState<number | null>(null);
-  const [rollingBackId, setRollingBackId] = useState<number | null>(null);
-  const [rollbackBanner, setRollbackBanner] = useState('');
-  const [rollbackError, setRollbackError] = useState('');
-  const [pendingAction, setPendingAction] = useState<{ label: string; run: () => void } | null>(
-    null,
-  );
-  const loadReqIdRef = useRef(0);
-  const saveReqIdRef = useRef(0);
-  const deleteReqIdRef = useRef(0);
-  const selectedPathRef = useRef(selectedPath);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const gutterRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    selectedPathRef.current = selectedPath;
-  }, [selectedPath]);
-
-  const hasLoadedSelected = creatingNew || (Boolean(selectedPath) && loadedPath === selectedPath);
-  const isDirty = creatingNew
-    ? newFilePath.trim() !== '' || editorContent !== savedContent
-    : hasLoadedSelected && editorContent !== savedContent;
-  const isConflictError =
-    saveErrorCode === 'conflict' ||
-    saveErrorCode === 'sha256_mismatch' ||
-    saveErrorCode === 'precondition_failed';
+  const loadingFile = model.operation.kind === 'loading';
+  const saving = model.operation.kind === 'saving';
+  const deleting = model.operation.kind === 'deleting';
+  const rollingBackId =
+    model.operation.kind === 'rolling_back' ? model.operation.revisionId : null;
+  const hasLoadedSelected = hasLoadedSelectedFile(model);
+  const isDirty = isConfigEditorDirty(model);
+  const isConflictError = isConflictErrorCode(model.saveErrorCode);
+  const targetPath = activeTargetPath(model);
 
   const lineCount = useMemo(() => {
-    if (!editorContent) return 1;
+    if (!model.editorContent) return 1;
     let lines = 1;
-    for (let i = 0; i < editorContent.length; i += 1) {
-      if (editorContent.charCodeAt(i) === 10) lines += 1;
+    for (let i = 0; i < model.editorContent.length; i += 1) {
+      if (model.editorContent.charCodeAt(i) === 10) lines += 1;
     }
     return lines;
-  }, [editorContent]);
+  }, [model.editorContent]);
 
   useEffect(() => {
     const ta = textareaRef.current;
@@ -305,20 +170,142 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [isDirty]);
 
-  const runOrConfirmDiscard = useCallback(
-    (label: string, action: () => void) => {
-      if (!isDirty) {
-        setPendingAction(null);
-        action();
-        return;
+  // Execute in-flight async operation modeled by the Elm state machine.
+  useEffect(() => {
+    const op = model.operation;
+    if (op.kind === 'idle') return;
+
+    let cancelled = false;
+    switch (op.kind) {
+      case 'loading': {
+        void api
+          .getConfigFile(op.path)
+          .then((entry) => {
+            if (cancelled) return;
+            dispatch({
+              type: 'load_succeeded',
+              epoch: op.epoch,
+              entry,
+              fallbackPath: op.path,
+            });
+          })
+          .catch((err: unknown) => {
+            if (cancelled) return;
+            dispatch({
+              type: 'load_failed',
+              epoch: op.epoch,
+              path: op.path,
+              message: err instanceof Error ? err.message : `Failed to load ${op.path}`,
+            });
+          });
+        break;
       }
-      setPendingAction({ label, run: action });
-    },
-    [isDirty],
-  );
+      case 'saving': {
+        void api
+          .saveConfigFile(op.request)
+          .then((response) => {
+            void invalidateAfterConfigChange(qc);
+            if (cancelled) return;
+            dispatch({
+              type: 'save_succeeded',
+              epoch: op.epoch,
+              response,
+              savedAtIso: new Date().toISOString(),
+            });
+          })
+          .catch((err: unknown) => {
+            if (cancelled) return;
+            if (err instanceof ApiError) {
+              dispatch({
+                type: 'save_failed',
+                epoch: op.epoch,
+                message: err.message,
+                code: err.code,
+                issues: err.errors,
+              });
+            } else {
+              dispatch({
+                type: 'save_failed',
+                epoch: op.epoch,
+                message: err instanceof Error ? err.message : 'Failed to save configuration file',
+              });
+            }
+          });
+        break;
+      }
+      case 'deleting': {
+        void api
+          .deleteConfigFile(op.path, op.expectedSha256)
+          .then(() => {
+            void invalidateAfterConfigChange(qc);
+            if (cancelled) return;
+            dispatch({ type: 'delete_succeeded', epoch: op.epoch });
+          })
+          .catch((err: unknown) => {
+            if (cancelled) return;
+            if (err instanceof ApiError) {
+              dispatch({
+                type: 'delete_failed',
+                epoch: op.epoch,
+                message: err.message,
+                code: err.code,
+                issues: err.errors,
+              });
+            } else {
+              dispatch({
+                type: 'delete_failed',
+                epoch: op.epoch,
+                message: err instanceof Error ? err.message : 'Failed to delete file',
+              });
+            }
+          });
+        break;
+      }
+      case 'rolling_back': {
+        void api
+          .rollbackConfigRevision(op.revisionId)
+          .then((response) => {
+            void invalidateAfterConfigChange(qc);
+            if (cancelled) return;
+            dispatch({
+              type: 'rollback_succeeded',
+              epoch: op.epoch,
+              response,
+            });
+          })
+          .catch((err: unknown) => {
+            if (cancelled) return;
+            dispatch({
+              type: 'rollback_failed',
+              epoch: op.epoch,
+              message:
+                err instanceof Error
+                  ? err.message
+                  : `Rollback failed for revision #${op.revisionId}`,
+            });
+          });
+        break;
+      }
+      default:
+        assertNever(op, 'ConfigFileEditor operation effect');
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [model.operation, qc]);
+
+  useEffect(() => {
+    const firstFile = files[0];
+    if (!model.creatingNew && !model.selectedPath && firstFile) {
+      dispatch({ type: 'select_file', path: firstFile.path });
+    }
+  }, [files, model.creatingNew, model.selectedPath]);
 
   const revFilterPath =
-    filterRevsBySelected && selectedPath && !creatingNew ? selectedPath : undefined;
+    model.filterRevsBySelected && model.selectedPath && !model.creatingNew
+      ? model.selectedPath
+      : undefined;
 
   const {
     data: revisions = [],
@@ -334,84 +321,10 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   });
 
   const activeDiffLines = useMemo(() => {
-    if (expandedDiffId === null) return [];
-    const rev = revisions.find((r) => r.id === expandedDiffId);
+    if (model.expandedDiffId === null) return [];
+    const rev = revisions.find((r) => r.id === model.expandedDiffId);
     return rev ? computeLineDiff(rev.previous_content, rev.content) : [];
-  }, [revisions, expandedDiffId]);
-
-  const loadFile = useCallback(async (path: string) => {
-    const reqId = ++loadReqIdRef.current;
-    setSelectedPath(path);
-    setLoadedPath('');
-    setCreatingNew(false);
-    setConfirmDelete(false);
-    setPendingAction(null);
-    setSaveError('');
-    setSaveErrorCode('');
-    setSaveIssues([]);
-    setLoadingFile(true);
-    try {
-      const entry = await api.getConfigFile(path);
-      if (reqId !== loadReqIdRef.current) return;
-      const content = entry.content ?? '';
-      setLoadedPath(entry.path || path);
-      setEditorContent(content);
-      setSavedContent(content);
-      setLoadedSha(entry.sha256);
-      setLoadedUpdatedAt(entry.updated_at);
-    } catch (err) {
-      if (reqId !== loadReqIdRef.current) return;
-      setLoadedPath('');
-      setEditorContent('');
-      setSavedContent('');
-      setLoadedSha('');
-      setLoadedUpdatedAt('');
-      setSaveError(err instanceof Error ? err.message : `Failed to load ${path}`);
-    } finally {
-      if (reqId === loadReqIdRef.current) {
-        setLoadingFile(false);
-      }
-    }
-  }, []);
-
-  const handleSelectFile = useCallback(
-    (path: string) => {
-      if (!creatingNew && path === selectedPath) return;
-      runOrConfirmDiscard(`switch to ${path}`, () => {
-        void loadFile(path);
-      });
-    },
-    [creatingNew, selectedPath, runOrConfirmDiscard, loadFile],
-  );
-
-  useEffect(() => {
-    const firstFile = files[0];
-    if (!creatingNew && !selectedPath && firstFile) {
-      void loadFile(firstFile.path);
-    }
-  }, [files, creatingNew, selectedPath, loadFile]);
-
-  const startNewFile = () => {
-    runOrConfirmDiscard('create a new .cfg file', () => {
-      loadReqIdRef.current += 1;
-      setLoadingFile(false);
-      setCreatingNew(true);
-      setSelectedPath('');
-      setLoadedPath('');
-      setNewFilePath('');
-      setEditorContent(newFileTemplate);
-      setSavedContent(newFileTemplate);
-      setLoadedSha('');
-      setLoadedUpdatedAt('');
-      setCommitMessage('');
-      setConfirmDelete(false);
-      setPendingAction(null);
-      setSaveSuccess('');
-      setSaveError('');
-      setSaveErrorCode('');
-      setSaveIssues([]);
-    });
-  };
+  }, [revisions, model.expandedDiffId]);
 
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Escape') {
@@ -423,8 +336,8 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     const ta = e.currentTarget;
     const start = ta.selectionStart;
     const end = ta.selectionEnd;
-    const next = `${editorContent.slice(0, start)}  ${editorContent.slice(end)}`;
-    setEditorContent(next);
+    const next = `${model.editorContent.slice(0, start)}  ${model.editorContent.slice(end)}`;
+    dispatch({ type: 'set_editor_content', content: next });
     window.requestAnimationFrame(() => {
       if (textareaRef.current) {
         textareaRef.current.selectionStart = start + 2;
@@ -439,137 +352,10 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     }
   };
 
-  const handleSave = async (e: React.SubmitEvent<HTMLFormElement>) => {
+  const handleSave = (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!canEditConfig) return;
-    const targetPath = (creatingNew ? newFilePath : selectedPath).trim();
-    if (!targetPath) {
-      setSaveError('File path is required (e.g. custom.cfg).');
-      return;
-    }
-    if (!targetPath.endsWith('.cfg')) {
-      setSaveError('Configuration file path must end with .cfg.');
-      return;
-    }
-
-    const editorEpoch = ++loadReqIdRef.current;
-    const activeSaveId = ++saveReqIdRef.current;
-    setSaving(true);
-    setSaveSuccess('');
-    setSaveError('');
-    setSaveErrorCode('');
-    setSaveIssues([]);
-    try {
-      const res = await api.saveConfigFile({
-        path: targetPath,
-        content: editorContent,
-        message:
-          commitMessage.trim() || (creatingNew ? `Create ${targetPath}` : `Update ${targetPath}`),
-        // Optimistic concurrency lock when updating an existing file.
-        ...(!creatingNew && loadedSha ? { expected_sha256: loadedSha } : {}),
-      });
-      void invalidateAfterConfigChange(qc);
-      if (editorEpoch !== loadReqIdRef.current) return;
-      const savedPath = res.path || targetPath;
-      setCreatingNew(false);
-      setSelectedPath(savedPath);
-      setLoadedPath(savedPath);
-      setSavedContent(editorContent);
-      setLoadedSha(res.sha256);
-      setLoadedUpdatedAt(new Date().toISOString());
-      setCommitMessage('');
-      setSaveSuccess(
-        `Saved ${res.path || targetPath} & reloaded Arbiter · file SHA-256 ${res.sha256.slice(0, 12)}${
-          res.config_hash ? ` · config ${res.config_hash}` : ''
-        }${res.message ? ` · ${res.message}` : ''}`,
-      );
-    } catch (err) {
-      if (editorEpoch !== loadReqIdRef.current) return;
-      if (err instanceof ApiError) {
-        setSaveError(err.message);
-        setSaveErrorCode(err.code ?? '');
-        setSaveIssues(err.errors ?? []);
-      } else {
-        setSaveError(err instanceof Error ? err.message : 'Failed to save configuration file');
-      }
-    } finally {
-      if (activeSaveId === saveReqIdRef.current) {
-        setSaving(false);
-      }
-    }
+    dispatch({ type: 'request_save', canEditConfig });
   };
-
-  const handleDelete = async () => {
-    if (!canEditConfig || !selectedPath || creatingNew) return;
-    const targetPath = selectedPath;
-    const editorEpoch = ++loadReqIdRef.current;
-    const activeDeleteId = ++deleteReqIdRef.current;
-    setDeleting(true);
-    setSaveError('');
-    setSaveErrorCode('');
-    setSaveSuccess('');
-    try {
-      await api.deleteConfigFile(targetPath, loadedSha || undefined);
-      void invalidateAfterConfigChange(qc);
-      if (editorEpoch !== loadReqIdRef.current) return;
-      setConfirmDelete(false);
-      setSelectedPath('');
-      setLoadedPath('');
-      setEditorContent('');
-      setSavedContent('');
-      setLoadedSha('');
-      setLoadedUpdatedAt('');
-      setSaveSuccess(`Deleted ${targetPath} and reloaded configuration.`);
-    } catch (err) {
-      if (editorEpoch !== loadReqIdRef.current) return;
-      if (err instanceof ApiError) {
-        setSaveError(err.message);
-        setSaveErrorCode(err.code ?? '');
-        setSaveIssues(err.errors ?? []);
-      } else {
-        setSaveError(err instanceof Error ? err.message : 'Failed to delete file');
-      }
-    } finally {
-      if (activeDeleteId === deleteReqIdRef.current) {
-        setDeleting(false);
-      }
-    }
-  };
-
-  const executeRollback = async (rev: ConfigRevision) => {
-    const revPath = rev.path;
-    const expectedEpoch = loadReqIdRef.current;
-    setRollingBackId(rev.id);
-    setRollbackBanner('');
-    setRollbackError('');
-    try {
-      const res = await api.rollbackConfigRevision(rev.id);
-      setRollbackBanner(
-        `Rolled back ${res.path} to revision #${rev.id}${
-          res.config_hash ? ` · config ${res.config_hash}` : ''
-        }${res.message ? ` · ${res.message}` : ''}`,
-      );
-      void invalidateAfterConfigChange(qc);
-      if (selectedPathRef.current === revPath && expectedEpoch === loadReqIdRef.current) {
-        await loadFile(revPath);
-      }
-    } catch (err) {
-      setRollbackError(
-        err instanceof Error ? err.message : `Rollback failed for revision #${rev.id}`,
-      );
-    } finally {
-      setRollingBackId(null);
-    }
-  };
-
-  const handleRollback = (rev: ConfigRevision) => {
-    if (!isAdmin) return;
-    runOrConfirmDiscard(`roll back to revision #${rev.id}`, () => {
-      void executeRollback(rev);
-    });
-  };
-
-  const activeTargetPath = creatingNew ? newFilePath : selectedPath;
 
   return (
     <section
@@ -603,7 +389,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             <button
               type="button"
               disabled={saving || deleting}
-              onClick={startNewFile}
+              onClick={() => dispatch({ type: 'start_new_file' })}
               className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" /> New .cfg File
@@ -635,13 +421,13 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           ) : (
             <div className="space-y-1 max-h-[420px] overflow-y-auto pr-1">
               {files.map((f) => {
-                const isSelected = !creatingNew && selectedPath === f.path;
+                const isSelected = !model.creatingNew && model.selectedPath === f.path;
                 return (
                   <button
                     key={f.path}
                     type="button"
                     disabled={saving || deleting}
-                    onClick={() => handleSelectFile(f.path)}
+                    onClick={() => dispatch({ type: 'select_file', path: f.path })}
                     className={`w-full rounded-xl border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                       isSelected
                         ? 'border-sky-500 bg-sky-500/10 text-sky-700 dark:text-sky-300'
@@ -661,14 +447,9 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         </aside>
 
         {/* File Editor Form */}
-        <form
-          onSubmit={(e) => {
-            void handleSave(e);
-          }}
-          className="p-5 space-y-4 min-w-0"
-        >
+        <form onSubmit={handleSave} className="p-5 space-y-4 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            {creatingNew ? (
+            {model.creatingNew ? (
               <div className="flex-1 min-w-[220px]">
                 <label
                   htmlFor="new-cfg-path"
@@ -678,8 +459,8 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                 </label>
                 <input
                   id="new-cfg-path"
-                  value={newFilePath}
-                  onChange={(e) => setNewFilePath(e.target.value)}
+                  value={model.newFilePath}
+                  onChange={(e) => dispatch({ type: 'set_new_file_path', path: e.target.value })}
                   placeholder="custom-checks.cfg"
                   required
                   className="w-full max-w-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none"
@@ -688,25 +469,27 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             ) : (
               <div>
                 <div className="font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
-                  {selectedPath || 'Select a .cfg file'}
+                  {model.selectedPath || 'Select a .cfg file'}
                 </div>
-                {loadedSha && (
+                {model.loadedSha && (
                   <div className="font-mono text-[11px] text-slate-500">
-                    sha256={loadedSha.slice(0, 16)}
-                    {loadedUpdatedAt ? ` · updated ${new Date(loadedUpdatedAt).toLocaleString()}` : ''}
+                    sha256={model.loadedSha.slice(0, 16)}
+                    {model.loadedUpdatedAt
+                      ? ` · updated ${new Date(model.loadedUpdatedAt).toLocaleString()}`
+                      : ''}
                   </div>
                 )}
               </div>
             )}
 
-            {canEditConfig && selectedPath && !creatingNew && (
+            {canEditConfig && model.selectedPath && !model.creatingNew && (
               <div className="flex items-center gap-2">
-                {confirmDelete ? (
+                {model.confirmDelete ? (
                   <>
                     <button
                       type="button"
                       disabled={deleting}
-                      onClick={() => void handleDelete()}
+                      onClick={() => dispatch({ type: 'confirm_delete', canEditConfig })}
                       className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -715,7 +498,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                     <button
                       type="button"
                       disabled={deleting}
-                      onClick={() => setConfirmDelete(false)}
+                      onClick={() => dispatch({ type: 'cancel_delete' })}
                       className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs disabled:opacity-50"
                     >
                       Cancel
@@ -725,7 +508,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                   <button
                     type="button"
                     disabled={saving || deleting || loadingFile || !hasLoadedSelected}
-                    onClick={() => setConfirmDelete(true)}
+                    onClick={() => dispatch({ type: 'prompt_delete' })}
                     className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Delete File
@@ -743,8 +526,8 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
               aria-describedby={canEditConfig ? 'cfg-editor-kbd-hint' : undefined}
               wrap="off"
               rows={14}
-              value={editorContent}
-              onChange={(e) => setEditorContent(e.target.value)}
+              value={model.editorContent}
+              onChange={(e) => dispatch({ type: 'set_editor_content', content: e.target.value })}
               onKeyDown={handleEditorKeyDown}
               onScroll={handleEditorScroll}
               readOnly={!canEditConfig}
@@ -759,8 +542,15 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           </div>
           {canEditConfig && (
             <p id="cfg-editor-kbd-hint" className="text-[11px] text-slate-500 dark:text-slate-400">
-              Keyboard: press <kbd className="rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px]">Tab</kbd> to insert 2 spaces, or{' '}
-              <kbd className="rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px]">Esc</kbd> to exit the editor.
+              Keyboard: press{' '}
+              <kbd className="rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px]">
+                Tab
+              </kbd>{' '}
+              to insert 2 spaces, or{' '}
+              <kbd className="rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px]">
+                Esc
+              </kbd>{' '}
+              to exit the editor.
             </p>
           )}
 
@@ -774,8 +564,8 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
               </label>
               <input
                 id="cfg-commit-message"
-                value={commitMessage}
-                onChange={(e) => setCommitMessage(e.target.value)}
+                value={model.commitMessage}
+                onChange={(e) => dispatch({ type: 'set_commit_message', message: e.target.value })}
                 disabled={!canEditConfig || loadingFile || !hasLoadedSelected}
                 placeholder="Describe this configuration change…"
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs focus:border-sky-500 focus:outline-none disabled:opacity-60"
@@ -785,7 +575,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             {canEditConfig ? (
               <button
                 type="submit"
-                disabled={saving || loadingFile || !hasLoadedSelected || !activeTargetPath.trim()}
+                disabled={saving || loadingFile || !hasLoadedSelected || !targetPath.trim()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Save className="h-3.5 w-3.5" aria-hidden="true" />
@@ -798,7 +588,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             )}
           </div>
 
-          {pendingAction && (
+          {model.pendingIntent && (
             <div
               role="alertdialog"
               aria-label="Discard unsaved changes"
@@ -806,23 +596,19 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
               className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200"
             >
               <span>
-                You have unsaved changes. Discard them and {pendingAction.label}?
+                You have unsaved changes. Discard them and {pendingIntentLabel(model.pendingIntent)}?
               </span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    const action = pendingAction.run;
-                    setPendingAction(null);
-                    action();
-                  }}
+                  onClick={() => dispatch({ type: 'confirm_pending_intent', isAdmin })}
                   className="rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-500"
                 >
                   Discard &amp; Continue
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPendingAction(null)}
+                  onClick={() => dispatch({ type: 'dismiss_pending_intent' })}
                   className="rounded-md border border-amber-500/40 px-2.5 py-1 text-[11px] font-semibold hover:bg-amber-500/20"
                 >
                   Keep Editing
@@ -831,17 +617,17 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             </div>
           )}
 
-          {saveSuccess && (
+          {model.saveSuccess && (
             <div
               role="status"
               className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-700 dark:text-emerald-300"
             >
               <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{saveSuccess}</span>
+              <span>{model.saveSuccess}</span>
             </div>
           )}
 
-          {(saveError || saveIssues.length > 0) && (
+          {(model.saveError || model.saveIssues.length > 0) && (
             <div
               role="alert"
               className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 space-y-2 text-xs text-rose-700 dark:text-rose-300"
@@ -855,22 +641,22 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                       : 'Arbiter rejected configuration change'}
                   </span>
                 </div>
-                {isConflictError && selectedPath && (
+                {isConflictError && model.selectedPath && (
                   <button
                     type="button"
-                    onClick={() => void loadFile(selectedPath)}
+                    onClick={() => dispatch({ type: 'reload_selected_file' })}
                     className="rounded-md border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/30"
                   >
                     Reload Latest Version
                   </button>
                 )}
               </div>
-              {saveError && (
-                <div className="whitespace-pre-wrap font-mono text-[11px]">{saveError}</div>
+              {model.saveError && (
+                <div className="whitespace-pre-wrap font-mono text-[11px]">{model.saveError}</div>
               )}
-              {saveIssues.length > 0 && (
+              {model.saveIssues.length > 0 && (
                 <div className="space-y-1.5 pt-1">
-                  {saveIssues.map((issue, idx) => (
+                  {model.saveIssues.map((issue, idx) => (
                     <div
                       key={idx}
                       className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-1.5 font-mono text-[11px]"
@@ -896,46 +682,46 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             <History className="h-4 w-4 text-indigo-500" aria-hidden="true" />
             <h3 className="text-sm font-semibold">Revision History ({revisions.length})</h3>
           </div>
-          {selectedPath && !creatingNew && (
+          {model.selectedPath && !model.creatingNew && (
             <div className="flex rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-[11px]">
               <button
                 type="button"
-                onClick={() => setFilterRevsBySelected(false)}
+                onClick={() => dispatch({ type: 'set_filter_revs_by_selected', value: false })}
                 className={`rounded-md px-2.5 py-1 font-medium ${
-                  !filterRevsBySelected ? 'bg-sky-600 text-white' : 'text-slate-500'
+                  !model.filterRevsBySelected ? 'bg-sky-600 text-white' : 'text-slate-500'
                 }`}
               >
                 All Files
               </button>
               <button
                 type="button"
-                onClick={() => setFilterRevsBySelected(true)}
+                onClick={() => dispatch({ type: 'set_filter_revs_by_selected', value: true })}
                 className={`rounded-md px-2.5 py-1 font-medium font-mono ${
-                  filterRevsBySelected ? 'bg-sky-600 text-white' : 'text-slate-500'
+                  model.filterRevsBySelected ? 'bg-sky-600 text-white' : 'text-slate-500'
                 }`}
               >
-                {selectedPath}
+                {model.selectedPath}
               </button>
             </div>
           )}
         </div>
 
-        {rollbackBanner && (
+        {model.rollbackBanner && (
           <div
             role="status"
             className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-700 dark:text-emerald-300"
           >
             <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{rollbackBanner}</span>
+            <span>{model.rollbackBanner}</span>
           </div>
         )}
 
-        {rollbackError && (
+        {model.rollbackError && (
           <div
             role="alert"
             className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
           >
-            {rollbackError}
+            {model.rollbackError}
           </div>
         )}
 
@@ -971,7 +757,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         ) : (
           <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
             {revisions.map((rev) => {
-              const isDiffOpen = expandedDiffId === rev.id;
+              const isDiffOpen = model.expandedDiffId === rev.id;
               const diffLines = isDiffOpen ? activeDiffLines : [];
               return (
                 <div
@@ -1000,7 +786,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                       <button
                         type="button"
                         aria-expanded={isDiffOpen}
-                        onClick={() => setExpandedDiffId(isDiffOpen ? null : rev.id)}
+                        onClick={() => dispatch({ type: 'toggle_diff', revisionId: rev.id })}
                         className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] font-medium hover:bg-slate-200/70 dark:hover:bg-slate-800"
                       >
                         {isDiffOpen ? (
@@ -1013,7 +799,9 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                       <button
                         type="button"
                         disabled={rollingBackId !== null || saving || deleting}
-                        onClick={() => handleRollback(rev)}
+                        onClick={() =>
+                          dispatch({ type: 'request_rollback', revision: rev, isAdmin })
+                        }
                         className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
                       >
                         <RotateCcw className="h-3 w-3" aria-hidden="true" />

@@ -162,10 +162,7 @@ func (p *Pool[J]) poll(ctx context.Context) {
 // roomLocked returns how many jobs to ask for. Which ones take a slot is only known once they are
 // here, so their share among the recent ones tells how many will.
 func (p *Pool[J]) roomLocked() int {
-	slots := JobsPerSlot*p.cfg.Slots - p.busy - len(p.waiting)
-	total := JobsPerSlot*p.cfg.Slots + p.cfg.Others - p.busy - len(p.waiting) - p.others
-	share := max(p.recentSlots/p.recent, minSlotShare)
-	return min(total, int(float64(slots)/share)) - p.reserved
+	return estimatePoolRoom(p.cfg.Slots, p.cfg.Others, p.busy, len(p.waiting), p.others, p.reserved, p.recent, p.recentSlots)
 }
 
 // accept starts the jobs a Scheduler answered with, or queues them for a slot.

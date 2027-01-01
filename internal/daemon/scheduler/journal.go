@@ -3,16 +3,11 @@
 package scheduler
 
 import (
-	"bufio"
-	"bytes"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 
@@ -117,85 +112,15 @@ func openAlertJournal(dir, schedulerName string) (*alertJournal, []journalRecord
 // torn reports a truncated last line. That is what a crash while writing leaves, and the alert
 // it was about was not handed over.
 func readJournal(r io.Reader) (left []journalRecord, torn bool, err error) {
-	var (
-		order []string
-		byID  = make(map[string]*journalRecord)
-		br    = bufio.NewReader(r)
-	)
-	for {
-		line, err := br.ReadBytes('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, false, err
-		}
-		complete := err == nil
-		var rec journalRecord
-		if complete && len(bytes.TrimSpace(line)) > 0 {
-			if jerr := json.Unmarshal(line, &rec); jerr != nil {
-				slog.Warn("skipping corrupt line in scheduler alert journal", "err", jerr)
-			} else {
-				switch {
-				case rec.Dispatch != nil:
-					if prev := byID[rec.Dispatch.ID]; prev == nil {
-						order = append(order, rec.Dispatch.ID)
-					} else if prev.Dispatch != nil {
-						if rec.Dispatch.HostStatus == nil {
-							rec.Dispatch.HostStatus = prev.Dispatch.HostStatus
-						}
-						if rec.Dispatch.ServiceStatus == nil {
-							rec.Dispatch.ServiceStatus = prev.Dispatch.ServiceStatus
-						}
-					}
-					byID[rec.Dispatch.ID] = &journalRecord{Dispatch: rec.Dispatch, Status: domain.OutboxDispatched, Attempt: rec.Dispatch.Attempts}
-				case byID[rec.ID] != nil:
-					// The outcome of an attempt may be written after the next attempt began.
-					if cur := byID[rec.ID]; rec.Attempt == 0 || rec.Attempt >= cur.Attempt {
-						cur.Status, cur.Error = rec.Status, rec.Error
-					}
-				}
-			}
-		}
-		if !complete {
-			torn = len(line) > 0
-			break
-		}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, false, err
 	}
-	for _, id := range order {
-		left = append(left, *byID[id])
+	left, torn, corruptLines := foldJournalLines(data)
+	if corruptLines > 0 {
+		slog.Warn("skipping corrupt lines in scheduler alert journal", "count", corruptLines)
 	}
 	return left, torn, nil
-}
-
-func encodeJournalRecords(records []journalRecord) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	for i := range records {
-		if err := enc.Encode(&records[i]); err != nil {
-			return nil, err
-		}
-	}
-	return buf.Bytes(), nil
-}
-
-func encodeFoldedJournalRecord(rec journalRecord) ([]byte, error) {
-	if rec.Dispatch == nil {
-		return nil, nil
-	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	if err := enc.Encode(journalRecord{Dispatch: rec.Dispatch}); err != nil {
-		return nil, err
-	}
-	if rec.Status != "" && rec.Status != domain.OutboxDispatched {
-		if err := enc.Encode(journalRecord{
-			ID:      rec.Dispatch.ID,
-			Status:  rec.Status,
-			Attempt: rec.Attempt,
-			Error:   rec.Error,
-		}); err != nil {
-			return nil, err
-		}
-	}
-	return buf.Bytes(), nil
 }
 
 // append writes records, compacting the journal if it would exceed maxBytes, and waits for
@@ -244,83 +169,13 @@ func (j *alertJournal) compactLocked(extra []journalRecord) error {
 		return err
 	}
 	combined := append(existing, extraBytes...)
-	folded, _, err := readJournal(bytes.NewReader(combined))
+	folded, _, corruptLines := foldJournalLines(combined)
+	if corruptLines > 0 {
+		slog.Warn("skipping corrupt lines while compacting scheduler alert journal", "count", corruptLines)
+	}
+	compacted, err := compactFoldedJournal(folded, j.maxBytes)
 	if err != nil {
 		return err
-	}
-
-	encoded := make([][]byte, len(folded))
-	var totalBytes int64
-	for i, rec := range folded {
-		b, encErr := encodeFoldedJournalRecord(rec)
-		if encErr != nil {
-			return encErr
-		}
-		encoded[i] = b
-		totalBytes += int64(len(b))
-	}
-
-	var compacted []byte
-	if j.maxBytes <= 0 || totalBytes <= j.maxBytes {
-		var buf bytes.Buffer
-		buf.Grow(int(totalBytes))
-		for _, b := range encoded {
-			buf.Write(b)
-		}
-		compacted = buf.Bytes()
-	} else {
-		// Drop oldest terminal records first while retaining active/unconfirmed dispatches.
-		nonTerminal := make([][]byte, 0, len(folded))
-		terminal := make([][]byte, 0, len(folded))
-		var nonTermBytes int64
-		for i, rec := range folded {
-			b := encoded[i]
-			if len(b) == 0 {
-				continue
-			}
-			if rec.Status == domain.OutboxDelivered || rec.Status == domain.OutboxDeadLetter {
-				terminal = append(terminal, b)
-			} else {
-				nonTerminal = append(nonTerminal, b)
-				nonTermBytes += int64(len(b))
-			}
-		}
-
-		var (
-			selectedTerm [][]byte
-			selectedNon  = nonTerminal
-			finalBytes   = nonTermBytes
-		)
-		if nonTermBytes <= j.maxBytes {
-			termStart := len(terminal)
-			for i, t := range slices.Backward(terminal) {
-				sz := int64(len(t))
-				if finalBytes+sz > j.maxBytes {
-					break
-				}
-				finalBytes += sz
-				termStart = i
-			}
-			selectedTerm = terminal[termStart:]
-		} else {
-			// Hard size bound: if even nonTerminal exceeds maxBytes, retain the newest tail.
-			start := 0
-			for len(selectedNon)-start > 1 && finalBytes > j.maxBytes {
-				finalBytes -= int64(len(selectedNon[start]))
-				start++
-			}
-			selectedNon = selectedNon[start:]
-		}
-
-		var buf bytes.Buffer
-		buf.Grow(int(finalBytes))
-		for _, b := range selectedTerm {
-			buf.Write(b)
-		}
-		for _, b := range selectedNon {
-			buf.Write(b)
-		}
-		compacted = buf.Bytes()
 	}
 
 	tmpPath := j.path + ".compact.tmp"

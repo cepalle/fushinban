@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"uuid"
 
@@ -19,13 +19,6 @@ import (
 	"github.com/cepalle/fushinban/internal/rpc"
 	"github.com/cepalle/fushinban/internal/store"
 )
-
-func (s *Server) configDraftStore() store.ConfigDraftStore {
-	if ds, ok := any(s.store).(store.ConfigDraftStore); ok {
-		return ds
-	}
-	return nil
-}
 
 func (s *Server) loadAllConfigFileContents(ctx context.Context, cf ConfigFileBroker) (map[string]string, map[string]string, error) {
 	entries, err := cf.ListConfigFiles(ctx)
@@ -45,16 +38,6 @@ func (s *Server) loadAllConfigFileContents(ctx context.Context, cf ConfigFileBro
 	return contents, shas, nil
 }
 
-type formFieldSchema struct {
-	Key         string   `json:"key"`
-	Label       string   `json:"label"`
-	Kind        string   `json:"kind"` // text | number | select | csv | template
-	Required    bool     `json:"required,omitempty"`
-	Placeholder string   `json:"placeholder,omitempty"`
-	Help        string   `json:"help,omitempty"`
-	Options     []string `json:"options,omitempty"`
-}
-
 func (s *Server) handleConfigObjectSchema(w http.ResponseWriter, r *http.Request) {
 	cf := s.configFileClient()
 	scope := scopeOf(r)
@@ -69,93 +52,48 @@ func (s *Server) handleConfigObjectSchema(w http.ResponseWriter, r *http.Request
 					svcTemplates = config.ListTemplates(raw, "service")
 					contactTemplates = config.ListTemplates(raw, "contact")
 				} else {
-					hostTemplates = scopedTemplatesForDelegated(raw, files, "host", scope)
-					svcTemplates = scopedTemplatesForDelegated(raw, files, "service", scope)
+					canRead := func(path, content string) bool {
+						return canDelegatedReadFile(path, content, scope)
+					}
+					hostTemplates = config.ScopedTemplates(raw, files, "host", canRead, scope.AllowsHost, scope.AllowsService)
+					svcTemplates = config.ScopedTemplates(raw, files, "service", canRead, scope.AllowsHost, scope.AllowsService)
 				}
 			}
 		}
 	}
-	if snap, err := s.getConfigSnapshot(r.Context()); err == nil && snap != nil && snap.catalog != nil {
-		for _, tp := range snap.catalog.TimePeriods() {
-			timePeriods = append(timePeriods, tp.Name)
-		}
-		for _, c := range snap.catalog.Contacts() {
-			if delegated != "" && !isSelf(scope, c.Name) {
-				continue
+	if s.config != nil {
+		if snap, err := s.getConfigSnapshot(r.Context()); err == nil && snap != nil {
+			if snap.catalog != nil {
+				for _, tp := range snap.catalog.TimePeriods() {
+					timePeriods = append(timePeriods, tp.Name)
+				}
+				for _, c := range snap.catalog.Contacts() {
+					if delegated != "" && !isSelf(scope, c.Name) {
+						continue
+					}
+					contacts = append(contacts, c.Name)
+				}
+				for _, cg := range snap.catalog.ContactGroups() {
+					if delegated != "" && !snap.catalog.InGroup(scope.Contact(), cg.Name) {
+						continue
+					}
+					contactGroups = append(contactGroups, cg.Name)
+				}
 			}
-			contacts = append(contacts, c.Name)
-		}
-		for _, cg := range snap.catalog.ContactGroups() {
-			if delegated != "" && !snap.catalog.InGroup(scope.Contact(), cg.Name) {
-				continue
+			if objs, pErr := snap.parsedObjects(); pErr == nil && objs != nil {
+				for _, rm := range objs.Realms {
+					if name := strings.TrimSpace(rm.Name); name != "" {
+						realms = append(realms, name)
+					}
+				}
+				slices.Sort(realms)
+				realms = slices.Compact(realms)
 			}
-			contactGroups = append(contactGroups, cg.Name)
 		}
-	}
-
-	schemas := map[string][]formFieldSchema{
-		"host": {
-			{Key: "host_name", Label: "Host Name", Kind: "text", Required: true, Placeholder: "web-03"},
-			{Key: "alias", Label: "Alias", Kind: "text", Placeholder: "Web Frontend 03"},
-			{Key: "address", Label: "Address / FQDN", Kind: "text", Required: true, Placeholder: "10.0.1.20"},
-			{Key: "use", Label: "Templates (use)", Kind: "template", Placeholder: "linux-base"},
-			{Key: "hostgroups", Label: "Host Groups", Kind: "csv", Placeholder: "web-servers,prod"},
-			{Key: "realm", Label: "Realm / Site", Kind: "text", Placeholder: "eu-west"},
-			{Key: "contacts", Label: "Contacts", Kind: "csv", Placeholder: "web-lead"},
-			{Key: "contact_groups", Label: "Contact Groups", Kind: "csv", Placeholder: "team-web"},
-			{Key: "check_command", Label: "Check Command", Kind: "text", Placeholder: "check_icmp"},
-			{Key: "check_interval", Label: "Check Interval", Kind: "text", Placeholder: "60s"},
-			{Key: "business_impact", Label: "Business Impact (0-5)", Kind: "number", Placeholder: "3"},
-			{Key: "fushinban_sla_target", Label: "SLA Target (%)", Kind: "number", Placeholder: "99.9"},
-			{Key: "fushinban_sla_window", Label: "SLA Window", Kind: "select", Options: []string{"", "24h", "7d", "30d", "month", "quarter", "year"}},
-			{Key: "fushinban_sla_period", Label: "SLA Business Period", Kind: "text", Placeholder: "workhours"},
-			{Key: "labels", Label: "Labels / Tags", Kind: "csv", Placeholder: "prod,payments"},
-		},
-		"service": {
-			{Key: "host_name", Label: "Host Name", Kind: "text", Required: true, Placeholder: "web-03"},
-			{Key: "service_description", Label: "Service Description", Kind: "text", Required: true, Placeholder: "HTTPS"},
-			{Key: "use", Label: "Templates (use)", Kind: "template", Placeholder: "generic-service"},
-			{Key: "check_command", Label: "Check Command", Kind: "text", Placeholder: "check_http!-S, or bp_rule!web-01,HTTP | web-02,HTTP"},
-			{Key: "servicegroups", Label: "Service Groups", Kind: "csv", Placeholder: "frontend"},
-			{Key: "contacts", Label: "Contacts", Kind: "csv", Placeholder: "web-lead"},
-			{Key: "contact_groups", Label: "Contact Groups", Kind: "csv", Placeholder: "team-web"},
-			{Key: "check_interval", Label: "Check Interval", Kind: "text", Placeholder: "60s"},
-			{Key: "business_impact", Label: "Business Impact (0-5)", Kind: "number", Placeholder: "4"},
-			{Key: "fushinban_sla_target", Label: "SLA Target (%)", Kind: "number", Placeholder: "99.95"},
-			{Key: "fushinban_sla_window", Label: "SLA Window", Kind: "select", Options: []string{"", "24h", "7d", "30d", "month", "quarter", "year"}},
-			{Key: "fushinban_sla_period", Label: "SLA Business Period", Kind: "text", Placeholder: "workhours"},
-		},
-		"template": {
-			{Key: "name", Label: "Template Name", Kind: "text", Required: true, Placeholder: "linux-prod"},
-			{Key: "register", Label: "Register (0 for template)", Kind: "text", Required: true, Placeholder: "0"},
-			{Key: "use", Label: "Parent Templates", Kind: "template", Placeholder: "generic-host"},
-			{Key: "check_command", Label: "Check Command", Kind: "text", Placeholder: "check_icmp"},
-			{Key: "check_interval", Label: "Check Interval", Kind: "text", Placeholder: "60s"},
-			{Key: "retry_interval", Label: "Retry Interval", Kind: "text", Placeholder: "15s"},
-			{Key: "max_check_attempts", Label: "Max Attempts", Kind: "number", Placeholder: "3"},
-			{Key: "contacts", Label: "Contacts", Kind: "csv"},
-			{Key: "contact_groups", Label: "Contact Groups", Kind: "csv"},
-		},
-		"hostgroup": {
-			{Key: "hostgroup_name", Label: "Host Group Name", Kind: "text", Required: true, Placeholder: "web-servers"},
-			{Key: "alias", Label: "Alias", Kind: "text", Placeholder: "Production Web Tier"},
-			{Key: "members", Label: "Members", Kind: "csv", Placeholder: "web-01,web-02"},
-			{Key: "realm", Label: "Realm", Kind: "text"},
-			{Key: "contact_groups", Label: "Contact Groups", Kind: "csv"},
-		},
-		"contact": {
-			{Key: "contact_name", Label: "Contact Name", Kind: "text", Required: true, Placeholder: "oncall-web"},
-			{Key: "alias", Label: "Alias", Kind: "text", Placeholder: "Web On-Call"},
-			{Key: "email", Label: "Email", Kind: "text", Placeholder: "oncall@example.com"},
-			{Key: "use", Label: "Templates", Kind: "template"},
-			{Key: "contactgroups", Label: "Contact Groups", Kind: "csv", Placeholder: "team-web"},
-			{Key: "host_notification_period", Label: "Host Notification Period", Kind: "text", Placeholder: "24x7"},
-			{Key: "service_notification_period", Label: "Service Notification Period", Kind: "text", Placeholder: "24x7"},
-		},
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"schemas": schemas,
+		"schemas": config.ObjectFormSchemas(),
 		"templates": map[string][]string{
 			"host":    nonNilSlice(hostTemplates),
 			"service": nonNilSlice(svcTemplates),
@@ -220,21 +158,6 @@ func (s *Server) handleConfigProvenance(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, prov)
 }
 
-// redactProvenance hides the secrets that come from files that a delegated user cannot read: those of
-// templates, and that of the object itself unless ownFile.
-func redactProvenance(prov *config.ObjectProvenance, ownFile bool) {
-	for i := range prov.Fields {
-		f := &prov.Fields[i]
-		switch {
-		case ownFile && f.SourceType == "local":
-		case strings.HasPrefix(f.Key, "_") && isSecretKey(f.Key):
-			f.Value = "[REDACTED]"
-		default:
-			f.Value = redactSecretString(f.Value)
-		}
-	}
-}
-
 func (s *Server) handleRenderConfigBlock(w http.ResponseWriter, r *http.Request) {
 	cf := s.configFileClient()
 	if cf == nil {
@@ -264,7 +187,7 @@ func (s *Server) handleRenderConfigBlock(w http.ResponseWriter, r *http.Request)
 	var prevContent, sha string
 	if entry, err := cf.GetConfigFile(r.Context(), req.Path); err == nil && entry != nil {
 		if delegatedContact(r) != "" && !canDelegatedReadFile(req.Path, entry.Content, scopeOf(r)) {
-			writeProblemReq(w, r, http.StatusForbidden, "delegation_forbidden_file", errDelegatedFile)
+			writeProblemReq(w, r, http.StatusForbidden, "delegation_forbidden_file", config.ErrDelegatedFileScope)
 			return
 		}
 		prevContent = entry.Content
@@ -313,7 +236,7 @@ func (s *Server) handleRenderConfigBlock(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleListConfigDrafts(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore()
+	ds := s.configDraftStore
 	if ds == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store is not available")
 		return
@@ -333,7 +256,7 @@ func (s *Server) handleListConfigDrafts(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleGetConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore()
+	ds := s.configDraftStore
 	if ds == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store is not available")
 		return
@@ -357,7 +280,7 @@ func (s *Server) handleGetConfigDraft(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore()
+	ds := s.configDraftStore
 	if ds == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store is not available")
 		return
@@ -397,7 +320,7 @@ func (s *Server) handleCreateConfigDraft(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleUpdateConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore()
+	ds := s.configDraftStore
 	if ds == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store is not available")
 		return
@@ -413,12 +336,9 @@ func (s *Server) handleUpdateConfigDraft(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	claims := currentClaims(r)
-	if !isAdminRole(claims.Role) && existing.Author != claims.Username {
-		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "you may only edit your own drafts")
-		return
-	}
-	if existing.Status == "applied" {
-		writeProblemReq(w, r, http.StatusConflict, "draft_locked", "applied drafts cannot be edited")
+	actor := draftActor{Username: claims.Username, Role: claims.Role, Actor: currentActor(r)}
+	if _, status, code, detail := applyDraftTransition(*existing, draftOp{Kind: draftOpUpdate}, actor, s.nowTime().UTC()); status != 0 {
+		writeProblemReq(w, r, status, code, detail)
 		return
 	}
 	var req struct {
@@ -432,29 +352,17 @@ func (s *Server) handleUpdateConfigDraft(w http.ResponseWriter, r *http.Request)
 		writeDecodeError(w, r, err)
 		return
 	}
-	next := *existing
-	if req.Title != nil {
-		next.Title = strings.TrimSpace(*req.Title)
-	}
-	if req.Description != nil {
-		next.Description = strings.TrimSpace(*req.Description)
-	}
-	if req.Changes != nil {
-		next.Changes = normalizeDraftChanges(*req.Changes)
-		if next.Status == "pending_review" {
-			next.Status = "draft" // what was submitted is no longer what would be applied
-		}
-	}
-	if req.ReviewNote != nil {
-		next.ReviewNote = strings.TrimSpace(*req.ReviewNote)
-	}
-	if req.Status != nil {
-		st := strings.ToLower(strings.TrimSpace(*req.Status))
-		if st != "draft" && st != "discarded" {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "use /submit or /apply for workflow transitions; only draft or discarded allowed here")
-			return
-		}
-		next.Status = st
+	next, status, code, detail := applyDraftTransition(*existing, draftOp{
+		Kind:        draftOpUpdate,
+		Title:       req.Title,
+		Description: req.Description,
+		Status:      req.Status,
+		Changes:     req.Changes,
+		ReviewNote:  req.ReviewNote,
+	}, actor, s.nowTime().UTC())
+	if status != 0 {
+		writeProblemReq(w, r, status, code, detail)
+		return
 	}
 	saved, err := ds.SaveConfigDraft(r.Context(), next)
 	if err != nil {
@@ -465,7 +373,7 @@ func (s *Server) handleUpdateConfigDraft(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleDeleteConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore()
+	ds := s.configDraftStore
 	if ds == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store is not available")
 		return
@@ -492,111 +400,39 @@ func (s *Server) handleDeleteConfigDraft(w http.ResponseWriter, r *http.Request)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) validateDraftBundle(ctx context.Context, cf ConfigFileBroker, d *store.ConfigDraft, delegated string, scope *catalog.Scope) (config.ValidationResult, []map[string]string, error) {
+func toConfigDraftChanges(in []store.ConfigDraftChange) []config.DraftFileChange {
+	out := make([]config.DraftFileChange, len(in))
+	for i, ch := range in {
+		out[i] = config.DraftFileChange(ch)
+	}
+	return out
+}
+
+func fromConfigDraftChanges(in []config.DraftFileChange) []store.ConfigDraftChange {
+	out := make([]store.ConfigDraftChange, len(in))
+	for i, ch := range in {
+		out[i] = store.ConfigDraftChange(ch)
+	}
+	return out
+}
+
+func (s *Server) validateDraftBundle(ctx context.Context, cf ConfigFileBroker, d *store.ConfigDraft, delegated string, scope *catalog.Scope) (config.ValidationResult, []config.FileDiff, error) {
 	baseFiles, _, err := s.loadAllConfigFileContents(ctx, cf)
 	if err != nil {
 		return config.ValidationResult{}, nil, err
 	}
-	nextFiles := make(map[string]string, len(baseFiles)+len(d.Changes))
-	for k, v := range baseFiles {
-		nextFiles[k] = v
-	}
-
-	diffs := make([]map[string]string, 0, len(d.Changes))
-	for _, ch := range d.Changes {
-		p := strings.TrimSpace(ch.Path)
-		if p == "" {
-			continue
-		}
-		prev := baseFiles[p]
-		if delegated != "" && prev != "" && !canDelegatedReadFile(p, prev, scope) {
-			return delegationIssue(p + ": " + errDelegatedFile), []map[string]string{}, nil
-		}
-		if ch.Action == "delete" {
-			delete(nextFiles, p)
-			diffs = append(diffs, map[string]string{
-				"path": p, "action": "delete", "diff": config.UnifiedDiff(p, prev, ""),
-			})
-		} else {
-			nextFiles[p] = ch.Content
-			diffs = append(diffs, map[string]string{
-				"path": p, "action": "upsert", "diff": config.UnifiedDiff(p, prev, ch.Content),
-			})
+	var canRead func(path, content string) bool
+	if delegated != "" {
+		canRead = func(path, content string) bool {
+			return canDelegatedReadFile(path, content, scope)
 		}
 	}
-
-	// Parse & compile the full virtual config bundle.
-	var (
-		afterCfg *config.CompiledConfig
-		val      config.ValidationResult
-	)
-	rawAfter, parseErr := config.ParseFiles(nextFiles)
-	if parseErr != nil {
-		val.Valid = false
-		val.Errors = []domain.ValidationIssue{{Severity: "error", Message: parseErr.Error()}}
-	} else {
-		var compErr error
-		afterCfg, val, compErr = config.Compile(rawAfter)
-		if compErr != nil {
-			val.Valid = false
-			val.Errors = append(val.Errors, domain.ValidationIssue{Severity: "error", Message: compErr.Error()})
-		}
-	}
-
-	// Enforce semantic delegation across the full before/after compiled configs if delegated.
-	if val.Valid && delegated != "" {
-		if dErr := checkDelegatedDraft(baseFiles, afterCfg, d.Changes, delegated); dErr != nil {
-			val.Valid = false
-			val.Errors = append(val.Errors, delegationIssue(dErr.Error()).Errors...)
-		}
-	}
-
-	val.Errors = nonNilSlice(val.Errors)
-	val.Warnings = nonNilSlice(val.Warnings)
-	if val.Counts == nil {
-		val.Counts = map[string]int{}
-	}
+	val, diffs := config.ValidateDraftOverlay(baseFiles, toConfigDraftChanges(d.Changes), delegated, canRead)
 	return val, diffs, nil
 }
 
-// errDelegatedFile tells why a delegated user may not see or replace a file.
-const errDelegatedFile = "delegated users can only use configuration files whose objects are all within their contact scope"
-
-func delegationIssue(message string) config.ValidationResult {
-	return config.ValidationResult{
-		Errors:   []domain.ValidationIssue{{Severity: "error", Object: "delegation", Message: message}},
-		Warnings: []domain.ValidationIssue{},
-		Counts:   map[string]int{},
-	}
-}
-
-// checkDelegatedDraft applies the rules of delegation to all the changes of a draft at once.
-func checkDelegatedDraft(baseFiles map[string]string, after *config.CompiledConfig, changes []store.ConfigDraftChange, contact string) error {
-	rawBefore, err := config.ParseFiles(baseFiles)
-	if err != nil {
-		return fmt.Errorf("the configuration in place cannot be read: %w", err)
-	}
-	before, _, err := config.Compile(rawBefore)
-	if err != nil {
-		return fmt.Errorf("the configuration in place cannot be read: %w", err)
-	}
-	if err := config.CheckDelegatedChange(before, after, "", "", contact); err != nil {
-		return err
-	}
-	for _, ch := range changes {
-		p := strings.TrimSpace(ch.Path)
-		if p == "" || ch.Action == "delete" {
-			continue
-		}
-		if err := config.CheckDelegatedChange(before, after, ch.Content, baseFiles[p], contact); err != nil {
-			return fmt.Errorf("%s: %w", p, err)
-		}
-	}
-	return nil
-}
-
 func (s *Server) handleValidateConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore()
+	ds := s.configDraftStore
 	cf := s.configFileClient()
 	if ds == nil || cf == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store or config broker unavailable")
@@ -634,7 +470,7 @@ func (s *Server) handleValidateConfigDraft(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleSubmitConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore()
+	ds := s.configDraftStore
 	if ds == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store is not available")
 		return
@@ -650,16 +486,16 @@ func (s *Server) handleSubmitConfigDraft(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	claims := currentClaims(r)
-	if !isAdminRole(claims.Role) && d.Author != claims.Username {
-		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "you may only submit your own drafts")
+	next, status, code, detail := applyDraftTransition(*d, draftOp{Kind: draftOpSubmit}, draftActor{
+		Username: claims.Username,
+		Role:     claims.Role,
+		Actor:    currentActor(r),
+	}, s.nowTime().UTC())
+	if status != 0 {
+		writeProblemReq(w, r, status, code, detail)
 		return
 	}
-	if d.Status != "draft" {
-		writeProblemReq(w, r, http.StatusConflict, "invalid_state", "only drafts in 'draft' state can be submitted for approval")
-		return
-	}
-	d.Status = "pending_review"
-	saved, err := ds.SaveConfigDraft(r.Context(), *d)
+	saved, err := ds.SaveConfigDraft(r.Context(), next)
 	if err != nil {
 		s.writeInternalError(w, r, "submit config draft failed", err)
 		return
@@ -669,7 +505,7 @@ func (s *Server) handleSubmitConfigDraft(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore()
+	ds := s.configDraftStore
 	cf := s.configFileClient()
 	if ds == nil || cf == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store or config broker unavailable")
@@ -686,20 +522,10 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	claims := currentClaims(r)
-	if !isAdminRole(claims.Role) && d.Author != claims.Username {
-		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "you may only apply your own drafts")
-		return
-	}
-	if d.Status == "pending_review" && !isAdminRole(claims.Role) {
-		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "admin role is required to approve and apply a draft pending review")
-		return
-	}
-	if d.Status == "applied" || d.Status == "discarded" {
-		writeProblemReq(w, r, http.StatusConflict, "invalid_state", fmt.Sprintf("draft is already %s", d.Status))
-		return
-	}
-	if len(d.Changes) == 0 {
-		writeProblemReq(w, r, http.StatusBadRequest, "empty_draft", "draft has no staged changes")
+	actorName := currentActor(r)
+	actor := draftActor{Username: claims.Username, Role: claims.Role, Actor: actorName}
+	if _, status, code, detail := applyDraftTransition(*d, draftOp{Kind: draftOpApply}, actor, s.nowTime().UTC()); status != 0 {
+		writeProblemReq(w, r, status, code, detail)
 		return
 	}
 
@@ -724,8 +550,7 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	actor := currentActor(r)
-	req := rpc.SaveConfigFilesRequest{Author: actor, DelegatedContact: delegated}
+	req := rpc.SaveConfigFilesRequest{Author: actorName, DelegatedContact: delegated}
 	changeByPath := make(map[string]rpc.ConfigFileChange, len(d.Changes))
 	msgByPath := make(map[string]string, len(d.Changes))
 	for _, ch := range d.Changes {
@@ -777,25 +602,30 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 			Path:            f.Path,
 			Content:         content,
 			PreviousContent: f.PreviousContent,
-			Author:          actor,
+			Author:          actorName,
 			Message:         msg,
 			SHA256:          f.SHA256,
 		}, "draft")
 	}
 
-	now := s.nowTime().UTC()
-	d.Status = "applied"
-	d.AppliedAt = &now
-	d.Reviewer = actor
+	var reviewNote *string
 	if optBody.ReviewNote != "" {
-		d.ReviewNote = strings.TrimSpace(optBody.ReviewNote)
+		reviewNote = &optBody.ReviewNote
 	}
-	saved, err := ds.SaveConfigDraft(r.Context(), *d)
+	next, status, code, detail := applyDraftTransition(*d, draftOp{
+		Kind:       draftOpApply,
+		ReviewNote: reviewNote,
+	}, actor, s.nowTime().UTC())
+	if status != 0 {
+		writeProblemReq(w, r, status, code, detail)
+		return
+	}
+	saved, err := ds.SaveConfigDraft(r.Context(), next)
 	if err != nil {
 		s.writeInternalError(w, r, "mark draft applied failed", err)
 		return
 	}
-	s.audit(r.Context(), actor, "APPLY_CONFIG_DRAFT", saved.ID, mustJSON(map[string]any{
+	s.audit(r.Context(), actorName, "APPLY_CONFIG_DRAFT", saved.ID, mustJSON(map[string]any{
 		"title": saved.Title, "paths": appliedPaths,
 	}))
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -808,7 +638,7 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 // handleBulkConfigDraft stages a bulk attribute edit across many hosts or services
 // into a single ConfigDraft without touching disk until validated and applied.
 func (s *Server) handleBulkConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore()
+	ds := s.configDraftStore
 	cf := s.configFileClient()
 	if ds == nil || cf == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store or config broker unavailable")
@@ -847,52 +677,30 @@ func (s *Server) handleBulkConfigDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	modified := make(map[string]string)
-	touched := 0
-	for _, tgt := range req.Targets {
-		key := tgt
-		if key.Type == "" {
-			key.Type = req.ObjectType
+	var canRead func(path, content string) bool
+	if delegatedContact(r) != "" {
+		scope := scopeOf(r)
+		canRead = func(path, content string) bool {
+			return canDelegatedReadFile(path, content, scope)
 		}
-		path, found := config.FindBlockFile(raw, key)
-		if !found {
-			if strings.TrimSpace(req.FallbackPath) == "" {
-				continue
-			}
-			path = strings.TrimSpace(req.FallbackPath)
-		}
-		cur, ok := modified[path]
-		if !ok {
-			cur = files[path]
-			if delegatedContact(r) != "" && cur != "" && !canDelegatedReadFile(path, cur, scopeOf(r)) {
-				writeProblemReq(w, r, http.StatusForbidden, "delegation_forbidden_file", errDelegatedFile)
-				return
-			}
-		}
-		next, _, upErr := config.UpsertBlock(cur, key, req.SetDirectives, req.RemoveKeys)
-		if upErr != nil {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_block", upErr.Error())
-			return
-		}
-		modified[path] = next
-		touched++
+	}
+	draftChanges, touched, forbidden, editErr := config.BuildBulkBlockEdits(
+		files, shas, raw, req.ObjectType, req.Targets, req.SetDirectives, req.RemoveKeys, req.FallbackPath, canRead,
+	)
+	if forbidden {
+		writeProblemReq(w, r, http.StatusForbidden, "delegation_forbidden_file", config.ErrDelegatedFileScope)
+		return
+	}
+	if editErr != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_block", editErr.Error())
+		return
 	}
 	if touched == 0 {
 		writeProblemReq(w, r, http.StatusNotFound, "not_found", "no matching configuration blocks found for targets")
 		return
 	}
 
-	changes := make([]store.ConfigDraftChange, 0, len(modified))
-	for p, content := range modified {
-		changes = append(changes, store.ConfigDraftChange{
-			Path:            p,
-			Action:          "upsert",
-			Content:         content,
-			PreviousContent: files[p],
-			ExpectedSHA256:  shas[p],
-			Summary:         fmt.Sprintf("Bulk edit (%d objects)", touched),
-		})
-	}
+	changes := fromConfigDraftChanges(draftChanges)
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = fmt.Sprintf("Bulk update %d %s(s)", touched, req.ObjectType)
@@ -911,102 +719,4 @@ func (s *Server) handleBulkConfigDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, saved)
-}
-
-func normalizeDraftChanges(in []store.ConfigDraftChange) []store.ConfigDraftChange {
-	out := make([]store.ConfigDraftChange, 0, len(in))
-	for _, ch := range in {
-		ch.Path = strings.TrimSpace(ch.Path)
-		if ch.Path == "" {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(ch.Action), "delete") {
-			ch.Action = "delete"
-		} else {
-			ch.Action = "upsert"
-		}
-		out = append(out, ch)
-	}
-	return out
-}
-
-// scopedTemplatesForDelegated returns sorted template names of objType that are either
-// defined inside files readable by scope or transitively referenced via `use` by in-scope objects.
-func scopedTemplatesForDelegated(raw *config.RawConfig, files map[string]string, objType string, scope *catalog.Scope) []string {
-	if raw == nil {
-		return nil
-	}
-	objType = strings.ToLower(strings.TrimSpace(objType))
-	// Index template blocks of objType by name -> parent `use` templates.
-	tplParents := make(map[string][]string)
-	readableFile := make(map[string]bool)
-	allowed := make(map[string]bool)
-	var queue []string
-
-	splitCSV := func(v string) []string {
-		var out []string
-		for tok := range strings.SplitSeq(v, ",") {
-			if t := strings.TrimSpace(tok); t != "" {
-				out = append(out, t)
-			}
-		}
-		return out
-	}
-
-	for _, b := range raw.Blocks {
-		if !strings.EqualFold(b.Type, objType) {
-			continue
-		}
-		if tname := strings.TrimSpace(b.Directives["name"].Value); tname != "" {
-			tplParents[tname] = append(tplParents[tname], splitCSV(b.Directives["use"].Value)...)
-			ok, checked := readableFile[b.File]
-			if !checked {
-				ok = canDelegatedReadFile(b.File, files[b.File], scope)
-				readableFile[b.File] = ok
-			}
-			if ok && !allowed[tname] {
-				allowed[tname] = true
-				queue = append(queue, tname)
-			}
-		}
-		inScope := false
-		switch objType {
-		case "host":
-			if hn := strings.TrimSpace(b.Directives["host_name"].Value); hn != "" {
-				inScope = scope.AllowsHost(hn)
-			}
-		case "service":
-			hn := strings.TrimSpace(b.Directives["host_name"].Value)
-			sd := strings.TrimSpace(b.Directives["service_description"].Value)
-			if hn != "" && sd != "" {
-				inScope = scope.AllowsService(hn, sd)
-			}
-		}
-		if inScope {
-			for _, u := range splitCSV(b.Directives["use"].Value) {
-				if !allowed[u] {
-					allowed[u] = true
-					queue = append(queue, u)
-				}
-			}
-		}
-	}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, parent := range tplParents[cur] {
-			if !allowed[parent] {
-				allowed[parent] = true
-				queue = append(queue, parent)
-			}
-		}
-	}
-	out := make([]string, 0, len(allowed))
-	for name := range allowed {
-		if _, exists := tplParents[name]; exists {
-			out = append(out, name)
-		}
-	}
-	sort.Strings(out)
-	return out
 }

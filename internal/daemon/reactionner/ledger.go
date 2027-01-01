@@ -77,14 +77,6 @@ func (l *ledger) effectiveHardMaxFinished() int {
 	return max(ledgerHardMaxFinished, ledgerMaxFinished)
 }
 
-type ledgerEvictWarning struct {
-	soft      bool
-	hard      bool
-	finished  int
-	softLimit int
-	hardLimit int
-}
-
 func (l *ledger) emitWarning(w ledgerEvictWarning) {
 	if !w.soft && !w.hard {
 		return
@@ -130,11 +122,18 @@ func (l *ledger) removeFinishedEntryLocked(id string, e ledgerEntry) {
 	delete(l.entries, id)
 }
 
-func (l *ledger) purgeFinishedOlderThanLocked(now time.Time, minAge time.Duration, stopAt int) {
-	if l.finishedOrder == nil {
-		return
+func (l *ledger) evictExcessFinishedLocked(now time.Time) ledgerEvictWarning {
+	softLimit := l.effectiveMaxFinished()
+	hardLimit := l.effectiveHardMaxFinished()
+	if l.finished <= softLimit || l.finishedOrder == nil {
+		plan := planLedgerEviction(nil, now, ledgerTTL, ledgerMinRetention, softLimit, hardLimit, l.warnedSoftCap, l.warnedHardCap)
+		l.warnedSoftCap = plan.nextWarnedSoft
+		l.warnedHardCap = plan.nextWarnedHard
+		return plan.warning
 	}
-	for el := l.finishedOrder.Front(); el != nil && l.finished > stopAt; {
+
+	oldestFirst := make([]ledgerEntryMeta, 0, l.finished)
+	for el := l.finishedOrder.Front(); el != nil; {
 		next := el.Next()
 		id := el.Value.(string)
 		e, ok := l.entries[id]
@@ -143,70 +142,21 @@ func (l *ledger) purgeFinishedOlderThanLocked(now time.Time, minAge time.Duratio
 			el = next
 			continue
 		}
-		if e.result != nil && now.Sub(e.at) >= minAge {
+		if e.result != nil {
+			oldestFirst = append(oldestFirst, ledgerEntryMeta{id: id, at: e.at})
+		}
+		el = next
+	}
+
+	plan := planLedgerEviction(oldestFirst, now, ledgerTTL, ledgerMinRetention, softLimit, hardLimit, l.warnedSoftCap, l.warnedHardCap)
+	for _, id := range plan.evictIDs {
+		if e, ok := l.entries[id]; ok {
 			l.removeFinishedEntryLocked(id, e)
-			el = next
-			continue
-		}
-		break
-	}
-}
-
-func (l *ledger) evictExcessFinishedLocked(now time.Time) ledgerEvictWarning {
-	softLimit := l.effectiveMaxFinished()
-	hardLimit := l.effectiveHardMaxFinished()
-	if l.finished <= softLimit {
-		l.warnedSoftCap = false
-		l.warnedHardCap = false
-		return ledgerEvictWarning{}
-	}
-
-	// 1. Purge expired entries (>= ledgerTTL) first.
-	l.purgeFinishedOlderThanLocked(now, ledgerTTL, 0)
-	if l.finished <= softLimit {
-		l.warnedSoftCap = false
-		l.warnedHardCap = false
-		return ledgerEvictWarning{}
-	}
-
-	// 2. Evict entries older than maxAlertWait (ledgerMinRetention) down to softLimit.
-	//    Entries older than maxAlertWait can no longer be re-offered by offerAgainLocked.
-	l.purgeFinishedOlderThanLocked(now, ledgerMinRetention, softLimit)
-	if l.finished <= softLimit {
-		l.warnedSoftCap = false
-		l.warnedHardCap = false
-		return ledgerEvictWarning{}
-	}
-
-	// 3. Remaining entries above softLimit are younger than maxAlertWait: keep them up to
-	//    hardLimit so offerAgainLocked cannot trigger duplicate sends within maxAlertWait.
-	var warn ledgerEvictWarning
-	if !l.warnedSoftCap {
-		l.warnedSoftCap = true
-		warn.soft = true
-		warn.finished = l.finished
-		warn.softLimit = softLimit
-		warn.hardLimit = hardLimit
-	}
-	if l.finished > hardLimit && l.finishedOrder != nil {
-		for l.finished > hardLimit && l.finishedOrder.Len() > 0 {
-			front := l.finishedOrder.Front()
-			id := front.Value.(string)
-			if e, ok := l.entries[id]; ok {
-				l.removeFinishedEntryLocked(id, e)
-			} else {
-				l.finishedOrder.Remove(front)
-			}
-		}
-		if !l.warnedHardCap {
-			l.warnedHardCap = true
-			warn.hard = true
-			warn.finished = l.finished
-			warn.softLimit = softLimit
-			warn.hardLimit = hardLimit
 		}
 	}
-	return warn
+	l.warnedSoftCap = plan.nextWarnedSoft
+	l.warnedHardCap = plan.nextWarnedHard
+	return plan.warning
 }
 
 func (l *ledger) sweepLocked(now time.Time) ledgerEvictWarning {

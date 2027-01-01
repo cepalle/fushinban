@@ -4,10 +4,7 @@ package api
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/cepalle/fushinban/internal/bprule"
@@ -51,27 +48,7 @@ func (s *Server) handleBPRulePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	eval := compiled.Evaluate(lookup)
 
-	svcDesc := strings.TrimSpace(req.ServiceDescription)
-	if svcDesc == "" {
-		svcDesc = "Business-Indicator"
-	}
-	bi := req.BusinessImpact
-	if bi < 0 || bi > 5 {
-		bi = 5
-	}
-	interval := req.CheckInterval
-	if interval <= 0 {
-		interval = 60
-	}
-	cfg := fmt.Sprintf(`define service {
-    use                     generic-service
-    host_name               %s
-    service_description     %s
-    check_command           bp_rule!%s
-    business_impact         %d
-    check_interval          %d
-}
-`, hostName, svcDesc, expr, bi, interval)
+	cfg := bprule.RenderServiceConfig(hostName, req.ServiceDescription, expr, req.BusinessImpact, req.CheckInterval)
 
 	deps := make([]map[string]any, 0, len(eval.Dependencies))
 	for _, d := range eval.Dependencies {
@@ -148,31 +125,7 @@ func (s *Server) buildBPRulePreviewLookup(ctx context.Context, scope *catalog.Sc
 		svcsMap[domain.ServiceKey{HostName: svc.HostName, Description: svc.Description}] = &svc
 	}
 	if topo == nil {
-		cfgHosts := make([]domain.Host, 0, len(hosts))
-		cfgSvcs := make([]domain.Service, 0, len(svcs))
-		hGroups := make(map[string]domain.HostGroup)
-		sGroups := make(map[string]domain.ServiceGroup)
-		for i := range hosts {
-			h := &hosts[i]
-			cfgHosts = append(cfgHosts, domain.Host{Name: h.Name, HostGroups: h.HostGroups})
-			for _, g := range h.HostGroups {
-				hg := hGroups[g]
-				hg.Name = g
-				hg.Members = append(hg.Members, h.Name)
-				hGroups[g] = hg
-			}
-		}
-		for i := range svcs {
-			svc := &svcs[i]
-			cfgSvcs = append(cfgSvcs, domain.Service{HostName: svc.HostName, Description: svc.Description, ServiceGroups: svc.ServiceGroups})
-			for _, g := range svc.ServiceGroups {
-				sg := sGroups[g]
-				sg.Name = g
-				sg.Members = append(sg.Members, domain.ServiceKey{HostName: svc.HostName, Description: svc.Description})
-				sGroups[g] = sg
-			}
-		}
-		topo = bprule.NewTopology(slices.Values(cfgHosts), slices.Values(cfgSvcs), hGroups, sGroups)
+		topo = bprule.BuildTopologyFromStatuses(hosts, svcs)
 	}
 	compiled := bprule.CompileFor(ownerHost, node, topo)
 	return bprule.HardStateLookup{Topology: topo, HostsMap: hostsMap, ServicesMap: svcsMap}, compiled, nil
@@ -186,52 +139,12 @@ func (s *Server) buildScopedBPTopology(ctx context.Context, scope *catalog.Scope
 	if err != nil || snap == nil {
 		return nil
 	}
-	var raw struct {
-		Hosts         []domain.Host         `json:"hosts"`
-		Services      []domain.Service      `json:"services"`
-		HostGroups    []domain.HostGroup    `json:"host_groups"`
-		ServiceGroups []domain.ServiceGroup `json:"service_groups"`
-	}
-	if err := json.Unmarshal(snap.adminBody, &raw); err != nil {
+	objs, err := snap.parsedObjects()
+	if err != nil || objs == nil {
 		return nil
 	}
-	hosts := make([]domain.Host, 0, len(raw.Hosts))
-	for _, h := range raw.Hosts {
-		if scope.AllowsHost(h.Name) {
-			hosts = append(hosts, h)
-		}
-	}
-	svcs := make([]domain.Service, 0, len(raw.Services))
-	for _, svc := range raw.Services {
-		if scope.AllowsService(svc.HostName, svc.Description) {
-			svcs = append(svcs, svc)
-		}
-	}
-	hGroups := make(map[string]domain.HostGroup, len(raw.HostGroups))
-	for _, hg := range raw.HostGroups {
-		var members []string
-		for _, m := range hg.Members {
-			if scope.AllowsHost(m) {
-				members = append(members, m)
-			}
-		}
-		if len(members) > 0 {
-			hg.Members = members
-			hGroups[hg.Name] = hg
-		}
-	}
-	sGroups := make(map[string]domain.ServiceGroup, len(raw.ServiceGroups))
-	for _, sg := range raw.ServiceGroups {
-		var members []domain.ServiceKey
-		for _, m := range sg.Members {
-			if scope.AllowsService(m.HostName, m.Description) {
-				members = append(members, m)
-			}
-		}
-		if len(members) > 0 {
-			sg.Members = members
-			sGroups[sg.Name] = sg
-		}
-	}
-	return bprule.NewTopology(slices.Values(hosts), slices.Values(svcs), hGroups, sGroups)
+	return bprule.BuildScopedTopology(
+		objs.Hosts, objs.Services, objs.HostGroups, objs.ServiceGroups,
+		scope.AllowsHost, scope.AllowsService,
+	)
 }

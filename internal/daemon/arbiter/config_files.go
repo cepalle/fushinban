@@ -451,18 +451,10 @@ func (d *Daemon) SaveConfigFiles(ctx context.Context, req rpc.SaveConfigFilesReq
 		if err != nil {
 			return rpc.SaveConfigFilesResponse{}, err
 		}
-		if d.isExcludedCanonicalPath(cleaned) {
-			return rpc.SaveConfigFilesResponse{}, fmt.Errorf("%w: %s is excluded from canonical config management", errInvalidConfigPath, cleaned)
-		}
-		if changes[i].Delete && strings.EqualFold(cleaned, "shinken.cfg") {
-			return rpc.SaveConfigFilesResponse{}, fmt.Errorf("%w: cannot delete shinken.cfg", errInvalidConfigPath)
-		}
-		for _, other := range changes[:i] {
-			if (fileOverlay{path: cleaned}).matches(other.Path) {
-				return rpc.SaveConfigFilesResponse{}, fmt.Errorf("%w: %s is changed twice", errInvalidConfigPath, cleaned)
-			}
-		}
 		changes[i].Path = cleaned
+	}
+	if err := validateBatchFileChanges(changes, d.excludedCanonical, runtime.GOOS == "windows"); err != nil {
+		return rpc.SaveConfigFilesResponse{}, err
 	}
 	req.Changes = changes
 
@@ -593,14 +585,8 @@ func readBeforeChanges(absBase string, changes []rpc.ConfigFileChange) ([]fileBe
 		case ch.Delete:
 			return nil, nil, fmt.Errorf("%w: %s", errConfigFileNotFound, ch.Path)
 		}
-		switch expected := strings.TrimSpace(ch.ExpectedSHA256); {
-		case expected == "" || expected == "*":
-		case expected == rpc.NoFileSHA256:
-			if before[i].existed {
-				return nil, nil, fmt.Errorf("%w: %s was created in the meantime", ErrConflict, ch.Path)
-			}
-		case !before[i].existed || !strings.EqualFold(before[i].sha, expected):
-			return nil, nil, fmt.Errorf("%w: %s: expected sha256 %s, current %s", ErrConflict, ch.Path, expected, before[i].sha)
+		if err := checkExpectedSHA(ch.ExpectedSHA256, before[i].existed, before[i].sha, ch.Path); err != nil {
+			return nil, nil, err
 		}
 		overlays[i] = fileOverlay{path: ch.Path, content: ch.Content, delete: ch.Delete}
 		deletes = deletes || ch.Delete

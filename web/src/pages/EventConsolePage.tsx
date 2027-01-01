@@ -1,56 +1,66 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { useSearchParams } from 'react-router-dom';
 import { Check, Inbox, Pin, RefreshCw, Search } from 'lucide-react';
 import { api } from '../api/client';
 import { enterpriseApi, type ConsoleEvent } from '../api/enterprise';
+import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuthUser } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { StateBadge } from '../components/StateBadge';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
+import { runBounded, type BulkResult } from '../utils/bulkActions';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
+
+function formatBulkAckNotice(res: BulkResult): ToastNotice {
+  if (res.failed === 0) {
+    return { kind: 'success', message: `Acknowledged ${res.succeeded} event(s).` };
+  }
+  const sample = res.errors[0] ? ` (${res.errors[0]})` : '';
+  return {
+    kind: 'error',
+    message: `Bulk acknowledge: ${res.succeeded} succeeded, ${res.failed} failed${sample}`,
+  };
+}
+
+const EVENT_CONSOLE_FILTER_SCHEMA = {
+  kind: { kind: 'string' },
+  state: { kind: 'string' },
+  q: { kind: 'string', aliases: ['realm'] },
+  unhandled: { kind: 'boolean' },
+} as const satisfies UrlFilterSchema;
 
 export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
-  const [searchParams, setSearchParams] = useSearchParams();
   const [dateFormat] = useDateFormat();
   const canOperate = user.role === 'admin' || user.role === 'operator';
-  const [kind, setKind] = useState(() => searchParams.get('kind') ?? '');
-  const [stateFilter, setStateFilter] = useState(() => searchParams.get('state') ?? '');
-  const [q, setQ] = useState(() => searchParams.get('q') ?? searchParams.get('realm') ?? '');
-  const debouncedQ = useDebouncedValue(q, 250);
-  const [unhandledOnly, setUnhandledOnly] = useState(() => searchParams.get('unhandled') === 'true');
+  const { filters, setFilter } = useUrlSyncedFilters(EVENT_CONSOLE_FILTER_SCHEMA);
+  const debouncedQ = useDebouncedValue(filters.q, 250);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [ackComment, setAckComment] = useState('Acknowledged from Event Console');
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
+  const filterResetKey = JSON.stringify([filters.kind, filters.state, debouncedQ, filters.unhandled]);
   useEffect(() => {
-    const next = new URLSearchParams();
-    if (kind) next.set('kind', kind);
-    if (stateFilter) next.set('state', stateFilter);
-    if (debouncedQ.trim()) next.set('q', debouncedQ.trim());
-    if (unhandledOnly) next.set('unhandled', 'true');
-    if (next.toString() !== searchParams.toString()) {
-      setSearchParams(next, { replace: true });
-    }
-  }, [kind, stateFilter, debouncedQ, unhandledOnly, searchParams, setSearchParams]);
+    setSelected({});
+  }, [filterResetKey]);
 
   const refetchInterval = useFallbackRefetchInterval(10_000);
   const query = useInfiniteQuery({
-    queryKey: ['event-console', kind, stateFilter, debouncedQ, unhandledOnly],
+    queryKey: [...queryKeys.eventConsole, filters.kind, filters.state, debouncedQ, filters.unhandled],
     initialPageParam: '',
     queryFn: ({ pageParam }) =>
       enterpriseApi.events({
-        kind: kind || undefined,
-        state: stateFilter || undefined,
+        kind: filters.kind || undefined,
+        state: filters.state || undefined,
         q: debouncedQ.trim() || undefined,
-        unhandled: unhandledOnly || undefined,
+        unhandled: filters.unhandled || undefined,
         limit: 100,
         cursor: pageParam || undefined,
       }),
@@ -58,16 +68,19 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
     refetchInterval,
   });
 
-  const pages = query.data?.pages ?? [];
-  const seen = new Set<string>();
-  const events: ConsoleEvent[] = [];
-  for (const page of pages) {
-    for (const ev of page.events) {
-      if (seen.has(ev.id)) continue;
-      seen.add(ev.id);
-      events.push(ev);
+  const pages = useMemo(() => query.data?.pages ?? [], [query.data?.pages]);
+  const events = useMemo(() => {
+    const seen = new Set<string>();
+    const out: ConsoleEvent[] = [];
+    for (const page of pages) {
+      for (const ev of page.events) {
+        if (seen.has(ev.id)) continue;
+        seen.add(ev.id);
+        out.push(ev);
+      }
     }
-  }
+    return out;
+  }, [pages]);
   const pinnedProblems = pages[0]?.open_problems_count ?? 0;
   const selectedProblems = events.filter((ev) => ev.kind === 'problem' && selected[ev.id]);
 
@@ -79,23 +92,27 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const bulkAckMutation = useMutation({
     mutationFn: async (items: ConsoleEvent[]) => {
-      for (const ev of items) {
-        await api.acknowledge({
-          object_type: ev.object_type,
-          host_name: ev.host_name,
-          service_desc: ev.service_desc || '',
-          comment: ackComment.trim() || 'Acknowledged from Event Console',
-          sticky: true,
-          notify: true,
-          persistent: false,
-        });
-      }
+      const comment = ackComment.trim() || 'Acknowledged from Event Console';
+      return runBounded(
+        items,
+        5,
+        (ev) =>
+          api.acknowledge({
+            object_type: ev.object_type,
+            host_name: ev.host_name,
+            service_desc: ev.service_desc || '',
+            comment,
+            sticky: true,
+            notify: true,
+            persistent: false,
+          }),
+        (ev) => (ev.service_desc ? `${ev.host_name} / ${ev.service_desc}` : ev.host_name),
+      );
     },
-    onSuccess: (_res, items) => {
+    onSuccess: (res) => {
       setSelected({});
-      setNotice({ kind: 'success', message: `Acknowledged ${items.length} event(s).` });
-      void qc.invalidateQueries({ queryKey: ['event-console'] });
-      void qc.invalidateQueries({ queryKey: ['problems'] });
+      setNotice(formatBulkAckNotice(res));
+      void invalidateAfterCommand(qc);
     },
     onError: (err) => {
       setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Bulk ack failed' });
@@ -134,16 +151,16 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <Search className="pointer-events-none absolute left-2.5 top-2 h-4 w-4 text-slate-400" aria-hidden="true" />
           <input
             type="search"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
+            value={filters.q}
+            onChange={(e) => setFilter('q', e.target.value)}
             placeholder="Filter host, service, message…"
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent py-1.5 pl-8 pr-3 text-xs"
           />
         </div>
         <select
           aria-label="Event kind"
-          value={kind}
-          onChange={(e) => setKind(e.target.value)}
+          value={filters.kind}
+          onChange={(e) => setFilter('kind', e.target.value)}
           className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
         >
           <option value="">All kinds</option>
@@ -153,8 +170,8 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </select>
         <select
           aria-label="Event state"
-          value={stateFilter}
-          onChange={(e) => setStateFilter(e.target.value)}
+          value={filters.state}
+          onChange={(e) => setFilter('state', e.target.value)}
           className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
         >
           <option value="">All states</option>
@@ -168,8 +185,8 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
           <input
             type="checkbox"
-            checked={unhandledOnly}
-            onChange={(e) => setUnhandledOnly(e.target.checked)}
+            checked={filters.unhandled}
+            onChange={(e) => setFilter('unhandled', e.target.checked)}
           />
           Unhandled only
         </label>

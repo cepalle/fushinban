@@ -3,10 +3,10 @@
 import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { Check, Clock, Download, RefreshCw, Search } from 'lucide-react';
 import { api } from '../api/client';
-import { invalidateAfterCommand } from '../api/queryKeys';
+import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import { hostStateName, type AuthUser, type HostStatus } from '../api/types';
 import {
@@ -21,12 +21,21 @@ import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
 import { buildHostsCsv, downloadCsvFile, runBounded, type BulkResult } from '../utils/bulkActions';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 const DEFAULT_PAGE_SIZE = 100;
 const getHostKey = (h: HostStatus) => h.name;
+
+const HOSTS_FILTER_SCHEMA = {
+  q: { kind: 'string' },
+  state: { kind: 'string' },
+  realm: { kind: 'string' },
+  hostgroup: { kind: 'string' },
+  unhandled: { kind: 'boolean' },
+} as const satisfies UrlFilterSchema;
 
 function formatBulkNotice(action: string, res: BulkResult): ToastNotice {
   if (res.failed === 0) {
@@ -41,30 +50,13 @@ function formatBulkNotice(action: string, res: BulkResult): ToastNotice {
 
 export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
-  const [searchParams, setSearchParams] = useSearchParams();
   const [dateFormat] = useDateFormat();
   const canOperate = Boolean(user && (user.role === 'admin' || user.role === 'operator'));
 
-  const [q, setQ] = useState(() => searchParams.get('q') ?? '');
-  const [state, setState] = useState(() => searchParams.get('state') ?? '');
-  const [realm, setRealm] = useState(() => searchParams.get('realm') ?? '');
-  const [hostgroup, setHostgroup] = useState(() => searchParams.get('hostgroup') ?? '');
-  const [unhandled, setUnhandled] = useState(() => searchParams.get('unhandled') === 'true');
-  const debouncedQ = useDebouncedValue(q, 250);
-  const debouncedRealm = useDebouncedValue(realm.trim(), 250);
-  const debouncedHostgroup = useDebouncedValue(hostgroup.trim(), 250);
-
-  useEffect(() => {
-    const next = new URLSearchParams();
-    if (debouncedQ.trim()) next.set('q', debouncedQ.trim());
-    if (state) next.set('state', state);
-    if (debouncedRealm) next.set('realm', debouncedRealm);
-    if (debouncedHostgroup) next.set('hostgroup', debouncedHostgroup);
-    if (unhandled) next.set('unhandled', 'true');
-    if (next.toString() !== searchParams.toString()) {
-      setSearchParams(next, { replace: true });
-    }
-  }, [debouncedQ, state, debouncedRealm, debouncedHostgroup, unhandled, searchParams, setSearchParams]);
+  const { filters, setFilter } = useUrlSyncedFilters(HOSTS_FILTER_SCHEMA);
+  const debouncedQ = useDebouncedValue(filters.q, 250);
+  const debouncedRealm = useDebouncedValue(filters.realm.trim(), 250);
+  const debouncedHostgroup = useDebouncedValue(filters.hostgroup.trim(), 250);
 
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [bulkModal, setBulkModal] = useState<BulkModalKind>(null);
@@ -73,10 +65,10 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
 
   const filterResetKey = JSON.stringify([
     debouncedQ,
-    state,
+    filters.state,
     debouncedRealm,
     debouncedHostgroup,
-    unhandled,
+    filters.unhandled,
   ]);
 
   useEffect(() => {
@@ -98,13 +90,13 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     refetch,
   } = useInfiniteQuery({
     queryKey: [
-      'hosts',
+      ...queryKeys.hosts,
       {
         q: debouncedQ,
-        state,
+        state: filters.state,
         realm: debouncedRealm,
         hostgroup: debouncedHostgroup,
-        unhandled,
+        unhandled: filters.unhandled,
         sort: 'impact',
         limit: DEFAULT_PAGE_SIZE,
       },
@@ -113,10 +105,10 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     queryFn: ({ pageParam }) =>
       api.hostsPage({
         q: debouncedQ || undefined,
-        state: state || undefined,
+        state: filters.state || undefined,
         realm: debouncedRealm || undefined,
         hostgroup: debouncedHostgroup || undefined,
-        unhandled: unhandled || undefined,
+        unhandled: filters.unhandled || undefined,
         sort: 'impact',
         limit: DEFAULT_PAGE_SIZE,
         cursor: pageParam || undefined,
@@ -276,16 +268,16 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
           <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" aria-hidden="true" />
           <input
             aria-label="Filter hosts"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
+            value={filters.q}
+            onChange={(e) => setFilter('q', e.target.value)}
             placeholder="Filter by host, alias, IP, output…"
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent pl-9 pr-3 py-1.5 text-sm focus:border-sky-500 focus:outline-none"
           />
         </div>
         <select
           aria-label="Filter hosts by state"
-          value={state}
-          onChange={(e) => setState(e.target.value)}
+          value={filters.state}
+          onChange={(e) => setFilter('state', e.target.value)}
           className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-sm"
         >
           <option value="">All states</option>
@@ -296,23 +288,23 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         </select>
         <input
           aria-label="Filter hosts by realm"
-          value={realm}
-          onChange={(e) => setRealm(e.target.value)}
+          value={filters.realm}
+          onChange={(e) => setFilter('realm', e.target.value)}
           placeholder="Realm…"
           className="w-32 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none"
         />
         <input
           aria-label="Filter hosts by hostgroup"
-          value={hostgroup}
-          onChange={(e) => setHostgroup(e.target.value)}
+          value={filters.hostgroup}
+          onChange={(e) => setFilter('hostgroup', e.target.value)}
           placeholder="Hostgroup…"
           className="w-36 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none"
         />
         <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400">
           <input
             type="checkbox"
-            checked={unhandled}
-            onChange={(e) => setUnhandled(e.target.checked)}
+            checked={filters.unhandled}
+            onChange={(e) => setFilter('unhandled', e.target.checked)}
           />{' '}
           Unhandled only
         </label>

@@ -10,7 +10,15 @@ import {
   type HostAnalysisResult,
   type SourceSyncOutcome,
 } from '../../api/enterprise';
+import { queryKeys } from '../../api/queryKeys';
+import { QueryStateGuard } from '../QueryStateGuard';
 import { ToastBanner, type ToastNotice } from '../ToastBanner';
+
+type AnalyzerProtocol = 'snmp' | 'winrm';
+
+function isAnalyzerProtocol(value: string): value is AnalyzerProtocol {
+  return value === 'snmp' || value === 'winrm';
+}
 
 export const SourcesAndAnalyzerPanel: React.FC = () => {
   const qc = useQueryClient();
@@ -20,14 +28,14 @@ export const SourcesAndAnalyzerPanel: React.FC = () => {
   // Single-host analyzer form state.
   const [hostName, setHostName] = useState('');
   const [address, setAddress] = useState('');
-  const [protocol, setProtocol] = useState<'snmp' | 'winrm'>('snmp');
+  const [protocol, setProtocol] = useState<AnalyzerProtocol>('snmp');
   const [community, setCommunity] = useState('public');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [analysis, setAnalysis] = useState<HostAnalysisResult | null>(null);
 
   const sourcesQuery = useQuery({
-    queryKey: ['collector-sources'],
+    queryKey: queryKeys.collectorSources,
     queryFn: () => enterpriseApi.listSources(),
   });
 
@@ -39,8 +47,8 @@ export const SourcesAndAnalyzerPanel: React.FC = () => {
         kind: 'success',
         message: `Synced ${outcome.run.source_name}: +${outcome.run.added_count} added, ~${outcome.run.changed_count} changed, ${outcome.run.missing_count} missing (never auto-deleted).`,
       });
-      void qc.invalidateQueries({ queryKey: ['collector-sources'] });
-      void qc.invalidateQueries({ queryKey: ['config-drafts'] });
+      void qc.invalidateQueries({ queryKey: queryKeys.collectorSources });
+      void qc.invalidateQueries({ queryKey: queryKeys.configDrafts });
     },
     onError: (err) => {
       setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Source run failed' });
@@ -84,7 +92,7 @@ export const SourcesAndAnalyzerPanel: React.FC = () => {
     },
     onSuccess: (draft) => {
       setNotice({ kind: 'success', message: `Staged draft ${draft.id} — open Config → Change Drafts to validate & apply.` });
-      void qc.invalidateQueries({ queryKey: ['config-drafts'] });
+      void qc.invalidateQueries({ queryKey: queryKeys.configDrafts });
     },
     onError: (err) => {
       setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Draft staging failed' });
@@ -117,75 +125,85 @@ export const SourcesAndAnalyzerPanel: React.FC = () => {
           </button>
         </div>
 
-        {sources.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-4 text-xs text-slate-500">
-            No <code className="font-mono">define fushinban_source</code> blocks compiled yet. Add one in your configuration (e.g. <code className="font-mono">source_type vmware</code>, <code className="font-mono">aws</code>, <code className="font-mono">kubernetes</code>, <code className="font-mono">csv</code>, <code className="font-mono">ldap</code>) to schedule automated discovery.
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-500">
-                <tr>
-                  <th className="py-2 pr-3">Source</th>
-                  <th className="py-2 pr-3">Type</th>
-                  <th className="py-2 pr-3">Output File</th>
-                  <th className="py-2 pr-3">Last Run</th>
-                  <th className="py-2 pr-3">Delta</th>
-                  <th className="py-2 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {sources.map(({ source, last_run }) => (
-                  <tr key={source.name}>
-                    <td className="py-2.5 pr-3 font-mono font-semibold">{source.name}</td>
-                    <td className="py-2.5 pr-3 font-mono uppercase text-[10px]">
-                      <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-600 dark:text-sky-400">
-                        {source.source_type}
-                      </span>
-                    </td>
-                    <td className="py-2.5 pr-3 font-mono text-slate-500">{source.output_file || `sources/${source.name}.cfg`}</td>
-                    <td className="py-2.5 pr-3 font-mono">
-                      {last_run ? (
-                        <span className={last_run.status === 'ok' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'}>
-                          {last_run.status.toUpperCase()} ({last_run.assets_seen} seen)
-                        </span>
-                      ) : (
-                        <span className="text-slate-400">Never run</span>
-                      )}
-                    </td>
-                    <td className="py-2.5 pr-3 font-mono">
-                      {last_run ? (
-                        <span>
-                          +{last_run.added_count} / ~{last_run.changed_count} / ?{last_run.missing_count}
-                        </span>
-                      ) : (
-                        '—'
-                      )}
-                    </td>
-                    <td className="py-2.5 text-right space-x-2">
-                      {last_run?.draft_id && (
-                        <Link
-                          to="/config?section=drafts"
-                          className="text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline"
-                        >
-                          Review Draft
-                        </Link>
-                      )}
-                      <button
-                        type="button"
-                        disabled={runSourceMutation.isPending}
-                        onClick={() => runSourceMutation.mutate(source.name)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
-                      >
-                        <Play className="h-3 w-3" aria-hidden="true" /> Run Now
-                      </button>
-                    </td>
+        <QueryStateGuard
+          isLoading={sourcesQuery.isLoading}
+          isError={sourcesQuery.isError}
+          error={sourcesQuery.error}
+          hasData={sourcesQuery.data !== undefined}
+          loadingLabel="Loading scheduled inventory sources…"
+          title="Unable to load scheduled inventory sources"
+          onRetry={() => void sourcesQuery.refetch()}
+        >
+          {sources.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-4 text-xs text-slate-500">
+              No <code className="font-mono">define fushinban_source</code> blocks compiled yet. Add one in your configuration (e.g. <code className="font-mono">source_type vmware</code>, <code className="font-mono">aws</code>, <code className="font-mono">kubernetes</code>, <code className="font-mono">csv</code>, <code className="font-mono">ldap</code>) to schedule automated discovery.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-500">
+                  <tr>
+                    <th className="py-2 pr-3">Source</th>
+                    <th className="py-2 pr-3">Type</th>
+                    <th className="py-2 pr-3">Output File</th>
+                    <th className="py-2 pr-3">Last Run</th>
+                    <th className="py-2 pr-3">Delta</th>
+                    <th className="py-2 text-right">Actions</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                  {sources.map(({ source, last_run }) => (
+                    <tr key={source.name}>
+                      <td className="py-2.5 pr-3 font-mono font-semibold">{source.name}</td>
+                      <td className="py-2.5 pr-3 font-mono uppercase text-[10px]">
+                        <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-600 dark:text-sky-400">
+                          {source.source_type}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-3 font-mono text-slate-500">{source.output_file || `sources/${source.name}.cfg`}</td>
+                      <td className="py-2.5 pr-3 font-mono">
+                        {last_run ? (
+                          <span className={last_run.status === 'ok' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'}>
+                            {last_run.status.toUpperCase()} ({last_run.assets_seen} seen)
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">Never run</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 pr-3 font-mono">
+                        {last_run ? (
+                          <span>
+                            +{last_run.added_count} / ~{last_run.changed_count} / ?{last_run.missing_count}
+                          </span>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td className="py-2.5 text-right space-x-2">
+                        {last_run?.draft_id && (
+                          <Link
+                            to="/config?section=drafts"
+                            className="text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+                          >
+                            Review Draft
+                          </Link>
+                        )}
+                        <button
+                          type="button"
+                          disabled={runSourceMutation.isPending}
+                          onClick={() => runSourceMutation.mutate(source.name)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                        >
+                          <Play className="h-3 w-3" aria-hidden="true" /> Run Now
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </QueryStateGuard>
 
         {lastOutcome && (
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs space-y-1.5">
@@ -240,7 +258,11 @@ export const SourcesAndAnalyzerPanel: React.FC = () => {
           <select
             aria-label="Analyzer protocol"
             value={protocol}
-            onChange={(e) => setProtocol(e.target.value as 'snmp' | 'winrm')}
+            onChange={(e) => {
+              if (isAnalyzerProtocol(e.target.value)) {
+                setProtocol(e.target.value);
+              }
+            }}
             className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5"
           >
             <option value="snmp">SNMPv2c</option>
