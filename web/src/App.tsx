@@ -12,6 +12,7 @@ import React, {
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ApiError, api, clearSession, getSessionUser, setSession } from './api/client';
+import { shouldRetryRead } from './api/retryPolicy';
 import { useLiveStream } from './api/sse';
 import type { AuthUser } from './api/types';
 import { Layout } from './components/Layout';
@@ -93,8 +94,7 @@ const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       staleTime: 2000,
-      retry: (failureCount, err) =>
-        !(err instanceof ApiError && err.status >= 400 && err.status < 500) && failureCount < 1,
+      retry: shouldRetryRead,
     },
   },
 });

@@ -235,10 +235,13 @@ export interface ImpactGraphParams {
   max_nodes?: number;
 }
 
+/** What a caller decides of its request: only the timeout interrupts it. */
+type RequestOptions = Omit<RequestInit, 'signal'>;
+
 /** Sends a request, and reads its answer within the time it is given. */
 async function performFetch<T>(
   path: string,
-  init: RequestInit,
+  init: RequestOptions,
   read: (resp: Response) => T | Promise<T>,
 ): Promise<T> {
   const timeout = requestTimeout(path, init.method);
@@ -325,11 +328,11 @@ export function getErrorMessage(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback;
 }
 
-export async function requestVoid(path: string, init: RequestInit = {}): Promise<void> {
+export async function requestVoid(path: string, init: RequestOptions = {}): Promise<void> {
   await performFetch(path, init, () => undefined);
 }
 
-export async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function requestJson<T>(path: string, init: RequestOptions = {}): Promise<T> {
   return performFetch(path, init, async (resp) =>
     resp.status === 204 ? (undefined as T) : ((await parseJsonBody(resp, path)) as T),
   );
@@ -338,7 +341,7 @@ export async function requestJson<T>(path: string, init: RequestInit = {}): Prom
 async function requestValidatedWithResponse<T>(
   path: string,
   schema: z.ZodType<T>,
-  init: RequestInit = {},
+  init: RequestOptions = {},
 ): Promise<{ data: T; response: Response }> {
   return performFetch(path, init, async (response) => {
     const raw: unknown =
@@ -354,7 +357,7 @@ async function requestValidatedWithResponse<T>(
 export async function requestValidated<T>(
   path: string,
   schema: z.ZodType<T>,
-  init: RequestInit = {},
+  init: RequestOptions = {},
 ): Promise<T> {
   const { data } = await requestValidatedWithResponse(path, schema, init);
   return data;
@@ -362,7 +365,7 @@ export async function requestValidated<T>(
 
 export async function apiRequest<T = unknown>(
   path: string,
-  init: RequestInit = {},
+  init: RequestOptions = {},
   schema?: z.ZodType<T>,
 ): Promise<T> {
   if (schema !== undefined) {
@@ -727,7 +730,7 @@ export const api = {
     payload: MigrateConfigRequest,
     options?: { ifMatch?: string },
   ): Promise<MigrateConfigResponse> => {
-    const init: RequestInit = {
+    const init: RequestOptions = {
       method: 'POST',
       body: JSON.stringify(payload),
     };
@@ -744,7 +747,7 @@ export const api = {
     payload?: InstallPackRequest,
     options?: { ifMatch?: string },
   ): Promise<InstallPackResponse> => {
-    const init: RequestInit = { method: 'POST' };
+    const init: RequestOptions = { method: 'POST' };
     if (payload !== undefined) {
       init.body = JSON.stringify(payload);
     }

@@ -3,11 +3,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, api } from './client';
 import { LONG_TIMEOUT_MS, READ_TIMEOUT_MS, requestTimeout } from './requestTimeout';
+import { shouldRetryRead } from './retryPolicy';
 
 describe('requestTimeout', () => {
   it('waits longer for reports, the configuration and actions', () => {
     expect(requestTimeout('/api/v1/hosts?limit=100').ms).toBe(READ_TIMEOUT_MS);
     expect(requestTimeout('/api/v1/reports/availability?period=month').ms).toBe(LONG_TIMEOUT_MS);
+    expect(requestTimeout('/api/v1/history?type=state').ms).toBe(LONG_TIMEOUT_MS);
     expect(requestTimeout('/api/v1/config').ms).toBe(LONG_TIMEOUT_MS);
     expect(requestTimeout('/api/v1/commands/acknowledge', 'post').ms).toBe(LONG_TIMEOUT_MS);
   });
@@ -15,6 +17,17 @@ describe('requestTimeout', () => {
   it('says that an action may have been carried out', () => {
     expect(requestTimeout('/api/v1/hosts').message).not.toContain('carried out');
     expect(requestTimeout('/api/v1/hosts', 'POST').message).toContain('may have been carried out');
+  });
+});
+
+describe('shouldRetryRead', () => {
+  it('tries once more after a failure of the network or of the server only', () => {
+    expect(shouldRetryRead(0, new TypeError('Failed to fetch'))).toBe(true);
+    expect(shouldRetryRead(0, new ApiError(500, 'internal'))).toBe(true);
+    expect(shouldRetryRead(1, new ApiError(500, 'internal'))).toBe(false);
+    expect(shouldRetryRead(0, new ApiError(403, 'forbidden'))).toBe(false);
+    const timeout = { status: 0, detail: 'no answer', code: 'request_timeout' };
+    expect(shouldRetryRead(0, new ApiError(0, 'no answer', undefined, timeout))).toBe(false);
   });
 });
 

@@ -5,7 +5,15 @@ export const READ_TIMEOUT_MS = 30_000;
 /** The Broker gives up on any request after 60 seconds: past that, the answer is lost. */
 export const LONG_TIMEOUT_MS = 75_000;
 
-const LONG_READS: readonly string[] = ['/api/v1/reports/', '/api/v1/config', '/api/v1/admin/'];
+/** What reads the past or a whole configuration: slower the larger the site. */
+const LONG_READS: readonly string[] = [
+  '/api/v1/reports/',
+  '/api/v1/history',
+  '/api/v1/events',
+  '/api/v1/perfdata',
+  '/api/v1/config',
+  '/api/v1/admin/',
+];
 
 export interface RequestTimeout {
   readonly ms: number;
