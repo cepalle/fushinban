@@ -19,6 +19,7 @@ import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
 import { formatBulkNotice, runBounded } from '../utils/bulkActions';
+import { DataTable } from '../components/DataTable';
 import { phrase, t } from '../i18n/i18n';
 
 const getEventKey = (ev: ConsoleEvent) => ev.id;
@@ -104,7 +105,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const pinnedProblems = rawPages[0]?.open_problems_count ?? 0;
   const selectedProblems = events.filter((ev) => ev.kind === 'problem' && selected[ev.id]);
 
-  const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
+  const { scrollRef, ...virtualRows } = useVirtualList({
     count: events.length,
     estimateSize: 44,
     overscan: 8,
@@ -262,96 +263,77 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
           tabIndex={0}
           className="max-h-[640px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
         >
-          <table className="card-table w-full min-w-[760px] text-left text-xs">
-            <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wide text-slate-600 dark:text-slate-400">
-              <tr>
-                <th className="px-3 py-2.5 w-8">
-                  <span className="sr-only">{t('Select')}</span>
-                </th>
-                <th className="px-3 py-2.5">{t('Time')}</th>
-                <th className="px-3 py-2.5">{t('Kind')}</th>
-                <th className="px-3 py-2.5">{t('State')}</th>
-                <th className="px-3 py-2.5">{t('Target')}</th>
-                <th className="px-3 py-2.5">{t('Message')}</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-              {events.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-slate-600 dark:text-slate-400">
-                    {t('No matching events.')}
-                  </td>
-                </tr>
-              ) : (
-                <>
-                  {paddingTop > 0 && (
-                    <tr aria-hidden="true">
-                      <td colSpan={6} style={{ height: `${paddingTop}px`, padding: 0 }} />
-                    </tr>
-                  )}
-                  {virtualItems.map((vItem) => {
-                    const ev = events[vItem.index];
-                    if (!ev) return null;
-                    return (
-                      <tr
-                        key={ev.id}
-                        ref={virtualizer.measureElement}
-                        data-index={vItem.index}
-                        className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
-                          ev.kind === 'problem' ? 'bg-rose-500/[0.03]' : ''
-                        }`}
-                      >
-                        <td data-card="select" className="px-3 py-2.5">
-                          {canOperate && ev.kind === 'problem' && !ev.acknowledged && (
-                            <input
-                              type="checkbox"
-                              checked={Boolean(selected[ev.id])}
-                              onChange={() => toggle(ev.id)}
-                              aria-label={t('Select {name}', { name: ev.host_name })}
-                            />
-                          )}
-                        </td>
-                        <td data-label={t('Time')} className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
-                          <Timestamp value={ev.occurred_at} stacked />
-                        </td>
-                        <td data-label={t('Kind')} className="whitespace-nowrap px-3 py-2.5 font-mono uppercase text-[10px]">
-                          <span className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-1.5 py-0.5">
-                            {ev.kind === 'problem' && (
-                              <Pin className="h-2.5 w-2.5 text-rose-500" aria-hidden="true" />
-                            )}
-                            {ev.kind.replace('_', ' ')}
-                          </span>
-                        </td>
-                        <td data-label={t('State')} className="whitespace-nowrap px-3 py-2.5">
-                          <StateBadge state={ev.state} />
-                        </td>
-                        <td data-card="title" className="px-3 py-2.5 font-mono">
-                          <div className="inline-flex flex-wrap items-center gap-1.5">
-                            <span className="font-semibold">{ev.host_name}</span>
-                            {ev.service_desc ? (
-                              <span className="text-slate-600 dark:text-slate-400">/ {ev.service_desc}</span>
-                            ) : null}
-                            <ObjectFlagPills
-                              acknowledged={ev.acknowledged}
-                              inDowntime={ev.in_downtime}
-                            />
-                          </div>
-                        </td>
-                        <td data-label={t('Message')} className="max-w-md truncate px-3 py-2.5 text-slate-600 dark:text-slate-300">
-                          {ev.message || '—'}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {paddingBottom > 0 && (
-                    <tr aria-hidden="true">
-                      <td colSpan={6} style={{ height: `${paddingBottom}px`, padding: 0 }} />
-                    </tr>
-                  )}
-                </>
-              )}
-            </tbody>
-          </table>
+          <DataTable
+            items={events}
+            rowKey={(ev) => ev.id}
+            empty={t('No matching events.')}
+            cellPadding="px-3 py-2.5"
+            className="min-w-[760px] text-xs"
+            rows={virtualRows}
+            rowClassName={(ev) => (ev.kind === 'problem' ? 'bg-rose-500/[0.03]' : '')}
+            columns={[
+              {
+                label: t('Select'),
+                header: <span className="sr-only">{t('Select')}</span>,
+                card: 'select',
+                width: 'w-8',
+                cell: (ev) => (
+                  canOperate && ev.kind === 'problem' && !ev.acknowledged && (
+                    <input
+                      type="checkbox"
+                      checked={Boolean(selected[ev.id])}
+                      onChange={() => toggle(ev.id)}
+                      aria-label={t('Select {name}', { name: ev.host_name })}
+                    />
+                  )
+                ),
+              },
+              {
+                label: t('Time'),
+                className: 'whitespace-nowrap font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums',
+                cell: (ev) => <Timestamp value={ev.occurred_at} stacked />,
+              },
+              {
+                label: t('Kind'),
+                className: 'whitespace-nowrap font-mono uppercase text-[10px]',
+                cell: (ev) => (
+                  <span className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-1.5 py-0.5">
+                    {ev.kind === 'problem' && (
+                      <Pin className="h-2.5 w-2.5 text-rose-500" aria-hidden="true" />
+                    )}
+                    {ev.kind.replace('_', ' ')}
+                  </span>
+                ),
+              },
+              {
+                label: t('State'),
+                className: 'whitespace-nowrap',
+                cell: (ev) => <StateBadge state={ev.state} />,
+              },
+              {
+                label: t('Target'),
+                card: 'title',
+                className: 'font-mono',
+                cell: (ev) => (
+                  <div className="inline-flex flex-wrap items-center gap-1.5">
+                    <span className="font-semibold">{ev.host_name}</span>
+                    {ev.service_desc ? (
+                      <span className="text-slate-600 dark:text-slate-400">/ {ev.service_desc}</span>
+                    ) : null}
+                    <ObjectFlagPills
+                      acknowledged={ev.acknowledged}
+                      inDowntime={ev.in_downtime}
+                    />
+                  </div>
+                ),
+              },
+              {
+                label: t('Message'),
+                className: 'max-w-md truncate text-slate-600 dark:text-slate-300',
+                cell: (ev) => ev.message || '—',
+              },
+            ]}
+          />
         </div>
 
         {loadMoreError && (

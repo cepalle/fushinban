@@ -8,27 +8,20 @@ import { t } from '../../../i18n/i18n';
 export const DiscoveryRulesTab: React.FC<{ items: DiscoveryRule[] }> = ({ items }) => (
   <VirtualConfigTable
     items={items}
-    colWidths={['w-[16%]', 'w-[16%]', 'w-[16%]', 'w-[14%]', 'w-[28%]', 'w-[10%]']}
-    emptyText={t('No discovery rules match the current filter.')}
-    headers={
-      <tr>
-        <th className="px-4 py-2.5">{t('Rule')}</th>
-        <th className="px-4 py-2.5">{t('Matches Ports')}</th>
-        <th className="px-4 py-2.5">{t('Matches Banner')}</th>
-        <th className="px-4 py-2.5">{t('Host Template')}</th>
-        <th className="px-4 py-2.5">{t('Adds Groups / Services')}</th>
-        <th className="px-4 py-2.5">{t('Realm')}</th>
-      </tr>
-    }
-    renderRow={(r) => (
-      <tr
-        key={r.name}
-        className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
-      >
-        <td data-card="title" className="px-4 py-2.5 truncate font-mono font-semibold text-violet-700 dark:text-violet-300">
-          {r.name}
-        </td>
-        <td data-label={t('Matches Ports')} className="px-4 py-2.5">
+    rowKey={(r) => r.name}
+    empty={t('No discovery rules match the current filter.')}
+    columns={[
+      {
+        label: t('Rule'),
+        width: 'w-[16%]',
+        card: 'title',
+        className: 'truncate font-mono font-semibold text-violet-700 dark:text-violet-300',
+        cell: (r) => r.name,
+      },
+      {
+        label: t('Matches Ports'),
+        width: 'w-[16%]',
+        cell: (r) => (
           <div className="flex flex-wrap gap-1">
             {r.matches_ports && r.matches_ports.length > 0
               ? r.matches_ports.map((p) => (
@@ -41,14 +34,24 @@ export const DiscoveryRulesTab: React.FC<{ items: DiscoveryRule[] }> = ({ items 
                 ))
               : '—'}
           </div>
-        </td>
-        <td data-label={t('Matches Banner')} className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
-          {r.matches_banner || '—'}
-        </td>
-        <td data-label={t('Host Template')} className="px-4 py-2.5 truncate font-mono text-sky-700 dark:text-sky-400">
-          {r.host_template || '—'}
-        </td>
-        <td data-label={t('Adds Groups / Services')} className="px-4 py-2.5">
+        ),
+      },
+      {
+        label: t('Matches Banner'),
+        width: 'w-[16%]',
+        className: 'truncate font-mono text-slate-600 dark:text-slate-300',
+        cell: (r) => r.matches_banner || '—',
+      },
+      {
+        label: t('Host Template'),
+        width: 'w-[14%]',
+        className: 'truncate font-mono text-sky-700 dark:text-sky-400',
+        cell: (r) => r.host_template || '—',
+      },
+      {
+        label: t('Adds Groups / Services'),
+        width: 'w-[28%]',
+        cell: (r) => (
           <div className="flex flex-wrap gap-1">
             {r.add_host_groups?.map((g) => (
               <span
@@ -67,9 +70,14 @@ export const DiscoveryRulesTab: React.FC<{ items: DiscoveryRule[] }> = ({ items 
               </span>
             ))}
           </div>
-        </td>
-        <td data-label={t('Realm')} className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{r.realm || '—'}</td>
-      </tr>
-    )}
+        ),
+      },
+      {
+        label: t('Realm'),
+        width: 'w-[10%]',
+        className: 'truncate font-mono text-slate-600 dark:text-slate-400',
+        cell: (r) => r.realm || '—',
+      },
+    ]}
   />
 );

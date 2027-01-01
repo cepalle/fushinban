@@ -28,38 +28,41 @@ export const ModulationsTab: React.FC<Props> = ({ items, counts }) => (
     </div>
     <VirtualConfigTable
       items={items}
-      colWidths={['w-[16%]', 'w-[24%]', 'w-[18%]', 'w-[42%]']}
-      emptyText={t('No modulations match the current filter.')}
+      rowKey={(m) => m.id}
+      empty={t('No modulations match the current filter.')}
       estimateSize={40}
-      headers={
-        <tr>
-          <th className="px-4 py-2.5">{t('Kind')}</th>
-          <th className="px-4 py-2.5">{t('Name')}</th>
-          <th className="px-4 py-2.5">{t('Period')}</th>
-          <th className="px-4 py-2.5">{t('Effect')}</th>
-        </tr>
-      }
-      renderRow={(m) => (
-        <tr
-          key={m.id}
-          className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
-        >
-          <td data-card="title" className="px-4 py-2.5">
+      columns={[
+        {
+          label: t('Kind'),
+          width: 'w-[16%]',
+          card: 'title',
+          cell: (m) => (
             <span
               className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${MODULATION_KIND_STYLES[m.kind]}`}
             >
               {m.kind}
             </span>
-          </td>
-          <td data-label={t('Name')} className="px-4 py-2.5 truncate font-mono font-semibold text-slate-900 dark:text-slate-100">
-            {m.name}
-          </td>
-          <td data-label={t('Period')} className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{m.period}</td>
-          <td data-label={t('Effect')} className="px-4 py-2.5 truncate font-mono text-slate-700 dark:text-slate-300">
-            {m.detail || '—'}
-          </td>
-        </tr>
-      )}
+          ),
+        },
+        {
+          label: t('Name'),
+          width: 'w-[24%]',
+          className: 'truncate font-mono font-semibold text-slate-900 dark:text-slate-100',
+          cell: (m) => m.name,
+        },
+        {
+          label: t('Period'),
+          width: 'w-[18%]',
+          className: 'truncate font-mono text-slate-600 dark:text-slate-400',
+          cell: (m) => m.period,
+        },
+        {
+          label: t('Effect'),
+          width: 'w-[42%]',
+          className: 'truncate font-mono text-slate-700 dark:text-slate-300',
+          cell: (m) => m.detail || '—',
+        },
+      ]}
     />
   </div>
 );

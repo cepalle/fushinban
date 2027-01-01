@@ -5,6 +5,7 @@ import {
   observeElementRect,
   useVirtualizer,
   type Rect,
+  type VirtualItem,
   type Virtualizer,
 } from '@tanstack/react-virtual';
 
@@ -30,6 +31,14 @@ export interface UseVirtualListOptions {
   count: number;
   estimateSize: number;
   overscan?: number;
+}
+
+/** The rows on screen, and the room the others would take, for a table to render. */
+export interface VirtualRows {
+  readonly virtualizer: { readonly measureElement: (row: Element | null) => void };
+  readonly virtualItems: readonly VirtualItem[];
+  readonly paddingTop: number;
+  readonly paddingBottom: number;
 }
 
 /**

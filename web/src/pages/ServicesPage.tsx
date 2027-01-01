@@ -29,7 +29,6 @@ import { SavedFiltersMenu } from '../components/SavedFiltersMenu';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { ListCardControls } from '../components/ListCardControls';
-import { SortableHeader } from '../components/SortableHeader';
 import { StateAge, Timestamp } from '../components/Timestamp';
 import { useBulkSelection } from '../hooks/useBulkSelection';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
@@ -45,6 +44,7 @@ import {
 } from '../utils/bulkActions';
 import { LIST_SORTS, type ListSort } from '../utils/listSort';
 import { listLinkState, objectPath } from '../utils/objectLink';
+import { DataTable } from '../components/DataTable';
 import { phrase, t } from '../i18n/i18n';
 
 const DEFAULT_PAGE_SIZE = 100;
@@ -150,7 +150,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     fetchNextPage,
   });
 
-  const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
+  const { scrollRef, ...virtualRows } = useVirtualList({
     count: services.length,
     estimateSize: 56,
     overscan: 8,
@@ -244,8 +244,6 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
       setBulkBusy(false);
     }
   };
-
-  const colCount = canOperate ? 7 : 6;
 
   return (
     <div className="space-y-5">
@@ -374,134 +372,116 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
               data-testid="services-virtual-scroll"
               className="max-h-[640px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
             >
-              <table className="card-table w-full min-w-[960px] table-fixed text-left text-sm">
-                <colgroup>
-                  {canOperate && <col className="w-[44px]" />}
-                  <col className="w-[22%]" />
-                  <col className="w-[14%]" />
-                  <col className="w-[9%]" />
-                  <col className="w-[11%]" />
-                  <col className="w-[28%]" />
-                  <col className="w-[16%]" />
-                </colgroup>
-                <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                  <tr>
-                    {canOperate && (
-                      <th className="px-3 py-3">
-                        <input
-                          type="checkbox"
-                          aria-label={t('Select all visible services')}
-                          checked={allVisibleSelected}
-                          onChange={toggleAll}
+              <DataTable
+                items={services}
+                rowKey={getServiceKey}
+                empty={t('No services match current filters.')}
+                cellPadding="px-4 py-3"
+                className="min-w-[960px] table-fixed text-sm"
+                rows={virtualRows}
+                sorting={sorting}
+                columns={[
+                  canOperate && {
+                    label: t('Select'),
+                    header: (
+                      <input
+                        type="checkbox"
+                        aria-label={t('Select all visible services')}
+                        checked={allVisibleSelected}
+                        onChange={toggleAll}
+                      />
+                    ),
+                    width: 'w-[44px]',
+                    card: 'select',
+                    padding: 'px-3 py-3',
+                    cell: (s) => (
+                      <input
+                        type="checkbox"
+                        aria-label={t('Select service {host} / {service}', { host: s.host_name, service: s.description })}
+                        checked={isSelected(getServiceKey(s))}
+                        onChange={() => toggleOne(s)}
+                      />
+                    ),
+                  },
+                  {
+                    label: t('Host / Service'),
+                    sort: 'name',
+                    width: 'w-[22%]',
+                    card: 'title',
+                    cell: (s) => (
+                      <>
+                        <Link
+                          to={objectPath(s.host_name, s.description)}
+                          state={listLinkState(search)}
+                          className="font-mono text-xs font-bold text-sky-700 dark:text-sky-400 hover:underline"
+                        >
+                          {s.description}
+                        </Link>
+                        <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                          {s.host_name}
+                        </div>
+                      </>
+                    ),
+                  },
+                  {
+                    label: t('State'),
+                    sort: 'state',
+                    width: 'w-[14%]',
+                    cell: (s) => (
+                      <>
+                        <div className="flex items-center gap-1.5">
+                          <StateBadge state={serviceStateName(s.state)} />
+                          <StateTypePill stateType={s.state_type} />
+                        </div>
+                        <StateAge since={s.last_state_change} className="mt-0.5 block" />
+                      </>
+                    ),
+                  },
+                  {
+                    label: 'BI',
+                    header: <abbr title={t('Business impact')} className="no-underline">BI</abbr>,
+                    sort: 'impact',
+                    width: 'w-[9%]',
+                    cell: (s) => (
+                      <BusinessImpactBar
+                        value={s.effective_business_impact}
+                        base={s.business_impact}
+                      />
+                    ),
+                  },
+                  {
+                    label: t('Tags'),
+                    width: 'w-[11%]',
+                    cell: (s) => (
+                      <div className="flex flex-wrap gap-1">
+                        <ImpactTag
+                          isProblem={s.is_problem}
+                          isImpact={s.is_impact}
+                          isBP={Boolean(s.bp_rule)}
                         />
-                      </th>
-                    )}
-                    <SortableHeader column="name" {...sorting}>
-                      {t('Host / Service')}
-                    </SortableHeader>
-                    <SortableHeader column="state" {...sorting}>
-                      {t('State')}
-                    </SortableHeader>
-                    <SortableHeader column="impact" {...sorting}>
-                      <abbr title={t('Business impact')} className="no-underline">BI</abbr>
-                    </SortableHeader>
-                    <th className="px-4 py-3">{t('Tags')}</th>
-                    <th className="px-4 py-3">{t('Output')}</th>
-                    <th className="px-3 py-3">{t('Last Check')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {services.length === 0 ? (
-                    <tr>
-                      <td colSpan={colCount} className="px-4 py-8 text-center text-slate-600 dark:text-slate-400">
-                        {t('No services match current filters.')}
-                      </td>
-                    </tr>
-                  ) : (
-                    <>
-                      {paddingTop > 0 && (
-                        <tr aria-hidden="true">
-                          <td colSpan={colCount} style={{ height: `${paddingTop}px`, padding: 0 }} />
-                        </tr>
-                      )}
-                      {virtualItems.map((vItem) => {
-                        const s = services[vItem.index];
-                        if (!s) return null;
-                        const sKey = getServiceKey(s);
-                        return (
-                          <tr
-                            key={sKey}
-                            ref={virtualizer.measureElement}
-                            data-index={vItem.index}
-                            className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
-                          >
-                            {canOperate && (
-                              <td data-card="select" className="px-3 py-3">
-                                <input
-                                  type="checkbox"
-                                  aria-label={t('Select service {host} / {service}', { host: s.host_name, service: s.description })}
-                                  checked={isSelected(sKey)}
-                                  onChange={() => toggleOne(s)}
-                                />
-                              </td>
-                            )}
-                            <td data-card="title" className="px-4 py-3">
-                              <Link
-                                to={objectPath(s.host_name, s.description)}
-                                state={listLinkState(search)}
-                                className="font-mono text-xs font-bold text-sky-700 dark:text-sky-400 hover:underline"
-                              >
-                                {s.description}
-                              </Link>
-                              <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                                {s.host_name}
-                              </div>
-                            </td>
-                            <td data-label={t('State')} className="px-4 py-3">
-                              <div className="flex items-center gap-1.5">
-                                <StateBadge state={serviceStateName(s.state)} />
-                                <StateTypePill stateType={s.state_type} />
-                              </div>
-                              <StateAge since={s.last_state_change} className="mt-0.5 block" />
-                            </td>
-                            <td data-label="BI" className="px-4 py-3">
-                              <BusinessImpactBar
-                                value={s.effective_business_impact}
-                                base={s.business_impact}
-                              />
-                            </td>
-                            <td data-label={t('Tags')} className="px-4 py-3">
-                              <div className="flex flex-wrap gap-1">
-                                <ImpactTag
-                                  isProblem={s.is_problem}
-                                  isImpact={s.is_impact}
-                                  isBP={Boolean(s.bp_rule)}
-                                />
-                                <ObjectFlagPills
-                                  acknowledged={s.acknowledged}
-                                  inDowntime={s.in_downtime}
-                                  flapping={s.flapping}
-                                />
-                              </div>
-                            </td>
-                            <td data-label={t('Output')} className="px-4 py-3 max-w-[340px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
-                              {s.output}
-                            </td>
-                            <td data-label={t('Last Check')} className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
-                              <Timestamp value={s.last_check} stacked />
-                            </td>
-                          </tr>
-                        );
-                      })}
-                      {paddingBottom > 0 && (
-                        <tr aria-hidden="true">
-                          <td colSpan={colCount} style={{ height: `${paddingBottom}px`, padding: 0 }} />
-                        </tr>
-                      )}
-                    </>
-                  )}
-                </tbody>
-              </table>
+                        <ObjectFlagPills
+                          acknowledged={s.acknowledged}
+                          inDowntime={s.in_downtime}
+                          flapping={s.flapping}
+                        />
+                      </div>
+                    ),
+                  },
+                  {
+                    label: t('Output'),
+                    width: 'w-[28%]',
+                    className: 'max-w-[340px] truncate font-mono text-xs text-slate-600 dark:text-slate-400',
+                    cell: (s) => s.output,
+                  },
+                  {
+                    label: t('Last Check'),
+                    width: 'w-[16%]',
+                    padding: 'px-3 py-3',
+                    className: 'font-mono text-xs text-slate-600 dark:text-slate-400',
+                    cell: (s) => <Timestamp value={s.last_check} stacked />,
+                  },
+                ]}
+              />
             </div>
           </>
         )}

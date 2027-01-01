@@ -9,35 +9,35 @@ import { t } from '../../../i18n/i18n';
 export const HostGroupsTab: React.FC<{ items: ConfigHostGroup[] }> = ({ items }) => (
   <VirtualConfigTable
     items={items}
-    colWidths={['w-[20%]', 'w-[20%]', 'w-[40%]', 'w-[20%]']}
-    emptyText={t('No hostgroups match the current filter.')}
+    rowKey={(g) => g.name}
+    empty={t('No hostgroups match the current filter.')}
     estimateSize={48}
-    headers={
-      <tr>
-        <th className="px-4 py-2.5">{t('Hostgroup')}</th>
-        <th className="px-4 py-2.5">{t('Alias')}</th>
-        <th className="px-4 py-2.5">{t('Members')}</th>
-        <th className="px-4 py-2.5">{t('Sub-Groups')}</th>
-      </tr>
-    }
-    renderRow={(g) => (
-      <tr
-        key={g.name}
-        className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
-      >
-        <td data-card="title" className="px-4 py-2.5 truncate font-mono font-semibold">
+    columns={[
+      {
+        label: t('Hostgroup'),
+        width: 'w-[20%]',
+        card: 'title',
+        className: 'truncate font-mono font-semibold',
+        cell: (g) => (
           <Link
             to={`/hosts?hostgroup=${encodeURIComponent(g.name)}`}
             className="text-sky-700 dark:text-sky-400 hover:underline"
           >
             {g.name}
           </Link>
-        </td>
-        <td data-label={t('Alias')} className="px-4 py-2.5 truncate text-slate-600 dark:text-slate-400">
-          {g.alias || '—'}
-        </td>
-        <td data-label={t('Members')} className="px-4 py-2.5">
-          {g.members && g.members.length > 0 ? (
+        ),
+      },
+      {
+        label: t('Alias'),
+        width: 'w-[20%]',
+        className: 'truncate text-slate-600 dark:text-slate-400',
+        cell: (g) => g.alias || '—',
+      },
+      {
+        label: t('Members'),
+        width: 'w-[40%]',
+        cell: (g) => (
+          g.members && g.members.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {g.members.map((m) => (
                 <Link
@@ -51,10 +51,14 @@ export const HostGroupsTab: React.FC<{ items: ConfigHostGroup[] }> = ({ items })
             </div>
           ) : (
             <span className="text-slate-600 dark:text-slate-400">—</span>
-          )}
-        </td>
-        <td data-label={t('Sub-Groups')} className="px-4 py-2.5">
-          {g.hostgroup_members && g.hostgroup_members.length > 0 ? (
+          )
+        ),
+      },
+      {
+        label: t('Sub-Groups'),
+        width: 'w-[20%]',
+        cell: (g) => (
+          g.hostgroup_members && g.hostgroup_members.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {g.hostgroup_members.map((sub) => (
                 <Link
@@ -68,45 +72,45 @@ export const HostGroupsTab: React.FC<{ items: ConfigHostGroup[] }> = ({ items })
             </div>
           ) : (
             <span className="text-slate-600 dark:text-slate-400">—</span>
-          )}
-        </td>
-      </tr>
-    )}
+          )
+        ),
+      },
+    ]}
   />
 );
 
 export const ServiceGroupsTab: React.FC<{ items: ConfigServiceGroup[] }> = ({ items }) => (
   <VirtualConfigTable
     items={items}
-    colWidths={['w-[20%]', 'w-[20%]', 'w-[40%]', 'w-[20%]']}
-    emptyText={t('No servicegroups match the current filter.')}
+    rowKey={(g) => g.name}
+    empty={t('No servicegroups match the current filter.')}
     estimateSize={48}
-    headers={
-      <tr>
-        <th className="px-4 py-2.5">{t('Servicegroup')}</th>
-        <th className="px-4 py-2.5">{t('Alias')}</th>
-        <th className="px-4 py-2.5">{t('Members')}</th>
-        <th className="px-4 py-2.5">{t('Sub-Groups')}</th>
-      </tr>
-    }
-    renderRow={(g) => (
-      <tr
-        key={g.name}
-        className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
-      >
-        <td data-card="title" className="px-4 py-2.5 truncate font-mono font-semibold">
+    columns={[
+      {
+        label: t('Servicegroup'),
+        width: 'w-[20%]',
+        card: 'title',
+        className: 'truncate font-mono font-semibold',
+        cell: (g) => (
           <Link
             to={`/services?servicegroup=${encodeURIComponent(g.name)}`}
             className="text-sky-700 dark:text-sky-400 hover:underline"
           >
             {g.name}
           </Link>
-        </td>
-        <td data-label={t('Alias')} className="px-4 py-2.5 truncate text-slate-600 dark:text-slate-400">
-          {g.alias || '—'}
-        </td>
-        <td data-label={t('Members')} className="px-4 py-2.5">
-          {g.members && g.members.length > 0 ? (
+        ),
+      },
+      {
+        label: t('Alias'),
+        width: 'w-[20%]',
+        className: 'truncate text-slate-600 dark:text-slate-400',
+        cell: (g) => g.alias || '—',
+      },
+      {
+        label: t('Members'),
+        width: 'w-[40%]',
+        cell: (g) => (
+          g.members && g.members.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {g.members.map((m) => (
                 <Link
@@ -120,10 +124,14 @@ export const ServiceGroupsTab: React.FC<{ items: ConfigServiceGroup[] }> = ({ it
             </div>
           ) : (
             <span className="text-slate-600 dark:text-slate-400">—</span>
-          )}
-        </td>
-        <td data-label={t('Sub-Groups')} className="px-4 py-2.5">
-          {g.servicegroup_members && g.servicegroup_members.length > 0 ? (
+          )
+        ),
+      },
+      {
+        label: t('Sub-Groups'),
+        width: 'w-[20%]',
+        cell: (g) => (
+          g.servicegroup_members && g.servicegroup_members.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {g.servicegroup_members.map((sub) => (
                 <Link
@@ -137,9 +145,9 @@ export const ServiceGroupsTab: React.FC<{ items: ConfigServiceGroup[] }> = ({ it
             </div>
           ) : (
             <span className="text-slate-600 dark:text-slate-400">—</span>
-          )}
-        </td>
-      </tr>
-    )}
+          )
+        ),
+      },
+    ]}
   />
 );

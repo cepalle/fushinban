@@ -12,6 +12,7 @@ import { QueryStateGuard } from '../components/QueryStateGuard';
 import { WallModeButton } from '../components/WallModeButton';
 import { Timestamp } from '../components/Timestamp';
 import { objectPath } from '../utils/objectLink';
+import { DataTable } from '../components/DataTable';
 import { t } from '../i18n/i18n';
 
 function readStringField(data: unknown, key: string): string | undefined {
@@ -224,49 +225,49 @@ export const TacticalOverviewPage: React.FC = () => {
                   </div>
                 ) : (
                   <div tabIndex={0} className="overflow-x-auto">
-                    <table className="card-table w-full min-w-[600px] text-left text-sm">
-                      <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                        <tr>
-                          <th className="py-2 pr-3">{t('Target')}</th>
-                          <th className="py-2 pr-3">{t('State')}</th>
-                          <th className="py-2 pr-3">{t('Effective BI')}</th>
-                          <th className="py-2 pr-3">{t('Impacts')}</th>
-                          <th className="py-2">{t('Output')}</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
-                        {ov.top_impacts.map((p) => {
-                          return (
-                            <tr
-                              key={`${p.object_type}-${p.host_name}-${p.service_desc || ''}`}
-                              className="hover:bg-slate-50 dark:hover:bg-slate-800/40"
-                            >
-                              <td data-card="title" className="py-2.5 pr-3 font-mono text-xs">
-                                <Link to={objectPath(p.host_name, p.service_desc)} className="font-semibold text-sky-700 dark:text-sky-400 hover:underline">
-                                  {p.host_name}
-                                  {p.service_desc ? ` / ${p.service_desc}` : ''}
-                                </Link>
-                              </td>
-                              <td data-label={t('State')} className="py-2.5 pr-3">
-                                <StateBadge state={p.state} />
-                              </td>
-                              <td data-label={t('Effective BI')} className="py-2.5 pr-3">
-                                <BusinessImpactBar
-                                  value={p.effective_business_impact}
-                                  base={p.business_impact}
-                                />
-                              </td>
-                              <td data-label={t('Impacts')} className="py-2.5 pr-3 font-mono text-xs tabular-nums text-violet-700 dark:text-violet-400">
-                                {p.impacts?.length ?? 0}
-                              </td>
-                              <td data-label={t('Output')} className="py-2.5 max-w-[260px] truncate text-xs text-slate-600 dark:text-slate-400">
-                                {p.output}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
+                    <DataTable
+                      items={ov.top_impacts}
+                      rowKey={(p) => `${p.object_type}-${p.host_name}-${p.service_desc || ''}`}
+                      cellPadding="py-2.5 pr-3"
+                      className="min-w-[600px] text-sm"
+                      columns={[
+                        {
+                          label: t('Target'),
+                          card: 'title',
+                          className: 'font-mono text-xs',
+                          cell: (p) => (
+                            <Link to={objectPath(p.host_name, p.service_desc)} className="font-semibold text-sky-700 dark:text-sky-400 hover:underline">
+                              {p.host_name}
+                              {p.service_desc ? ` / ${p.service_desc}` : ''}
+                            </Link>
+                          ),
+                        },
+                        {
+                          label: t('State'),
+                          cell: (p) => <StateBadge state={p.state} />,
+                        },
+                        {
+                          label: t('Effective BI'),
+                          cell: (p) => (
+                            <BusinessImpactBar
+                              value={p.effective_business_impact}
+                              base={p.business_impact}
+                            />
+                          ),
+                        },
+                        {
+                          label: t('Impacts'),
+                          className: 'font-mono text-xs tabular-nums text-violet-700 dark:text-violet-400',
+                          cell: (p) => p.impacts?.length ?? 0,
+                        },
+                        {
+                          label: t('Output'),
+                          padding: 'py-2.5',
+                          className: 'max-w-[260px] truncate text-xs text-slate-600 dark:text-slate-400',
+                          cell: (p) => p.output,
+                        },
+                      ]}
+                    />
                   </div>
                 )}
               </div>

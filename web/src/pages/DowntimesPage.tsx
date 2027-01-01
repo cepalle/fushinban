@@ -14,6 +14,8 @@ import { Timestamp } from '../components/Timestamp';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
+import { DataTable } from '../components/DataTable';
+import { objectLabel } from '../utils/objectLink';
 import { type DisplayText, phrase, t } from '../i18n/i18n';
 
 const DOWNTIMES_URL_SCHEMA = {
@@ -154,69 +156,67 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           onRetry={() => void downtimesQuery.refetch()}
         >
           <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-            <table className="card-table w-full min-w-[760px] text-left text-xs">
-              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                <tr>
-                  <th className="px-4 py-2.5">{t('Target')}</th>
-                  <th className="px-4 py-2.5">{t('Status')}</th>
-                  <th className="px-4 py-2.5">{t('Author')}</th>
-                  <th className="px-4 py-2.5">{t('Window')}</th>
-                  <th className="px-4 py-2.5">{t('Comment')}</th>
-                  {canOperate && <th className="px-4 py-2.5">{t('Action')}</th>}
-                </tr>
-              </thead>
-              <tbody className="font-mono">
-                {downtimesQuery.data?.length === 0 ? (
-                  <tr>
-                    <td colSpan={canOperate ? 6 : 5} className="py-10 text-center font-sans text-slate-600 dark:text-slate-400">
-                      {t('No downtimes found.')}
-                    </td>
-                  </tr>
-                ) : (
-                  downtimesQuery.data?.map((dt) => (
-                    <tr key={dt.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                      <td data-card="title" className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
-                        {dt.host_name}
-                        {dt.service_desc ? ` / ${dt.service_desc}` : ''}
-                      </td>
-                      <td data-label={t('Status')} className="px-4 py-2.5">
-                        <DowntimeStatusBadge
-                          cancelled={dt.cancelled}
-                          active={dt.active}
-                          endTime={dt.end_time}
-                        />
-                      </td>
-                      <td data-label={t('Author')} className="px-4 py-2.5">{dt.author}</td>
-                      <td data-label={t('Window')} className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
-                        {formatNagiosDate(dt.start_time, dateFormat)} →{' '}
-                        <Timestamp value={dt.end_time} />
-                      </td>
-                      <td data-label={t('Comment')} className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
-                        {dt.comment || '—'}
-                      </td>
-                      {canOperate && (
-                        <td data-card="actions" className="px-4 py-2.5">
-                          {!dt.cancelled && (
-                            <button
-                              type="button"
-                              disabled={busyId !== null}
-                              onClick={() =>
-                                void runAction(`dt-${dt.id}`, t('Cancel downtime'), () =>
-                                  api.cancelDowntime(dt.id, dt.host_name),
-                                )
-                              }
-                              className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-800 dark:text-rose-300 disabled:opacity-50"
-                            >
-                              <XCircle className="h-3 w-3" />{' '}{t('Cancel')}
-                            </button>
-                          )}
-                        </td>
-                      )}
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+            <DataTable
+              items={downtimesQuery.data ?? []}
+              rowKey={(dt) => dt.id}
+              empty={t('No downtimes found.')}
+              className="min-w-[760px] text-xs"
+              rowClassName="font-mono"
+              columns={[
+                {
+                  label: t('Target'),
+                  card: 'title',
+                  className: 'font-semibold text-sky-700 dark:text-sky-400',
+                  cell: (dt) => objectLabel(dt.host_name, dt.service_desc),
+                },
+                {
+                  label: t('Status'),
+                  cell: (dt) => (
+                    <DowntimeStatusBadge
+                      cancelled={dt.cancelled}
+                      active={dt.active}
+                      endTime={dt.end_time}
+                    />
+                  ),
+                },
+                { label: t('Author'), cell: (dt) => dt.author },
+                {
+                  label: t('Window'),
+                  className: 'text-slate-600 dark:text-slate-400 tabular-nums',
+                  cell: (dt) => (
+                    <>
+                      {formatNagiosDate(dt.start_time, dateFormat)} →{' '}
+                      <Timestamp value={dt.end_time} />
+                    </>
+                  ),
+                },
+                {
+                  label: t('Comment'),
+                  className: 'text-slate-600 dark:text-slate-400',
+                  cell: (dt) => dt.comment || '—',
+                },
+                canOperate && {
+                  label: t('Action'),
+                  card: 'actions',
+                  cell: (dt) => (
+                    !dt.cancelled && (
+                      <button
+                        type="button"
+                        disabled={busyId !== null}
+                        onClick={() =>
+                          void runAction(`dt-${dt.id}`, phrase('Cancel downtime'), () =>
+                            api.cancelDowntime(dt.id, dt.host_name),
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-800 dark:text-rose-300 disabled:opacity-50"
+                      >
+                        <XCircle className="h-3 w-3" />{' '}{t('Cancel')}
+                      </button>
+                    )
+                  ),
+                },
+              ]}
+            />
           </div>
         </QueryStateGuard>
       )}
@@ -232,56 +232,50 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           onRetry={() => void commentsQuery.refetch()}
         >
           <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-            <table className="card-table w-full min-w-[760px] text-left text-xs">
-              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                <tr>
-                  <th className="px-4 py-2.5">{t('Target')}</th>
-                  <th className="px-4 py-2.5">{t('Author')}</th>
-                  <th className="px-4 py-2.5">{t('Created')}</th>
-                  <th className="px-4 py-2.5">{t('Content')}</th>
-                  {canOperate && <th className="px-4 py-2.5">{t('Action')}</th>}
-                </tr>
-              </thead>
-              <tbody className="font-mono">
-                {commentsQuery.data?.length === 0 ? (
-                  <tr>
-                    <td colSpan={canOperate ? 5 : 4} className="py-10 text-center font-sans text-slate-600 dark:text-slate-400">
-                      {t('No comments found.')}
-                    </td>
-                  </tr>
-                ) : (
-                  commentsQuery.data?.map((c) => (
-                    <tr key={c.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                      <td data-card="title" className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
-                        {c.host_name}
-                        {c.service_desc ? ` / ${c.service_desc}` : ''}
-                      </td>
-                      <td data-label={t('Author')} className="px-4 py-2.5">{c.author}</td>
-                      <td data-label={t('Created')} className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
-                        <Timestamp value={c.created_at} />
-                      </td>
-                      <td data-label={t('Content')} className="px-4 py-2.5 text-slate-600 dark:text-slate-400">{c.content}</td>
-                      {canOperate && (
-                        <td data-card="actions" className="px-4 py-2.5">
-                          <button
-                            type="button"
-                            disabled={busyId !== null}
-                            onClick={() =>
-                              void runAction(`cmt-${c.id}`, t('Delete comment'), () =>
-                                api.deleteComment(c.id, c.host_name ?? ''),
-                              )
-                            }
-                            className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-800 dark:text-rose-300 disabled:opacity-50"
-                          >
-                            <Trash2 className="h-3 w-3" />{' '}{t('Delete')}
-                          </button>
-                        </td>
-                      )}
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+            <DataTable
+              items={commentsQuery.data ?? []}
+              rowKey={(c) => c.id}
+              empty={t('No comments found.')}
+              className="min-w-[760px] text-xs"
+              rowClassName="font-mono"
+              columns={[
+                {
+                  label: t('Target'),
+                  card: 'title',
+                  className: 'font-semibold text-sky-700 dark:text-sky-400',
+                  cell: (c) => objectLabel(c.host_name ?? '', c.service_desc),
+                },
+                { label: t('Author'), cell: (c) => c.author },
+                {
+                  label: t('Created'),
+                  className: 'text-slate-600 dark:text-slate-400 tabular-nums',
+                  cell: (c) => <Timestamp value={c.created_at} />,
+                },
+                {
+                  label: t('Content'),
+                  className: 'text-slate-600 dark:text-slate-400',
+                  cell: (c) => c.content,
+                },
+                canOperate && {
+                  label: t('Action'),
+                  card: 'actions',
+                  cell: (c) => (
+                    <button
+                      type="button"
+                      disabled={busyId !== null}
+                      onClick={() =>
+                        void runAction(`cmt-${c.id}`, phrase('Delete comment'), () =>
+                          api.deleteComment(c.id, c.host_name ?? ''),
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-800 dark:text-rose-300 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3 w-3" />{' '}{t('Delete')}
+                    </button>
+                  ),
+                },
+              ]}
+            />
           </div>
         </QueryStateGuard>
       )}
@@ -297,62 +291,54 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           onRetry={() => void acksQuery.refetch()}
         >
           <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-            <table className="card-table w-full min-w-[760px] text-left text-xs">
-              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                <tr>
-                  <th className="px-4 py-2.5">{t('Target')}</th>
-                  <th className="px-4 py-2.5">{t('Author')}</th>
-                  <th className="px-4 py-2.5">{t('Created')}</th>
-                  <th className="px-4 py-2.5">{t('Comment')}</th>
-                  {canOperate && <th className="px-4 py-2.5">{t('Action')}</th>}
-                </tr>
-              </thead>
-              <tbody className="font-mono">
-                {acksQuery.data?.length === 0 ? (
-                  <tr>
-                    <td colSpan={canOperate ? 5 : 4} className="py-10 text-center font-sans text-slate-600 dark:text-slate-400">
-                      {t('No active acknowledgements.')}
-                    </td>
-                  </tr>
-                ) : (
-                  acksQuery.data?.map((ack) => (
-                    <tr key={ack.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                      <td data-card="title" className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
-                        {ack.host_name}
-                        {ack.service_desc ? ` / ${ack.service_desc}` : ''}
-                      </td>
-                      <td data-label={t('Author')} className="px-4 py-2.5">{ack.author}</td>
-                      <td data-label={t('Created')} className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
-                        <Timestamp value={ack.created_at} />
-                      </td>
-                      <td data-label={t('Comment')} className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
-                        {ack.comment || '—'}
-                      </td>
-                      {canOperate && (
-                        <td data-card="actions" className="px-4 py-2.5">
-                          <button
-                            type="button"
-                            disabled={busyId !== null}
-                            onClick={() =>
-                              void runAction(`ack-${ack.id}`, t('Remove acknowledgement'), () =>
-                                api.removeAck(
-                                  ack.object_type ?? (ack.service_desc ? 'service' : 'host'),
-                                  ack.host_name ?? '',
-                                  ack.service_desc,
-                                ),
-                              )
-                            }
-                            className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-800 dark:text-rose-300 disabled:opacity-50"
-                          >
-                            <XCircle className="h-3 w-3" />{' '}{t('Remove')}
-                          </button>
-                        </td>
-                      )}
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+            <DataTable
+              items={acksQuery.data ?? []}
+              rowKey={(ack) => ack.id}
+              empty={t('No active acknowledgements.')}
+              className="min-w-[760px] text-xs"
+              rowClassName="font-mono"
+              columns={[
+                {
+                  label: t('Target'),
+                  card: 'title',
+                  className: 'font-semibold text-sky-700 dark:text-sky-400',
+                  cell: (ack) => objectLabel(ack.host_name ?? '', ack.service_desc),
+                },
+                { label: t('Author'), cell: (ack) => ack.author },
+                {
+                  label: t('Created'),
+                  className: 'text-slate-600 dark:text-slate-400 tabular-nums',
+                  cell: (ack) => <Timestamp value={ack.created_at} />,
+                },
+                {
+                  label: t('Comment'),
+                  className: 'text-slate-600 dark:text-slate-400',
+                  cell: (ack) => ack.comment || '—',
+                },
+                canOperate && {
+                  label: t('Action'),
+                  card: 'actions',
+                  cell: (ack) => (
+                    <button
+                      type="button"
+                      disabled={busyId !== null}
+                      onClick={() =>
+                        void runAction(`ack-${ack.id}`, phrase('Remove acknowledgement'), () =>
+                          api.removeAck(
+                            ack.object_type ?? (ack.service_desc ? 'service' : 'host'),
+                            ack.host_name ?? '',
+                            ack.service_desc,
+                          ),
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-800 dark:text-rose-300 disabled:opacity-50"
+                    >
+                      <XCircle className="h-3 w-3" />{' '}{t('Remove')}
+                    </button>
+                  ),
+                },
+              ]}
+            />
           </div>
         </QueryStateGuard>
       )}

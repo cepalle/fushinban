@@ -13,6 +13,7 @@ import { buildSLAComplianceCsv, downloadCsvFile } from '../../utils/bulkActions'
 import { aggregateDailySlaTrend, computeSlaTrendChart } from '../../utils/chartGeometry';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { Trans } from '../../i18n/Trans';
+import { DataTable } from '../DataTable';
 import { msg, show, t } from '../../i18n/i18n';
 
 function slaStatusBadgeClass(status: SLAComplianceStatus): string {
@@ -249,86 +250,98 @@ export const SlaComplianceTab: React.FC<Props> = ({
             )}
 
             <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-              <table className="card-table w-full text-left text-xs">
-                <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-600 dark:text-slate-400">
-                  <tr>
-                    <th className="px-3 py-2.5">{t('Object')}</th>
-                    <th className="px-3 py-2.5">{t('Window / Period')}</th>
-                    <th className="px-3 py-2.5">{t('Status')}</th>
-                    <th className="px-3 py-2.5">{t('Actual')}</th>
-                    <th className="px-3 py-2.5">{t('Target')}</th>
-                    <th className="px-3 py-2.5">{t('Margin')}</th>
-                    <th className="px-3 py-2.5">{t('Error Budget Left (s)')}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                  {compliance.data.items.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} className="py-10 text-center text-slate-600 dark:text-slate-400">
-                        <Trans
-                          message={msg('No host or service declares {directive}. Enable the simulation above or add it to the configuration.')}
-                          values={{
-                            directive: <code className="font-mono">fushinban_sla_target</code>,
-                          }}
-                        />
-                      </td>
-                    </tr>
-                  ) : (
-                    compliance.data.items.map((item) => {
-                      const badgeClass = slaStatusBadgeClass(item.status);
-                      return (
-                        <tr
-                          key={`${item.object_type}:${item.host_name}:${item.service_desc ?? ''}`}
-                          onClick={() =>
-                            onSelectTrendTarget({
-                              host: item.host_name,
-                              service: item.service_desc,
-                            })
-                          }
-                          className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
-                        >
-                          <td data-card="title" className="px-3 py-2.5 font-mono">
-                            <span className="font-semibold">{item.host_name}</span>
-                            {item.service_desc ? (
-                              <span className="text-slate-600 dark:text-slate-400"> / {item.service_desc}</span>
-                            ) : null}
-                          </td>
-                          <td data-label={t('Window / Period')} className="px-3 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                            {item.window || '30d'}
-                            {item.period ? (
-                              <span className="ml-1.5 rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-400">
-                                {item.period}
-                              </span>
-                            ) : null}
-                          </td>
-                          <td data-label={t('Status')} className="px-3 py-2.5">
-                            <span
-                              className={`inline-flex rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badgeClass}`}
-                            >
-                              {item.status}
-                            </span>
-                          </td>
-                          <td data-label={t('Actual')} className="px-3 py-2.5 font-mono tabular-nums">
-                            {item.actual_pct.toFixed(2)}%
-                          </td>
-                          <td data-label={t('Target')} className="px-3 py-2.5 font-mono tabular-nums">
-                            {item.target_pct.toFixed(2)}%{item.configured ? ' ★' : ''}
-                          </td>
-                          <td data-label={t('Margin')}
-                            className={`px-3 py-2.5 font-mono tabular-nums ${item.margin_pct < 0 ? 'text-rose-800 dark:text-rose-400' : 'text-emerald-800 dark:text-emerald-400'}`}
-                          >
-                            {item.margin_pct >= 0 ? '+' : ''}
-                            {item.margin_pct.toFixed(2)}%
-                          </td>
-                          <td data-label={t('Error Budget Left (s)')} className="px-3 py-2.5 font-mono tabular-nums">
-                            {item.downtime_budget_remaining_seconds.toFixed(0)}s
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
+              <DataTable
+                items={compliance.data.items}
+                rowKey={(item) => `${item.object_type}:${item.host_name}:${item.service_desc ?? ''}`}
+                empty={
+                  <Trans
+                    message={msg('No host or service declares {directive}. Enable the simulation above or add it to the configuration.')}
+                    values={{
+                      directive: <code className="font-mono">fushinban_sla_target</code>,
+                    }}
+                  />
+                }
+                cellPadding="px-3 py-2.5"
+                columns={[
+                  {
+                    label: t('Object'),
+                    card: 'title',
+                    className: 'font-mono',
+                    cell: (item) => (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSelectTrendTarget({ host: item.host_name, service: item.service_desc })
+                        }
+                        title={t('Show the daily trend')}
+                        className="text-left hover:underline"
+                      >
+                        <span className="font-semibold">{item.host_name}</span>
+                        {item.service_desc ? (
+                          <span className="text-slate-600 dark:text-slate-400"> / {item.service_desc}</span>
+                        ) : null}
+                      </button>
+                    ),
+                  },
+                  {
+                    label: t('Window / Period'),
+                    className: 'font-mono text-[11px] text-slate-600 dark:text-slate-400',
+                    cell: (item) => (
+                      <>
+                        {item.window || '30d'}
+                        {item.period ? (
+                          <span className="ml-1.5 rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-400">
+                            {item.period}
+                          </span>
+                        ) : null}
+                      </>
+                    ),
+                  },
+                  {
+                    label: t('Status'),
+                    cell: (item) => (
+                      <span
+                        className={`inline-flex rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${slaStatusBadgeClass(item.status)}`}
+                      >
+                        {item.status}
+                      </span>
+                    ),
+                  },
+                  {
+                    label: t('Actual'),
+                    className: 'font-mono tabular-nums',
+                    cell: (item) => `${item.actual_pct.toFixed(2)}%`,
+                  },
+                  {
+                    label: t('Target'),
+                    className: 'font-mono tabular-nums',
+                    cell: (item) => (
+                      `${item.target_pct.toFixed(2)}%${item.configured ? ' ★' : ''}`
+                    ),
+                  },
+                  {
+                    label: t('Margin'),
+                    className: 'font-mono tabular-nums',
+                    cell: (item) => (
+                      <span
+                        className={
+                          item.margin_pct < 0
+                            ? 'text-rose-800 dark:text-rose-400'
+                            : 'text-emerald-800 dark:text-emerald-400'
+                        }
+                      >
+                        {item.margin_pct >= 0 ? '+' : ''}
+                        {item.margin_pct.toFixed(2)}%
+                      </span>
+                    ),
+                  },
+                  {
+                    label: t('Error Budget Left (s)'),
+                    className: 'font-mono tabular-nums',
+                    cell: (item) => `${item.downtime_budget_remaining_seconds.toFixed(0)}s`,
+                  },
+                ]}
+              />
             </div>
           </div>
         )}

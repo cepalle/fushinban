@@ -29,7 +29,6 @@ import { SavedFiltersMenu } from '../components/SavedFiltersMenu';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { ListCardControls } from '../components/ListCardControls';
-import { SortableHeader } from '../components/SortableHeader';
 import { StateAge, Timestamp } from '../components/Timestamp';
 import { useBulkSelection } from '../hooks/useBulkSelection';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
@@ -45,6 +44,7 @@ import {
 } from '../utils/bulkActions';
 import { LIST_SORTS, type ListSort } from '../utils/listSort';
 import { listLinkState, objectPath } from '../utils/objectLink';
+import { DataTable } from '../components/DataTable';
 import { phrase, t } from '../i18n/i18n';
 
 const DEFAULT_PAGE_SIZE = 100;
@@ -150,7 +150,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     fetchNextPage,
   });
 
-  const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
+  const { scrollRef, ...virtualRows } = useVirtualList({
     count: hosts.length,
     estimateSize: 56,
     overscan: 8,
@@ -242,8 +242,6 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
       setBulkBusy(false);
     }
   };
-
-  const colCount = canOperate ? 8 : 7;
 
   return (
     <div className="space-y-5">
@@ -371,132 +369,116 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
               data-testid="hosts-virtual-scroll"
               className="max-h-[640px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
             >
-              <table className="card-table w-full min-w-[960px] table-fixed text-left text-sm">
-                <colgroup>
-                  {canOperate && <col className="w-[44px]" />}
-                  <col className="w-[18%]" />
-                  <col className="w-[14%]" />
-                  <col className="w-[9%]" />
-                  <col className="w-[9%]" />
-                  <col className="w-[12%]" />
-                  <col className="w-[22%]" />
-                  <col className="w-[16%]" />
-                </colgroup>
-                <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                  <tr>
-                    {canOperate && (
-                      <th className="px-3 py-3">
-                        <input
-                          type="checkbox"
-                          aria-label={t('Select all visible hosts')}
-                          checked={allVisibleSelected}
-                          onChange={toggleAll}
+              <DataTable
+                items={hosts}
+                rowKey={(h) => h.name}
+                empty={t('No hosts match current filters.')}
+                cellPadding="px-4 py-3"
+                className="min-w-[960px] table-fixed text-sm"
+                rows={virtualRows}
+                sorting={sorting}
+                columns={[
+                  canOperate && {
+                    label: t('Select'),
+                    header: (
+                      <input
+                        type="checkbox"
+                        aria-label={t('Select all visible hosts')}
+                        checked={allVisibleSelected}
+                        onChange={toggleAll}
+                      />
+                    ),
+                    width: 'w-[44px]',
+                    card: 'select',
+                    padding: 'px-3 py-3',
+                    cell: (h) => (
+                      <input
+                        type="checkbox"
+                        aria-label={t('Select host {name}', { name: h.name })}
+                        checked={isSelected(h.name)}
+                        onChange={() => toggleOne(h)}
+                      />
+                    ),
+                  },
+                  {
+                    label: t('Host'),
+                    sort: 'name',
+                    width: 'w-[18%]',
+                    card: 'title',
+                    cell: (h) => (
+                      <>
+                        <Link
+                          to={objectPath(h.name)}
+                          state={listLinkState(search)}
+                          className="font-mono text-xs font-bold text-sky-700 dark:text-sky-400 hover:underline"
+                        >
+                          {h.name}
+                        </Link>
+                        <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono">{h.address}</div>
+                      </>
+                    ),
+                  },
+                  {
+                    label: t('State'),
+                    sort: 'state',
+                    width: 'w-[14%]',
+                    cell: (h) => (
+                      <>
+                        <div className="flex items-center gap-1.5">
+                          <StateBadge state={hostStateName(h.state)} />
+                          <StateTypePill stateType={h.state_type} />
+                        </div>
+                        <StateAge since={h.last_state_change} className="mt-0.5 block" />
+                      </>
+                    ),
+                  },
+                  {
+                    label: t('Realm'),
+                    width: 'w-[9%]',
+                    className: 'font-mono text-xs text-slate-600 dark:text-slate-400',
+                    cell: (h) => h.realm,
+                  },
+                  {
+                    label: 'BI',
+                    header: <abbr title={t('Business impact')} className="no-underline">BI</abbr>,
+                    sort: 'impact',
+                    width: 'w-[9%]',
+                    cell: (h) => (
+                      <BusinessImpactBar
+                        value={h.effective_business_impact}
+                        base={h.business_impact}
+                      />
+                    ),
+                  },
+                  {
+                    label: t('Flags'),
+                    width: 'w-[12%]',
+                    cell: (h) => (
+                      <div className="flex flex-wrap gap-1">
+                        <ImpactTag isProblem={h.is_problem} isImpact={h.is_impact} />
+                        <ObjectFlagPills
+                          acknowledged={h.acknowledged}
+                          inDowntime={h.in_downtime}
+                          flapping={h.flapping}
                         />
-                      </th>
-                    )}
-                    <SortableHeader column="name" {...sorting}>
-                      {t('Host')}
-                    </SortableHeader>
-                    <SortableHeader column="state" {...sorting}>
-                      {t('State')}
-                    </SortableHeader>
-                    <th className="px-4 py-3">{t('Realm')}</th>
-                    <SortableHeader column="impact" {...sorting}>
-                      <abbr title={t('Business impact')} className="no-underline">BI</abbr>
-                    </SortableHeader>
-                    <th className="px-4 py-3">{t('Flags')}</th>
-                    <th className="px-4 py-3">{t('Output')}</th>
-                    <th className="px-3 py-3">{t('Last Check')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {hosts.length === 0 ? (
-                    <tr>
-                      <td colSpan={colCount} className="px-4 py-8 text-center text-slate-600 dark:text-slate-400">
-                        {t('No hosts match current filters.')}
-                      </td>
-                    </tr>
-                  ) : (
-                    <>
-                      {paddingTop > 0 && (
-                        <tr aria-hidden="true">
-                          <td colSpan={colCount} style={{ height: `${paddingTop}px`, padding: 0 }} />
-                        </tr>
-                      )}
-                      {virtualItems.map((vItem) => {
-                        const h = hosts[vItem.index];
-                        if (!h) return null;
-                        return (
-                          <tr
-                            key={h.name}
-                            ref={virtualizer.measureElement}
-                            data-index={vItem.index}
-                            className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
-                          >
-                            {canOperate && (
-                              <td data-card="select" className="px-3 py-3">
-                                <input
-                                  type="checkbox"
-                                  aria-label={t('Select host {name}', { name: h.name })}
-                                  checked={isSelected(h.name)}
-                                  onChange={() => toggleOne(h)}
-                                />
-                              </td>
-                            )}
-                            <td data-card="title" className="px-4 py-3">
-                              <Link
-                                to={objectPath(h.name)}
-                                state={listLinkState(search)}
-                                className="font-mono text-xs font-bold text-sky-700 dark:text-sky-400 hover:underline"
-                              >
-                                {h.name}
-                              </Link>
-                              <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono">{h.address}</div>
-                            </td>
-                            <td data-label={t('State')} className="px-4 py-3">
-                              <div className="flex items-center gap-1.5">
-                                <StateBadge state={hostStateName(h.state)} />
-                                <StateTypePill stateType={h.state_type} />
-                              </div>
-                              <StateAge since={h.last_state_change} className="mt-0.5 block" />
-                            </td>
-                            <td data-label={t('Realm')} className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
-                              {h.realm}
-                            </td>
-                            <td data-label="BI" className="px-4 py-3">
-                              <BusinessImpactBar
-                                value={h.effective_business_impact}
-                                base={h.business_impact}
-                              />
-                            </td>
-                            <td data-label={t('Flags')} className="px-4 py-3">
-                              <div className="flex flex-wrap gap-1">
-                                <ImpactTag isProblem={h.is_problem} isImpact={h.is_impact} />
-                                <ObjectFlagPills
-                                  acknowledged={h.acknowledged}
-                                  inDowntime={h.in_downtime}
-                                  flapping={h.flapping}
-                                />
-                              </div>
-                            </td>
-                            <td data-label={t('Output')} className="px-4 py-3 max-w-[300px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
-                              {h.output}
-                            </td>
-                            <td data-label={t('Last Check')} className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
-                              <Timestamp value={h.last_check} stacked />
-                            </td>
-                          </tr>
-                        );
-                      })}
-                      {paddingBottom > 0 && (
-                        <tr aria-hidden="true">
-                          <td colSpan={colCount} style={{ height: `${paddingBottom}px`, padding: 0 }} />
-                        </tr>
-                      )}
-                    </>
-                  )}
-                </tbody>
-              </table>
+                      </div>
+                    ),
+                  },
+                  {
+                    label: t('Output'),
+                    width: 'w-[22%]',
+                    className: 'max-w-[300px] truncate font-mono text-xs text-slate-600 dark:text-slate-400',
+                    cell: (h) => h.output,
+                  },
+                  {
+                    label: t('Last Check'),
+                    width: 'w-[16%]',
+                    padding: 'px-3 py-3',
+                    className: 'font-mono text-xs text-slate-600 dark:text-slate-400',
+                    cell: (h) => <Timestamp value={h.last_check} stacked />,
+                  },
+                ]}
+              />
             </div>
           </>
         )}

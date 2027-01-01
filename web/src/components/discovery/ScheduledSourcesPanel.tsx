@@ -11,6 +11,7 @@ import { queryKeys } from '../../api/queryKeys';
 import { QueryStateGuard } from '../QueryStateGuard';
 import type { ToastNotice } from '../ToastBanner';
 import { Trans } from '../../i18n/Trans';
+import { DataTable } from '../DataTable';
 import { msg, t } from '../../i18n/i18n';
 
 export const ScheduledSourcesPanel: React.FC<{
@@ -85,55 +86,72 @@ export const ScheduledSourcesPanel: React.FC<{
           </div>
         ) : (
           <div tabIndex={0} className="overflow-x-auto">
-            <table className="card-table w-full text-left text-xs">
-              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-600 dark:text-slate-400">
-                <tr>
-                  <th className="py-2 pr-3">{t('Source')}</th>
-                  <th className="py-2 pr-3">{t('Type')}</th>
-                  <th className="py-2 pr-3">{t('Output File')}</th>
-                  <th className="py-2 pr-3">{t('Last Run')}</th>
-                  <th className="py-2 pr-3">{t('Delta')}</th>
-                  <th className="py-2 text-right">{t('Actions')}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {sources.map(({ source, last_run }) => (
-                  <tr key={source.name}>
-                    <td data-card="title" className="py-2.5 pr-3 font-mono font-semibold">{source.name}</td>
-                    <td data-label={t('Type')} className="py-2.5 pr-3 font-mono uppercase text-[10px]">
-                      <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 dark:text-sky-400">
-                        {source.source_type}
+            <DataTable
+              items={sources}
+              rowKey={({ source }) => source.name}
+              cellPadding="py-2.5 pr-3"
+              columns={[
+                {
+                  label: t('Source'),
+                  card: 'title',
+                  className: 'font-mono font-semibold',
+                  cell: ({ source }) => source.name,
+                },
+                {
+                  label: t('Type'),
+                  className: 'font-mono uppercase text-[10px]',
+                  cell: ({ source }) => (
+                    <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 dark:text-sky-400">
+                      {source.source_type}
+                    </span>
+                  ),
+                },
+                {
+                  label: t('Output File'),
+                  className: 'font-mono text-slate-600 dark:text-slate-400',
+                  cell: ({ source }) => source.output_file || `sources/${source.name}.cfg`,
+                },
+                {
+                  label: t('Last Run'),
+                  className: 'font-mono',
+                  cell: ({ last_run }) => (
+                    last_run ? (
+                      <span
+                        className={
+                          last_run.status === 'ok'
+                            ? 'text-emerald-800 dark:text-emerald-400'
+                            : 'text-rose-800 dark:text-rose-400'
+                        }
+                      >
+                        {t('{status} ({count} seen)', { status: last_run.status.toUpperCase(), count: last_run.assets_seen })}
                       </span>
-                    </td>
-                    <td data-label={t('Output File')} className="py-2.5 pr-3 font-mono text-slate-600 dark:text-slate-400">
-                      {source.output_file || `sources/${source.name}.cfg`}
-                    </td>
-                    <td data-label={t('Last Run')} className="py-2.5 pr-3 font-mono">
-                      {last_run ? (
-                        <span
-                          className={
-                            last_run.status === 'ok'
-                              ? 'text-emerald-800 dark:text-emerald-400'
-                              : 'text-rose-800 dark:text-rose-400'
-                          }
-                        >
-                          {t('{status} ({count} seen)', { status: last_run.status.toUpperCase(), count: last_run.assets_seen })}
-                        </span>
-                      ) : (
-                        <span className="text-slate-600 dark:text-slate-400">{t('Never run')}</span>
-                      )}
-                    </td>
-                    <td data-label={t('Delta')} className="py-2.5 pr-3 font-mono">
-                      {last_run ? (
-                        <span>
-                          +{last_run.added_count} / ~{last_run.changed_count} / ?
-                          {last_run.missing_count}
-                        </span>
-                      ) : (
-                        '—'
-                      )}
-                    </td>
-                    <td data-card="actions" className="py-2.5 text-right space-x-2">
+                    ) : (
+                      <span className="text-slate-600 dark:text-slate-400">{t('Never run')}</span>
+                    )
+                  ),
+                },
+                {
+                  label: t('Delta'),
+                  className: 'font-mono',
+                  cell: ({ last_run }) => (
+                    last_run ? (
+                      <span>
+                        +{last_run.added_count} / ~{last_run.changed_count} / ?
+                        {last_run.missing_count}
+                      </span>
+                    ) : (
+                      '—'
+                    )
+                  ),
+                },
+                {
+                  label: t('Actions'),
+                  card: 'actions',
+                  padding: 'py-2.5',
+                  align: 'right',
+                  className: 'space-x-2',
+                  cell: ({ source, last_run }) => (
+                    <>
                       {last_run?.draft_id && (
                         <Link
                           to="/config?section=drafts"
@@ -150,11 +168,11 @@ export const ScheduledSourcesPanel: React.FC<{
                       >
                         <Play className="h-3 w-3" aria-hidden="true" />{' '}{t('Run Now')}
                       </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                    </>
+                  ),
+                },
+              ]}
+            />
           </div>
         )}
       </QueryStateGuard>
