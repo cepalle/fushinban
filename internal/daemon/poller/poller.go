@@ -318,7 +318,9 @@ func (d *Daemon) CheckinOnce(ctx context.Context) error {
 }
 
 func (d *Daemon) runPassiveCheckinLoop(ctx context.Context) {
-	_ = d.CheckinOnce(ctx)
+	if err := d.CheckinOnce(ctx); err != nil && ctx.Err() == nil {
+		d.logger.Debug("initial passive poller checkin failed", "err", err)
+	}
 	ticker := time.NewTicker(d.opts.CheckinInterval)
 	defer ticker.Stop()
 	for {

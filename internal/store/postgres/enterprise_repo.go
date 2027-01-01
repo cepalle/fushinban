@@ -34,7 +34,9 @@ func scanSavedView(row pgx.Row) (store.SavedView, error) {
 		return v, err
 	}
 	if len(groupsRaw) > 0 {
-		_ = json.Unmarshal(groupsRaw, &v.ShareGroups)
+		if uErr := json.Unmarshal(groupsRaw, &v.ShareGroups); uErr != nil {
+			return v, uErr
+		}
 	}
 	return store.NormalizeSavedView(v), nil
 }

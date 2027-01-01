@@ -54,8 +54,11 @@ func (c *vmwareCollector) Collect(ctx context.Context, src domain.CollectorSourc
 		if err != nil {
 			return nil, fmt.Errorf("vmware session login failed: %w", err)
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("read vmware session response: %w", readErr)
+		}
 		if resp.StatusCode >= 300 {
 			return nil, fmt.Errorf("vmware session login HTTP %d", resp.StatusCode)
 		}
@@ -430,7 +433,7 @@ func (c *csvCollector) Collect(ctx context.Context, src domain.CollectorSource, 
 		}
 		data, err = io.ReadAll(io.LimitReader(resp.Body, maxCollectorBodyBytes))
 	} else {
-		data, err = os.ReadFile(addr)
+		data, err = os.ReadFile(addr) // #nosec G304 -- operator-configured csv source path
 	}
 	if err != nil {
 		return nil, err
@@ -665,10 +668,14 @@ func (c *ldapInventoryCollector) Collect(ctx context.Context, src domain.Collect
 	var conn net.Conn
 	var err error
 	if useTLS {
-		conn, err = tls.DialWithDialer(dialer, "tcp", hostPort, &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: isInsecureOption(src), //nolint:gosec // explicitly opted in per source config
-		})
+		tlsDialer := &tls.Dialer{
+			NetDialer: dialer,
+			Config: &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				InsecureSkipVerify: isInsecureOption(src), //nolint:gosec // explicitly opted in per source config
+			},
+		}
+		conn, err = tlsDialer.DialContext(ctx, "tcp", hostPort)
 	} else {
 		conn, err = dialer.DialContext(ctx, "tcp", hostPort)
 	}

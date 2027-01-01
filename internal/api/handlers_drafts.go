@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"uuid"
@@ -628,7 +629,10 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 		ReviewNote string `json:"review_note"`
 	}
 	if r.Body != nil {
-		_ = decodeJSONWithWriter(w, r, &optBody)
+		if decErr := decodeJSONWithWriter(w, r, &optBody); decErr != nil && !errors.Is(decErr, io.EOF) {
+			writeDecodeError(w, r, decErr)
+			return
+		}
 	}
 
 	delegated := delegatedContact(r)

@@ -139,7 +139,9 @@ func (s *Server) handleRunSource(w http.ResponseWriter, r *http.Request) {
 	actor := currentActor(r)
 	outcome, syncErr := collectors.SyncSource(r.Context(), *target, col, files, rules, actor)
 	if cs := s.collectorRunStore(); cs != nil {
-		_ = cs.SaveCollectorRun(r.Context(), outcome.Run)
+		if saveErr := cs.SaveCollectorRun(r.Context(), outcome.Run); saveErr != nil {
+			s.logger.Warn("save collector run failed", "source", target.Name, "err", saveErr)
+		}
 	}
 	if outcome.Draft != nil {
 		if ds := s.configDraftStore(); ds != nil {

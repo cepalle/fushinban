@@ -119,7 +119,10 @@ func (s *CheckResultSpool) Push(schedURL string, results []domain.CheckResult) e
 	defer s.mu.Unlock()
 
 	// Evict oldest spool files if we would exceed maxBytes or maxBatches.
-	files, _ := s.sortedFilesLocked()
+	files, err := s.sortedFilesLocked()
+	if err != nil {
+		return err
+	}
 	for (len(files) >= s.maxBatches || s.diskSize+int64(len(payload)) > s.maxBytes) && len(files) > 0 {
 		oldest := files[0]
 		files = files[1:]
@@ -129,7 +132,7 @@ func (s *CheckResultSpool) Push(schedURL string, results []domain.CheckResult) e
 		if st, sErr := os.Stat(oldest); sErr == nil {
 			s.diskSize -= st.Size()
 		}
-		_ = os.Remove(oldest)
+		_ = os.Remove(oldest) //nolint:errcheck // best-effort eviction of oldest spool file
 	}
 
 	s.seq++
@@ -140,7 +143,7 @@ func (s *CheckResultSpool) Push(schedURL string, results []domain.CheckResult) e
 		return err
 	}
 	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
+		_ = os.Remove(tmpPath) //nolint:errcheck // best-effort cleanup of temp file
 		return err
 	}
 	s.diskSize += int64(len(payload))
@@ -166,7 +169,7 @@ func (s *CheckResultSpool) Drain(sendFn func(schedURL string, results []domain.C
 		batch, rErr := readSpoolFile(full)
 		if rErr != nil {
 			// Corrupt unreadable file: remove so it never blocks subsequent batches.
-			_ = os.Remove(full)
+			_ = os.Remove(full) //nolint:errcheck // best-effort removal of corrupt spool file
 			continue
 		}
 		if sendErr := sendFn(batch.SchedURL, batch.Results); sendErr != nil {
@@ -179,7 +182,7 @@ func (s *CheckResultSpool) Drain(sendFn func(schedURL string, results []domain.C
 				s.diskSize = 0
 			}
 		}
-		_ = os.Remove(full)
+		_ = os.Remove(full) //nolint:errcheck // batch already replayed cleanly
 		s.pending.Add(-int64(len(batch.Results)))
 		if s.pending.Load() < 0 {
 			s.pending.Store(0)
@@ -206,7 +209,7 @@ func (s *CheckResultSpool) sortedFilesLocked() ([]string, error) {
 }
 
 func readSpoolFile(path string) (SpooledResultBatch, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- path originates from os.ReadDir under controlled spool dir
 	if err != nil {
 		return SpooledResultBatch{}, err
 	}

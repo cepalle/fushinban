@@ -119,7 +119,9 @@ func (s *Store) scanConfigDraft(row pgx.Row) (store.ConfigDraft, error) {
 		return d, fmt.Errorf("decrypt draft %s: %w", d.ID, err)
 	}
 	if len(dec) > 0 {
-		_ = json.Unmarshal(dec, &d.Changes)
+		if uErr := json.Unmarshal(dec, &d.Changes); uErr != nil {
+			return d, fmt.Errorf("decode draft %s changes: %w", d.ID, uErr)
+		}
 	}
 	if d.Changes == nil {
 		d.Changes = []store.ConfigDraftChange{}

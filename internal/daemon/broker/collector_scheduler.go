@@ -99,10 +99,17 @@ func (d *Daemon) RunDueCollectorsOnce(ctx context.Context, now time.Time, reg *c
 		if fErr != nil {
 			continue
 		}
-		outcome, _ := collectors.SyncSource(ctx, src, col, files, parsed.Rules, "collector:"+src.Name)
-		_ = d.store.SaveCollectorRun(ctx, outcome.Run)
+		outcome, syncErr := collectors.SyncSource(ctx, src, col, files, parsed.Rules, "collector:"+src.Name)
+		if syncErr != nil {
+			d.logger.Warn("collector sync returned error", "source", src.Name, "err", syncErr)
+		}
+		if saveErr := d.store.SaveCollectorRun(ctx, outcome.Run); saveErr != nil {
+			d.logger.Warn("save collector run failed", "source", src.Name, "err", saveErr)
+		}
 		if outcome.Draft != nil {
-			_, _ = d.store.SaveConfigDraft(ctx, *outcome.Draft)
+			if _, draftErr := d.store.SaveConfigDraft(ctx, *outcome.Draft); draftErr != nil {
+				d.logger.Warn("save collector draft failed", "source", src.Name, "err", draftErr)
+			}
 		}
 	}
 	return nil

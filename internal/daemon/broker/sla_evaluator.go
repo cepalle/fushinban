@@ -97,7 +97,10 @@ func (d *Daemon) EvaluateSLAOnce(ctx context.Context, now time.Time, submit SLAP
 			continue
 		}
 		// 1. Roll up yesterday if not yet stored (keeps annual SLAs exact past 90-day pruning).
-		existingYesterday, _ := d.store.ListSLADailyRollups(ctx, t.HostName, t.ServiceDesc, yesterdayStart, yesterdayStart)
+		existingYesterday, yErr := d.store.ListSLADailyRollups(ctx, t.HostName, t.ServiceDesc, yesterdayStart, yesterdayStart)
+		if yErr != nil {
+			d.logger.Warn("list yesterday sla rollups failed", "host", t.HostName, "service", t.ServiceDesc, "err", yErr)
+		}
 		hasYesterday := false
 		for _, r := range existingYesterday {
 			if r.ObjectType == t.ObjectType && r.TimePeriod == t.Period {
@@ -129,7 +132,10 @@ func (d *Daemon) EvaluateSLAOnce(ctx context.Context, now time.Time, submit SLAP
 		var matched []sla.DailyRollup
 		var lastRolledDay time.Time
 		if firstFullDay.Before(todayStart) {
-			rollups, _ := d.store.ListSLADailyRollups(ctx, t.HostName, t.ServiceDesc, firstFullDay, yesterdayStart)
+			rollups, rErr := d.store.ListSLADailyRollups(ctx, t.HostName, t.ServiceDesc, firstFullDay, yesterdayStart)
+			if rErr != nil {
+				d.logger.Warn("list sla rollups failed", "host", t.HostName, "service", t.ServiceDesc, "err", rErr)
+			}
 			for _, r := range rollups {
 				if r.ObjectType != t.ObjectType || r.TimePeriod != t.Period {
 					continue
@@ -163,7 +169,9 @@ func (d *Daemon) EvaluateSLAOnce(ctx context.Context, now time.Time, submit SLAP
 			}
 			var liveAvail *sla.Availability
 			if now.After(liveFrom) {
-				liveAvail, _ = d.measureOneObject(ctx, t, sla.Period{From: liveFrom, To: now}, tpEval)
+				if la, laErr := d.measureOneObject(ctx, t, sla.Period{From: liveFrom, To: now}, tpEval); laErr == nil {
+					liveAvail = la
+				}
 			}
 			measured = sla.MergeRollupsAndLive(sla.Object{Type: t.ObjectType, HostName: t.HostName, ServiceDesc: t.ServiceDesc}, matched, liveAvail)
 		} else {
@@ -207,18 +215,22 @@ func (d *Daemon) EvaluateSLAOnce(ctx context.Context, now time.Time, submit SLAP
 		perf := fmt.Sprintf("availability=%.2f%%;%.2f:;%.2f:;0;100 budget_remaining=%.0fs;;; unplanned_downtime=%.0fs;;;0",
 			comp.ActualPct, comp.WarningThresholdPct, comp.TargetPct, comp.DowntimeBudgetRemainingSecs, comp.UnplannedDowntimeSeconds)
 
-		_ = submit(ctx, rpc.PassiveCheckRequest{
+		if subErr := submit(ctx, rpc.PassiveCheckRequest{
 			HostName:    t.HostName,
 			ServiceDesc: sla.SLAServiceDescription(t.ServiceDesc),
 			ExitCode:    exitCode,
 			Output:      output,
 			PerfdataRaw: perf,
 			Author:      "sla-evaluator",
-		})
+		}); subErr != nil {
+			d.logger.Warn("submit passive SLA check failed", "host", t.HostName, "service", t.ServiceDesc, "err", subErr)
+		}
 	}
 
 	if len(newRollups) > 0 {
-		_ = d.store.UpsertSLADailyRollups(ctx, newRollups)
+		if upErr := d.store.UpsertSLADailyRollups(ctx, newRollups); upErr != nil {
+			d.logger.Warn("upsert SLA daily rollups failed", "count", len(newRollups), "err", upErr)
+		}
 	}
 	return results, nil
 }

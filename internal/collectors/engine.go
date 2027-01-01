@@ -119,7 +119,7 @@ func LoadCredentials(src domain.CollectorSource) (Credentials, error) {
 		raw = strings.TrimSpace(os.Getenv(envName))
 	}
 	if raw == "" && strings.TrimSpace(src.CredentialsFile) != "" {
-		b, err := os.ReadFile(strings.TrimSpace(src.CredentialsFile))
+		b, err := os.ReadFile(strings.TrimSpace(src.CredentialsFile)) // #nosec G304 -- operator-configured credentials_file path
 		if err != nil {
 			return Credentials{}, fmt.Errorf("read credentials_file: %w", err)
 		}
@@ -383,12 +383,15 @@ func SyncSource(
 	sort.Strings(missing)
 
 	diff := config.UnifiedDiff(outPath, prevContent, nextContent)
-	detailsBytes, _ := json.Marshal(map[string]any{
+	detailsBytes, marshalErr := json.Marshal(map[string]any{
 		"added":       added,
 		"changed":     changed,
 		"missing":     missing,
 		"output_file": outPath,
 	})
+	if marshalErr != nil {
+		detailsBytes = []byte(`{}`)
+	}
 
 	var draft *store.ConfigDraft
 	draftID := ""
@@ -499,14 +502,14 @@ func MatchRulesForAsset(asset CollectedAsset, rules []domain.DiscoveryRule) Rule
 		}
 		if r.MatchesFolder != "" {
 			wantFolder := strings.ToLower(strings.TrimSpace(r.MatchesFolder))
-			if ok, _ := path.Match(wantFolder, folderLower); !ok && !strings.Contains(folderLower, wantFolder) {
+			if ok, mErr := path.Match(wantFolder, folderLower); (mErr != nil || !ok) && !strings.Contains(folderLower, wantFolder) {
 				continue
 			}
 		}
 		if r.HostPattern != "" {
 			pat := strings.TrimSpace(r.HostPattern)
 			matchedHost := false
-			if ok, _ := path.Match(strings.ToLower(pat), strings.ToLower(asset.HostName)); ok {
+			if ok, mErr := path.Match(strings.ToLower(pat), strings.ToLower(asset.HostName)); mErr == nil && ok {
 				matchedHost = true
 			} else if re, err := regexp.Compile("(?i)" + pat); err == nil && re.MatchString(asset.HostName) {
 				matchedHost = true
