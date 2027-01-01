@@ -31,7 +31,7 @@ export const ProblemsWidget: React.FC<{ config: Record<string, unknown> }> = ({ 
       onRetry={() => void q.refetch()}
     >
       {items.length === 0 ? (
-        <div className="text-xs text-emerald-600 dark:text-emerald-400">
+        <div className="text-xs text-emerald-800 dark:text-emerald-400">
           All clear — no open root problems.
         </div>
       ) : (
@@ -48,7 +48,7 @@ export const ProblemsWidget: React.FC<{ config: Record<string, unknown> }> = ({ 
                 >
                   {p.host_name}
                 </Link>
-                {p.service_desc ? <span className="text-slate-500"> / {p.service_desc}</span> : null}
+                {p.service_desc ? <span className="text-slate-600 dark:text-slate-400"> / {p.service_desc}</span> : null}
               </div>
               <StateBadge state={p.state} />
             </li>

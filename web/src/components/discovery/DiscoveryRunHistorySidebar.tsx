@@ -21,7 +21,9 @@ export const DiscoveryRunHistorySidebar: React.FC<Props> = ({
   const [dateFormat] = useDateFormat();
 
   return (
-    <aside className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3 h-fit">
+    <aside
+      aria-label="Scan history"
+      className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3 h-fit">
       <div className="flex items-center justify-between">
         <h2 className="inline-flex items-center gap-2 text-sm font-semibold">
           <Clock className="h-4 w-4 text-slate-400" aria-hidden="true" />
@@ -30,9 +32,9 @@ export const DiscoveryRunHistorySidebar: React.FC<Props> = ({
       </div>
 
       {loading ? (
-        <div className="py-6 text-center text-xs text-slate-400">Loading history…</div>
+        <div className="py-6 text-center text-xs text-slate-600 dark:text-slate-400">Loading history…</div>
       ) : runs.length === 0 ? (
-        <div className="py-6 text-center text-xs text-slate-500">No persisted scans yet.</div>
+        <div className="py-6 text-center text-xs text-slate-600 dark:text-slate-400">No persisted scans yet.</div>
       ) : (
         <div className="space-y-2 max-h-[600px] overflow-y-auto pr-1">
           {runs.map((run) => {
@@ -52,11 +54,11 @@ export const DiscoveryRunHistorySidebar: React.FC<Props> = ({
                   <span className="truncate font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
                     {run.targets}
                   </span>
-                  <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                  <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-800 dark:text-emerald-300 tabular-nums">
                     {run.hosts_found} found
                   </span>
                 </div>
-                <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                <div className="mt-1 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 font-mono">
                   <span>by {run.triggered_by}</span>
                   <span className="tabular-nums">
                     {formatNagiosDate(run.started_at, dateFormat)}

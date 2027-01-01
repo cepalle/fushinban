@@ -126,7 +126,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
               Legacy Shinken 2.x / Nagios Auto-Converter &amp; Importer
             </h2>
           </div>
-          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+          <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
             Drop existing client <code className="font-mono">.cfg</code> files (Shinken 2.x or
             Nagios 3/4): Fushinban supports them natively and auto-converts{' '}
             <code className="font-mono">interval_length</code>,{' '}
@@ -180,7 +180,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
                 type="button"
                 aria-label={`Remove ${name}`}
                 onClick={() => dispatch({ type: 'remove_uploaded_file', name })}
-                className="text-slate-400 hover:text-rose-500"
+                className="text-slate-600 dark:text-slate-400 hover:text-rose-500"
               >
                 <X className="h-3 w-3" aria-hidden="true" />
               </button>
@@ -189,10 +189,10 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
         </div>
       )}
 
-      <div className="grid gap-5 xl:grid-cols-2">
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
         <div className="space-y-3">
           <label className="block space-y-1">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
               Legacy Shinken / Nagios Configuration Input
             </span>
             <textarea
@@ -214,7 +214,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
                 onChange={(e) =>
                   dispatch({ type: 'set_convert_plugins', value: e.target.checked })
                 }
-                className="rounded border-slate-600 text-indigo-600 focus:ring-indigo-500"
+                className="rounded border-slate-600 text-indigo-700 dark:text-indigo-400 focus:ring-indigo-500"
               />
               Auto-convert standard Nagios plugins to pure-Go{' '}
               <code className="font-mono">builtin://</code>
@@ -233,7 +233,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
 
         <div className="space-y-3">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
               Conversion Report &amp; Canonical Fushinban Output
             </span>
             {report && (
@@ -253,7 +253,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
           />
 
           {!report ? (
-            <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 py-16 text-center text-xs text-slate-500">
+            <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 py-16 text-center text-xs text-slate-600 dark:text-slate-400">
               Click <strong>Analyze &amp; Convert</strong> to inspect automatic directives, module
               mappings, and pure-Go plugin rewrites.
             </div>
@@ -267,7 +267,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
                   {report.conversions.length} conversions
                 </span>
                 {report.warnings.length > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] text-amber-700 dark:text-amber-300">
+                  <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] text-amber-800 dark:text-amber-300">
                     <AlertTriangle className="h-3 w-3" aria-hidden="true" />{' '}
                     {report.warnings.length} warning(s)
                   </span>
@@ -277,7 +277,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
               <ValidationResultPanel result={report.validation} validLabel="Valid" compact />
 
               {report.conversions.length > 0 && (
-                <div className="max-h-36 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800 text-[11px]">
+                <div tabIndex={0} className="max-h-36 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800 text-[11px]">
                   {report.conversions.map((c, idx) => (
                     <div key={idx} className="px-3 py-1.5 flex flex-col gap-0.5">
                       <div className="flex items-center gap-2">
@@ -290,7 +290,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
                       </div>
                       <div className="text-slate-600 dark:text-slate-400">{c.message}</div>
                       {c.after && (
-                        <div className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400 truncate">
+                        <div className="font-mono text-[10px] text-emerald-800 dark:text-emerald-400 truncate">
                           → {c.after}
                         </div>
                       )}
@@ -304,7 +304,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
                   {report.warnings.map((w, idx) => (
                     <div
                       key={idx}
-                      className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 font-mono text-[11px] text-amber-700 dark:text-amber-300"
+                      className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 font-mono text-[11px] text-amber-800 dark:text-amber-300"
                     >
                       [{w.object}] {w.message}
                     </div>
@@ -314,6 +314,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
 
               <pre
                 data-testid="migrated-cfg-output"
+                tabIndex={0}
                 className="max-h-48 overflow-auto rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-[11px] text-emerald-300"
               >
                 {report.combined_cfg}
@@ -332,7 +333,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
                     type="button"
                     disabled={busy || !report.validation.valid}
                     onClick={() => dispatch({ type: 'request_convert', apply: true })}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
                   >
                     <Upload className="h-3.5 w-3.5" aria-hidden="true" /> Import into Live Arbiter
                   </button>

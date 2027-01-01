@@ -22,9 +22,11 @@ import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { WallModeButton } from '../components/WallModeButton';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
 import { buildProblemsCsv, downloadCsvFile } from '../utils/bulkActions';
+import { graphNodePath, objectPath } from '../utils/objectLink';
 
 const DEFAULT_PAGE_SIZE = 100;
 const getProblemKey = (p: ProblemSummary) => `${p.object_type}:${p.host_name}/${p.service_desc || ''}`;
@@ -36,7 +38,10 @@ const PROBLEMS_FILTER_SCHEMA = {
 
 export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
-  const { filters, setFilter } = useUrlSyncedFilters(PROBLEMS_FILTER_SCHEMA);
+  const { filters, setFilter, resetFilters } = useUrlSyncedFilters(PROBLEMS_FILTER_SCHEMA);
+  const q = useDebouncedValue(filters.q.trim(), 250);
+  const realm = useDebouncedValue(filters.realm.trim(), 250);
+  const filtered = q !== '' || realm !== '';
   const refetchInterval = useFallbackRefetchInterval(15_000);
 
   const {
@@ -51,17 +56,22 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     fetchNextPage,
     refetch,
   } = useInfiniteQuery({
-    queryKey: [...queryKeys.problems, { limit: DEFAULT_PAGE_SIZE }],
+    queryKey: [...queryKeys.problems, { q, realm, limit: DEFAULT_PAGE_SIZE }],
     initialPageParam: '',
     queryFn: ({ pageParam }) =>
-      api.problemsPage({ limit: DEFAULT_PAGE_SIZE, cursor: pageParam || undefined }),
+      api.problemsPage({
+        q: q || undefined,
+        realm: realm || undefined,
+        limit: DEFAULT_PAGE_SIZE,
+        cursor: pageParam || undefined,
+      }),
     getNextPageParam: (lastPage) => lastPage.next_cursor || undefined,
     refetchInterval,
   });
 
   const pages = useMemo(() => data?.pages ?? [], [data?.pages]);
   const {
-    items: allProblems,
+    items: problems,
     total,
     pageIndex,
     hasPrev,
@@ -74,6 +84,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   } = useCursorPaginatedList({
     pages,
     getKey: getProblemKey,
+    resetKey: JSON.stringify([q, realm]),
     hasNextPage,
     isFetchingNextPage,
     isFetchNextPageError,
@@ -81,20 +92,6 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     fallbackErrorMessage: 'Failed to load more root problems',
     fetchNextPage,
   });
-
-  const problems = useMemo(() => {
-    const r = filters.realm.trim().toLowerCase();
-    const q = filters.q.trim().toLowerCase();
-    if (!r && !q) return allProblems;
-    return allProblems.filter((p) => {
-      if (r && p.realm.toLowerCase() !== r) return false;
-      if (q) {
-        const hay = `${p.host_name} ${p.service_desc ?? ''} ${p.output}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [allProblems, filters.realm, filters.q]);
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [modal, setModal] = useState<{ kind: ModalKind; target: ProblemSummary } | null>(null);
@@ -140,7 +137,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Root Problems</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
             Noise-reduced incident triage — downstream impacts are grouped beneath their causal root
             problem and ranked by effective business impact.
           </p>
@@ -174,6 +171,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             type="search"
             value={filters.q}
             onChange={(e) => setFilter('q', e.target.value)}
+            aria-label="Filter root problems"
             placeholder="Filter root problems by host, service, output…"
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent py-1.5 pl-8 pr-3 text-xs"
           />
@@ -190,7 +188,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       <QueryStateGuard
         isLoading={isLoading}
-        isError={isError && !data}
+        isError={isError && !isFetchNextPageError}
         error={error}
         hasData={data !== undefined}
         loadingLabel="Analyzing causal graph…"
@@ -215,14 +213,25 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             {loadMoreError && (
               <div
                 role="alert"
-                className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
+                className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300"
               >
                 {loadMoreError}
               </div>
             )}
 
-            {problems.length === 0 ? (
-              <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-12 text-center text-emerald-500 dark:text-emerald-400">
+            {problems.length === 0 && filtered ? (
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-12 text-center text-sm text-slate-600 dark:text-slate-400 space-y-3">
+                <p>No root problem matches these filters. There may be others.</p>
+                <button
+                  type="button"
+                  onClick={() => resetFilters()}
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Clear filters
+                </button>
+              </div>
+            ) : problems.length === 0 ? (
+              <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-12 text-center text-emerald-800 dark:text-emerald-400">
                 Zero root problems detected across the cluster.
               </div>
             ) : (
@@ -238,10 +247,6 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     const key = `${p.object_type}:${p.host_name}/${p.service_desc || ''}`;
                     const isOpen = expanded[key] ?? true;
                     const targetLabel = p.service_desc ? `${p.host_name} / ${p.service_desc}` : p.host_name;
-                    const link =
-                      p.object_type === 'host'
-                        ? `/hosts/${encodeURIComponent(p.host_name)}`
-                        : `/services/${encodeURIComponent(p.host_name)}/${encodeURIComponent(p.service_desc || '')}`;
                     const isRechecking =
                       forceCheckMutation.isPending &&
                       forceCheckMutation.variables.host_name === p.host_name &&
@@ -269,7 +274,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                                 aria-expanded={isOpen}
                                 aria-label={`${isOpen ? 'Collapse' : 'Expand'} impacts for ${targetLabel}`}
                                 onClick={() => setExpanded((prev) => ({ ...prev, [key]: !isOpen }))}
-                                className="rounded p-1 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                className="rounded p-1 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
                               >
                                 {isOpen ? (
                                   <ChevronDown className="h-4 w-4" />
@@ -281,8 +286,8 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                               <StateTypePill stateType={p.state_type} />
                               <ImpactTag isProblem />
                               <Link
-                                to={link}
-                                className="font-mono text-sm font-bold text-sky-600 dark:text-sky-400 hover:underline"
+                                to={objectPath(p.host_name, p.service_desc)}
+                                className="font-mono text-sm font-bold text-sky-700 dark:text-sky-400 hover:underline"
                               >
                                 {targetLabel}
                               </Link>
@@ -297,7 +302,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                               />
                             </div>
 
-                            <div className="flex items-center gap-4">
+                            <div className="flex flex-wrap items-center gap-4">
                               <BusinessImpactBar
                                 value={p.effective_business_impact}
                                 base={p.business_impact}
@@ -322,7 +327,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                                   <button
                                     type="button"
                                     onClick={() => setModal({ kind: 'downtime', target: p })}
-                                    className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/20"
+                                    className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-500/20"
                                   >
                                     <Clock className="h-3 w-3" aria-hidden="true" /> Downtime
                                   </button>
@@ -337,17 +342,18 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
                           {isOpen && p.impacts && p.impacts.length > 0 && (
                             <div className="mt-3 ml-9 rounded-xl border border-violet-500/20 bg-violet-500/5 p-3">
-                              <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-violet-600 dark:text-violet-300">
+                              <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-violet-700 dark:text-violet-300">
                                 Suppressed Downstream Impacts ({p.impacts.length})
                               </div>
                               <div className="flex flex-wrap gap-2">
                                 {p.impacts.map((imp) => (
-                                  <span
+                                  <Link
                                     key={imp}
-                                    className="rounded-md border border-violet-500/30 bg-white dark:bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-violet-700 dark:text-violet-200"
+                                    to={graphNodePath(imp)}
+                                    className="rounded-md border border-violet-500/30 bg-white dark:bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-violet-700 dark:text-violet-200 hover:underline"
                                   >
                                     {imp}
-                                  </span>
+                                  </Link>
                                 ))}
                               </div>
                             </div>

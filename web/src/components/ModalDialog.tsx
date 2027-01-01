@@ -16,7 +16,6 @@ interface ModalDialogProps {
   ariaLabel?: string;
   closeLabel?: string;
   maxWidthClass?: string;
-  variant?: 'default' | 'dark';
   align?: 'center' | 'top';
   panelClassName?: string;
   children: React.ReactNode;
@@ -24,7 +23,8 @@ interface ModalDialogProps {
 
 /**
  * Accessible modal dialog encapsulating focus trapping, Escape/backdrop dismissal
- * gated on `busy`, semantic dialog ARIA attributes, and light/dark styling.
+ * gated on `busy`, and semantic dialog ARIA attributes. A dialog taller than the
+ * window scrolls with its backdrop.
  */
 export const ModalDialog: React.FC<ModalDialogProps> = ({
   open,
@@ -37,13 +37,15 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
   ariaLabel,
   closeLabel = 'Close modal',
   maxWidthClass = 'max-w-md',
-  variant = 'default',
   align = 'center',
   panelClassName,
   children,
 }) => {
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  // A click counts for the backdrop only when it also started there: selecting the text of a
+  // field and releasing the button outside the panel must not close the form.
+  const pressedOnBackdropRef = useRef(false);
 
   const handleClose = useCallback(() => {
     if (!busy) {
@@ -58,18 +60,8 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
   const hasHeader = title !== undefined;
   const backdropAlign =
     align === 'top' ? 'items-start pt-16 sm:pt-24' : 'items-center';
-  const surfaceClass =
-    variant === 'dark'
-      ? 'border-slate-700 bg-slate-900 text-slate-100'
-      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100';
-  const closeHoverClass =
-    variant === 'dark'
-      ? 'text-slate-400 hover:bg-slate-800 hover:text-white'
-      : 'text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800';
-  const subtitleClass =
-    variant === 'dark'
-      ? 'font-mono text-xs text-slate-400'
-      : 'font-mono text-xs text-slate-500 dark:text-slate-400';
+  const isBackdrop = (target: EventTarget) =>
+    target instanceof Node && !dialogRef.current?.contains(target);
 
   return (
     <div
@@ -77,42 +69,52 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
       aria-modal="true"
       aria-labelledby={hasHeader ? titleId : undefined}
       aria-label={hasHeader ? undefined : ariaLabel}
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !busy) {
-          onClose();
-        }
+      onMouseDown={(e) => {
+        pressedOnBackdropRef.current = isBackdrop(e.target);
       }}
-      className={`fixed inset-0 z-50 flex justify-center bg-black/60 p-4 backdrop-blur-xs ${backdropAlign}`}
+      onClick={(e) => {
+        if (pressedOnBackdropRef.current && isBackdrop(e.target)) {
+          handleClose();
+        }
+        pressedOnBackdropRef.current = false;
+      }}
+      className="fixed inset-0 z-50 overflow-y-auto bg-black/60 backdrop-blur-xs"
     >
-      <div
-        ref={dialogRef}
-        className={`w-full ${maxWidthClass} rounded-2xl border shadow-2xl ${surfaceClass} ${
-          panelClassName ?? 'p-5'
-        }`}
-      >
-        {hasHeader && (
-          <div className="mb-4 flex items-start justify-between gap-3">
-            <div className="flex items-center gap-2.5 min-w-0">
-              {icon}
-              <div className="min-w-0">
-                <h3 id={titleId} className={`text-base font-semibold ${titleClassName}`}>
-                  {title}
-                </h3>
-                {subtitle !== undefined && <p className={subtitleClass}>{subtitle}</p>}
+      <div className={`flex min-h-full justify-center p-4 ${backdropAlign}`}>
+        <div
+          ref={dialogRef}
+          className={`w-full ${maxWidthClass} rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xl ${
+            panelClassName ?? 'p-5'
+          }`}
+        >
+          {hasHeader && (
+            <div className="mb-4 flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                {icon}
+                <div className="min-w-0">
+                  <h3 id={titleId} className={`text-base font-semibold ${titleClassName}`}>
+                    {title}
+                  </h3>
+                  {subtitle !== undefined && (
+                    <p className="break-words font-mono text-xs text-slate-600 dark:text-slate-400">
+                      {subtitle}
+                    </p>
+                  )}
+                </div>
               </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleClose}
+                aria-label={closeLabel}
+                className="rounded-lg p-1 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleClose}
-              aria-label={closeLabel}
-              className={`rounded-lg p-1 disabled:opacity-50 ${closeHoverClass}`}
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
-          </div>
-        )}
-        {children}
+          )}
+          {children}
+        </div>
       </div>
     </div>
   );

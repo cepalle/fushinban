@@ -24,7 +24,7 @@ export const DiscoveryRulesTab: React.FC<{ items: DiscoveryRule[] }> = ({ items 
         key={r.name}
         className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
       >
-        <td className="px-4 py-2.5 truncate font-mono font-semibold text-violet-600 dark:text-violet-300">
+        <td className="px-4 py-2.5 truncate font-mono font-semibold text-violet-700 dark:text-violet-300">
           {r.name}
         </td>
         <td className="px-4 py-2.5">
@@ -33,7 +33,7 @@ export const DiscoveryRulesTab: React.FC<{ items: DiscoveryRule[] }> = ({ items 
               ? r.matches_ports.map((p) => (
                   <span
                     key={p}
-                    className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300"
+                    className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-800 dark:text-emerald-300"
                   >
                     {p}
                   </span>
@@ -44,7 +44,7 @@ export const DiscoveryRulesTab: React.FC<{ items: DiscoveryRule[] }> = ({ items 
         <td className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
           {r.matches_banner || '—'}
         </td>
-        <td className="px-4 py-2.5 truncate font-mono text-sky-600 dark:text-sky-400">
+        <td className="px-4 py-2.5 truncate font-mono text-sky-700 dark:text-sky-400">
           {r.host_template || '—'}
         </td>
         <td className="px-4 py-2.5">
@@ -60,14 +60,14 @@ export const DiscoveryRulesTab: React.FC<{ items: DiscoveryRule[] }> = ({ items 
             {r.add_services?.map((s) => (
               <span
                 key={`s-${s}`}
-                className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300"
+                className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-800 dark:text-amber-300"
               >
                 {s}
               </span>
             ))}
           </div>
         </td>
-        <td className="px-4 py-2.5 truncate font-mono text-slate-500">{r.realm || '—'}</td>
+        <td className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{r.realm || '—'}</td>
       </tr>
     )}
   />

@@ -51,7 +51,7 @@ function weatherMeta(weather: WeatherTile['weather']) {
         label: 'Storm',
         icon: CloudLightning,
         border: 'border-rose-500/40 bg-rose-500/10',
-        iconColor: 'text-rose-500',
+        iconColor: 'text-rose-800 dark:text-rose-400',
         bar: 'bg-rose-500',
       };
     case 'cloudy':
@@ -59,7 +59,7 @@ function weatherMeta(weather: WeatherTile['weather']) {
         label: 'Overcast',
         icon: Cloud,
         border: 'border-violet-500/40 bg-violet-500/10',
-        iconColor: 'text-violet-500',
+        iconColor: 'text-violet-700 dark:text-violet-400',
         bar: 'bg-violet-500',
       };
     case 'partly_cloudy':
@@ -67,7 +67,7 @@ function weatherMeta(weather: WeatherTile['weather']) {
         label: 'Partly Cloudy',
         icon: CloudSun,
         border: 'border-amber-500/40 bg-amber-500/10',
-        iconColor: 'text-amber-500',
+        iconColor: 'text-amber-800 dark:text-amber-400',
         bar: 'bg-amber-500',
       };
     case 'pending':
@@ -75,7 +75,7 @@ function weatherMeta(weather: WeatherTile['weather']) {
         label: 'Pending',
         icon: Clock,
         border: 'border-slate-400/40 bg-slate-500/10',
-        iconColor: 'text-slate-400',
+        iconColor: 'text-slate-600 dark:text-slate-400',
         bar: 'bg-slate-400',
       };
     case 'sun':
@@ -83,7 +83,7 @@ function weatherMeta(weather: WeatherTile['weather']) {
         label: 'Clear',
         icon: Sun,
         border: 'border-emerald-500/40 bg-emerald-500/10',
-        iconColor: 'text-emerald-500',
+        iconColor: 'text-emerald-800 dark:text-emerald-400',
         bar: 'bg-emerald-500',
       };
     default:
@@ -131,7 +131,7 @@ export const WeatherPage: React.FC = () => {
             <CloudSun className="h-6 w-6 text-sky-500" aria-hidden="true" />
             Service Weather
           </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
             At-a-glance health weather across realms, host groups, service groups, and business impact tiers.
           </p>
         </div>
@@ -173,11 +173,11 @@ export const WeatherPage: React.FC = () => {
         onRetry={() => void query.refetch()}
       >
         {tiles.length === 0 ? (
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-10 text-center text-sm text-slate-500">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-10 text-center text-sm text-slate-600 dark:text-slate-400">
             No monitored objects found for this grouping.
           </div>
         ) : (
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
             {tiles.map((tile) => {
               const meta = weatherMeta(tile.weather);
               const Icon = meta.icon;
@@ -191,7 +191,7 @@ export const WeatherPage: React.FC = () => {
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="text-[11px] font-mono uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      <div className="text-[11px] font-mono uppercase tracking-wide text-slate-600 dark:text-slate-400">
                         {meta.label} · {tile.worst_state}
                       </div>
                       <h2 className="mt-1 truncate text-lg font-bold">{tile.key}</h2>
@@ -217,19 +217,19 @@ export const WeatherPage: React.FC = () => {
                       <div className="font-bold text-slate-900 dark:text-slate-100">
                         {tile.hosts_up}/{tile.hosts_total}
                       </div>
-                      <div className="text-slate-500">Hosts UP</div>
+                      <div className="text-slate-600 dark:text-slate-400">Hosts UP</div>
                     </div>
                     <div className="rounded-lg bg-white/60 dark:bg-slate-950/40 px-2 py-1.5">
                       <div className="font-bold text-slate-900 dark:text-slate-100">
                         {tile.services_ok}/{tile.services_total}
                       </div>
-                      <div className="text-slate-500">Services OK</div>
+                      <div className="text-slate-600 dark:text-slate-400">Services OK</div>
                     </div>
                     <div className="rounded-lg bg-white/60 dark:bg-slate-950/40 px-2 py-1.5">
-                      <div className="font-bold text-rose-600 dark:text-rose-400">
+                      <div className="font-bold text-rose-800 dark:text-rose-400">
                         {tile.root_problems}
                       </div>
-                      <div className="text-slate-500">Root Causes</div>
+                      <div className="text-slate-600 dark:text-slate-400">Root Causes</div>
                     </div>
                   </div>
 
@@ -241,17 +241,17 @@ export const WeatherPage: React.FC = () => {
                         </span>
                       )}
                       {tile.acknowledged > 0 && (
-                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-600 dark:text-emerald-400">
+                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-800 dark:text-emerald-400">
                           ACK: {tile.acknowledged}
                         </span>
                       )}
                       {tile.in_downtime > 0 && (
-                        <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-600 dark:text-sky-400">
+                        <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-800 dark:text-sky-400">
                           DT: {tile.in_downtime}
                         </span>
                       )}
                       {handledTotal > 0 && tile.weather === 'partly_cloudy' && (
-                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-600 dark:text-amber-400">
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-800 dark:text-amber-400">
                           Handled ({handledTotal})
                         </span>
                       )}

@@ -31,6 +31,12 @@ if (typeof globalThis.localStorage === 'undefined' || typeof globalThis.localSto
   });
 }
 
+// Not implemented by JSDOM.
+if (typeof window !== 'undefined') {
+  window.scrollTo = () => undefined;
+  Element.prototype.scrollIntoView = () => undefined;
+}
+
 if (typeof HTMLCanvasElement !== 'undefined') {
   const noop = () => undefined;
   const mockCtx2D = {

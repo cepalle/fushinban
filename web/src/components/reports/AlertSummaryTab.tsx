@@ -32,9 +32,9 @@ export const AlertSummaryTab: React.FC<Props> = ({
       title="Unable to load alert summary"
       onRetry={onRetry}
     >
-      <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
+      <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
         <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
+          <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
             <tr>
               <th className="px-4 py-2.5">Target</th>
               <th className="px-4 py-2.5">Total</th>
@@ -47,7 +47,7 @@ export const AlertSummaryTab: React.FC<Props> = ({
           <tbody className="font-mono tabular-nums">
             {data?.items.length === 0 ? (
               <tr>
-                <td colSpan={6} className="py-10 text-center font-sans text-slate-500">
+                <td colSpan={6} className="py-10 text-center font-sans text-slate-600 dark:text-slate-400">
                   No alerts recorded in this window.
                 </td>
               </tr>
@@ -57,15 +57,15 @@ export const AlertSummaryTab: React.FC<Props> = ({
                   key={`${item.object_type}:${item.host_name}/${item.service_desc ?? ''}`}
                   className="border-b border-slate-200 dark:border-slate-800/70"
                 >
-                  <td className="px-4 py-2.5 font-semibold text-sky-600 dark:text-sky-400">
+                  <td className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
                     {item.host_name}
                     {item.service_desc ? ` / ${item.service_desc}` : ''}
                   </td>
                   <td className="px-4 py-2.5 font-bold">{item.total_alerts}</td>
-                  <td className="px-4 py-2.5 text-rose-600 dark:text-rose-400">
+                  <td className="px-4 py-2.5 text-rose-800 dark:text-rose-400">
                     {item.hard_alerts}
                   </td>
-                  <td className="px-4 py-2.5 text-amber-600 dark:text-amber-400">
+                  <td className="px-4 py-2.5 text-amber-800 dark:text-amber-400">
                     {item.soft_alerts}
                   </td>
                   <td className="px-4 py-2.5">
@@ -80,7 +80,7 @@ export const AlertSummaryTab: React.FC<Props> = ({
                       ))}
                     </div>
                   </td>
-                  <td className="px-4 py-2.5 text-slate-500">
+                  <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
                     {item.last_alert_at ? formatNagiosDate(item.last_alert_at, dateFormat) : '—'}
                   </td>
                 </tr>

@@ -60,7 +60,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
             type="button"
             disabled={!run.generated_cfg || validating}
             onClick={() => dispatch({ type: 'request_validate', run })}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
           >
             <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
             {validating ? 'Validating…' : 'Validate in Sandbox'}
@@ -70,7 +70,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
               type="button"
               disabled={!run.generated_cfg || applying}
               onClick={() => dispatch({ type: 'toggle_apply_form', run })}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
             >
               <Save className="h-3.5 w-3.5" aria-hidden="true" />
               Apply to Config
@@ -82,7 +82,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
       {apply.success && (
         <div
           role="status"
-          className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 font-mono text-xs text-emerald-700 dark:text-emerald-300"
+          className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 font-mono text-xs text-emerald-800 dark:text-emerald-300"
         >
           {apply.success}
         </div>
@@ -91,7 +91,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
       {apply.error && (
         <div
           role="alert"
-          className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+          className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300"
         >
           {apply.error}
         </div>
@@ -124,7 +124,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
           <button
             type="submit"
             disabled={applying}
-            className="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+            className="rounded-lg bg-sky-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
           >
             {applying ? 'Applying…' : 'Validate & Apply'}
           </button>
@@ -151,7 +151,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
       {validationError && (
         <div
           role="alert"
-          className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
+          className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300"
         >
           {validationError}
         </div>
@@ -166,7 +166,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
         />
       )}
 
-      <pre className="max-h-96 overflow-auto rounded-xl border border-slate-700 bg-slate-950 p-4 font-mono text-xs text-slate-200">
+      <pre tabIndex={0} className="max-h-96 overflow-auto rounded-xl border border-slate-700 bg-slate-950 p-4 font-mono text-xs text-slate-200">
         {run.generated_cfg || '# No configuration generated for this run.'}
       </pre>
     </div>

@@ -6,6 +6,8 @@ import { Check, Clock, RefreshCw } from 'lucide-react';
 interface BulkActionBarProps {
   ariaLabel: string;
   count: number;
+  /** How many of them have a problem: the others cannot be acknowledged. */
+  problemCount: number;
   objectLabel: string;
   busy: boolean;
   onRecheck: () => void;
@@ -17,6 +19,7 @@ interface BulkActionBarProps {
 export const BulkActionBar: React.FC<BulkActionBarProps> = ({
   ariaLabel,
   count,
+  problemCount,
   objectLabel,
   busy,
   onRecheck,
@@ -46,9 +49,10 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
         </button>
         <button
           type="button"
-          disabled={busy}
+          disabled={busy || problemCount === 0}
+          title={problemCount === 0 ? 'None of the selected objects has a problem' : undefined}
           onClick={onAck}
-          className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-600 px-3 py-1 font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+          className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-700 px-3 py-1 font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
         >
           <Check className="h-3 w-3" aria-hidden="true" /> Bulk Ack
         </button>
@@ -56,7 +60,7 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
           type="button"
           disabled={busy}
           onClick={onDowntime}
-          className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-600 px-3 py-1 font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+          className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-700 px-3 py-1 font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
         >
           <Clock className="h-3 w-3" aria-hidden="true" /> Bulk Downtime
         </button>
@@ -64,7 +68,7 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
           type="button"
           disabled={busy}
           onClick={onClear}
-          className="rounded-lg px-2 py-1 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+          className="rounded-lg px-2 py-1 text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
         >
           Clear
         </button>

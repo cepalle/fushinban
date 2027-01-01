@@ -76,6 +76,9 @@ func buildStateHistoryWhere(f store.HistoryFilter) ([]string, []any) {
 	if f.ServiceDesc != "" {
 		conds = append(conds, "service_desc = "+arg(pg(f.ServiceDesc)))
 	}
+	if f.HostsOnly {
+		conds = append(conds, "service_desc = ''")
+	}
 	if cond := visibilityCondition("host_name", "service_desc", f.AllowedHosts, f.AllowedServices, arg); cond != "" {
 		conds = append(conds, cond)
 	}
@@ -281,6 +284,9 @@ func buildNotificationWhere(f store.HistoryFilter) ([]string, []any) {
 	}
 	if f.ServiceDesc != "" {
 		conds = append(conds, "service_desc = "+arg(pg(f.ServiceDesc)))
+	}
+	if f.HostsOnly {
+		conds = append(conds, "service_desc = ''")
 	}
 	if cond := visibilityCondition("host_name", "service_desc", f.AllowedHosts, f.AllowedServices, arg); cond != "" {
 		conds = append(conds, cond)

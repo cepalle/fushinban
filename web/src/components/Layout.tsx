@@ -2,7 +2,7 @@
 
 import type React from 'react';
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { NavLink, Outlet, useLocation } from 'react-router-dom';
+import { NavLink, NavigationType, Outlet, useLocation, useNavigationType } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
@@ -38,12 +38,14 @@ import type { AuthUser } from '../api/types';
 import { api } from '../api/client';
 import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval, useStreamStatus, type StreamStatus } from '../api/sse';
-import { useFocusTrap } from '../hooks/useFocusTrap';
+import { isTypingTarget } from '../utils/keyboard';
+import { isModalOpen, useFocusTrap } from '../hooks/useFocusTrap';
 import {
   NAGIOS_DATE_FORMATS,
   isValidDateFormat,
   useDateFormat,
 } from '../utils/dateFormat';
+import { documentTitle } from '../utils/pageTitle';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { ModalDialog } from './ModalDialog';
 
@@ -100,8 +102,8 @@ const StreamStatusPill: React.FC<{ override?: StreamStatus }> = ({ override }) =
       data-testid="stream-status-pill"
       className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-mono font-semibold ${
         isLive
-          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-          : 'border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-400'
+          : 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-400'
       }`}
     >
       <span
@@ -113,14 +115,45 @@ const StreamStatusPill: React.FC<{ override?: StreamStatus }> = ({ override }) =
   );
 };
 
-const StorageBackendLabel: React.FC = memo(() => {
+function useShellOverview() {
   const fallbackInterval = useFallbackRefetchInterval(15_000);
-  const { data: overview, isError: overviewError } = useQuery({
+  return useQuery({
     queryKey: queryKeys.overview,
     queryFn: api.overview,
     refetchInterval: fallbackInterval,
     staleTime: 10_000,
   });
+}
+
+/** Title of the browser tab, kept apart so that a new count does not render the whole shell. */
+const DocumentTitle: React.FC = () => {
+  const { pathname } = useLocation();
+  const { data: overview, isError } = useShellOverview();
+  // An outdated count is no count.
+  const unhandled = isError ? 0 : (overview?.unhandled_problems ?? 0);
+  useEffect(() => {
+    document.title = documentTitle(pathname, unhandled);
+  }, [pathname, unhandled]);
+  return null;
+};
+
+const UnhandledProblemsBadge: React.FC = () => {
+  const { data: overview, isError } = useShellOverview();
+  const unhandled = isError ? 0 : (overview?.unhandled_problems ?? 0);
+  if (unhandled === 0) return null;
+  return (
+    <span
+      data-testid="unhandled-problems-badge"
+      title={`${unhandled} unhandled`}
+      className="ml-auto rounded-full bg-rose-700 px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-white tabular-nums"
+    >
+      {unhandled > 999 ? '999+' : unhandled}
+    </span>
+  );
+};
+
+const StorageBackendLabel: React.FC = memo(() => {
+  const { data: overview, isError: overviewError } = useShellOverview();
   const storageBackend = overviewError
     ? 'API unreachable'
     : overview?.storage_backend || 'Storage Connected';
@@ -128,14 +161,14 @@ const StorageBackendLabel: React.FC = memo(() => {
   return (
     <div
       className={`flex items-center gap-2 px-2 py-1 ${
-        overviewError ? 'text-amber-600 dark:text-amber-400' : ''
+        overviewError ? 'text-amber-800 dark:text-amber-400' : ''
       }`}
       data-testid="storage-backend-label"
       role={overviewError ? 'status' : undefined}
     >
       <Database
         className={`h-3.5 w-3.5 shrink-0 ${
-          overviewError ? 'text-amber-500' : 'text-emerald-500'
+          overviewError ? 'text-amber-800 dark:text-amber-400' : 'text-emerald-800 dark:text-emerald-400'
         }`}
         aria-hidden="true"
       />
@@ -146,6 +179,7 @@ const StorageBackendLabel: React.FC = memo(() => {
 
 export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
   const location = useLocation();
+  const navigationType = useNavigationType();
   const [dark, setDark] = useState<boolean>(resolveInitialDarkTheme);
   const [dateFormat, setDateFormat] = useDateFormat();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -165,22 +199,12 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setSearchOpen((prev) => !prev);
+        // Opens over no other dialog: Escape would close both and lose the form underneath.
+        setSearchOpen((prev) => !prev && !isModalOpen());
         return;
       }
-      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        const target = e.target;
-        if (target instanceof HTMLElement) {
-          const tag = target.tagName;
-          if (
-            tag === 'INPUT' ||
-            tag === 'TEXTAREA' ||
-            tag === 'SELECT' ||
-            target.isContentEditable
-          ) {
-            return;
-          }
-        }
+      const slash = e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey;
+      if (slash && !isModalOpen() && !isTypingTarget(e.target)) {
         e.preventDefault();
         setSearchOpen(true);
       }
@@ -202,8 +226,10 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
     if (prevPathRef.current !== location.pathname) {
       prevPathRef.current = location.pathname;
       setMobileNavOpen(false);
+      // Back and Forward return to where the reader was; the browser sees to that.
+      if (navigationType !== NavigationType.Pop) window.scrollTo(0, 0);
     }
-  }, [location.pathname]);
+  }, [location.pathname, navigationType]);
 
   const handleLogout = async () => {
     setLoggingOut(true);
@@ -230,7 +256,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
           </div>
           <div>
             <div className="text-sm font-bold tracking-tight">Fushinban</div>
-            <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+            <div className="text-[10px] font-mono text-slate-600 dark:text-slate-400">
               6-Daemon Monitoring
             </div>
           </div>
@@ -240,7 +266,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
             type="button"
             onClick={onNavigate}
             aria-label="Close navigation menu"
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 lg:hidden"
+            className="rounded-lg p-1.5 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 lg:hidden"
           >
             <X className="h-4 w-4" />
           </button>
@@ -257,18 +283,19 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
             className={({ isActive }) =>
               `flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
                 isActive
-                  ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
+                  ? 'bg-sky-500/15 text-sky-700 dark:text-sky-400'
                   : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100'
               }`
             }
           >
             <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
             {label}
+            {to === '/problems' && <UnhandledProblemsBadge />}
           </NavLink>
         ))}
       </nav>
 
-      <div className="border-t border-slate-200 dark:border-slate-800 p-3 space-y-1.5 text-xs text-slate-500 dark:text-slate-400">
+      <div className="border-t border-slate-200 dark:border-slate-800 p-3 space-y-1.5 text-xs text-slate-600 dark:text-slate-400">
         <a
           href="/nagios/cgi-bin/tac.cgi"
           target="_blank"
@@ -278,6 +305,19 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
           <span className="font-medium">Nagios Classic UI</span>
           <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         </a>
+        {onNavigate && (
+          <button
+            type="button"
+            onClick={() => {
+              onNavigate();
+              setAboutOpen(true);
+            }}
+            className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800/70 sm:hidden"
+          >
+            About Fushinban
+            <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          </button>
+        )}
         <StorageBackendLabel />
       </div>
     </>
@@ -285,8 +325,18 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
 
   return (
     <div className="flex min-h-screen bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <DocumentTitle />
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-lg focus:bg-sky-700 focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-white"
+      >
+        Skip to content
+      </a>
+
       {/* Desktop persistent sidebar */}
-      <aside className="fushinban-app-sidebar sticky top-0 hidden lg:flex h-screen w-60 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80">
+      <aside
+        aria-label="Sidebar"
+        className="fushinban-app-sidebar sticky top-0 hidden lg:flex h-screen w-60 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80">
         {renderSidebarBody()}
       </aside>
 
@@ -332,13 +382,18 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
-              aria-label="Open global quick search"
+              aria-label="Search… Ctrl+K (open global quick search)"
               title="Quick search (Ctrl+K or /)"
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1.5 text-xs text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <Search className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Search…</span>
-              <kbd className="hidden sm:inline rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px] leading-none">
+              <span aria-hidden="true" className="hidden sm:inline">
+                Search…
+              </span>
+              <kbd
+                aria-hidden="true"
+                className="hidden sm:inline rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px] leading-none"
+              >
                 Ctrl+K
               </kbd>
             </button>
@@ -366,7 +421,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
               onClick={() => setAboutOpen(true)}
               aria-label="About Fushinban"
               title="About Fushinban"
-              className="rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="hidden rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 sm:block"
             >
               <Info className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -374,14 +429,16 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
               type="button"
               onClick={() => setDark((d) => !d)}
               aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}
-              className="rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
               title="Toggle theme"
             >
               {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
-            <div className="flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1 text-xs">
-              <span className="font-semibold">{user.username}</span>
-              <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] uppercase text-sky-600 dark:text-sky-400">
+            <div className="flex min-w-0 items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1 text-xs">
+              <span className="max-w-20 truncate font-semibold sm:max-w-48" title={user.username}>
+                {user.username}
+              </span>
+              <span className="hidden rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] uppercase text-sky-700 dark:text-sky-400 sm:inline">
                 {user.role}
               </span>
             </div>
@@ -390,7 +447,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
               disabled={loggingOut}
               onClick={() => void handleLogout()}
               aria-label="Sign out"
-              className="rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-500 hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-50"
+              className="rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-600 dark:text-slate-400 hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-50"
               title="Sign out"
             >
               <LogOut className="h-4 w-4" />
@@ -398,7 +455,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 sm:p-6">
+        <main id="main-content" tabIndex={-1} className="focus:outline-none mx-auto w-full max-w-[1440px] flex-1 p-4 sm:p-6">
           <Outlet />
         </main>
       </div>
@@ -428,7 +485,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
         </p>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
             Nagios 3/4 &amp; Shinken 2.x Compatibility
           </h3>
           <ul className="list-disc pl-4 space-y-1 text-xs text-slate-700 dark:text-slate-300">
@@ -446,7 +503,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
             href="https://github.com/cepalle/fushinban"
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 font-medium text-sky-600 dark:text-sky-400 hover:underline"
+            className="inline-flex items-center gap-1.5 font-medium text-sky-700 dark:text-sky-400 hover:underline"
           >
             github.com/cepalle/fushinban
             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />

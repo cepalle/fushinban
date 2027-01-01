@@ -162,7 +162,7 @@ export const ObjectFormEditor: React.FC<{
 
   if (!canEditConfig) {
     return (
-      <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-6 text-xs text-amber-700 dark:text-amber-300">
+      <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-6 text-xs text-amber-800 dark:text-amber-300">
         Administrator or delegated config editor access is required to use Structured Object Forms and Bulk Attribute Edit.
       </div>
     );
@@ -179,12 +179,12 @@ export const ObjectFormEditor: React.FC<{
         </div>
       )}
 
-      <div className="grid gap-5 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
         <div className="space-y-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 lg:col-span-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-semibold">Structured Object Form</h2>
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-slate-600 dark:text-slate-400">
                 Generates surgical .cfg edits while preserving surrounding comments and formatting.
               </p>
             </div>
@@ -196,7 +196,7 @@ export const ObjectFormEditor: React.FC<{
                   onClick={() => dispatch({ type: 'select_object_type', objectType: ot.id })}
                   className={`rounded-lg px-2.5 py-1 text-xs font-medium ${
                     model.objectType === ot.id
-                      ? 'bg-sky-600 text-white'
+                      ? 'bg-sky-700 text-white'
                       : 'border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                   }`}
                 >
@@ -206,7 +206,7 @@ export const ObjectFormEditor: React.FC<{
             </div>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="space-y-1 text-xs">
               <span className="font-medium text-slate-600 dark:text-slate-300">Target .cfg file</span>
               <input
@@ -240,7 +240,7 @@ export const ObjectFormEditor: React.FC<{
           >
             {templateSuggestions.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                <span className="text-slate-500 inline-flex items-center gap-1">
+                <span className="text-slate-600 dark:text-slate-400 inline-flex items-center gap-1">
                   <Layers className="h-3 w-3" aria-hidden="true" /> Available templates:
                 </span>
                 {templateSuggestions.slice(0, 12).map((tpl) => (
@@ -256,12 +256,12 @@ export const ObjectFormEditor: React.FC<{
               </div>
             )}
 
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {activeSchema.map((f) => (
                 <label key={f.key} className="space-y-1 text-xs">
                   <span className="font-medium text-slate-600 dark:text-slate-300">
                     {f.label}
-                    {f.required ? <span className="text-rose-500"> *</span> : null}
+                    {f.required ? <span className="text-rose-800 dark:text-rose-400"> *</span> : null}
                   </span>
                   {f.kind === 'select' && f.options ? (
                     <select
@@ -309,7 +309,7 @@ export const ObjectFormEditor: React.FC<{
               type="button"
               disabled={staging}
               onClick={() => dispatch({ type: 'request_stage_draft' })}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
               Stage into Draft
@@ -324,7 +324,7 @@ export const ObjectFormEditor: React.FC<{
                   {rendered.path} ({rendered.matched ? 'update existing block' : 'append new block'})
                 </span>
               </div>
-              <pre className="overflow-x-auto whitespace-pre-wrap">{rendered.diff || '(no changes)'}</pre>
+              <pre tabIndex={0} className="overflow-x-auto whitespace-pre-wrap">{rendered.diff || '(no changes)'}</pre>
             </div>
           )}
         </div>
@@ -335,7 +335,7 @@ export const ObjectFormEditor: React.FC<{
               <Search className="h-4 w-4 text-sky-500" aria-hidden="true" />
               Inspect Inheritance Provenance
             </h3>
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-slate-600 dark:text-slate-400">
               Load an existing object to inspect which template supplies each directive.
             </p>
             {model.objectType === 'service' && (
@@ -366,8 +366,8 @@ export const ObjectFormEditor: React.FC<{
             </div>
 
             {model.provenance && (
-              <div className="space-y-1.5 max-h-64 overflow-y-auto text-[11px] font-mono">
-                <div className="text-slate-500">
+              <div tabIndex={0} className="space-y-1.5 max-h-64 overflow-y-auto text-[11px] font-mono">
+                <div className="text-slate-600 dark:text-slate-400">
                   {model.provenance.file}:{model.provenance.line}
                   {model.provenance.templates.length > 0
                     ? ` · templates: ${model.provenance.templates.join(' → ')}`
@@ -384,8 +384,8 @@ export const ObjectFormEditor: React.FC<{
                     <span
                       className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
                         f.source_type === 'template'
-                          ? 'bg-violet-500/15 text-violet-600 dark:text-violet-400'
-                          : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                          ? 'bg-violet-500/15 text-violet-700 dark:text-violet-400'
+                          : 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-400'
                       }`}
                     >
                       {f.source_type === 'template' ? `from ${f.source_name}` : 'local'}
@@ -401,7 +401,7 @@ export const ObjectFormEditor: React.FC<{
               <Sparkles className="h-4 w-4 text-amber-500" aria-hidden="true" />
               Bulk Attribute Edit
             </h3>
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-slate-600 dark:text-slate-400">
               Update one directive across many hosts at once inside a single validated draft.
             </p>
             <textarea

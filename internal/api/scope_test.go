@@ -608,3 +608,28 @@ func TestScopeOfUnwrappedRouteIsEmpty(t *testing.T) {
 		t.Errorf("a route without a scope sees %+v", scope)
 	}
 }
+
+func TestHostDetail_KeepsTheHostsOwnChangesBesideThoseOfItsServices(t *testing.T) {
+	srv, st, _, tokens := setupContactScopeTestServer(t)
+	later := time.Now().UTC().Add(time.Second)
+	for i := range 40 {
+		_ = st.AppendStateHistory(context.Background(), domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: "host-a", ServiceDesc: "HTTP", State: "CRITICAL",
+			Output: "flap", OccurredAt: later.Add(time.Duration(i) * time.Second),
+		})
+	}
+	rec := doAuthedJSON(t, srv, http.MethodGet, "/api/v1/hosts/host-a", tokens["admin"], nil)
+	var detail struct {
+		History     []domain.StateHistoryEntry `json:"history"`
+		HostHistory []domain.StateHistoryEntry `json:"host_history"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode %s: %v", rec.Body.String(), err)
+	}
+	if len(detail.History) != 30 || detail.History[0].ServiceDesc != "HTTP" {
+		t.Fatalf("history should list the 30 latest changes of the host and its services, got %+v", detail.History)
+	}
+	if len(detail.HostHistory) != 1 || detail.HostHistory[0].Output != "a" {
+		t.Fatalf("host_history should hold the change of the host alone, got %+v", detail.HostHistory)
+	}
+}

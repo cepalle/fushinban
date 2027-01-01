@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Activity, AlertOctagon, ArrowRight, Compass, RefreshCw, Search, Server, X } from 'lucide-react';
@@ -35,6 +35,8 @@ interface Props {
 export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) => {
   const navigate = useNavigate();
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLUListElement | null>(null);
+  const listId = useId();
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const debouncedQuery = useDebouncedValue(query.trim(), 200);
@@ -109,6 +111,12 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
     setActiveIndex(0);
   }, [query, results.length]);
 
+  useEffect(() => {
+    listRef.current
+      ?.querySelector('[role="option"][aria-selected="true"]')
+      ?.scrollIntoView({ block: 'nearest' });
+  }, [activeIndex]);
+
   const isSearching =
     debouncedQuery.length > 0 && (hostsQuery.isFetching || servicesQuery.isFetching);
   const searchHasError =
@@ -161,18 +169,23 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={handleKeyDown}
+          role="combobox"
+          aria-expanded={results.length > 0}
+          aria-controls={listId}
+          aria-autocomplete="list"
+          aria-activedescendant={results[activeIndex] ? `${listId}-${activeIndex}` : undefined}
           aria-label="Search pages, hosts, and services"
           placeholder="Jump to page, host, or service…"
           className="flex-1 bg-transparent text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
         />
         {isSearching && (
-          <span className="font-mono text-[10px] text-sky-500">Searching…</span>
+          <span className="font-mono text-[10px] text-sky-700 dark:text-sky-400">Searching…</span>
         )}
         <button
           type="button"
           onClick={onClose}
           aria-label="Close global search"
-          className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+          className="rounded-lg p-1 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
         >
           <X className="h-4 w-4" aria-hidden="true" />
         </button>
@@ -181,7 +194,7 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
       {searchHasError && (
         <div
           role="alert"
-          className="flex items-center justify-between gap-2 border-b border-rose-500/35 bg-rose-500/10 px-4 py-2 text-xs text-rose-700 dark:text-rose-300"
+          className="flex items-center justify-between gap-2 border-b border-rose-500/35 bg-rose-500/10 px-4 py-2 text-xs text-rose-800 dark:text-rose-300"
         >
           <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
             <AlertOctagon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -201,12 +214,14 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
       )}
 
       <ul
+        ref={listRef}
+        id={listId}
         role="listbox"
         aria-label="Quick search results"
         className="max-h-96 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70"
       >
         {results.length === 0 ? (
-          <li className="px-4 py-8 text-center text-xs text-slate-500">
+          <li className="px-4 py-8 text-center text-xs text-slate-600 dark:text-slate-400">
             {debouncedQuery.length > 0 && !isSearching
               ? `No pages, hosts, or services matching "${debouncedQuery}".`
               : 'Type to search pages, hosts, and services.'}
@@ -215,10 +230,16 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
           results.map((entry, idx) => {
             const selected = idx === activeIndex;
             return (
-              <li key={entry.key} role="option" aria-selected={selected}>
+              <li
+                key={entry.key}
+                id={`${listId}-${idx}`}
+                role="option"
+                aria-selected={selected}
+              >
                 <button
                   type="button"
-                  onMouseEnter={() => setActiveIndex(idx)}
+                  tabIndex={-1}
+                  onMouseMove={() => setActiveIndex(idx)}
                   onClick={() => goTo(entry)}
                   className={`flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs transition-colors ${
                     selected
@@ -239,7 +260,7 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
                     <div className="min-w-0">
                       <div className="truncate font-mono font-semibold">{entry.title}</div>
                       {entry.subtitle && (
-                        <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                        <div className="truncate text-[11px] text-slate-600 dark:text-slate-400">
                           {entry.subtitle}
                         </div>
                       )}
@@ -248,7 +269,7 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
 
                   <div className="flex items-center gap-2 shrink-0">
                     {entry.state && <StateBadge state={entry.state} />}
-                    <span className="rounded bg-slate-200/80 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-500 dark:text-slate-400">
+                    <span className="rounded bg-slate-200/80 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-600 dark:text-slate-400">
                       {entry.kind}
                     </span>
                     <ArrowRight className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
@@ -260,7 +281,7 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
         )}
       </ul>
 
-      <div className="flex items-center justify-between border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-4 py-2 text-[11px] text-slate-500">
+      <div className="flex items-center justify-between border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-4 py-2 text-[11px] text-slate-600 dark:text-slate-400">
         <span>↑↓ navigate · Enter open · Esc close</span>
         <span className="font-mono">Ctrl+K / /</span>
       </div>

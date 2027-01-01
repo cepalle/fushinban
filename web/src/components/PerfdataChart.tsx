@@ -45,7 +45,7 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
 
   if (!plot || points.length === 0) {
     return (
-      <div className="flex h-44 items-center justify-center rounded-xl border border-dashed border-slate-300 dark:border-slate-800 text-sm text-slate-500">
+      <div className="flex h-44 items-center justify-center rounded-xl border border-dashed border-slate-300 dark:border-slate-800 text-sm text-slate-600 dark:text-slate-400">
         Waiting for perfdata samples for <span className="ml-1 font-mono">{metric || 'metric'}</span>…
       </div>
     );
@@ -73,11 +73,11 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
 
   return (
     <div className="space-y-2">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
         <div className="flex items-center gap-2">
           <span className="font-mono text-slate-800 dark:text-slate-200 font-semibold">{metric}</span>
           {plot.hasBand && (
-            <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-600 dark:text-indigo-300">
+            <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300">
               hourly min/max band
             </span>
           )}
@@ -85,7 +85,7 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
         <div className="flex items-center gap-4 tabular-nums">
           <span>
             last:{' '}
-            <strong className="text-sky-500 dark:text-sky-400">
+            <strong className="text-sky-700 dark:text-sky-400">
               {plot.last.toFixed(2)}
               {plot.uom}
             </strong>

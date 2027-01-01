@@ -8,11 +8,11 @@ import {
 } from '../utils/commandBuilder';
 
 const stateStyles: Record<string, string> = {
-  UP: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30',
-  OK: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30',
+  UP: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-400 border-emerald-500/30',
+  OK: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-400 border-emerald-500/30',
   WARNING: 'bg-amber-500/15 text-amber-800 dark:text-amber-400 border-amber-500/30',
-  DOWN: 'bg-rose-500/15 text-rose-700 dark:text-rose-400 border-rose-500/30',
-  CRITICAL: 'bg-rose-500/15 text-rose-700 dark:text-rose-400 border-rose-500/30',
+  DOWN: 'bg-rose-500/15 text-rose-800 dark:text-rose-400 border-rose-500/30',
+  CRITICAL: 'bg-rose-500/15 text-rose-800 dark:text-rose-400 border-rose-500/30',
   UNREACHABLE: 'bg-violet-500/15 text-violet-700 dark:text-violet-400 border-violet-500/30',
   UNKNOWN: 'bg-violet-500/15 text-violet-700 dark:text-violet-400 border-violet-500/30',
   PENDING: 'bg-slate-500/15 text-slate-700 dark:text-slate-400 border-slate-500/30',
@@ -32,7 +32,7 @@ export const StateTypePill: React.FC<{ stateType: number }> = ({ stateType }) =>
   <span
     className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium ${
       stateType === 1
-        ? 'bg-slate-700/70 text-slate-200 dark:bg-slate-800 dark:text-slate-300'
+        ? 'bg-slate-600 text-white dark:bg-slate-800 dark:text-slate-300'
         : 'bg-sky-500/15 text-sky-700 dark:text-sky-400 border border-sky-500/30'
     }`}
   >
@@ -47,7 +47,7 @@ export const ImpactTag: React.FC<{ isProblem?: boolean; isImpact?: boolean; isBP
 }) => (
   <span className="inline-flex items-center gap-1">
     {isProblem && (
-      <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-rose-700 dark:text-rose-300 border border-rose-500/40">
+      <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-rose-800 dark:text-rose-300 border border-rose-500/40">
         ROOT CAUSE
       </span>
     )}
@@ -75,7 +75,7 @@ export const BusinessImpactBar: React.FC<{ value: number; base?: number }> = ({ 
           <span key={i} className={`h-2.5 w-1.5 rounded-sm ${i <= value ? activeColor : 'bg-slate-300 dark:bg-slate-800'}`} />
         ))}
       </div>
-      <span className={`text-[11px] font-mono tabular-nums ${escalated ? 'text-rose-700 dark:text-rose-400 font-bold' : 'text-slate-500 dark:text-slate-400'}`}>
+      <span className={`text-[11px] font-mono tabular-nums ${escalated ? 'text-rose-800 dark:text-rose-400 font-bold' : 'text-slate-600 dark:text-slate-400'}`}>
         {value}
         {escalated ? '↑' : ''}
       </span>
@@ -93,17 +93,17 @@ export const ObjectFlagPills: React.FC<{
   return (
     <>
       {acknowledged && (
-        <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-600 dark:text-sky-300">
+        <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
           ACK
         </span>
       )}
       {inDowntime && (
-        <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-300">
+        <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
           {downtimeLabel}
         </span>
       )}
       {flapping && (
-        <span className="rounded bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-orange-600 dark:text-orange-300">
+        <span className="rounded bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-orange-800 dark:text-orange-300">
           FLAP
         </span>
       )}
@@ -117,7 +117,7 @@ function downtimeStatusBadgeStyle(status: DowntimeDisplayStatus): string {
     case 'ENDED':
       return 'bg-slate-500/15 text-slate-600 dark:text-slate-400';
     case 'ACTIVE':
-      return 'bg-amber-500/20 text-amber-700 dark:text-amber-300';
+      return 'bg-amber-500/20 text-amber-800 dark:text-amber-300';
     case 'SCHEDULED':
       return 'bg-sky-500/20 text-sky-700 dark:text-sky-300';
     default:

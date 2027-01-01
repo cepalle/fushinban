@@ -11,6 +11,7 @@ import type { AuditEntry, AuthUser, NotificationLogEntry, StateHistoryEntry } fr
 import { StateBadge, StateTypePill } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
 import { assertNever } from '../utils/assertNever';
 import { buildHistoryCsv, downloadCsvFile } from '../utils/bulkActions';
@@ -53,6 +54,14 @@ interface HistoryCursorEntry {
 
 const INITIAL_STACK: HistoryCursorEntry[] = [{ cursor: '', offset: 0 }];
 
+/** The pages gone through, which only make sense for the log and the search they were read with. */
+interface HistoryPaging {
+  tab: HistoryTab;
+  q: string;
+  stack: HistoryCursorEntry[];
+  pageIndex: number;
+}
+
 function formatAuditDetails(details: AuditEntry['details']): string {
   if (details === undefined || details === null) return '—';
   if (typeof details === 'string') return details.trim() || '—';
@@ -62,34 +71,44 @@ function formatAuditDetails(details: AuditEntry['details']): string {
   return keys.length > 0 ? JSON.stringify(details) : '—';
 }
 
+const HISTORY_URL_SCHEMA = {
+  tab: { kind: 'enum', values: ['state', 'notification', 'audit'], defaultValue: 'state' },
+  q: { kind: 'string' },
+} as const satisfies UrlFilterSchema;
+
 export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [dateFormat] = useDateFormat();
   const isAdmin = user.role === 'admin';
-  const [tab, setTab] = useState<HistoryTab>('state');
+  const { filters, setFilter } = useUrlSyncedFilters(HISTORY_URL_SCHEMA);
+  const { tab, q } = filters;
   const effectiveTab = !isAdmin && tab === 'audit' ? 'state' : tab;
   const visibleTabs = isAdmin
     ? (['state', 'notification', 'audit'] as const)
     : (['state', 'notification'] as const);
-  const [q, setQ] = useState('');
   const debouncedQ = useDebouncedValue(q, 250);
-  const [paging, setPaging] = useState<{ q: string; stack: HistoryCursorEntry[]; pageIndex: number }>({
-    q: '',
+  const [paging, setPaging] = useState<HistoryPaging>({
+    tab: effectiveTab,
+    q: debouncedQ,
     stack: INITIAL_STACK,
     pageIndex: 0,
   });
   const refetchInterval = useFallbackRefetchInterval(15_000, 30_000);
 
-  // Tie paging state to debouncedQ so typing never resets page ahead of debounce or fires a stale-cursor query.
-  const cursorStack = paging.q === debouncedQ ? paging.stack : INITIAL_STACK;
-  const pageIndex = paging.q === debouncedQ ? paging.pageIndex : 0;
+  // A cursor of another log or another search is never sent, whatever changed them: a click, typing
+  // once it is debounced, or the Back button.
+  const pagingApplies = paging.tab === effectiveTab && paging.q === debouncedQ;
+  const cursorStack = pagingApplies ? paging.stack : INITIAL_STACK;
+  const pageIndex = pagingApplies ? paging.pageIndex : 0;
+  const goToPage = (stack: HistoryCursorEntry[], index: number) =>
+    setPaging({ tab: effectiveTab, q: debouncedQ, stack, pageIndex: index });
 
   const handleTabChange = (nextTab: HistoryTab) => {
-    setPaging({ q: debouncedQ, stack: INITIAL_STACK, pageIndex: 0 });
-    setTab(nextTab);
+    goToPage(INITIAL_STACK, 0);
+    setFilter('tab', nextTab, { replace: false });
   };
 
   const handleQueryChange = (value: string) => {
-    setQ(value);
+    setFilter('q', value);
   };
 
   const currentEntry = cursorStack[pageIndex] ?? { cursor: '', offset: 0 };
@@ -127,7 +146,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       : { cursor: '', offset: currentEntry.offset + PAGE_SIZE };
     const nextStack = cursorStack.slice(0, pageIndex + 1);
     nextStack.push(nextEntry);
-    setPaging({ q: debouncedQ, stack: nextStack, pageIndex: pageIndex + 1 });
+    goToPage(nextStack, pageIndex + 1);
   };
 
   const { scrollRef, virtualItems, paddingTop, paddingBottom } = useVirtualList({
@@ -141,14 +160,14 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">History &amp; Audit</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
             State transitions, Reactionner alert deliveries, and operator audit logs.
           </p>
         </div>
         <div
           role="tablist"
           aria-label="History log category"
-          className="flex rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
+          className="flex flex-wrap rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
         >
           {visibleTabs.map((t) => (
             <button
@@ -158,7 +177,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               aria-selected={effectiveTab === t}
               onClick={() => handleTabChange(t)}
               className={`rounded-md px-3 py-1.5 font-medium capitalize ${
-                effectiveTab === t ? 'bg-sky-600 text-white' : 'text-slate-500 dark:text-slate-400'
+                effectiveTab === t ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
               }`}
             >
               {historyTabLabel(t)}
@@ -176,7 +195,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           className="w-full max-w-md rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
         />
 
-        <div className="flex items-center gap-2 text-xs font-mono text-slate-500">
+        <div className="flex items-center gap-2 text-xs font-mono text-slate-600 dark:text-slate-400">
           <span>
             Page {pageIndex + 1} · {rows.length} rows
           </span>
@@ -194,13 +213,11 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <button
             type="button"
             disabled={pageIndex === 0 || isFetching}
-            onClick={() =>
-              setPaging({ q: debouncedQ, stack: cursorStack, pageIndex: Math.max(0, pageIndex - 1) })
-            }
+            onClick={() => goToPage(cursorStack, Math.max(0, pageIndex - 1))}
             aria-label="Previous history page"
             className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-sans font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >
-            <ChevronLeft className="h-3.5 w-3.5" /> Prev
+            <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" /> Previous
           </button>
           <button
             type="button"
@@ -209,7 +226,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             aria-label="Next history page"
             className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-sans font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >
-            Next <ChevronRight className="h-3.5 w-3.5" />
+            Next <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       </div>
@@ -226,22 +243,25 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <div
           ref={scrollRef}
           data-testid="history-virtual-scroll"
+          role="region"
+          aria-label="History entries"
+          tabIndex={0}
           className="max-h-[620px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
         >
           {rows.length === 0 ? (
-            <div className="py-12 text-center text-sm text-slate-500">No entries recorded yet.</div>
+            <div className="py-12 text-center text-sm text-slate-600 dark:text-slate-400">No entries recorded yet.</div>
           ) : (() => {
             switch (effectiveTab) {
               case 'state':
                 return (
-                  <table className="w-full table-fixed text-left text-xs">
+                  <table className="w-full min-w-[860px] table-fixed text-left text-xs">
                     <colgroup>
                       <col className="w-[18%]" />
                       <col className="w-[24%]" />
                       <col className="w-[18%]" />
                       <col className="w-[40%]" />
                     </colgroup>
-                    <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
+                    <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                       <tr>
                         <th className="px-4 py-2.5">Time</th>
                         <th className="px-4 py-2.5">Target</th>
@@ -260,10 +280,10 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         if (!isStateHistoryEntry(e)) return null;
                         return (
                           <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                            <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
+                            <td className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
                               {formatNagiosDate(e.occurred_at, dateFormat)}
                             </td>
-                            <td className="px-4 py-2 font-semibold text-sky-600 dark:text-sky-400 truncate">
+                            <td className="px-4 py-2 font-semibold text-sky-700 dark:text-sky-400 truncate">
                               {e.host_name}
                               {e.service_desc ? ` / ${e.service_desc}` : ''}
                             </td>
@@ -287,7 +307,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 );
               case 'notification':
                 return (
-                  <table className="w-full table-fixed text-left text-xs">
+                  <table className="w-full min-w-[860px] table-fixed text-left text-xs">
                     <colgroup>
                       <col className="w-[18%]" />
                       <col className="w-[14%]" />
@@ -295,7 +315,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       <col className="w-[16%]" />
                       <col className="w-[28%]" />
                     </colgroup>
-                    <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
+                    <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                       <tr>
                         <th className="px-4 py-2.5">Time</th>
                         <th className="px-4 py-2.5">Type</th>
@@ -315,11 +335,11 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         if (!isNotificationLogEntry(e)) return null;
                         return (
                           <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                            <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
+                            <td className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
                               {formatNagiosDate(e.occurred_at, dateFormat)}
                             </td>
                             <td className="px-4 py-2 font-semibold truncate">{e.notification_type}</td>
-                            <td className="px-4 py-2 text-sky-600 dark:text-sky-400 truncate">
+                            <td className="px-4 py-2 text-sky-700 dark:text-sky-400 truncate">
                               {e.host_name}
                               {e.service_desc ? ` / ${e.service_desc}` : ''}
                             </td>
@@ -338,7 +358,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 );
               case 'audit':
                 return (
-                  <table className="w-full table-fixed text-left text-xs">
+                  <table className="w-full min-w-[860px] table-fixed text-left text-xs">
                     <colgroup>
                       <col className="w-[17%]" />
                       <col className="w-[13%]" />
@@ -346,7 +366,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       <col className="w-[22%]" />
                       <col className="w-[30%]" />
                     </colgroup>
-                    <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
+                    <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                       <tr>
                         <th className="px-4 py-2.5">Time</th>
                         <th className="px-4 py-2.5">Actor</th>
@@ -367,17 +387,17 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         const detailsText = formatAuditDetails(e.details);
                         return (
                           <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                            <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
+                            <td className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
                               {formatNagiosDate(e.occurred_at, dateFormat)}
                             </td>
-                            <td className="px-4 py-2 font-semibold text-emerald-600 dark:text-emerald-400 truncate">
+                            <td className="px-4 py-2 font-semibold text-emerald-800 dark:text-emerald-400 truncate">
                               {e.actor}
                             </td>
-                            <td className="px-4 py-2 text-sky-600 dark:text-sky-400 truncate">{e.action}</td>
+                            <td className="px-4 py-2 text-sky-700 dark:text-sky-400 truncate">{e.action}</td>
                             <td className="px-4 py-2 text-slate-700 dark:text-slate-300 truncate">{e.target}</td>
                             <td
                               title={detailsText !== '—' ? detailsText : undefined}
-                              className="px-4 py-2 text-slate-500 dark:text-slate-400 truncate"
+                              className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate"
                             >
                               {detailsText}
                             </td>

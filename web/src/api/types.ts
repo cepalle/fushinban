@@ -620,3 +620,13 @@ export function formatGoDuration(ns?: number | null): string {
   if (secs > 0) parts.push(`${secs}s`);
   return parts.join('') || '0s';
 }
+
+/** Whether the host is in trouble: neither UP nor waiting for its first check. */
+export function hostHasProblem(state: number): boolean {
+  return state === 1 || state === 2;
+}
+
+/** Whether the service is in trouble: neither OK nor waiting for its first check. */
+export function serviceHasProblem(state: number): boolean {
+  return state >= 1 && state <= 3;
+}

@@ -92,7 +92,7 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <LayoutGrid className="h-6 w-6 text-sky-500" aria-hidden="true" />
           Portals &amp; Shared Views
         </h1>
-        <p className="text-sm text-slate-500 dark:text-slate-400">
+        <p className="text-sm text-slate-600 dark:text-slate-400">
           Build live multi-widget monitoring portals, compare metrics across objects, and share by
           contact group with view or edit rights.
         </p>
@@ -103,14 +103,14 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       {activePortal && (
         <div className="space-y-2">
           <div className="flex items-center justify-between text-xs">
-            <span className="font-mono uppercase tracking-wider text-slate-500">
+            <span className="font-mono uppercase tracking-wider text-slate-600 dark:text-slate-400">
               Active Live Portal · {shareBadgeText(activePortal)}
             </span>
             {activeViewId && (
               <button
                 type="button"
                 onClick={() => setSearchParams({}, { replace: true })}
-                className="text-sky-600 dark:text-sky-400 hover:underline"
+                className="text-sky-700 dark:text-sky-400 hover:underline"
               >
                 Close canvas
               </button>
@@ -143,11 +143,11 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         onRetry={() => void query.refetch()}
       >
         {views.length === 0 ? (
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-10 text-center text-sm text-slate-500">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-10 text-center text-sm text-slate-600 dark:text-slate-400">
             No saved views yet. Create your first team portal above.
           </div>
         ) : (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {views.map((v) => (
               <SavedViewCard
                 key={v.id}

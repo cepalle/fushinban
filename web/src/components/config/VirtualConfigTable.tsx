@@ -37,13 +37,13 @@ export function VirtualConfigTable<T>({
             <col key={idx} className={w} />
           ))}
         </colgroup>
-        <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
+        <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
           {headers}
         </thead>
         <tbody>
           {items.length === 0 ? (
             <tr>
-              <td colSpan={colCount} className="px-4 py-8 text-center text-slate-500">
+              <td colSpan={colCount} className="px-4 py-8 text-center text-slate-600 dark:text-slate-400">
                 {emptyText}
               </td>
             </tr>

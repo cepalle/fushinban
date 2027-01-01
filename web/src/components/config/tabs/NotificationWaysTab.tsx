@@ -25,15 +25,15 @@ export const NotificationWaysTab: React.FC<{ items: NotificationWay[] }> = ({ it
         className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
       >
         <td className="px-4 py-2.5 truncate">
-          <div className="truncate font-mono font-semibold text-indigo-600 dark:text-indigo-300">
+          <div className="truncate font-mono font-semibold text-indigo-700 dark:text-indigo-300">
             {nw.name}
           </div>
-          {nw.alias && <div className="truncate text-[11px] text-slate-500">{nw.alias}</div>}
+          {nw.alias && <div className="truncate text-[11px] text-slate-600 dark:text-slate-400">{nw.alias}</div>}
         </td>
         <td className="px-4 py-2.5">
           <BusinessImpactBar value={nw.min_business_impact} />
         </td>
-        <td className="px-4 py-2.5 font-mono text-[11px] text-slate-500">
+        <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
           <div>H: {nw.host_notification_period || '—'}</div>
           <div>S: {nw.service_notification_period || '—'}</div>
         </td>

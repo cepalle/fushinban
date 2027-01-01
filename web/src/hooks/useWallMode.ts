@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useCallback, useEffect, useState } from 'react';
+import { isTypingTarget } from '../utils/keyboard';
+import { isModalOpen } from './useFocusTrap';
 
 const WALL_MODE_CLASS = 'fushinban-wall-mode';
 
@@ -60,6 +62,21 @@ export function useWallMode(): {
     setWallMode(false);
     syncBrowserFullscreen(false);
   }, []);
+
+  // The browser leaves its own full screen on Escape; without it (refused, or not supported)
+  // the page has to.
+  useEffect(() => {
+    if (!wallMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Escape first closes what has the focus: a menu, which says so, or a field being filled in.
+      if (e.key !== 'Escape' || e.defaultPrevented || isModalOpen() || isTypingTarget(e.target)) return;
+      exitWallMode();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [wallMode, exitWallMode]);
 
   const toggleWallMode = useCallback(() => {
     const next = !wallMode;

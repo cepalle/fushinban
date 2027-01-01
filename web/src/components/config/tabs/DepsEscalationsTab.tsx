@@ -24,7 +24,7 @@ export const DepsEscalationsTab: React.FC<Props> = ({
 }) => (
   <div className="divide-y divide-slate-200 dark:divide-slate-800">
     <div className="p-4 space-y-2">
-      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
         Host Dependencies ({hostDeps.length})
       </h3>
       <VirtualConfigTable
@@ -45,10 +45,10 @@ export const DepsEscalationsTab: React.FC<Props> = ({
             className="border-b border-slate-200 dark:border-slate-800/70 font-mono text-xs bg-slate-50/40 dark:bg-slate-950/40"
           >
             <td className="px-3 py-2 truncate">
-              <span className="font-semibold text-sky-600 dark:text-sky-400">{d.host_name}</span> →{' '}
+              <span className="font-semibold text-sky-700 dark:text-sky-400">{d.host_name}</span> →{' '}
               <span className="font-semibold">{d.dependent_host_name}</span>
             </td>
-            <td className="px-3 py-2 truncate text-[11px] text-slate-500">
+            <td className="px-3 py-2 truncate text-[11px] text-slate-600 dark:text-slate-400">
               exec=[{(d.execution_failure_criteria ?? []).join(',') || '—'}] · notif=[
               {(d.notification_failure_criteria ?? []).join(',') || '—'}] · period=
               {d.dependency_period || '24x7'}
@@ -59,7 +59,7 @@ export const DepsEscalationsTab: React.FC<Props> = ({
     </div>
 
     <div className="p-4 space-y-2">
-      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
         Service Dependencies ({serviceDeps.length})
       </h3>
       <VirtualConfigTable
@@ -80,7 +80,7 @@ export const DepsEscalationsTab: React.FC<Props> = ({
             className="border-b border-slate-200 dark:border-slate-800/70 font-mono text-xs bg-slate-50/40 dark:bg-slate-950/40"
           >
             <td className="px-3 py-2 truncate">
-              <span className="font-semibold text-sky-600 dark:text-sky-400">
+              <span className="font-semibold text-sky-700 dark:text-sky-400">
                 {d.host_name}/{d.service_description}
               </span>{' '}
               →{' '}
@@ -88,7 +88,7 @@ export const DepsEscalationsTab: React.FC<Props> = ({
                 {d.dependent_host_name}/{d.dependent_service_description}
               </span>
             </td>
-            <td className="px-3 py-2 truncate text-[11px] text-slate-500">
+            <td className="px-3 py-2 truncate text-[11px] text-slate-600 dark:text-slate-400">
               exec=[{(d.execution_failure_criteria ?? []).join(',') || '—'}] · notif=[
               {(d.notification_failure_criteria ?? []).join(',') || '—'}] · period=
               {d.dependency_period || '24x7'}
@@ -99,7 +99,7 @@ export const DepsEscalationsTab: React.FC<Props> = ({
     </div>
 
     <div className="p-4 space-y-2">
-      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
         Host Escalations ({hostEscs.length})
       </h3>
       <VirtualConfigTable
@@ -119,11 +119,11 @@ export const DepsEscalationsTab: React.FC<Props> = ({
             key={`${e.host_name}-${e.first_notification}-${i}`}
             className="border-b border-slate-200 dark:border-slate-800/70 font-mono text-xs bg-slate-50/40 dark:bg-slate-950/40"
           >
-            <td className="px-3 py-2 truncate font-semibold text-amber-600 dark:text-amber-300">
+            <td className="px-3 py-2 truncate font-semibold text-amber-800 dark:text-amber-300">
               {e.host_name} (#{e.first_notification}..
               {e.last_notification === 0 ? '∞' : `#${e.last_notification}`})
             </td>
-            <td className="px-3 py-2 truncate text-[11px] text-slate-500">
+            <td className="px-3 py-2 truncate text-[11px] text-slate-600 dark:text-slate-400">
               period={e.escalation_period || '24x7'} · contacts=
               {[...(e.contacts ?? []), ...(e.contact_groups ?? []).map((g) => `@${g}`)].join(
                 ', ',
@@ -135,7 +135,7 @@ export const DepsEscalationsTab: React.FC<Props> = ({
     </div>
 
     <div className="p-4 space-y-2">
-      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
         Service Escalations ({serviceEscs.length})
       </h3>
       <VirtualConfigTable
@@ -155,11 +155,11 @@ export const DepsEscalationsTab: React.FC<Props> = ({
             key={`${e.host_name}/${e.service_description}-${e.first_notification}-${i}`}
             className="border-b border-slate-200 dark:border-slate-800/70 font-mono text-xs bg-slate-50/40 dark:bg-slate-950/40"
           >
-            <td className="px-3 py-2 truncate font-semibold text-amber-600 dark:text-amber-300">
+            <td className="px-3 py-2 truncate font-semibold text-amber-800 dark:text-amber-300">
               {e.host_name}/{e.service_description} (#{e.first_notification}..
               {e.last_notification === 0 ? '∞' : `#${e.last_notification}`})
             </td>
-            <td className="px-3 py-2 truncate text-[11px] text-slate-500">
+            <td className="px-3 py-2 truncate text-[11px] text-slate-600 dark:text-slate-400">
               period={e.escalation_period || '24x7'} · contacts=
               {[...(e.contacts ?? []), ...(e.contact_groups ?? []).map((g) => `@${g}`)].join(
                 ', ',

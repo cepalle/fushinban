@@ -149,7 +149,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
             <Inbox className="h-6 w-6 text-sky-500" aria-hidden="true" />
             Event Console
           </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
             Unified event tray pinning open root problems above paginated state transitions and
             notifications.
           </p>
@@ -216,7 +216,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
       </div>
 
       {pinnedProblems > 0 && (
-        <div className="inline-flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-400">
+        <div className="inline-flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-800 dark:text-rose-400">
           <Pin className="h-3.5 w-3.5" aria-hidden="true" />
           {pinnedProblems} open root problem(s) pinned at top — never hidden behind recent log noise
         </div>
@@ -236,7 +236,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
             type="button"
             disabled={bulkAckMutation.isPending}
             onClick={() => bulkAckMutation.mutate(selectedProblems)}
-            className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-lg bg-sky-700 px-3 py-1.5 font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
           >
             <Check className="h-3.5 w-3.5" aria-hidden="true" />
             Acknowledge Selected
@@ -246,7 +246,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       <QueryStateGuard
         isLoading={query.isLoading}
-        isError={query.isError && !query.data}
+        isError={query.isError && !query.isFetchNextPageError}
         error={query.error}
         hasData={Boolean(query.data)}
         loadingLabel="Loading event console…"
@@ -256,12 +256,15 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <div
           ref={scrollRef}
           data-testid="event-console-virtual-scroll"
+          tabIndex={0}
           className="max-h-[640px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
         >
-          <table className="w-full text-left text-xs">
-            <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wide text-slate-500">
+          <table className="w-full min-w-[760px] text-left text-xs">
+            <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wide text-slate-600 dark:text-slate-400">
               <tr>
-                <th className="px-3 py-2.5 w-8" />
+                <th className="px-3 py-2.5 w-8">
+                  <span className="sr-only">Select</span>
+                </th>
                 <th className="px-3 py-2.5">Time</th>
                 <th className="px-3 py-2.5">Kind</th>
                 <th className="px-3 py-2.5">State</th>
@@ -272,7 +275,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
               {events.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-slate-500">
+                  <td colSpan={6} className="px-4 py-10 text-center text-slate-600 dark:text-slate-400">
                     No matching events.
                   </td>
                 </tr>
@@ -305,7 +308,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                             />
                           )}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-slate-500 tabular-nums">
+                        <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
                           {formatNagiosDate(ev.occurred_at, dateFormat)}
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 font-mono uppercase text-[10px]">
@@ -323,7 +326,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                           <div className="inline-flex flex-wrap items-center gap-1.5">
                             <span className="font-semibold">{ev.host_name}</span>
                             {ev.service_desc ? (
-                              <span className="text-slate-500">/ {ev.service_desc}</span>
+                              <span className="text-slate-600 dark:text-slate-400">/ {ev.service_desc}</span>
                             ) : null}
                             <ObjectFlagPills
                               acknowledged={ev.acknowledged}
@@ -351,7 +354,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
         {loadMoreError && (
           <div
             role="alert"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-800 dark:text-rose-300"
           >
             <span>{loadMoreError}</span>
             <button

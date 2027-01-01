@@ -33,7 +33,7 @@ export const EventsWidget: React.FC<{ config: Record<string, unknown> }> = ({ co
       onRetry={() => void q.refetch()}
     >
       {events.length === 0 ? (
-        <div className="text-xs text-slate-500">No recent events.</div>
+        <div className="text-xs text-slate-600 dark:text-slate-400">No recent events.</div>
       ) : (
         <ul className="space-y-1.5 text-xs">
           {events.slice(0, limit).map((ev) => (
@@ -43,8 +43,8 @@ export const EventsWidget: React.FC<{ config: Record<string, unknown> }> = ({ co
             >
               <div className="min-w-0 truncate font-mono">
                 <span className="font-semibold">{ev.host_name}</span>
-                {ev.service_desc ? <span className="text-slate-500">/{ev.service_desc}</span> : null}
-                <span className="ml-2 font-sans text-slate-500">{ev.message}</span>
+                {ev.service_desc ? <span className="text-slate-600 dark:text-slate-400">/{ev.service_desc}</span> : null}
+                <span className="ml-2 font-sans text-slate-600 dark:text-slate-400">{ev.message}</span>
               </div>
               <StateBadge state={ev.state} />
             </li>

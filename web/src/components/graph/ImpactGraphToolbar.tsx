@@ -41,7 +41,7 @@ export const ImpactGraphToolbar: React.FC<Props> = ({
     {filter && onFilterChange ? (
       <div className="flex flex-wrap items-center gap-2.5">
         <label className="inline-flex items-center gap-1.5">
-          <span className="text-slate-500">Root:</span>
+          <span className="text-slate-600 dark:text-slate-400">Root:</span>
           <input
             aria-label="Root node filter"
             list="impact-graph-root-options"
@@ -58,7 +58,7 @@ export const ImpactGraphToolbar: React.FC<Props> = ({
         </label>
 
         <label className="inline-flex items-center gap-1.5">
-          <span className="text-slate-500">Radius:</span>
+          <span className="text-slate-600 dark:text-slate-400">Radius:</span>
           <select
             aria-label="Subgraph radius"
             value={filter.radius}
@@ -74,7 +74,7 @@ export const ImpactGraphToolbar: React.FC<Props> = ({
         </label>
 
         <label className="inline-flex items-center gap-1.5">
-          <span className="text-slate-500">Max Nodes:</span>
+          <span className="text-slate-600 dark:text-slate-400">Max Nodes:</span>
           <select
             aria-label="Maximum nodes"
             value={filter.maxNodes}
@@ -90,7 +90,7 @@ export const ImpactGraphToolbar: React.FC<Props> = ({
         </label>
       </div>
     ) : (
-      <span className="font-mono text-slate-500">
+      <span className="font-mono text-slate-600 dark:text-slate-400">
         {nodeCount} nodes · {edgeCount} edges
       </span>
     )}
@@ -104,7 +104,7 @@ export const ImpactGraphToolbar: React.FC<Props> = ({
       >
         <ZoomOut className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
-      <span className="w-12 text-center font-mono text-[11px] tabular-nums text-slate-500">
+      <span className="w-12 text-center font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-400">
         {Math.round(zoom * 100)}%
       </span>
       <button
@@ -129,7 +129,7 @@ export const ImpactGraphToolbar: React.FC<Props> = ({
         onClick={onToggleListFallback}
         className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium ${
           showListFallback
-            ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-300'
+            ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
             : 'border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
         }`}
       >

@@ -155,6 +155,21 @@ export function isConfigEditorDirty(model: ConfigEditorModel): boolean {
     : hasLoadedSelectedFile(model) && model.editorContent !== model.savedContent;
 }
 
+/**
+ * What to keep of an editor that leaves the screen: null without unsaved edits nor a change under
+ * way. The result of that change is still to come; the questions asked on screen are dropped.
+ */
+export function suspendConfigEditor(model: ConfigEditorModel): ConfigEditorModel | null {
+  const mutating = isConfigEditorMutating(model.operation);
+  if (!mutating && !isConfigEditorDirty(model)) return null;
+  return {
+    ...model,
+    operation: mutating ? model.operation : { kind: 'idle' },
+    pendingIntent: null,
+    confirmDelete: false,
+  };
+}
+
 export function isConflictErrorCode(code: string): boolean {
   return code === 'conflict' || code === 'sha256_mismatch' || code === 'precondition_failed';
 }

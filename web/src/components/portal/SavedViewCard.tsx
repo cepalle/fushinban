@@ -29,7 +29,7 @@ export const SavedViewCard: React.FC<Props> = ({
     }`}
   >
     <div>
-      <div className="flex items-center justify-between gap-2 text-[11px] font-mono uppercase text-slate-500">
+      <div className="flex items-center justify-between gap-2 text-[11px] font-mono uppercase text-slate-600 dark:text-slate-400">
         <span className="inline-flex items-center gap-1">
           {view.kind}
           {view.default_for_team && (
@@ -47,9 +47,9 @@ export const SavedViewCard: React.FC<Props> = ({
       </div>
       <h2 className="mt-1 text-base font-semibold">{view.name}</h2>
       {view.description && (
-        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{view.description}</p>
+        <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">{view.description}</p>
       )}
-      <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] font-mono text-slate-500">
+      <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-400">
         <span>owner: {view.owner}</span>
         {view.team && <span>· team: {view.team}</span>}
       </div>
@@ -59,7 +59,7 @@ export const SavedViewCard: React.FC<Props> = ({
         <button
           type="button"
           onClick={() => onOpenPortal(view.id)}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+          className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 dark:text-sky-400 hover:underline"
         >
           Open live portal
           <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
@@ -67,7 +67,7 @@ export const SavedViewCard: React.FC<Props> = ({
       ) : (
         <Link
           to={launchPathFor(view)}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+          className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 dark:text-sky-400 hover:underline"
         >
           Open view
           <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
@@ -78,7 +78,7 @@ export const SavedViewCard: React.FC<Props> = ({
           type="button"
           onClick={() => onDelete(view.id)}
           aria-label={`Delete ${view.name}`}
-          className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+          className="rounded-lg p-1.5 text-slate-600 dark:text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
         >
           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
         </button>

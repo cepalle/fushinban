@@ -16,11 +16,11 @@ import { QueryStateGuard } from '../QueryStateGuard';
 function slaStatusBadgeClass(status: SLAComplianceStatus): string {
   switch (status) {
     case 'breached':
-      return 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30';
+      return 'bg-rose-500/15 text-rose-800 dark:text-rose-400 border-rose-500/30';
     case 'warning':
-      return 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30';
+      return 'bg-amber-500/15 text-amber-800 dark:text-amber-400 border-amber-500/30';
     case 'met':
-      return 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30';
+      return 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-400 border-emerald-500/30';
     default:
       return assertNever(status, 'SLAComplianceStatus');
   }
@@ -141,34 +141,34 @@ export const SlaComplianceTab: React.FC<Props> = ({
       >
         {compliance.data && (
           <div className="space-y-4">
-            <div className="grid gap-3 sm:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4">
-                <div className="text-[11px] uppercase text-slate-500">Tracked</div>
+                <div className="text-[11px] uppercase text-slate-600 dark:text-slate-400">Tracked</div>
                 <div className="mt-1 text-2xl font-bold font-mono">
                   {compliance.data.summary.total}
                 </div>
               </div>
               <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4">
-                <div className="text-[11px] uppercase text-emerald-600 dark:text-emerald-400">
+                <div className="text-[11px] uppercase text-emerald-800 dark:text-emerald-400">
                   Met
                 </div>
-                <div className="mt-1 text-2xl font-bold font-mono text-emerald-600 dark:text-emerald-400">
+                <div className="mt-1 text-2xl font-bold font-mono text-emerald-800 dark:text-emerald-400">
                   {compliance.data.summary.met}
                 </div>
               </div>
               <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4">
-                <div className="text-[11px] uppercase text-amber-600 dark:text-amber-400">
+                <div className="text-[11px] uppercase text-amber-800 dark:text-amber-400">
                   At Risk
                 </div>
-                <div className="mt-1 text-2xl font-bold font-mono text-amber-600 dark:text-amber-400">
+                <div className="mt-1 text-2xl font-bold font-mono text-amber-800 dark:text-amber-400">
                   {compliance.data.summary.warning}
                 </div>
               </div>
               <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4">
-                <div className="text-[11px] uppercase text-rose-600 dark:text-rose-400">
+                <div className="text-[11px] uppercase text-rose-800 dark:text-rose-400">
                   Breached
                 </div>
-                <div className="mt-1 text-2xl font-bold font-mono text-rose-600 dark:text-rose-400">
+                <div className="mt-1 text-2xl font-bold font-mono text-rose-800 dark:text-rose-400">
                   {compliance.data.summary.breached}
                 </div>
               </div>
@@ -197,7 +197,7 @@ export const SlaComplianceTab: React.FC<Props> = ({
                       <button
                         type="button"
                         onClick={() => onSelectTrendTarget(null)}
-                        className="text-[11px] text-sky-600 dark:text-sky-400 hover:underline"
+                        className="text-[11px] text-sky-700 dark:text-sky-400 hover:underline"
                       >
                         Show all
                       </button>
@@ -230,7 +230,7 @@ export const SlaComplianceTab: React.FC<Props> = ({
 
             {compliance.data.alerts.length > 0 && (
               <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-xs space-y-1.5">
-                <div className="font-semibold text-rose-600 dark:text-rose-400">
+                <div className="font-semibold text-rose-800 dark:text-rose-400">
                   Active SLA Alerts ({compliance.data.alerts.length})
                 </div>
                 {compliance.data.alerts.slice(0, 6).map((a) => (
@@ -246,9 +246,9 @@ export const SlaComplianceTab: React.FC<Props> = ({
               </div>
             )}
 
-            <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
+            <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
               <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-500">
+                <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-600 dark:text-slate-400">
                   <tr>
                     <th className="px-3 py-2.5">Object</th>
                     <th className="px-3 py-2.5">Window / Period</th>
@@ -262,7 +262,7 @@ export const SlaComplianceTab: React.FC<Props> = ({
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                   {compliance.data.items.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-10 text-center text-slate-500">
+                      <td colSpan={7} className="py-10 text-center text-slate-600 dark:text-slate-400">
                         No hosts or services declare an explicit{' '}
                         <code className="font-mono">fushinban_sla_target</code>. Enable simulation
                         above or add <code className="font-mono">fushinban_sla_target</code> in
@@ -286,13 +286,13 @@ export const SlaComplianceTab: React.FC<Props> = ({
                           <td className="px-3 py-2.5 font-mono">
                             <span className="font-semibold">{item.host_name}</span>
                             {item.service_desc ? (
-                              <span className="text-slate-500"> / {item.service_desc}</span>
+                              <span className="text-slate-600 dark:text-slate-400"> / {item.service_desc}</span>
                             ) : null}
                           </td>
-                          <td className="px-3 py-2.5 font-mono text-[11px] text-slate-500">
+                          <td className="px-3 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
                             {item.window || '30d'}
                             {item.period ? (
-                              <span className="ml-1.5 rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-600 dark:text-sky-400">
+                              <span className="ml-1.5 rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-400">
                                 {item.period}
                               </span>
                             ) : null}
@@ -311,7 +311,7 @@ export const SlaComplianceTab: React.FC<Props> = ({
                             {item.target_pct.toFixed(2)}%{item.configured ? ' ★' : ''}
                           </td>
                           <td
-                            className={`px-3 py-2.5 font-mono tabular-nums ${item.margin_pct < 0 ? 'text-rose-500' : 'text-emerald-500'}`}
+                            className={`px-3 py-2.5 font-mono tabular-nums ${item.margin_pct < 0 ? 'text-rose-800 dark:text-rose-400' : 'text-emerald-800 dark:text-emerald-400'}`}
                           >
                             {item.margin_pct >= 0 ? '+' : ''}
                             {item.margin_pct.toFixed(2)}%

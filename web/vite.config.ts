@@ -10,8 +10,9 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
+        // The API compares Origin with Host: a rewritten Host refuses every write and the live stream.
         target: 'http://127.0.0.1:8090',
-        changeOrigin: true,
+        changeOrigin: false,
       },
       '/nagios': 'http://127.0.0.1:8090',
       '/cgi-bin': 'http://127.0.0.1:8090',

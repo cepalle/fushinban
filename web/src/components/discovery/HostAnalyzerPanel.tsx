@@ -81,13 +81,13 @@ export const HostAnalyzerPanel: React.FC<{
           <Cpu className="h-4 w-4 text-sky-500" aria-hidden="true" />
           Host Analyzer (SNMPv2c / WinRM)
         </h2>
-        <p className="text-xs text-slate-500">
+        <p className="text-xs text-slate-600 dark:text-slate-400">
           Inspect a single server or network device to detect OS, disks, services, interfaces, and
           recommended packs.
         </p>
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5 text-xs">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5 text-xs">
         <input
           type="text"
           value={hostName}
@@ -150,7 +150,7 @@ export const HostAnalyzerPanel: React.FC<{
           type="button"
           disabled={analyzeHostMutation.isPending || !address.trim()}
           onClick={() => analyzeHostMutation.mutate()}
-          className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+          className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-700 px-3 py-1.5 font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
         >
           <Play className="h-3.5 w-3.5" aria-hidden="true" />
           Analyze Host
@@ -163,7 +163,7 @@ export const HostAnalyzerPanel: React.FC<{
             <div className="font-mono">
               <span className="font-bold">{analysis.host_name}</span> · OS: {analysis.detected_os} ·
               Packs:{' '}
-              <span className="text-sky-600 dark:text-sky-400">
+              <span className="text-sky-700 dark:text-sky-400">
                 {analysis.suggested_packs.join(', ') || 'none'}
               </span>
             </div>
@@ -171,33 +171,33 @@ export const HostAnalyzerPanel: React.FC<{
               type="button"
               disabled={stageAnalysisMutation.isPending}
               onClick={() => stageAnalysisMutation.mutate()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 font-semibold text-white hover:bg-emerald-800"
             >
               <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" />
               Stage into Draft
             </button>
           </div>
-          <div className="grid gap-2 sm:grid-cols-3 font-mono text-[11px]">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 font-mono text-[11px]">
             <div>
-              <div className="text-slate-500 uppercase">
+              <div className="text-slate-600 dark:text-slate-400 uppercase">
                 Disks ({analysis.discovered_disks.length})
               </div>
               <div>{analysis.discovered_disks.join(', ') || '—'}</div>
             </div>
             <div>
-              <div className="text-slate-500 uppercase">
+              <div className="text-slate-600 dark:text-slate-400 uppercase">
                 Services ({analysis.discovered_services.length})
               </div>
               <div>{analysis.discovered_services.join(', ') || '—'}</div>
             </div>
             <div>
-              <div className="text-slate-500 uppercase">
+              <div className="text-slate-600 dark:text-slate-400 uppercase">
                 Interfaces ({analysis.interfaces.length})
               </div>
               <div>{analysis.interfaces.join(', ') || '—'}</div>
             </div>
           </div>
-          <pre className="overflow-x-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
+          <pre tabIndex={0} className="overflow-x-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
             {analysis.generated_cfg}
           </pre>
         </div>

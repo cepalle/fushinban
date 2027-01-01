@@ -178,7 +178,6 @@ export const CommandModal: React.FC<Props> = ({
       onClose={onClose}
       title={MODAL_TITLES[model.tag]}
       subtitle={target}
-      variant="dark"
     >
       <form onSubmit={submit} className="space-y-4">
         {model.tag === 'downtime' && (
@@ -197,7 +196,7 @@ export const CommandModal: React.FC<Props> = ({
         {model.tag === 'passive' ? (
           <>
             <div>
-              <label htmlFor="cmd-exit-state" className="mb-1 block text-xs font-medium text-slate-300">
+              <label htmlFor="cmd-exit-state" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Exit State
               </label>
               <select
@@ -205,7 +204,7 @@ export const CommandModal: React.FC<Props> = ({
                 value={model.exitCode}
                 disabled={busy}
                 onChange={(e) => dispatch({ type: 'set_exit_code', value: Number(e.target.value) })}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
               >
                 <option value={0}>0 — {objectType === 'host' ? 'UP' : 'OK'}</option>
                 <option value={1}>1 — {objectType === 'host' ? 'DOWN' : 'WARNING'}</option>
@@ -214,7 +213,7 @@ export const CommandModal: React.FC<Props> = ({
               </select>
             </div>
             <div>
-              <label htmlFor="cmd-passive-output" className="mb-1 block text-xs font-medium text-slate-300">
+              <label htmlFor="cmd-passive-output" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Output
               </label>
               <input
@@ -222,12 +221,12 @@ export const CommandModal: React.FC<Props> = ({
                 value={model.output}
                 disabled={busy}
                 onChange={(e) => dispatch({ type: 'set_output', value: e.target.value })}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 required
               />
             </div>
             <div>
-              <label htmlFor="cmd-passive-perf" className="mb-1 block text-xs font-medium text-slate-300">
+              <label htmlFor="cmd-passive-perf" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Perfdata (optional)
               </label>
               <input
@@ -236,13 +235,13 @@ export const CommandModal: React.FC<Props> = ({
                 disabled={busy}
                 onChange={(e) => dispatch({ type: 'set_perf_raw', value: e.target.value })}
                 placeholder="latency=12.4ms;100;200;0"
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono"
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono"
               />
             </div>
           </>
         ) : (
           <div>
-            <label htmlFor="cmd-note" className="mb-1 block text-xs font-medium text-slate-300">
+            <label htmlFor="cmd-note" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
               {model.tag === 'comment' || model.tag === 'custom_notification' ? 'Comment' : 'Note'}
             </label>
             <textarea
@@ -253,7 +252,7 @@ export const CommandModal: React.FC<Props> = ({
               onChange={(e) => dispatch({ type: 'set_comment', value: e.target.value })}
               required={model.tag === 'comment' || model.tag === 'custom_notification'}
               placeholder="Reason or ticket reference..."
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
             />
           </div>
         )}
@@ -274,7 +273,7 @@ export const CommandModal: React.FC<Props> = ({
         )}
 
         {model.tag === 'custom_notification' && (
-          <div className="flex flex-wrap gap-4 text-xs text-slate-300">
+          <div className="flex flex-wrap gap-4 text-xs text-slate-700 dark:text-slate-300">
             <label className="flex items-center gap-1.5">
               <input
                 type="checkbox"
@@ -297,7 +296,7 @@ export const CommandModal: React.FC<Props> = ({
         )}
 
         {model.tag === 'comment' && (
-          <label className="flex items-center gap-1.5 text-xs text-slate-300">
+          <label className="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
             <input
               type="checkbox"
               checked={model.persistent}
@@ -311,7 +310,7 @@ export const CommandModal: React.FC<Props> = ({
         {errMsg && (
           <div
             role="alert"
-            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300"
           >
             {errMsg}
           </div>
@@ -322,14 +321,14 @@ export const CommandModal: React.FC<Props> = ({
             type="button"
             disabled={busy}
             onClick={onClose}
-            className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+            className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={busy}
-            className="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+            className="rounded-lg bg-sky-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
           >
             {busy ? 'Sending…' : 'Submit'}
           </button>

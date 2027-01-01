@@ -161,7 +161,7 @@ export const PortalDashboard: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4">
         <div>
           <h2 className="text-lg font-bold">{view.name}</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
+          <p className="text-xs text-slate-600 dark:text-slate-400">
             {view.description || 'Live multi-widget team portal'} · owner: {view.owner}
             {view.team ? ` · team: ${view.team}` : ''}
           </p>
@@ -182,7 +182,7 @@ export const PortalDashboard: React.FC<{
                   type="button"
                   disabled={saving}
                   onClick={() => void handleSaveLayout()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
                 >
                   <Save className="h-3.5 w-3.5" aria-hidden="true" />
                   Save Layout
@@ -221,17 +221,17 @@ export const PortalDashboard: React.FC<{
           <button
             type="button"
             onClick={() => dispatch({ type: 'add_widget' })}
-            className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-500"
+            className="inline-flex items-center gap-1 rounded-lg bg-sky-700 px-3 py-1.5 font-semibold text-white hover:bg-sky-800"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" /> Add
           </button>
-          <span className="text-[11px] text-slate-500">
+          <span className="text-[11px] text-slate-600 dark:text-slate-400">
             Drag cards or use arrows to reorder widgets.
           </span>
         </div>
       )}
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {model.widgets.map((w, idx) => (
           <div
             key={w.id}
@@ -297,7 +297,7 @@ export const PortalDashboard: React.FC<{
                     type="button"
                     onClick={() => dispatch({ type: 'remove_widget', id: w.id })}
                     aria-label={`Remove ${w.title}`}
-                    className="rounded p-1 text-rose-500 hover:bg-rose-500/10"
+                    className="rounded p-1 text-rose-800 dark:text-rose-400 hover:bg-rose-500/10"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>

@@ -10,6 +10,7 @@ import { useFallbackRefetchInterval } from '../api/sse';
 import { ImpactGraph, type ImpactGraphFilterState } from '../components/ImpactGraph';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 
 const roleOrder = ['arbiter', 'scheduler', 'poller', 'reactionner', 'broker', 'receiver'] as const;
 const roleDescriptions: Record<string, string> = {
@@ -21,8 +22,13 @@ const roleDescriptions: Record<string, string> = {
   receiver: 'Passive check & external command ingestion',
 };
 
+const TOPOLOGY_URL_SCHEMA = {
+  tab: { kind: 'enum', values: ['daemons', 'graph'], defaultValue: 'daemons' },
+} as const satisfies UrlFilterSchema;
+
 export const TopologyPage: React.FC = () => {
-  const [tab, setTab] = useState<'daemons' | 'graph'>('daemons');
+  const { filters, setFilter } = useUrlSyncedFilters(TOPOLOGY_URL_SCHEMA);
+  const { tab } = filters;
   const [graphFilter, setGraphFilter] = useState<ImpactGraphFilterState>({
     root: '',
     radius: 2,
@@ -62,7 +68,7 @@ export const TopologyPage: React.FC = () => {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Topology &amp; Impact Graph</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
             Distributed 6-daemon Fushinban cluster health, config hash sync, and interactive causal
             dependency DAG.
           </p>
@@ -70,15 +76,15 @@ export const TopologyPage: React.FC = () => {
         <div
           role="tablist"
           aria-label="Topology views"
-          className="flex rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
+          className="flex flex-wrap rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
         >
           <button
             type="button"
             role="tab"
             aria-selected={tab === 'daemons'}
-            onClick={() => setTab('daemons')}
+            onClick={() => setFilter('tab', 'daemons', { replace: false })}
             className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${
-              tab === 'daemons' ? 'bg-sky-600 text-white' : 'text-slate-500 dark:text-slate-400'
+              tab === 'daemons' ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
             }`}
           >
             <Cpu className="h-3.5 w-3.5" aria-hidden="true" /> 6 Daemons
@@ -87,9 +93,9 @@ export const TopologyPage: React.FC = () => {
             type="button"
             role="tab"
             aria-selected={tab === 'graph'}
-            onClick={() => setTab('graph')}
+            onClick={() => setFilter('tab', 'graph', { replace: false })}
             className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${
-              tab === 'graph' ? 'bg-sky-600 text-white' : 'text-slate-500 dark:text-slate-400'
+              tab === 'graph' ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
             }`}
           >
             <GitMerge className="h-3.5 w-3.5" aria-hidden="true" /> Impact DAG
@@ -112,13 +118,13 @@ export const TopologyPage: React.FC = () => {
               <div className="flex flex-wrap items-center gap-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 px-4 py-3 text-xs font-mono">
                 <span>
                   Config SHA-256:{' '}
-                  <strong className="text-sky-600 dark:text-sky-400">
+                  <strong className="break-all text-sky-700 dark:text-sky-400">
                     {topo.config_hash || '—'}
                   </strong>
                 </span>
                 <span>
                   Daemons:{' '}
-                  <strong className="text-emerald-600 dark:text-emerald-400">
+                  <strong className="text-emerald-800 dark:text-emerald-400">
                     {topo.daemons.filter((d) => d.healthy).length}/{topo.daemons.length} healthy
                   </strong>
                 </span>
@@ -127,7 +133,7 @@ export const TopologyPage: React.FC = () => {
                 </span>
               </div>
 
-              <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
                 {roleOrder.map((role) => {
                   const items = topo.daemons.filter((d) => d.role === role);
                   return (
@@ -137,19 +143,19 @@ export const TopologyPage: React.FC = () => {
                     >
                       <div>
                         <div className="flex items-center justify-between">
-                          <h2 className="text-sm font-bold uppercase tracking-wider text-sky-600 dark:text-sky-400">
+                          <h2 className="text-sm font-bold uppercase tracking-wider text-sky-700 dark:text-sky-400">
                             {role}
                           </h2>
                           <span className="rounded bg-slate-200 dark:bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-slate-700 dark:text-slate-300">
                             {items.length}
                           </span>
                         </div>
-                        <p className="mt-0.5 text-xs text-slate-500">{roleDescriptions[role]}</p>
+                        <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">{roleDescriptions[role]}</p>
                       </div>
 
                       <div className="space-y-2">
                         {items.length === 0 ? (
-                          <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-3 text-xs text-slate-500">
+                          <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-3 text-xs text-slate-600 dark:text-slate-400">
                             No instances registered
                           </div>
                         ) : (
@@ -162,22 +168,22 @@ export const TopologyPage: React.FC = () => {
                                 <span className="font-mono font-semibold">{d.name}</span>
                                 <div className="flex items-center gap-1">
                                   {d.spare && (
-                                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-600 dark:text-amber-300">
+                                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-800 dark:text-amber-300">
                                       SPARE
                                     </span>
                                   )}
                                   <span
                                     className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
                                       d.healthy
-                                        ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-400'
-                                        : 'bg-rose-500/20 text-rose-600 dark:text-rose-400'
+                                        ? 'bg-emerald-500/20 text-emerald-800 dark:text-emerald-400'
+                                        : 'bg-rose-500/20 text-rose-800 dark:text-rose-400'
                                     }`}
                                   >
                                     {d.healthy ? (d.active ? 'ACTIVE' : 'STANDBY') : 'DOWN'}
                                   </span>
                                 </div>
                               </div>
-                              <div className="flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                              <div className="flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
                                 <span>realm={d.realm}</span>
                                 <span>
                                   {d.address}:{d.port}
@@ -204,7 +210,7 @@ export const TopologyPage: React.FC = () => {
                                 )}
                                 {d.stats.alerts_held !== undefined && d.stats.alerts_held > 0 && (
                                   <span
-                                    className="font-semibold text-amber-600 dark:text-amber-400"
+                                    className="font-semibold text-amber-800 dark:text-amber-400"
                                     title="Alerts held back because another scheduler could send them too"
                                   >
                                     held={d.stats.alerts_held}
@@ -213,7 +219,7 @@ export const TopologyPage: React.FC = () => {
                                 {d.stats.alerts_unconfirmed !== undefined &&
                                   d.stats.alerts_unconfirmed > 0 && (
                                     <span
-                                      className="font-semibold text-amber-600 dark:text-amber-400"
+                                      className="font-semibold text-amber-800 dark:text-amber-400"
                                       title="Alerts that may not have been sent, and were not sent again"
                                     >
                                       unconfirmed={d.stats.alerts_unconfirmed}
@@ -222,7 +228,7 @@ export const TopologyPage: React.FC = () => {
                                 {d.stats.ingest_lag_seconds !== undefined &&
                                   d.stats.ingest_lag_seconds >= 5 && (
                                     <span
-                                      className="font-semibold text-amber-600 dark:text-amber-400"
+                                      className="font-semibold text-amber-800 dark:text-amber-400"
                                       title="The data shown is late: a scheduler or the database does not answer"
                                     >
                                       late={Math.round(d.stats.ingest_lag_seconds)}s
@@ -259,7 +265,7 @@ export const TopologyPage: React.FC = () => {
         >
           {graph && (
             <div className="space-y-3">
-              <div className="flex flex-wrap gap-4 text-xs text-slate-500 dark:text-slate-400">
+              <div className="flex flex-wrap gap-4 text-xs text-slate-600 dark:text-slate-400">
                 <span className="inline-flex items-center gap-1.5">
                   <span className="h-2.5 w-2.5 rounded-full bg-rose-500" /> Root Problem / Critical
                 </span>

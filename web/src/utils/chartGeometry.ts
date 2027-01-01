@@ -453,9 +453,11 @@ export function formatDurationMs(ms: number): string {
 
 /**
  * Computes normalized percentage-width SVG segments for a host or service state-transition timeline.
+ * The last state lasts until `nowMs`.
  */
 export function buildStateHistoryTimeline(
   history: readonly Pick<StateHistoryEntry, 'id' | 'occurred_at' | 'state' | 'state_type' | 'output'>[],
+  nowMs: number,
 ): StateHistoryTimeline {
   if (history.length === 0) return { segments: [], startMs: 0, endMs: 0 };
   const sorted = history
@@ -469,9 +471,7 @@ export function buildStateHistoryTimeline(
   if (!first || !last) return { segments: [], startMs: 0, endMs: 0 };
 
   const startMs = first.ts;
-  const rawSpan = Math.max(0, last.ts - startMs);
-  const tailPad = rawSpan > 0 ? Math.max(60_000, Math.round(rawSpan * 0.08)) : 60_000;
-  const endMs = last.ts + tailPad;
+  const endMs = Math.max(nowMs, last.ts);
   const totalSpan = Math.max(1, endMs - startMs);
 
   const segments: TimelineSegment[] = sorted.map((item, idx) => {

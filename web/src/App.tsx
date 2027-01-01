@@ -23,7 +23,9 @@ import {
   type AuthModel,
   type AuthMsg,
 } from './state/authMachine';
+import { NotFoundPage } from './pages/NotFoundPage';
 import { assertNever } from './utils/assertNever';
+import { documentTitle } from './utils/pageTitle';
 import {
   clearOidcReturnTo,
   consumeOidcReturnTo,
@@ -117,6 +119,9 @@ const LoginRoute: React.FC<{ user: AuthUser | null; onLogin: (user: AuthUser) =>
   onLogin,
 }) => {
   const location = useLocation();
+  useEffect(() => {
+    if (!user) document.title = documentTitle('/login');
+  }, [user]);
   if (user) {
     const stateTarget = sanitizeRedirectFrom(location.state);
     const searchParams = new URLSearchParams(location.search);
@@ -138,7 +143,7 @@ const RequireAuth: React.FC<{
   switch (model.tag) {
     case 'api_unavailable':
       return (
-        <div className="flex min-h-screen items-center justify-center bg-slate-950 p-4 text-slate-100">
+        <div className="scheme-dark flex min-h-screen items-center justify-center bg-slate-950 p-4 text-slate-100">
           <div
             role="alert"
             data-testid="api-unavailable-banner"
@@ -160,7 +165,7 @@ const RequireAuth: React.FC<{
               type="button"
               disabled={model.retrying}
               onClick={onRetrySession}
-              className="inline-flex items-center justify-center rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+              className="inline-flex items-center justify-center rounded-lg bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
             >
               {model.retrying ? 'Reconnecting…' : 'Retry now'}
             </button>
@@ -170,7 +175,7 @@ const RequireAuth: React.FC<{
 
     case 'checking':
       return (
-        <div className="flex min-h-screen items-center justify-center bg-slate-950 text-sm text-slate-400">
+        <div className="flex min-h-screen items-center justify-center bg-slate-100 dark:bg-slate-950 text-sm text-slate-600 dark:text-slate-400">
           Restoring session…
         </div>
       );
@@ -377,7 +382,7 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
             </RouteGuard>
           }
         />
-        <Route path="*" element={<Navigate to="/" replace />} />
+        <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>
   );

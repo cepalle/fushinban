@@ -29,7 +29,7 @@ function draftStatusPresentation(status: ConfigDraft['status']): DraftStatusPres
   switch (status) {
     case 'applied':
       return {
-        badgeClass: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30',
+        badgeClass: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-400 border-emerald-500/30',
         label: 'applied',
         actionable: false,
         applyLabel: 'Apply & Reload',
@@ -37,7 +37,7 @@ function draftStatusPresentation(status: ConfigDraft['status']): DraftStatusPres
       };
     case 'pending_review':
       return {
-        badgeClass: 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30',
+        badgeClass: 'bg-amber-500/15 text-amber-800 dark:text-amber-400 border-amber-500/30',
         label: 'pending review',
         actionable: true,
         applyLabel: 'Approve & Apply',
@@ -45,7 +45,7 @@ function draftStatusPresentation(status: ConfigDraft['status']): DraftStatusPres
       };
     case 'discarded':
       return {
-        badgeClass: 'bg-slate-500/15 text-slate-500 border-slate-500/30',
+        badgeClass: 'bg-slate-500/15 text-slate-600 dark:text-slate-400 border-slate-500/30',
         label: 'discarded',
         actionable: false,
         applyLabel: 'Apply & Reload',
@@ -53,7 +53,7 @@ function draftStatusPresentation(status: ConfigDraft['status']): DraftStatusPres
       };
     case 'draft':
       return {
-        badgeClass: 'bg-sky-500/15 text-sky-600 dark:text-sky-400 border-sky-500/30',
+        badgeClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-400 border-sky-500/30',
         label: 'draft',
         actionable: true,
         applyLabel: 'Apply & Reload',
@@ -150,7 +150,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   if (!canEditConfig) {
     return (
-      <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-6 text-xs text-amber-700 dark:text-amber-300">
+      <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-6 text-xs text-amber-800 dark:text-amber-300">
         Administrator or delegated config editor access is required to manage configuration drafts.
       </div>
     );
@@ -170,7 +170,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
         onRetry={() => void draftsQuery.refetch()}
       >
         {drafts.length === 0 ? (
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-10 text-center text-sm text-slate-500">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-10 text-center text-sm text-slate-600 dark:text-slate-400">
             No staged change drafts yet. Use the Object Forms tab, Business Indicators builder, or Scheduled Collectors to stage changes.
           </div>
         ) : (
@@ -195,7 +195,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                         </span>
                         <h3 className="text-base font-semibold">{d.title}</h3>
                       </div>
-                      <p className="mt-1 text-xs text-slate-500 font-mono">
+                      <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 font-mono">
                         {d.id} · author: {d.author} · {d.changes.length} file(s)
                         {d.reviewer ? ` · reviewed by ${d.reviewer}` : ''}
                       </p>
@@ -217,7 +217,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                               type="button"
                               disabled={submitMutation.isPending}
                               onClick={() => submitMutation.mutate(d.id)}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300"
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300"
                             >
                               <Send className="h-3.5 w-3.5" aria-hidden="true" />
                               Submit for Review
@@ -228,13 +228,13 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                               type="button"
                               disabled={applyMutation.isPending}
                               onClick={() => applyMutation.mutate(d.id)}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
                             >
                               <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                               {presentation.applyLabel}
                             </button>
                           ) : (
-                            <span className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                            <span className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-300">
                               Awaiting admin approval
                             </span>
                           )}
@@ -246,7 +246,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                           disabled={deleteMutation.isPending}
                           onClick={() => deleteMutation.mutate(d.id)}
                           aria-label={`Delete draft ${d.title}`}
-                          className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-50"
+                          className="rounded-lg p-1.5 text-slate-600 dark:text-slate-400 hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-50"
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
@@ -257,9 +257,9 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                   <div className="space-y-2">
                     {d.changes.map((ch) => (
                       <div key={`${d.id}:${ch.path}`} className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 text-xs">
-                        <div className="font-mono font-semibold text-sky-600 dark:text-sky-400">
+                        <div className="font-mono font-semibold text-sky-700 dark:text-sky-400">
                           [{ch.action.toUpperCase()}] {ch.path}
-                          {ch.summary ? <span className="ml-2 font-sans font-normal text-slate-500">— {ch.summary}</span> : null}
+                          {ch.summary ? <span className="ml-2 font-sans font-normal text-slate-600 dark:text-slate-400">— {ch.summary}</span> : null}
                         </div>
                       </div>
                     ))}
@@ -277,6 +277,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                         df.diff ? (
                           <pre
                             key={df.path}
+                            tabIndex={0}
                             className="overflow-x-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-slate-200"
                           >
                             {df.diff}

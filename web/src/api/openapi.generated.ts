@@ -1910,7 +1910,10 @@ export interface components {
             downtimes: components["schemas"]["Downtime"][];
             acknowledgements: components["schemas"]["Acknowledgement"][];
             comments: components["schemas"]["Comment"][];
+            /** @description Latest state changes of the host and of its services together. */
             history: components["schemas"]["StateHistoryEntry"][];
+            /** @description Latest state changes of the host alone, without those of its services. */
+            host_history: components["schemas"]["StateHistoryEntry"][];
             metrics: string[];
         };
         ServiceDetailResponse: {

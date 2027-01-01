@@ -27,7 +27,7 @@ export const HostGroupsTab: React.FC<{ items: ConfigHostGroup[] }> = ({ items })
         <td className="px-4 py-2.5 truncate font-mono font-semibold">
           <Link
             to={`/hosts?hostgroup=${encodeURIComponent(g.name)}`}
-            className="text-sky-600 dark:text-sky-400 hover:underline"
+            className="text-sky-700 dark:text-sky-400 hover:underline"
           >
             {g.name}
           </Link>
@@ -49,7 +49,7 @@ export const HostGroupsTab: React.FC<{ items: ConfigHostGroup[] }> = ({ items })
               ))}
             </div>
           ) : (
-            <span className="text-slate-500">—</span>
+            <span className="text-slate-600 dark:text-slate-400">—</span>
           )}
         </td>
         <td className="px-4 py-2.5">
@@ -66,7 +66,7 @@ export const HostGroupsTab: React.FC<{ items: ConfigHostGroup[] }> = ({ items })
               ))}
             </div>
           ) : (
-            <span className="text-slate-500">—</span>
+            <span className="text-slate-600 dark:text-slate-400">—</span>
           )}
         </td>
       </tr>
@@ -96,7 +96,7 @@ export const ServiceGroupsTab: React.FC<{ items: ConfigServiceGroup[] }> = ({ it
         <td className="px-4 py-2.5 truncate font-mono font-semibold">
           <Link
             to={`/services?servicegroup=${encodeURIComponent(g.name)}`}
-            className="text-sky-600 dark:text-sky-400 hover:underline"
+            className="text-sky-700 dark:text-sky-400 hover:underline"
           >
             {g.name}
           </Link>
@@ -118,7 +118,7 @@ export const ServiceGroupsTab: React.FC<{ items: ConfigServiceGroup[] }> = ({ it
               ))}
             </div>
           ) : (
-            <span className="text-slate-500">—</span>
+            <span className="text-slate-600 dark:text-slate-400">—</span>
           )}
         </td>
         <td className="px-4 py-2.5">
@@ -135,7 +135,7 @@ export const ServiceGroupsTab: React.FC<{ items: ConfigServiceGroup[] }> = ({ it
               ))}
             </div>
           ) : (
-            <span className="text-slate-500">—</span>
+            <span className="text-slate-600 dark:text-slate-400">—</span>
           )}
         </td>
       </tr>

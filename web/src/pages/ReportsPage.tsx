@@ -11,9 +11,8 @@ import { AlertSummaryTab } from '../components/reports/AlertSummaryTab';
 import { AvailabilityTab } from '../components/reports/AvailabilityTab';
 import { HistogramTab, type HistogramBucketSize } from '../components/reports/HistogramTab';
 import { SlaComplianceTab, type SlaTrendTarget } from '../components/reports/SlaComplianceTab';
+import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { assertNever } from '../utils/assertNever';
-
-type ReportTab = 'availability' | 'compliance' | 'summary' | 'histogram';
 
 const RANGES: ReadonlyArray<{ value: string; label: string }> = [
   { value: '24h', label: 'Last 24h' },
@@ -31,8 +30,17 @@ const SLA_WINDOWS: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'year', label: 'This year (calendar)' },
 ];
 
+const REPORTS_URL_SCHEMA = {
+  tab: {
+    kind: 'enum',
+    values: ['availability', 'compliance', 'summary', 'histogram'],
+    defaultValue: 'availability',
+  },
+} as const satisfies UrlFilterSchema;
+
 export const ReportsPage: React.FC = () => {
-  const [tab, setTab] = useState<ReportTab>('availability');
+  const { filters, setFilter } = useUrlSyncedFilters(REPORTS_URL_SCHEMA);
+  const { tab } = filters;
   const [range, setRange] = useState('24h');
   const [includeSoft, setIncludeSoft] = useState(false);
   const [bucket, setBucket] = useState<HistogramBucketSize>('hour');
@@ -120,7 +128,7 @@ export const ReportsPage: React.FC = () => {
             <BarChart3 className="h-6 w-6 text-sky-500" aria-hidden="true" />
             Reports &amp; SLA
           </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
             Nagios 4 availability percentages, top alert producers, and alert frequency histograms.
           </p>
         </div>
@@ -129,7 +137,7 @@ export const ReportsPage: React.FC = () => {
           <div
             role="tablist"
             aria-label="Report type"
-            className="flex rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
+            className="flex flex-wrap rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
           >
             {(
               [
@@ -144,9 +152,9 @@ export const ReportsPage: React.FC = () => {
                 type="button"
                 role="tab"
                 aria-selected={tab === id}
-                onClick={() => setTab(id)}
+                onClick={() => setFilter('tab', id, { replace: false })}
                 className={`rounded-md px-3 py-1.5 font-medium ${
-                  tab === id ? 'bg-sky-600 text-white' : 'text-slate-500 dark:text-slate-400'
+                  tab === id ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
                 {label}

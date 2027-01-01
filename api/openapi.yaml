@@ -4217,6 +4217,7 @@ components:
         - acknowledgements
         - comments
         - history
+        - host_history
         - metrics
       properties:
         host:
@@ -4239,6 +4240,12 @@ components:
             $ref: "#/components/schemas/Comment"
         history:
           type: array
+          description: Latest state changes of the host and of its services together.
+          items:
+            $ref: "#/components/schemas/StateHistoryEntry"
+        host_history:
+          type: array
+          description: Latest state changes of the host alone, without those of its services.
           items:
             $ref: "#/components/schemas/StateHistoryEntry"
         metrics:

@@ -17,6 +17,24 @@ interface Props {
   children: React.ReactNode;
 }
 
+type FailureKind = 'not_found' | 'refused' | 'unavailable';
+
+/**
+ * Tells an answer of the API (nothing there, or a request it refuses) from an API that cannot
+ * answer: only the latter says nothing about the health of the cluster.
+ */
+function classifyFailure(error: unknown): FailureKind {
+  if (!(error instanceof ApiError)) return 'unavailable';
+  if (error.status === 404) return 'not_found';
+  return error.status >= 400 && error.status < 500 && error.status !== 429 ? 'refused' : 'unavailable';
+}
+
+const FAILURE_ADVICE: Record<FailureKind, string> = {
+  not_found: 'It may have been renamed or removed from the configuration.',
+  refused: 'The API answered but refused this request: correct it, then try again.',
+  unavailable: 'Live cluster health cannot be confirmed until the Broker API recovers.',
+};
+
 function describeError(error: unknown): { headline: string; detail: string; meta?: string } {
   if (error instanceof ApiError) {
     const parts: string[] = [];
@@ -65,12 +83,12 @@ export const QueryStateGuard: React.FC<Props> = ({
         <div
           role="alert"
           data-testid={errorTestId}
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/45 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-700 dark:text-rose-200"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/45 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-800 dark:text-rose-200"
         >
           <div className="flex items-start gap-2 min-w-0">
             <AlertOctagon className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" aria-hidden="true" />
             <div className="min-w-0">
-              <div className="font-semibold text-rose-700 dark:text-rose-300">
+              <div className="font-semibold text-rose-800 dark:text-rose-300">
                 {title ?? info.headline}
               </div>
               <div className="font-mono text-[11px] break-words">{info.detail}</div>
@@ -99,17 +117,17 @@ export const QueryStateGuard: React.FC<Props> = ({
           <div className="flex items-start gap-3">
             <AlertOctagon className="mt-0.5 h-5 w-5 shrink-0 text-rose-500" aria-hidden="true" />
             <div className="space-y-1">
-              <h2 className="text-sm font-bold text-rose-700 dark:text-rose-300">
+              <h2 className="text-sm font-bold text-rose-800 dark:text-rose-300">
                 {title ?? info.headline}
               </h2>
-              <p className="font-mono text-xs text-rose-700 dark:text-rose-200">{info.detail}</p>
+              <p className="font-mono text-xs text-rose-800 dark:text-rose-200">{info.detail}</p>
               {info.meta && (
                 <p className="font-mono text-[11px] text-rose-600/80 dark:text-rose-300/80">
                   {info.meta}
                 </p>
               )}
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                Live cluster health cannot be confirmed until the Broker API recovers.
+                {FAILURE_ADVICE[classifyFailure(error)]}
               </p>
             </div>
           </div>
@@ -129,9 +147,9 @@ export const QueryStateGuard: React.FC<Props> = ({
 
   if (isLoading && !hasData) {
     return compact ? (
-      <div className="py-4 text-xs text-slate-400">{loadingLabel}</div>
+      <div className="py-4 text-xs text-slate-600 dark:text-slate-400">{loadingLabel}</div>
     ) : (
-      <div className="py-12 text-center text-sm text-slate-400">{loadingLabel}</div>
+      <div className="py-12 text-center text-sm text-slate-600 dark:text-slate-400">{loadingLabel}</div>
     );
   }
 

@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useMemo, useReducer } from 'react';
+import { useEffect, useMemo, useReducer, useRef } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { FileCode2, FilePlus2, RefreshCw } from 'lucide-react';
-import { ApiError, api, getErrorMessage } from '../api/client';
-import { invalidateAfterConfigChange, queryKeys } from '../api/queryKeys';
+import { api } from '../api/client';
+import { queryKeys } from '../api/queryKeys';
 import type { AuthUser } from '../api/types';
-import { assertNever } from '../utils/assertNever';
 import { ConfigCodeEditor } from './config/ConfigCodeEditor';
 import { ConfigFileListSidebar } from './config/ConfigFileListSidebar';
 import { ConfigRevisionHistory } from './config/ConfigRevisionHistory';
+import { keepConfigDraft, recallConfigDraft } from './config/configDraftMemory';
+import { configOperationResult } from './config/configEditorEffects';
 import {
   createInitialConfigEditorModel,
   isConfigEditorDirty,
@@ -24,8 +25,19 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const [model, dispatch] = useReducer(
     updateConfigEditor,
-    undefined,
-    createInitialConfigEditorModel,
+    user.username,
+    (username) => recallConfigDraft(username) ?? createInitialConfigEditorModel(),
+  );
+
+  const latestModelRef = useRef(model);
+  useEffect(() => {
+    latestModelRef.current = model;
+  }, [model]);
+  useEffect(
+    () => () => {
+      keepConfigDraft(user.username, latestModelRef.current);
+    },
+    [user.username],
   );
 
   const {
@@ -57,123 +69,13 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [isDirty]);
 
-  // Execute in-flight async operation modeled by the Elm state machine.
+  // Runs the operation of the model, or waits for it again after coming back to the screen.
   useEffect(() => {
-    const op = model.operation;
-    if (op.kind === 'idle') return;
-
+    if (model.operation.kind === 'idle') return;
     let cancelled = false;
-    switch (op.kind) {
-      case 'loading': {
-        void api
-          .getConfigFile(op.path)
-          .then((entry) => {
-            if (cancelled) return;
-            dispatch({
-              type: 'load_succeeded',
-              epoch: op.epoch,
-              entry,
-              fallbackPath: op.path,
-            });
-          })
-          .catch((err: unknown) => {
-            if (cancelled) return;
-            dispatch({
-              type: 'load_failed',
-              epoch: op.epoch,
-              path: op.path,
-              message: getErrorMessage(err, `Failed to load ${op.path}`),
-            });
-          });
-        break;
-      }
-      case 'saving': {
-        void api
-          .saveConfigFile(op.request)
-          .then((response) => {
-            void invalidateAfterConfigChange(qc);
-            if (cancelled) return;
-            dispatch({
-              type: 'save_succeeded',
-              epoch: op.epoch,
-              response,
-              savedAtIso: new Date().toISOString(),
-            });
-          })
-          .catch((err: unknown) => {
-            if (cancelled) return;
-            if (err instanceof ApiError) {
-              dispatch({
-                type: 'save_failed',
-                epoch: op.epoch,
-                message: err.message,
-                code: err.code,
-                issues: err.errors,
-              });
-            } else {
-              dispatch({
-                type: 'save_failed',
-                epoch: op.epoch,
-                message: getErrorMessage(err, 'Failed to save configuration file'),
-              });
-            }
-          });
-        break;
-      }
-      case 'deleting': {
-        void api
-          .deleteConfigFile(op.path, op.expectedSha256)
-          .then(() => {
-            void invalidateAfterConfigChange(qc);
-            if (cancelled) return;
-            dispatch({ type: 'delete_succeeded', epoch: op.epoch });
-          })
-          .catch((err: unknown) => {
-            if (cancelled) return;
-            if (err instanceof ApiError) {
-              dispatch({
-                type: 'delete_failed',
-                epoch: op.epoch,
-                message: err.message,
-                code: err.code,
-                issues: err.errors,
-              });
-            } else {
-              dispatch({
-                type: 'delete_failed',
-                epoch: op.epoch,
-                message: getErrorMessage(err, 'Failed to delete file'),
-              });
-            }
-          });
-        break;
-      }
-      case 'rolling_back': {
-        void api
-          .rollbackConfigRevision(op.revisionId)
-          .then((response) => {
-            void invalidateAfterConfigChange(qc);
-            if (cancelled) return;
-            dispatch({
-              type: 'rollback_succeeded',
-              epoch: op.epoch,
-              response,
-            });
-          })
-          .catch((err: unknown) => {
-            if (cancelled) return;
-            dispatch({
-              type: 'rollback_failed',
-              epoch: op.epoch,
-              message: getErrorMessage(err, `Rollback failed for revision #${op.revisionId}`),
-            });
-          });
-        break;
-      }
-      default:
-        assertNever(op, 'ConfigFileEditor operation effect');
-    }
-
+    void configOperationResult(model.operation, qc).then((msg) => {
+      if (!cancelled) dispatch(msg);
+    });
     return () => {
       cancelled = true;
     };
@@ -214,7 +116,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           <FileCode2 className="h-4 w-4 text-sky-500" aria-hidden="true" />
           <div>
             <h2 className="text-base font-semibold">Config File Editor &amp; Revisions</h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
+            <p className="text-xs text-slate-600 dark:text-slate-400">
               Edit live Arbiter .cfg files with optimistic locking, atomic validation, hot reload,
               line-diff history, and 1-click rollback.
             </p>
@@ -245,7 +147,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
       </div>
 
-      <div className="grid lg:grid-cols-[260px_1fr] divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
+      <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
         <ConfigFileListSidebar
           canEditConfig={canEditConfig}
           files={files}

@@ -1136,6 +1136,7 @@ describe('PerfdataChart useId + rollup bands, LoginPage, CommandModals a11y, Hos
       downtimes: [],
       comments: [],
       history: [],
+      host_history: [],
       metrics: ['rta'],
     });
     const perfSpy = vi.spyOn(api, 'perfdata').mockResolvedValue({
@@ -1179,6 +1180,7 @@ describe('PerfdataChart useId + rollup bands, LoginPage, CommandModals a11y, Hos
         downtimes: [],
         comments: [],
         history: [],
+        host_history: [],
         metrics: name === 'web-01' ? ['rta', 'cpu_pct'] : ['pg_conn'],
       }),
     );

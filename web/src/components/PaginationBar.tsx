@@ -42,7 +42,7 @@ export const PaginationBar: React.FC<Props> = ({
         <span>
           Showing {loadedCount.toLocaleString()} {label} · page {pageIndex + 1}
         </span>
-        {isFetching && <span className="text-slate-400">Updating…</span>}
+        {isFetching && <span className="text-slate-600 dark:text-slate-400">Updating…</span>}
       </div>
 
       <div className="flex items-center gap-2">
@@ -63,7 +63,7 @@ export const PaginationBar: React.FC<Props> = ({
           aria-label="Previous page"
           className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
         >
-          <ChevronLeft className="h-3.5 w-3.5" /> Prev
+          <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" /> Previous
         </button>
         <button
           type="button"
@@ -72,7 +72,7 @@ export const PaginationBar: React.FC<Props> = ({
           aria-label="Next page"
           className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
         >
-          Next <ChevronRight className="h-3.5 w-3.5" />
+          Next <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       </div>
     </div>

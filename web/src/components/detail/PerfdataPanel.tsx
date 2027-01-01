@@ -58,7 +58,7 @@ export const PerfdataPanel: React.FC<Props> = ({
               onClick={() => onSelectMetric(m)}
               className={`rounded-lg px-2.5 py-1 font-mono text-xs ${
                 m === selectedMetric
-                  ? 'bg-sky-600 text-white'
+                  ? 'bg-sky-700 text-white'
                   : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
               }`}
             >
@@ -77,7 +77,7 @@ export const PerfdataPanel: React.FC<Props> = ({
                 const next = PERFDATA_RANGES[rangeIndex - 1];
                 if (next) onSelectRange(next);
               }}
-              className="rounded border border-slate-300 dark:border-slate-700 p-1 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+              className="rounded border border-slate-300 dark:border-slate-700 p-1 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
             >
               <ZoomIn className="h-3 w-3" aria-hidden="true" />
             </button>
@@ -90,7 +90,7 @@ export const PerfdataPanel: React.FC<Props> = ({
                 const next = PERFDATA_RANGES[rangeIndex + 1];
                 if (next) onSelectRange(next);
               }}
-              className="rounded border border-slate-300 dark:border-slate-700 p-1 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+              className="rounded border border-slate-300 dark:border-slate-700 p-1 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
             >
               <ZoomOut className="h-3 w-3" aria-hidden="true" />
             </button>
@@ -103,7 +103,7 @@ export const PerfdataPanel: React.FC<Props> = ({
                 aria-pressed={range === r}
                 onClick={() => onSelectRange(r)}
                 className={`rounded px-2 py-0.5 font-mono text-[11px] ${
-                  range === r ? 'bg-slate-700 text-white' : 'text-slate-500 dark:text-slate-400'
+                  range === r ? 'bg-slate-700 text-white' : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
                 {r}
@@ -114,7 +114,7 @@ export const PerfdataPanel: React.FC<Props> = ({
             type="button"
             disabled={points.length === 0}
             onClick={handleExportCsv}
-            aria-label="Export perfdata CSV"
+            aria-label="Export CSV of perfdata"
             className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >
             <Download className="h-3 w-3" aria-hidden="true" />
@@ -125,7 +125,7 @@ export const PerfdataPanel: React.FC<Props> = ({
       {isError ? (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-800 dark:text-rose-300"
         >
           <span>
             Failed to load perfdata for{' '}

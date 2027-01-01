@@ -632,6 +632,7 @@ describe('ExtInfo rendering on HostDetailPage & ServiceDetailPage', () => {
       downtimes: [],
       comments: [],
       history: [],
+      host_history: [],
       metrics: [],
     });
 

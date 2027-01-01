@@ -3,12 +3,12 @@
 import type React from 'react';
 import { useMemo, useState } from 'react';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { Download, Search } from 'lucide-react';
 import { api } from '../api/client';
 import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
-import { hostStateName, type AuthUser, type HostStatus } from '../api/types';
+import { hostHasProblem, hostStateName, type AuthUser, type HostStatus } from '../api/types';
 import { BulkActionBar } from '../components/BulkActionBar';
 import {
   BulkActionModal,
@@ -38,6 +38,7 @@ import {
   runBounded,
 } from '../utils/bulkActions';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
+import { listLinkState, objectPath } from '../utils/objectLink';
 
 const DEFAULT_PAGE_SIZE = 100;
 const getHostKey = (h: HostStatus) => h.name;
@@ -53,6 +54,7 @@ const HOSTS_FILTER_SCHEMA = {
 export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const [dateFormat] = useDateFormat();
+  const { search } = useLocation();
   const canOperate = Boolean(user && (user.role === 'admin' || user.role === 'operator'));
 
   const { filters, setFilter } = useUrlSyncedFilters(HOSTS_FILTER_SCHEMA);
@@ -154,6 +156,9 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     clear: clearSelection,
   } = useBulkSelection(hosts, getHostKey, filterResetKey);
 
+  // Only problems can be acknowledged.
+  const selectedProblems = selectedItems.filter((h) => hostHasProblem(h.state));
+
   const handleBulkRecheck = async () => {
     if (selectedItems.length === 0) return;
     setBulkBusy(true);
@@ -173,11 +178,11 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   };
 
   const handleBulkAck = async (params: BulkAckParams) => {
-    if (selectedItems.length === 0) return;
+    if (selectedProblems.length === 0) return;
     setBulkBusy(true);
     try {
       const res = await runBounded(
-        selectedItems,
+        selectedProblems,
         5,
         (h) =>
           api.acknowledge({
@@ -232,7 +237,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Hosts</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
             Live inventory with parent reachability, realms, and business impact.
           </p>
         </div>
@@ -299,6 +304,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         <BulkActionBar
           ariaLabel="Bulk host actions"
           count={selectedCount}
+          problemCount={selectedProblems.length}
           objectLabel="host(s)"
           busy={bulkBusy}
           onRecheck={() => void handleBulkRecheck()}
@@ -310,7 +316,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
 
       <QueryStateGuard
         isLoading={isLoading}
-        isError={isError && !data}
+        isError={isError && !isFetchNextPageError}
         error={error}
         hasData={data !== undefined}
         loadingLabel="Loading hosts…"
@@ -333,7 +339,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
               label="hosts"
             />
             {loadMoreError && (
-              <div role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300">
+              <div role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300">
                 {loadMoreError}
               </div>
             )}
@@ -343,7 +349,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
               data-testid="hosts-virtual-scroll"
               className="max-h-[640px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
             >
-              <table className="w-full table-fixed text-left text-sm">
+              <table className="w-full min-w-[960px] table-fixed text-left text-sm">
                 <colgroup>
                   {canOperate && <col className="w-[44px]" />}
                   <col className="w-[18%]" />
@@ -354,7 +360,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                   <col className="w-[27%]" />
                   <col className="w-[11%]" />
                 </colgroup>
-                <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
+                <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                   <tr>
                     {canOperate && (
                       <th className="px-3 py-3">
@@ -378,7 +384,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                 <tbody>
                   {hosts.length === 0 ? (
                     <tr>
-                      <td colSpan={colCount} className="px-4 py-8 text-center text-slate-400">
+                      <td colSpan={colCount} className="px-4 py-8 text-center text-slate-600 dark:text-slate-400">
                         No hosts match current filters.
                       </td>
                     </tr>
@@ -411,12 +417,13 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                             )}
                             <td className="px-4 py-3">
                               <Link
-                                to={`/hosts/${encodeURIComponent(h.name)}`}
-                                className="font-mono text-xs font-bold text-sky-600 dark:text-sky-400 hover:underline"
+                                to={objectPath(h.name)}
+                                state={listLinkState(search)}
+                                className="font-mono text-xs font-bold text-sky-700 dark:text-sky-400 hover:underline"
                               >
                                 {h.name}
                               </Link>
-                              <div className="text-[11px] text-slate-500 font-mono">{h.address}</div>
+                              <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono">{h.address}</div>
                             </td>
                             <td className="px-4 py-3">
                               <div className="flex items-center gap-1.5">
@@ -424,7 +431,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 <StateTypePill stateType={h.state_type} />
                               </div>
                             </td>
-                            <td className="px-4 py-3 font-mono text-xs text-slate-500 dark:text-slate-400">
+                            <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
                               {h.realm}
                             </td>
                             <td className="px-4 py-3">
@@ -446,7 +453,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                             <td className="px-4 py-3 max-w-[300px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
                               {h.output}
                             </td>
-                            <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500">
+                            <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
                               {h.last_check ? formatNagiosDate(h.last_check, dateFormat) : '—'}
                             </td>
                           </tr>
@@ -468,7 +475,8 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
 
       <BulkActionModal
         kind={bulkModal}
-        count={selectedCount}
+        count={bulkModal === 'ack' ? selectedProblems.length : selectedCount}
+        skippedCount={bulkModal === 'ack' ? selectedCount - selectedProblems.length : 0}
         objectLabel="host(s)"
         busy={bulkBusy}
         onClose={() => setBulkModal(null)}

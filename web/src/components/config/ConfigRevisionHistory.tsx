@@ -28,7 +28,7 @@ const VirtualizedDiffViewer: React.FC<{ lines: readonly DiffLine[] }> = ({ lines
   }, [firstChangedIndex, scrollRef, virtualizer]);
 
   if (lines.length === 0) {
-    return <div className="px-3 py-2 text-slate-500">No line changes detected.</div>;
+    return <div className="px-3 py-2 text-slate-600 dark:text-slate-400">No line changes detected.</div>;
   }
 
   return (
@@ -118,7 +118,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
               type="button"
               onClick={() => onSetFilterBySelected(false)}
               className={`rounded-md px-2.5 py-1 font-medium ${
-                !filterRevsBySelected ? 'bg-sky-600 text-white' : 'text-slate-500'
+                !filterRevsBySelected ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
               }`}
             >
               All Files
@@ -127,7 +127,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
               type="button"
               onClick={() => onSetFilterBySelected(true)}
               className={`rounded-md px-2.5 py-1 font-medium font-mono ${
-                filterRevsBySelected ? 'bg-sky-600 text-white' : 'text-slate-500'
+                filterRevsBySelected ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
               }`}
             >
               {selectedPath}
@@ -139,7 +139,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
       {rollbackBanner && (
         <div
           role="status"
-          className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-700 dark:text-emerald-300"
+          className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-800 dark:text-emerald-300"
         >
           <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{rollbackBanner}</span>
@@ -149,14 +149,14 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
       {rollbackError && (
         <div
           role="alert"
-          className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+          className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-800 dark:text-rose-300"
         >
           {rollbackError}
         </div>
       )}
 
       {!isAdmin ? (
-        <div className="py-4 text-center text-xs text-slate-500">
+        <div className="py-4 text-center text-xs text-slate-600 dark:text-slate-400">
           Administrator access is required to browse full configuration revision history.
         </div>
       ) : (
@@ -172,7 +172,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
           onRetry={onRetry}
         >
           {revisions.length === 0 ? (
-            <div className="py-6 text-center text-xs text-slate-500">
+            <div className="py-6 text-center text-xs text-slate-600 dark:text-slate-400">
               No configuration revisions recorded yet. Save an edit above to create the first
               revision.
             </div>
@@ -192,7 +192,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
                         <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[11px] font-bold text-indigo-700 dark:text-indigo-300">
                           #{rev.id}
                         </span>
-                        <span className="font-mono font-semibold text-sky-600 dark:text-sky-400">
+                        <span className="font-mono font-semibold text-sky-700 dark:text-sky-400">
                           {rev.path}
                         </span>
                         <span className="text-slate-700 dark:text-slate-200">
@@ -201,7 +201,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-[11px] text-slate-500">
+                        <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
                           by {rev.author} · {rev.sha256.slice(0, 8)} ·{' '}
                           {formatNagiosDate(rev.created_at, dateFormat)}
                         </span>
@@ -222,7 +222,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
                           type="button"
                           disabled={rollingBackId !== null || mutating}
                           onClick={() => onRequestRollback(rev)}
-                          className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                          className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
                         >
                           <RotateCcw className="h-3 w-3" aria-hidden="true" />
                           {rollingBackId === rev.id ? 'Rolling back…' : 'Rollback'}

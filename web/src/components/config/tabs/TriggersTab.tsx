@@ -23,15 +23,15 @@ export const TriggersTab: React.FC<{ items: ConfigTrigger[] }> = ({ items }) => 
         key={t.name}
         className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
       >
-        <td className="px-4 py-2.5 truncate font-mono font-semibold text-sky-600 dark:text-sky-400">
+        <td className="px-4 py-2.5 truncate font-mono font-semibold text-sky-700 dark:text-sky-400">
           {t.name}
         </td>
         <td className="px-4 py-2.5">
           <span
             className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
               t.enabled
-                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                : 'border-slate-500/30 bg-slate-500/10 text-slate-500'
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                : 'border-slate-500/30 bg-slate-500/10 text-slate-600 dark:text-slate-400'
             }`}
           >
             {t.enabled ? 'ENABLED' : 'DISABLED'}
@@ -41,7 +41,7 @@ export const TriggersTab: React.FC<{ items: ConfigTrigger[] }> = ({ items }) => 
           {t.condition}
         </td>
         <td className="px-4 py-2.5">
-          <span className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+          <span className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-800 dark:text-amber-300">
             {t.action}
           </span>
         </td>

@@ -24,10 +24,10 @@ import { ToastBanner } from '../components/ToastBanner';
 const categoryStyles: Record<string, string> = {
   web: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300',
   database: 'border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300',
-  cache: 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300',
-  os: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
-  system: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
-  linux: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+  cache: 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300',
+  os: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300',
+  system: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300',
+  linux: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300',
   network: 'border-violet-500/35 bg-violet-500/10 text-violet-700 dark:text-violet-300',
   container: 'border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300',
   kubernetes: 'border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300',
@@ -119,12 +119,12 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Monitoring Packs</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
             Turnkey configuration packs with commands, templates, discovery rules, and triggers.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+          <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono text-xs font-semibold text-emerald-800 dark:text-emerald-300 tabular-nums">
             {installedCount} / {packs.length} installed
           </span>
           <button
@@ -149,7 +149,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 Installed pack <span className="font-mono">{banner.pack}</span> →{' '}
                 <span className="font-mono">{banner.path}</span>
               </div>
-              <div className="font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
+              <div className="font-mono text-[11px] text-emerald-800 dark:text-emerald-300">
                 {banner.config_hash ? `SHA-256 ${banner.config_hash}` : ''}
                 {banner.config_hash && banner.message ? ' · ' : ''}
                 {banner.message || ''}
@@ -160,7 +160,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             type="button"
             aria-label="Dismiss notification"
             onClick={() => setBanner(null)}
-            className="rounded-md p-1 text-emerald-600 dark:text-emerald-300 hover:bg-emerald-500/20"
+            className="rounded-md p-1 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -183,7 +183,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               onClick={() => setCategoryFilter(cat)}
               className={`rounded-lg px-3 py-1 text-xs font-medium capitalize transition-colors ${
                 categoryFilter === cat
-                  ? 'bg-sky-600 text-white'
+                  ? 'bg-sky-700 text-white'
                   : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
             >
@@ -214,11 +214,11 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         onRetry={() => void refetch()}
       >
       {filteredPacks.length === 0 ? (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-12 text-center text-sm text-slate-500">
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-12 text-center text-sm text-slate-600 dark:text-slate-400">
           No monitoring packs match your filter.
         </div>
       ) : (
-        <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
           {filteredPacks.map((pack) => {
             const fileEntries = Object.entries(pack.files ?? {}).sort(([a], [b]) => a.localeCompare(b));
             const isExpanded = Boolean(expandedPacks[pack.name]);
@@ -257,7 +257,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   </div>
 
                   {pack.installed ? (
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-emerald-700 dark:text-emerald-300">
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-emerald-800 dark:text-emerald-300">
                       <CheckCircle2 className="h-3 w-3" /> Installed
                     </span>
                   ) : (
@@ -290,7 +290,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       type="button"
                       aria-expanded={isExpanded}
                       onClick={() => toggleExpand(pack)}
-                      className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline"
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline"
                     >
                       {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                       <FileCode2 className="h-3.5 w-3.5" />
@@ -312,7 +312,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                               }
                               className={`rounded-md px-2 py-0.5 font-mono text-[11px] ${
                                 activeFile === filename
-                                  ? 'bg-sky-600 text-white'
+                                  ? 'bg-sky-700 text-white'
                                   : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-slate-700'
                               }`}
                             >
@@ -320,7 +320,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                             </button>
                           ))}
                         </div>
-                        <pre className="max-h-56 overflow-auto rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
+                        <pre tabIndex={0} className="max-h-56 overflow-auto rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
                           {activeFileContent}
                         </pre>
                       </div>
@@ -329,7 +329,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 )}
 
                 <div className="flex items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800 pt-3">
-                  <span className="font-mono text-[11px] text-slate-500">
+                  <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
                     {fileEntries.length} config file{fileEntries.length === 1 ? '' : 's'}
                   </span>
 
@@ -340,8 +340,8 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       onClick={() => void handleInstall(pack.name)}
                       className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
                         pack.installed
-                          ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
-                          : 'bg-sky-600 text-white hover:bg-sky-500'
+                          ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20'
+                          : 'bg-sky-700 text-white hover:bg-sky-800'
                       }`}
                     >
                       <Download className="h-3.5 w-3.5" />
@@ -352,7 +352,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                           : 'Install Pack'}
                     </button>
                   ) : (
-                    <span className="text-[11px] text-slate-500">Admin role required</span>
+                    <span className="text-[11px] text-slate-600 dark:text-slate-400">Admin role required</span>
                   )}
                 </div>
               </article>

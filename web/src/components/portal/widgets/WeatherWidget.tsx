@@ -30,9 +30,9 @@ export const WeatherWidget: React.FC<{ config: Record<string, unknown> }> = ({ c
       onRetry={() => void q.refetch()}
     >
       {tiles.length === 0 ? (
-        <div className="text-xs text-slate-500">No tiles available.</div>
+        <div className="text-xs text-slate-600 dark:text-slate-400">No tiles available.</div>
       ) : (
-        <div className="grid gap-2 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           {tiles.slice(0, 6).map((t) => (
             <div
               key={t.key}
@@ -40,7 +40,7 @@ export const WeatherWidget: React.FC<{ config: Record<string, unknown> }> = ({ c
             >
               <div className="min-w-0">
                 <div className="truncate font-semibold">{t.key}</div>
-                <div className="font-mono text-[10px] uppercase text-slate-500">
+                <div className="font-mono text-[10px] uppercase text-slate-600 dark:text-slate-400">
                   {t.weather.replace('_', ' ')} · {t.root_problems} root
                 </div>
               </div>
