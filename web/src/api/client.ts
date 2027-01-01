@@ -105,6 +105,7 @@ import type {
   ValidationIssue,
   ValidationResult,
 } from './types';
+import { requestTimeout } from './requestTimeout';
 
 // In-memory only session metadata (NEVER persist JWTs to localStorage!).
 interface SessionState {
@@ -234,7 +235,32 @@ export interface ImpactGraphParams {
   max_nodes?: number;
 }
 
-async function performFetch(path: string, init: RequestInit = {}): Promise<Response> {
+/** Sends a request, and reads its answer within the time it is given. */
+async function performFetch<T>(
+  path: string,
+  init: RequestInit,
+  read: (resp: Response) => T | Promise<T>,
+): Promise<T> {
+  const timeout = requestTimeout(path, init.method);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout.ms);
+  try {
+    return await read(await fetchChecked(path, { ...init, signal: controller.signal }));
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new ApiError(0, timeout.message, undefined, {
+        status: 0,
+        detail: timeout.message,
+        code: 'request_timeout',
+      });
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchChecked(path: string, init: RequestInit): Promise<Response> {
   const headers = new Headers(init.headers);
   if (sessionState.bearerToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${sessionState.bearerToken}`);
@@ -300,15 +326,13 @@ export function getErrorMessage(err: unknown, fallback: string): string {
 }
 
 export async function requestVoid(path: string, init: RequestInit = {}): Promise<void> {
-  await performFetch(path, init);
+  await performFetch(path, init, () => undefined);
 }
 
 export async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const resp = await performFetch(path, init);
-  if (resp.status === 204) {
-    return undefined as T;
-  }
-  return (await parseJsonBody(resp, path)) as T;
+  return performFetch(path, init, async (resp) =>
+    resp.status === 204 ? (undefined as T) : ((await parseJsonBody(resp, path)) as T),
+  );
 }
 
 async function requestValidatedWithResponse<T>(
@@ -316,13 +340,15 @@ async function requestValidatedWithResponse<T>(
   schema: z.ZodType<T>,
   init: RequestInit = {},
 ): Promise<{ data: T; response: Response }> {
-  const resp = await performFetch(path, init);
-  const raw: unknown = resp.status === 204 ? undefined : await parseJsonBody(resp, path);
-  const parsed = schema.safeParse(raw);
-  if (!parsed.success) {
-    throw new ResponseValidationError(path, resp.status, parsed.error.issues);
-  }
-  return { data: parsed.data, response: resp };
+  return performFetch(path, init, async (response) => {
+    const raw: unknown =
+      response.status === 204 ? undefined : await parseJsonBody(response, path);
+    const parsed = schema.safeParse(raw);
+    if (!parsed.success) {
+      throw new ResponseValidationError(path, response.status, parsed.error.issues);
+    }
+    return { data: parsed.data, response };
+  });
 }
 
 export async function requestValidated<T>(
@@ -342,12 +368,7 @@ export async function apiRequest<T = unknown>(
   if (schema !== undefined) {
     return requestValidated(path, schema, init);
   }
-  const resp = await performFetch(path, init);
-  if (resp.status === 204) {
-    return undefined as T;
-  }
-  const raw = await parseJsonBody(resp, path);
-  return raw as T;
+  return requestJson<T>(path, init);
 }
 
 export function buildQuery(
