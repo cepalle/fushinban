@@ -16,7 +16,10 @@ import (
 	"github.com/cepalle/fushinban/internal/domain"
 )
 
-const maxParseDepth = 64
+const (
+	maxParseDepth        = 64
+	maxThresholdChildren = 4096
+)
 
 // NodeID identifies a host or service referenced in a bp_rule expression.
 type NodeID struct {
@@ -171,16 +174,33 @@ func CompileFor(bound string, node Node, lookup StateLookup) *CompiledRule {
 }
 
 type compiler struct {
-	bound     string
-	lookup    StateLookup
-	seen      map[NodeID]struct{}
-	deps      []NodeID
-	unmatched []string
+	bound       string
+	lookup      StateLookup
+	seen        map[NodeID]struct{}
+	deps        []NodeID
+	unmatched   []string
+	hosts       []string
+	hostsLoaded bool
+}
+
+func (c *compiler) lookupHosts() []string {
+	if !c.hostsLoaded {
+		c.hosts = c.lookup.Hosts()
+		c.hostsLoaded = true
+	}
+	return c.hosts
 }
 
 // expand returns the objects of a reference and remembers them as dependencies.
 func (c *compiler) expand(ref RefNode) []NodeID {
-	ids := expandRef(ref, c.lookup, c.bound)
+	return c.expandLimited(ref, 0)
+}
+
+func (c *compiler) expandLimited(ref RefNode, limit int) []NodeID {
+	ids := expandRef(ref, c.lookup, c.bound, c.lookupHosts)
+	if limit > 0 && len(ids) > limit {
+		ids = ids[:limit]
+	}
 	if len(ids) == 0 || (!ref.selectsMany() && !c.exists(ids[0])) {
 		c.unmatched = append(c.unmatched, ref.String())
 	}
@@ -197,8 +217,9 @@ func (c *compiler) exists(id NodeID) bool {
 	if id.IsService() {
 		return slices.Contains(c.lookup.Services(id.HostName), id.ServiceDesc)
 	}
-	_, found := slices.BinarySearch(c.lookup.Hosts(), id.HostName)
-	return found || slices.Contains(c.lookup.Hosts(), id.HostName)
+	hosts := c.lookupHosts()
+	_, found := slices.BinarySearch(hosts, id.HostName)
+	return found || slices.Contains(hosts, id.HostName)
 }
 
 func (c *compiler) nodes(items []Node) []compiledNode {
@@ -228,13 +249,17 @@ func (c *compiler) node(node Node) compiledNode {
 		out := compiledNode{kind: cKindThreshold, label: n.header(), of: n}
 		out.of.Items = nil
 		for _, it := range n.Items {
+			remaining := maxThresholdChildren - len(out.children)
+			if remaining <= 0 {
+				break
+			}
 			ref, negations, ok := unwrapThresholdWildcardRef(it)
 			// As in Shinken, a selector is a single item when it stands beside others.
 			if !ok || (!n.List && len(n.Items) > 1) {
 				out.children = append(out.children, c.node(it))
 				continue
 			}
-			for _, id := range c.expand(ref) {
+			for _, id := range c.expandLimited(ref, remaining) {
 				lbl := id.String()
 				node := compiledNode{kind: cKindRef, label: lbl, refs: []NodeID{id}, refLabels: []string{lbl}}
 				for range negations {

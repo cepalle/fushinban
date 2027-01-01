@@ -101,6 +101,11 @@ func TestLot1c_DocstoreEncryptionRotationAndStartupGuard(t *testing.T) {
 	if err != nil || n == 0 {
 		t.Fatalf("ReencryptAll: n=%d err=%v", n, err)
 	}
+	// A second ReencryptAll must skip every document already encrypted with the current key.
+	n2, err := stRot.ReencryptAll(ctx)
+	if err != nil || n2 != 0 {
+		t.Fatalf("second ReencryptAll should skip already-current documents, got n=%d err=%v", n2, err)
+	}
 	stRot.Close()
 
 	box2, err := cryptobox.New(key2)

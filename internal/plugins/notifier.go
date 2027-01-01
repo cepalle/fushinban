@@ -815,7 +815,7 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	passFlag := fs.String("P", "", "SMTP password")
 	authFlag := fs.String("A", "", "SMTP AUTH mechanism: PLAIN or LOGIN (default PLAIN)")
 	htmlFlag := fs.Bool("html", false, "send multipart/alternative email with HTML body")
-	tlsModeFlag := fs.String("tls-mode", "", "SMTP TLS mode: opportunistic, require, or implicit")
+	tlsModeFlag := fs.String("tls-mode", "", "SMTP TLS mode: opportunistic, require, implicit, or none")
 	if err := fs.Parse(args); err != nil {
 		res.Error = fmt.Sprintf("notify_smtp args: %v", err)
 		res.Output = res.Error
@@ -836,9 +836,9 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	pass := firstNonEmpty(*passFlag, env.SMTPConfig.Password)
 	tlsMode := strings.ToLower(firstNonEmpty(*tlsModeFlag, env.SMTPConfig.TLSMode))
 	switch tlsMode {
-	case "", "opportunistic", "require", "implicit":
+	case "", "opportunistic", "require", "implicit", "none":
 	default:
-		res.Error = fmt.Sprintf("invalid SMTP TLS mode %q (must be opportunistic, require, or implicit)", tlsMode)
+		res.Error = fmt.Sprintf("invalid SMTP TLS mode %q (must be opportunistic, require, implicit, or none)", tlsMode)
 		res.Output = res.Error
 		return res
 	}
@@ -900,7 +900,7 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		fmt.Fprintf(&plainBuf, "\r\n%s\r\n", extraBody)
 	}
 
-	useHTML := *htmlFlag || strings.Contains(strings.ToLower(extraBody), "<html")
+	useHTML := *htmlFlag
 	var msg bytes.Buffer
 	fmt.Fprintf(&msg, "From: %s\r\n", from)
 	fmt.Fprintf(&msg, "To: %s\r\n", strings.Join(recipients, ", "))
@@ -921,31 +921,28 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 			res.Output = res.Error
 			return res
 		}
-		htmlBody := extraBody
-		if !strings.Contains(strings.ToLower(extraBody), "<html") {
-			var hb strings.Builder
-			hb.WriteString("<!DOCTYPE html><html><body>")
-			fmt.Fprintf(&hb, "<h3>%s</h3><ul>", html.EscapeString(subject))
-			fmt.Fprintf(&hb, "<li><strong>Type:</strong> %s</li>", html.EscapeString(req.NotificationType))
-			fmt.Fprintf(&hb, "<li><strong>Host:</strong> %s</li>", html.EscapeString(req.HostName))
-			if req.ServiceDesc != "" {
-				fmt.Fprintf(&hb, "<li><strong>Service:</strong> %s</li>", html.EscapeString(req.ServiceDesc))
-			}
-			fmt.Fprintf(&hb, "<li><strong>State:</strong> %s</li>", html.EscapeString(req.State))
-			fmt.Fprintf(&hb, "<li><strong>Output:</strong> %s</li>", html.EscapeString(req.Output))
-			if req.Author != "" {
-				fmt.Fprintf(&hb, "<li><strong>Author:</strong> %s</li>", html.EscapeString(req.Author))
-			}
-			if req.Comment != "" {
-				fmt.Fprintf(&hb, "<li><strong>Comment:</strong> %s</li>", html.EscapeString(req.Comment))
-			}
-			hb.WriteString("</ul>")
-			if extraBody != "" {
-				fmt.Fprintf(&hb, "<pre>%s</pre>", html.EscapeString(extraBody))
-			}
-			hb.WriteString("</body></html>")
-			htmlBody = hb.String()
+		var hb strings.Builder
+		hb.WriteString("<!DOCTYPE html><html><body>")
+		fmt.Fprintf(&hb, "<h3>%s</h3><ul>", html.EscapeString(subject))
+		fmt.Fprintf(&hb, "<li><strong>Type:</strong> %s</li>", html.EscapeString(req.NotificationType))
+		fmt.Fprintf(&hb, "<li><strong>Host:</strong> %s</li>", html.EscapeString(req.HostName))
+		if req.ServiceDesc != "" {
+			fmt.Fprintf(&hb, "<li><strong>Service:</strong> %s</li>", html.EscapeString(req.ServiceDesc))
 		}
+		fmt.Fprintf(&hb, "<li><strong>State:</strong> %s</li>", html.EscapeString(req.State))
+		fmt.Fprintf(&hb, "<li><strong>Output:</strong> %s</li>", html.EscapeString(req.Output))
+		if req.Author != "" {
+			fmt.Fprintf(&hb, "<li><strong>Author:</strong> %s</li>", html.EscapeString(req.Author))
+		}
+		if req.Comment != "" {
+			fmt.Fprintf(&hb, "<li><strong>Comment:</strong> %s</li>", html.EscapeString(req.Comment))
+		}
+		hb.WriteString("</ul>")
+		if extraBody != "" {
+			fmt.Fprintf(&hb, "<pre>%s</pre>", html.EscapeString(extraBody))
+		}
+		hb.WriteString("</body></html>")
+		htmlBody := hb.String()
 		if err := writeMIMEPart(mw, "text/html; charset=UTF-8", []byte(htmlBody)); err != nil {
 			res.Error = fmt.Sprintf("build email: %v", err)
 			res.Output = res.Error
@@ -994,6 +991,7 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	}
 	implicitTLS := tlsMode == "implicit"
 	requireTLS := tlsMode == "require"
+	disableTLS := tlsMode == "none"
 	if implicitTLS {
 		tlsConn, tlsErr := wrapImplicitSMTPTLS(sendCtx, conn, host, nil)
 		if tlsErr != nil {
@@ -1016,7 +1014,7 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		_ = client.Close()
 	}()
 
-	if !implicitTLS {
+	if !implicitTLS && !disableTLS {
 		if ok, _ := client.Extension("STARTTLS"); ok {
 			tlsCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 			if err := client.StartTLS(tlsCfg); err != nil {
@@ -1035,7 +1033,12 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		if ok, _ := client.Extension("AUTH"); ok {
 			var auth smtp.Auth
 			if authMech == "LOGIN" {
-				auth = smtpLoginAuth{username: user, password: pass}
+				auth = smtpLoginAuth{
+					username:       user,
+					password:       pass,
+					host:           host,
+					allowPlaintext: disableTLS,
+				}
 			} else {
 				auth = smtp.PlainAuth("", user, pass, host)
 			}
@@ -1191,11 +1194,25 @@ func sanitizeHeader(s string) string {
 }
 
 type smtpLoginAuth struct {
-	username string
-	password string
+	username       string
+	password       string
+	host           string
+	allowPlaintext bool
 }
 
-func (a smtpLoginAuth) Start(_ *smtp.ServerInfo) (string, []byte, error) {
+func (a smtpLoginAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
+	if server == nil {
+		return "", nil, errors.New("missing SMTP server info")
+	}
+	// Match smtp.PlainAuth: refuse to transmit LOGIN credentials over unencrypted
+	// non-loopback connections (e.g. opportunistic STARTTLS downgrade) unless
+	// explicitly opted in via -tls-mode=none.
+	if !server.TLS && !a.allowPlaintext && !isLoopbackHost(server.Name) {
+		return "", nil, errors.New("unencrypted connection")
+	}
+	if a.host != "" && server.Name != a.host {
+		return "", nil, errors.New("wrong host name")
+	}
 	return "LOGIN", nil, nil
 }
 

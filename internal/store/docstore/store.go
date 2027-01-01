@@ -107,8 +107,16 @@ type Store struct {
 }
 
 var (
-	_ store.Store       = (*Store)(nil)
-	_ store.BrokerStore = (*Store)(nil)
+	_ store.Store                     = (*Store)(nil)
+	_ store.BrokerStore               = (*Store)(nil)
+	_ store.CanonicalConfigBatchStore = (*Store)(nil)
+	_ store.ScheduleQueueStatsStore   = (*Store)(nil)
+	_ store.AuditEntryWriter          = (*Store)(nil)
+	_ store.UserTokenVersionSetter    = (*Store)(nil)
+	_ store.LeaseLister               = (*Store)(nil)
+	_ store.FencingEpochAdvancer      = (*Store)(nil)
+	_ store.RawPerfdataReader         = (*Store)(nil)
+	_ store.HourlyPerfdataCopier      = (*Store)(nil)
 )
 
 // Open makes a store of an engine, which it closes at the end, or when it fails.

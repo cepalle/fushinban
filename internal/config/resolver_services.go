@@ -166,7 +166,10 @@ func (b *objectBuilder) synthesizeSLAServices() {
 		}
 		addPassiveSLA(hostName, "SLA", "host", "", h.Contacts, h.ContactGroups, h.NotificationPeriod, h.NotificationInterval, h.BusinessImpact, h.Realm, h.SLATarget, h.SLAWarningMargin, h.SLAWindow, h.SLAPeriod)
 	}
-	existingSvcs := make([]domain.Service, 0, len(b.cfg.Services))
+	if !b.hasServiceSLA {
+		return
+	}
+	var existingSvcs []domain.Service
 	for _, s := range b.cfg.Services {
 		if s.SLATarget > 0 && s.CustomVars[VarSLAManaged] != "1" {
 			existingSvcs = append(existingSvcs, s)
@@ -501,11 +504,15 @@ func (b *objectBuilder) materializeServiceInstance(
 		CustomVars:                 customVars,
 		Labels:                     cloneStringSlice(tpl.labels),
 		IgnoresHost:                tpl.ignoresHost,
-		ObjectOptions:              tpl.options,
+		ObjectOptions:              tpl.options.Clone(),
+	}
+	if svc.SLATarget > 0 {
+		b.hasServiceSLA = true
 	}
 	b.applyCommandDefaults(checkCmd, &svc.PollerTag, !tpl.hasCheckTimeout, &svc.CheckTimeout)
 	b.inheritFromHost(&svc, tpl, host)
 	b.cfg.Services[key] = svc
+	b.recordLoc("service:"+key.String(), blk)
 	if escs := tpl.escalations; len(escs) > 0 {
 		b.serviceEscalations[key] = escs
 	} else if escs := b.hostEscalations[host.Name]; len(escs) > 0 {

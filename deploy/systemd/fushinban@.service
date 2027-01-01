@@ -17,6 +17,7 @@ Restart=on-failure
 RestartSec=5s
 WatchdogSec=30
 TimeoutStopSec=30
+LimitNOFILE=65536
 
 # Security hardening
 NoNewPrivileges=true
@@ -29,7 +30,8 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadWritePaths=/var/lib/fushinban /etc/fushinban
+# Keep /etc/fushinban/*.env secrets read-only; live editable .cfg files belong under /etc/fushinban/conf.d.
+ReadWritePaths=/var/lib/fushinban /etc/fushinban/conf.d
 
 [Install]
 WantedBy=multi-user.target

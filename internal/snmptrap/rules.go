@@ -142,9 +142,22 @@ func (r *Rules) Match(trap *plugins.Trap) (Result, bool) {
 			continue
 		}
 		hosts := []string{ru.HostName}
+		senderAddr := cmp.Or(address(trap.Source), address(trap.Agent))
 		if ru.HostName == "" {
-			if hosts = r.senders[address(trap.Agent)]; len(hosts) == 0 {
-				hosts = r.senders[address(trap.Source)]
+			// Match authenticated UDP source IP BEFORE payload trap.Agent so a monitored
+			// sender cannot spoof alerts for another host by forging agent-addr/snmpTrapAddress.
+			// Only fall back to trap.Agent when trap.Source is not a known sender (e.g. a relay).
+			if src := address(trap.Source); src != "" {
+				if hosts = r.senders[src]; len(hosts) > 0 {
+					senderAddr = src
+				}
+			}
+			if len(hosts) == 0 {
+				if ag := address(trap.Agent); ag != "" {
+					if hosts = r.senders[ag]; len(hosts) > 0 {
+						senderAddr = ag
+					}
+				}
 			}
 		}
 		if len(hosts) == 0 {
@@ -152,7 +165,7 @@ func (r *Rules) Match(trap *plugins.Trap) (Result, bool) {
 		}
 		return Result{
 			Rule: ru.Name, Hosts: hosts, ServiceDesc: ru.ServiceDesc, ExitCode: ru.ExitCode,
-			Output: expand(cmp.Or(ru.Output, defaultOutput), trap),
+			Output: expand(cmp.Or(ru.Output, defaultOutput), trap, senderAddr),
 		}, true
 	}
 	return Result{}, false
@@ -191,7 +204,7 @@ func (r *rule) covers(trap *plugins.Trap) bool {
 
 // expand fills a text with the content of a trap, with the variables of SNMPTT: $1 is the value of the
 // first one, $* all of them, $O the OID of the trap and $A the address of its sender.
-func expand(text string, trap *plugins.Trap) string {
+func expand(text string, trap *plugins.Trap, senderAddr string) string {
 	var b strings.Builder
 	for i := 0; i < len(text); i++ {
 		if text[i] != '$' || i+1 == len(text) {
@@ -205,7 +218,7 @@ func expand(text string, trap *plugins.Trap) string {
 		case c == 'O':
 			b.WriteString(trap.OID)
 		case c == 'A':
-			b.WriteString(cmp.Or(address(trap.Agent), address(trap.Source)))
+			b.WriteString(cmp.Or(senderAddr, address(trap.Source), address(trap.Agent)))
 		case c == '*':
 			for j, v := range trap.Variables {
 				if j > 0 {

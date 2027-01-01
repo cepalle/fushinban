@@ -220,10 +220,26 @@ func (s *Store) AppendNotification(ctx context.Context, entry store.Notification
 
 // AppendAudit implements store.HistoryStore.
 func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, details json.RawMessage) error {
-	if len(details) == 0 {
-		details = json.RawMessage(`{}`)
+	return s.PutAuditEntry(ctx, domain.AuditEntry{
+		Actor:      actor,
+		Action:     action,
+		Target:     target,
+		Details:    details,
+		OccurredAt: time.Now().UTC(),
+	})
+}
+
+// PutAuditEntry implements store.AuditEntryWriter, preserving entry.OccurredAt when non-zero.
+func (s *Store) PutAuditEntry(ctx context.Context, entry domain.AuditEntry) error {
+	if len(entry.Details) == 0 {
+		entry.Details = json.RawMessage(`{}`)
 	}
-	return appendLog(ctx, s, auditLog, domain.AuditEntry{Actor: actor, Action: action, Target: target, Details: details, OccurredAt: time.Now().UTC()})
+	if entry.OccurredAt.IsZero() {
+		entry.OccurredAt = time.Now().UTC()
+	} else {
+		entry.OccurredAt = entry.OccurredAt.UTC()
+	}
+	return appendLog(ctx, s, auditLog, entry)
 }
 
 // ListStateHistory implements store.HistoryStore.

@@ -6,11 +6,13 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -52,6 +54,8 @@ const (
 
 	// OIDCStateCookieName binds an OIDC authorization flow to the initiating browser session.
 	OIDCStateCookieName = "fushinban_oidc_state"
+	// HostOIDCStateCookieName is the __Host- prefixed OIDC state cookie used on HTTPS origins.
+	HostOIDCStateCookieName = "__Host-fushinban_oidc_state"
 )
 
 var (
@@ -468,17 +472,12 @@ func (p *OIDCProvider) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sameSite := http.SameSiteLaxMode
-	secureCookie := !p.cfg.AllowInsecureCookies
-	if p.cfg.AllowFormPost {
-		sameSite = http.SameSiteNoneMode
-		secureCookie = true
-	}
+	cookieName, cookiePath, secureCookie, sameSite := p.stateCookieConfig(r)
 	// #nosec G124 -- Secure defaults to true and is disabled only via explicit AllowInsecureCookies
 	http.SetCookie(w, &http.Cookie{
-		Name:     OIDCStateCookieName,
+		Name:     cookieName,
 		Value:    cookieBinding,
-		Path:     "/api/v1/auth/oidc",
+		Path:     cookiePath,
 		MaxAge:   int(p.stateTTL.Seconds()),
 		Expires:  p.nowFn().Add(p.stateTTL),
 		HttpOnly: true,
@@ -500,12 +499,39 @@ func (p *OIDCProvider) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, authURL.String(), http.StatusFound)
 }
 
-func (p *OIDCProvider) clearOIDCStateCookie(w http.ResponseWriter) {
-	clearSameSite := http.SameSiteLaxMode
-	clearSecure := !p.cfg.AllowInsecureCookies
+func (p *OIDCProvider) requestIsHTTPS(r *http.Request) bool {
+	if p.isHTTPS != nil {
+		return p.isHTTPS(r)
+	}
+	return r != nil && r.TLS != nil
+}
+
+func (p *OIDCProvider) stateCookieConfig(r *http.Request) (name, path string, secure bool, sameSite http.SameSite) {
+	sameSite = http.SameSiteLaxMode
+	secure = !p.cfg.AllowInsecureCookies
 	if p.cfg.AllowFormPost {
-		clearSameSite = http.SameSiteNoneMode
-		clearSecure = true
+		sameSite = http.SameSiteNoneMode
+		secure = true
+	}
+	if secure && p.requestIsHTTPS(r) {
+		return HostOIDCStateCookieName, "/", true, sameSite
+	}
+	return OIDCStateCookieName, "/api/v1/auth/oidc", secure, sameSite
+}
+
+func (p *OIDCProvider) clearOIDCStateCookie(w http.ResponseWriter, r *http.Request) {
+	_, _, clearSecure, clearSameSite := p.stateCookieConfig(r)
+	if clearSecure && p.requestIsHTTPS(r) {
+		http.SetCookie(w, &http.Cookie{
+			Name:     HostOIDCStateCookieName,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			Expires:  time.Unix(0, 0).UTC(),
+			HttpOnly: true,
+			Secure:   true,
+			SameSite: clearSameSite,
+		})
 	}
 	// #nosec G124 -- Secure defaults to true and is disabled only via explicit AllowInsecureCookies
 	http.SetCookie(w, &http.Cookie{
@@ -553,7 +579,7 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if errCode := sanitizeOIDCErrorCode(params.Get("error")); errCode != "" {
-		p.clearOIDCStateCookie(w)
+		p.clearOIDCStateCookie(w, r)
 		writeProblemReq(w, r, http.StatusUnauthorized, "oidc_provider_error", fmt.Sprintf("OIDC provider error: %s", errCode))
 		return
 	}
@@ -566,9 +592,10 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Clear the single-use OIDC state binding cookie only after verifying state/code presence.
-	p.clearOIDCStateCookie(w)
+	p.clearOIDCStateCookie(w, r)
 
-	stateCookie, cookieErr := r.Cookie(OIDCStateCookieName)
+	wantCookieName, _, _, _ := p.stateCookieConfig(r)
+	stateCookie, cookieErr := r.Cookie(wantCookieName)
 	if cookieErr != nil || strings.TrimSpace(stateCookie.Value) == "" {
 		writeProblemReq(w, r, http.StatusBadRequest, "oidc_csrf", "missing OIDC state binding cookie")
 		return
@@ -1124,17 +1151,21 @@ func (p *OIDCProvider) verifyIDToken(ctx context.Context, doc *oidcDiscoveryDoc,
 	signingInput := parts[0] + "." + parts[1]
 
 	switch hdr.Alg {
-	case "RS256":
+	case "RS256", "RS384", "RS512", "PS256", "PS384", "PS512":
 		if err := p.verifyJWKS(ctx, doc.JWKSURI, "RSA", hdr.Alg, hdr.Kid, signingInput, sigBytes); err != nil {
 			return nil, err
 		}
-	case "ES256":
+	case "ES256", "ES384", "ES512":
 		if err := p.verifyJWKS(ctx, doc.JWKSURI, "EC", hdr.Alg, hdr.Kid, signingInput, sigBytes); err != nil {
+			return nil, err
+		}
+	case "EdDSA":
+		if err := p.verifyJWKS(ctx, doc.JWKSURI, "OKP", hdr.Alg, hdr.Kid, signingInput, sigBytes); err != nil {
 			return nil, err
 		}
 	case "HS256":
 		if !p.cfg.AllowHS256 {
-			return nil, errors.New("HS256 id_token is disabled by default (asymmetric RS256/ES256 required)")
+			return nil, errors.New("HS256 id_token is disabled by default (asymmetric JWS required)")
 		}
 		if p.cfg.ClientSecret == "" {
 			return nil, errors.New("HS256 id_token requires client_secret")
@@ -1163,8 +1194,29 @@ func (p *OIDCProvider) verifyIDToken(ctx context.Context, doc *oidcDiscoveryDoc,
 	return &claims, nil
 }
 
+func hashForJWSAlg(alg string, signingInput []byte) (crypto.Hash, []byte, error) {
+	switch alg {
+	case "RS256", "PS256", "ES256":
+		sum := sha256.Sum256(signingInput)
+		return crypto.SHA256, sum[:], nil
+	case "RS384", "PS384", "ES384":
+		sum := sha512.Sum384(signingInput)
+		return crypto.SHA384, sum[:], nil
+	case "RS512", "PS512", "ES512":
+		sum := sha512.Sum512(signingInput)
+		return crypto.SHA512, sum[:], nil
+	case "EdDSA":
+		return 0, signingInput, nil
+	default:
+		return 0, nil, fmt.Errorf("unsupported JWS algorithm %q", alg)
+	}
+}
+
 func (p *OIDCProvider) verifyJWKS(ctx context.Context, jwksURI, kty, alg, kid, signingInput string, sigBytes []byte) error {
-	digest := sha256.Sum256([]byte(signingInput))
+	hashAlg, digest, err := hashForJWSAlg(alg, []byte(signingInput))
+	if err != nil {
+		return err
+	}
 	tryVerify := func(keys []oidcJWK) (bool, error) {
 		candidates := matchJWKs(keys, kty, alg, kid)
 		if len(candidates) == 0 {
@@ -1179,21 +1231,38 @@ func (p *OIDCProvider) verifyJWKS(ctx context.Context, jwksURI, kty, alg, kid, s
 					lastErr = err
 					continue
 				}
-				if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sigBytes); err != nil {
-					lastErr = fmt.Errorf("invalid RS256 signature: %w", err)
-					continue
+				if strings.HasPrefix(alg, "PS") {
+					if err := rsa.VerifyPSS(pub, hashAlg, digest, sigBytes, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto, Hash: hashAlg}); err != nil {
+						lastErr = fmt.Errorf("invalid %s signature: %w", alg, err)
+						continue
+					}
+				} else {
+					if err := rsa.VerifyPKCS1v15(pub, hashAlg, digest, sigBytes); err != nil {
+						lastErr = fmt.Errorf("invalid %s signature: %w", alg, err)
+						continue
+					}
 				}
 				return true, nil
 			case "EC":
-				pub, err := parseECP256PublicKey(jwk)
+				pub, coordLen, err := parseECPublicKeyForAlg(jwk, alg)
 				if err != nil {
 					lastErr = err
 					continue
 				}
-				if verifyES256Signature(pub, digest[:], sigBytes) {
+				if verifyECDSASignature(pub, digest, sigBytes, coordLen) {
 					return true, nil
 				}
-				lastErr = errors.New("invalid ES256 signature")
+				lastErr = fmt.Errorf("invalid %s signature", alg)
+			case "OKP":
+				pub, err := parseEd25519PublicKey(jwk)
+				if err != nil {
+					lastErr = err
+					continue
+				}
+				if len(sigBytes) == ed25519.SignatureSize && ed25519.Verify(pub, digest, sigBytes) {
+					return true, nil
+				}
+				lastErr = errors.New("invalid EdDSA signature")
 			}
 		}
 		return true, lastErr
@@ -1405,40 +1474,69 @@ func parseRSAPublicKey(jwk oidcJWK) (*rsa.PublicKey, error) {
 	return &rsa.PublicKey{N: nBig, E: int(eVal)}, nil
 }
 
-func parseECP256PublicKey(jwk oidcJWK) (*ecdsa.PublicKey, error) {
-	if jwk.Crv != "P-256" {
-		return nil, fmt.Errorf("unsupported EC curve %q", jwk.Crv)
+func parseECPublicKeyForAlg(jwk oidcJWK, alg string) (*ecdsa.PublicKey, int, error) {
+	var (
+		wantCrv  string
+		curve    elliptic.Curve
+		coordLen int
+	)
+	switch alg {
+	case "ES256":
+		wantCrv, curve, coordLen = "P-256", elliptic.P256(), 32
+	case "ES384":
+		wantCrv, curve, coordLen = "P-384", elliptic.P384(), 48
+	case "ES512":
+		wantCrv, curve, coordLen = "P-521", elliptic.P521(), 66
+	default:
+		return nil, 0, fmt.Errorf("unsupported EC JWS algorithm %q", alg)
+	}
+	if jwk.Crv != wantCrv {
+		return nil, 0, fmt.Errorf("EC JWK curve %q does not match %s (want %s)", jwk.Crv, alg, wantCrv)
 	}
 	xBytes, err := base64.RawURLEncoding.DecodeString(jwk.X)
 	if err != nil {
-		return nil, fmt.Errorf("decode EC JWK x: %w", err)
+		return nil, 0, fmt.Errorf("decode EC JWK x: %w", err)
 	}
 	yBytes, err := base64.RawURLEncoding.DecodeString(jwk.Y)
 	if err != nil {
-		return nil, fmt.Errorf("decode EC JWK y: %w", err)
+		return nil, 0, fmt.Errorf("decode EC JWK y: %w", err)
 	}
-	if len(xBytes) == 0 || len(xBytes) > 32 || len(yBytes) == 0 || len(yBytes) > 32 {
-		return nil, errors.New("invalid P-256 coordinate length")
+	if len(xBytes) == 0 || len(xBytes) > coordLen || len(yBytes) == 0 || len(yBytes) > coordLen {
+		return nil, 0, fmt.Errorf("invalid %s coordinate length", wantCrv)
 	}
-	uncompressed := make([]byte, 65)
+	uncompressed := make([]byte, 1+2*coordLen)
 	uncompressed[0] = 0x04
-	copy(uncompressed[1+32-len(xBytes):33], xBytes)
-	copy(uncompressed[33+32-len(yBytes):65], yBytes)
-	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed)
+	copy(uncompressed[1+coordLen-len(xBytes):1+coordLen], xBytes)
+	copy(uncompressed[1+2*coordLen-len(yBytes):], yBytes)
+	pub, err := ecdsa.ParseUncompressedPublicKey(curve, uncompressed)
 	if err != nil {
-		return nil, fmt.Errorf("invalid P-256 public key point: %w", err)
+		return nil, 0, fmt.Errorf("invalid %s public key point: %w", wantCrv, err)
 	}
-	return pub, nil
+	return pub, coordLen, nil
 }
 
-func verifyES256Signature(pub *ecdsa.PublicKey, digest, sigBytes []byte) bool {
-	// RFC 7518 Section 3.4: JWS ES256 signature is 64-byte raw R || S.
-	if len(sigBytes) != 64 {
+func verifyECDSASignature(pub *ecdsa.PublicKey, digest, sigBytes []byte, coordLen int) bool {
+	// RFC 7518 Section 3.4: JWS ECDSA signature is raw R || S, each padded to coordLen bytes.
+	if len(sigBytes) != 2*coordLen {
 		return false
 	}
-	r := new(big.Int).SetBytes(sigBytes[:32])
-	s := new(big.Int).SetBytes(sigBytes[32:])
+	r := new(big.Int).SetBytes(sigBytes[:coordLen])
+	s := new(big.Int).SetBytes(sigBytes[coordLen:])
 	return ecdsa.Verify(pub, digest, r, s)
+}
+
+func parseEd25519PublicKey(jwk oidcJWK) (ed25519.PublicKey, error) {
+	if jwk.Crv != "Ed25519" {
+		return nil, fmt.Errorf("unsupported OKP curve %q", jwk.Crv)
+	}
+	xBytes, err := base64.RawURLEncoding.DecodeString(jwk.X)
+	if err != nil {
+		return nil, fmt.Errorf("decode OKP JWK x: %w", err)
+	}
+	if len(xBytes) != ed25519.PublicKeySize {
+		return nil, errors.New("invalid Ed25519 public key length")
+	}
+	return ed25519.PublicKey(xBytes), nil
 }
 
 func extractOIDCUsername(claims *oidcIDTokenClaims) string {

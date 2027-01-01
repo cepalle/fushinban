@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/cepalle/fushinban/internal/catalog"
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/extcmd"
 	"github.com/cepalle/fushinban/internal/memlimit"
 	"github.com/cepalle/fushinban/internal/store"
 )
@@ -261,7 +263,28 @@ func validateLivestatusQuery(q parsedQuery) error {
 	if err := validateFilterFields(q.table, schema, q.filters); err != nil {
 		return err
 	}
-	return validateFilterFields(q.table, schema, q.stats)
+	if err := validateFilterFields(q.table, schema, q.stats); err != nil {
+		return err
+	}
+	if len(q.waitConditions) > 0 {
+		waitTable := q.table
+		if q.waitObject != "" {
+			_, svcDesc, hasSvc := strings.Cut(q.waitObject, ";")
+			if hasSvc && strings.TrimSpace(svcDesc) != "" {
+				waitTable = "services"
+			} else {
+				waitTable = "hosts"
+			}
+		}
+		waitSchema := validTableColumns[waitTable]
+		if waitSchema == nil {
+			waitSchema = schema
+		}
+		if err := validateFilterFields(waitTable, waitSchema, q.waitConditions); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func queryHostsTable(ctx context.Context, st QueryStore, q parsedQuery, redactViewer bool, col *recordCollector) ([]string, error) {
@@ -482,6 +505,62 @@ func queryStatusTable(ctx context.Context, st QueryStore, col *recordCollector) 
 	if err != nil {
 		return nil, err
 	}
+	if !col.scope.Unrestricted() {
+		hosts, hErr := st.ListHosts(ctx, store.HostFilter{
+			AllowedHosts:   col.scope.Hosts(),
+			Limit:          col.maxRows + 1,
+			OmitLongOutput: true,
+		})
+		if hErr != nil {
+			return nil, hErr
+		}
+		if len(hosts) > col.maxRows {
+			return nil, errTooManyRows(col.maxRows)
+		}
+		svcs, sErr := st.ListServices(ctx, store.ServiceFilter{
+			AllowedHosts:    col.scope.Hosts(),
+			AllowedServices: col.scope.Services(),
+			Limit:           col.maxRows + 1,
+			OmitLongOutput:  true,
+		})
+		if sErr != nil {
+			return nil, sErr
+		}
+		if len(svcs) > col.maxRows {
+			return nil, errTooManyRows(col.maxRows)
+		}
+		ov.TotalHosts = len(hosts)
+		ov.TotalServices = len(svcs)
+		ov.RootProblems = 0
+		ov.ImpactedNodes = 0
+		ov.UnhandledProblems = 0
+		ov.BPRuleServices = 0
+		for _, h := range hosts {
+			if h.IsProblem {
+				ov.RootProblems++
+				if !h.Acknowledged && !h.InDowntime {
+					ov.UnhandledProblems++
+				}
+			}
+			if h.IsImpact {
+				ov.ImpactedNodes++
+			}
+		}
+		for _, svc := range svcs {
+			if svc.BPRule != "" {
+				ov.BPRuleServices++
+			}
+			if svc.IsProblem {
+				ov.RootProblems++
+				if !svc.Acknowledged && !svc.InDowntime {
+					ov.UnhandledProblems++
+				}
+			}
+			if svc.IsImpact {
+				ov.ImpactedNodes++
+			}
+		}
+	}
 	daemons, err := st.ListDaemons(ctx)
 	if err != nil {
 		return nil, err
@@ -638,6 +717,62 @@ func projectTableResult(ctx context.Context, baseRes Result, q parsedQuery, defa
 	return baseRes, nil
 }
 
+// authorizeLivestatusCommand verifies that a contact-scoped Livestatus caller is allowed
+// to submit cmd, resolving target hosts/services for reference-only comment/downtime commands.
+func authorizeLivestatusCommand(ctx context.Context, st QueryStore, scope *catalog.Scope, cmd *domain.ExternalCommand) error {
+	if scope.Unrestricted() {
+		return nil
+	}
+	if st != nil {
+		switch cmd.Kind {
+		case domain.CmdDeleteComment:
+			comments, err := st.ListComments(ctx, cmd.HostName, cmd.ServiceDesc)
+			if err != nil {
+				return err
+			}
+			i := slices.IndexFunc(comments, func(c domain.Comment) bool {
+				return domain.Designates(cmd.TargetID, c.ID, c.Number())
+			})
+			if i < 0 {
+				return &QueryError{Code: http.StatusForbidden, Message: "target is outside your contact scope"}
+			}
+			cmd.ObjectType, cmd.HostName, cmd.ServiceDesc = comments[i].ObjectType, comments[i].HostName, comments[i].ServiceDesc
+		case domain.CmdCancelDowntime:
+			downtimes, err := st.ListDowntimes(ctx, cmd.HostName, cmd.ServiceDesc, false)
+			if err != nil {
+				return err
+			}
+			i := slices.IndexFunc(downtimes, func(d domain.Downtime) bool {
+				return domain.Designates(cmd.TargetID, d.ID, d.Number())
+			})
+			if i < 0 {
+				return &QueryError{Code: http.StatusForbidden, Message: "target is outside your contact scope"}
+			}
+			cmd.ObjectType, cmd.HostName, cmd.ServiceDesc = downtimes[i].ObjectType, downtimes[i].HostName, downtimes[i].ServiceDesc
+		case domain.CmdCancelContactDowntime:
+			cdtSt, ok := any(st).(store.ContactDowntimeStore)
+			if !ok || scope.Contact() == "" {
+				return &QueryError{Code: http.StatusForbidden, Message: "target is outside your contact scope"}
+			}
+			own, err := cdtSt.ListContactDowntimes(ctx, scope.Contact(), false)
+			if err != nil {
+				return err
+			}
+			if !slices.ContainsFunc(own, func(d domain.ContactDowntime) bool {
+				return domain.Designates(cmd.TargetID, d.ID, d.Number())
+			}) {
+				return &QueryError{Code: http.StatusForbidden, Message: "target is outside your contact scope"}
+			}
+			return nil
+		default:
+		}
+	}
+	if !scope.AllowsCommand(*cmd) {
+		return &QueryError{Code: http.StatusForbidden, Message: "target is outside your contact scope"}
+	}
+	return nil
+}
+
 // ExecuteWithOptions evaluates a MK-Livestatus query or COMMAND with optional caller-role redaction.
 func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts ExecuteOptions) (Result, error) {
 	start := time.Now()
@@ -646,12 +781,48 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 		return Result{}, err
 	}
 	role := strings.ToLower(strings.TrimSpace(opts.Role))
+
+	loadCatalog := sync.OnceValues(func() (*catalog.Catalog, error) {
+		if cp, ok := st.(CatalogProvider); ok {
+			return cp.Catalog(ctx)
+		}
+		return nil, nil
+	})
+
+	// Resolve AuthUser and contact scope BEFORE executing COMMAND lines so TCP/Unix/HTTP
+	// Livestatus callers cannot bypass contact scoping or spoof AuthUser on COMMANDs.
+	if pinned := strings.TrimSpace(opts.AuthUser); pinned != "" {
+		if q.authUser != "" && !strings.EqualFold(q.authUser, pinned) {
+			return Result{}, &QueryError{Code: http.StatusForbidden, Message: "AuthUser cannot name another contact than yours"}
+		}
+		q.authUser = pinned
+	}
+	scope := catalog.Everything()
+	if q.authUser != "" {
+		cat, catErr := loadCatalog()
+		if catErr != nil {
+			return Result{}, catErr
+		}
+		scope = cat.ScopeFor(q.authUser)
+	}
+
 	if q.commandLine != "" {
 		if role != "admin" && role != "operator" {
 			return Result{}, &QueryError{Code: http.StatusForbidden, Message: "COMMAND requires admin or operator role"}
 		}
 		if opts.CommandExecutor == nil {
 			return Result{}, &QueryError{Code: http.StatusNotImplemented, Message: "COMMAND execution is not configured"}
+		}
+		parsedCmd, parseErr := extcmd.ParseExternalCommand(q.commandLine, "")
+		if parseErr != nil {
+			return Result{}, badQuery("COMMAND failed: %v", parseErr)
+		}
+		norm := parsedCmd.Normalize()
+		if (norm.Kind == domain.CmdChangeAttribute || norm.Kind == domain.CmdChangeModifiedAttributes || norm.ForArbiter()) && role != "admin" {
+			return Result{}, &QueryError{Code: http.StatusForbidden, Message: "this command requires the admin role"}
+		}
+		if err := authorizeLivestatusCommand(ctx, st, scope, &norm); err != nil {
+			return Result{}, err
 		}
 		if err := opts.CommandExecutor(ctx, q.commandLine, role); err != nil {
 			if refused, ok := errors.AsType[*QueryError](err); ok {
@@ -697,27 +868,8 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 		statsGroupKeys: make(map[string][]any),
 		maxLogRows:     maxLogs,
 		maxRows:        maxScanRows(),
-		scope:          catalog.Everything(),
-		catalog: sync.OnceValues(func() (*catalog.Catalog, error) {
-			if cp, ok := st.(CatalogProvider); ok {
-				return cp.Catalog(ctx)
-			}
-			return nil, nil
-		}),
-	}
-
-	if pinned := strings.TrimSpace(opts.AuthUser); pinned != "" {
-		if q.authUser != "" && !strings.EqualFold(q.authUser, pinned) {
-			return Result{}, &QueryError{Code: http.StatusForbidden, Message: "AuthUser cannot name another contact than yours"}
-		}
-		q.authUser = pinned
-	}
-	if q.authUser != "" {
-		cat, err := col.catalog()
-		if err != nil {
-			return Result{}, err
-		}
-		col.scope = cat.ScopeFor(q.authUser)
+		scope:          scope,
+		catalog:        loadCatalog,
 	}
 
 	if q.hasWait {
@@ -743,7 +895,7 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 	case "status":
 		defaultCols, err = queryStatusTable(ctx, st, col)
 	case "log":
-		defaultCols, err = queryLogTable(ctx, st, q, redactViewer, col)
+		defaultCols, err = queryLogTable(ctx, st, q, role, redactViewer, col)
 	case "daemons":
 		defaultCols, err = queryDaemonsTable(ctx, st, col)
 	case "contacts":

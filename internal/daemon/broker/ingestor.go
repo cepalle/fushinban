@@ -102,7 +102,7 @@ func (d *Daemon) signalSchedulersChanged() {
 
 func (d *Daemon) ingestHolder() string {
 	if h := strings.TrimSpace(d.opts.Name); h != "" {
-		return h
+		return h + ":" + d.instanceID
 	}
 	return d.instanceID
 }

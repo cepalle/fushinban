@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"slices"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/cepalle/fushinban/internal/redact"
@@ -175,7 +176,11 @@ func (c *Codec) RecordSample(familyKey, plaintext string) (samples [][]byte, sho
 		return nil, false
 	}
 	if len(redacted) > DefaultMaxRawDictBytes {
-		redacted = redacted[:DefaultMaxRawDictBytes]
+		cut := DefaultMaxRawDictBytes
+		for cut > 0 && !utf8.RuneStart(redacted[cut]) {
+			cut--
+		}
+		redacted = redacted[:cut]
 	}
 
 	sum := sha256.Sum256(unsafe.Slice(unsafe.StringData(redacted), len(redacted)))

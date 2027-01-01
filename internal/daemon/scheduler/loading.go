@@ -455,6 +455,7 @@ func (d *Daemon) pruneAnnotationsLocked(keep func(checkKey) bool) {
 	for id, dt := range d.downtimes {
 		if !keep(downtimeKey(&dt)) {
 			delete(d.downtimes, id)
+			d.downtimesDirty = true
 		}
 	}
 	for id, ack := range d.acks {

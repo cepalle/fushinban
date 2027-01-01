@@ -377,6 +377,24 @@ func (j *alertJournal) compactLocked(extra []journalRecord) error {
 	return nil
 }
 
+// readAll returns the folded latest state of all alerts currently stored in the journal
+// without disrupting the file offset for subsequent appends.
+func (j *alertJournal) readAll() ([]journalRecord, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.f == nil {
+		return nil, os.ErrClosed
+	}
+	if _, err := j.f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	records, _, err := readJournal(j.f)
+	if _, seekErr := j.f.Seek(0, io.SeekEnd); seekErr != nil && err == nil {
+		err = seekErr
+	}
+	return records, err
+}
+
 // clear empties the journal once the shared register holds everything.
 func (j *alertJournal) clear() error {
 	j.mu.Lock()

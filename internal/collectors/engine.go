@@ -8,14 +8,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"os"
 	"path"
-	"regexp"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"uuid"
 
@@ -62,18 +64,117 @@ type SourceCollector interface {
 	Collect(ctx context.Context, src domain.CollectorSource, creds Credentials) ([]CollectedAsset, error)
 }
 
+const maxCredentialsFileBytes = 256 << 10 // 256 KiB
+
+type registryProvider interface {
+	registry() *Registry
+}
+
 // Registry maps source_type strings to their concrete SourceCollector implementations.
 type Registry struct {
-	HTTPClient *http.Client
-	Policy     netguard.Policy
-	Custom     map[string]SourceCollector
+	HTTPClient     *http.Client
+	Policy         netguard.Policy
+	Custom         map[string]SourceCollector
+	CredentialsDir string // root directory confining local credentials_file reads (fail-closed when empty)
+	AllowedCSVDir  string // root directory confining local csv source file reads (fail-closed when empty)
+
+	policySet         bool
+	mu                sync.Mutex
+	strictTransport   *http.Transport
+	strictPolicy      netguard.Policy
+	insecureTransport *http.Transport
+	insecurePolicy    netguard.Policy
 }
 
 // NewDefaultRegistry returns a Registry using strict SSRF-safe defaults.
 func NewDefaultRegistry(policy netguard.Policy) *Registry {
 	return &Registry{
-		Policy: policy,
-		Custom: make(map[string]SourceCollector),
+		Policy:    policy,
+		Custom:    make(map[string]SourceCollector),
+		policySet: true,
+	}
+}
+
+func isZeroPolicy(p netguard.Policy) bool {
+	return !p.AllowLoopback && !p.AllowPrivate && !p.AllowLinkLocal &&
+		len(p.AllowedCIDRs) == 0 && len(p.DeniedCIDRs) == 0 &&
+		len(p.AllowedSchemes) == 0 && !p.RequireHTTPS &&
+		p.MaxRedirects == 0 && !p.DisableRedirects &&
+		p.DialTimeout == 0 && p.KeepAlive == 0
+}
+
+func policyEqual(a, b netguard.Policy) bool {
+	return a.AllowLoopback == b.AllowLoopback &&
+		a.AllowPrivate == b.AllowPrivate &&
+		a.AllowLinkLocal == b.AllowLinkLocal &&
+		a.RequireHTTPS == b.RequireHTTPS &&
+		a.MaxRedirects == b.MaxRedirects &&
+		a.DisableRedirects == b.DisableRedirects &&
+		a.DialTimeout == b.DialTimeout &&
+		a.KeepAlive == b.KeepAlive &&
+		slices.Equal(a.AllowedCIDRs, b.AllowedCIDRs) &&
+		slices.Equal(a.DeniedCIDRs, b.DeniedCIDRs) &&
+		slices.Equal(a.AllowedSchemes, b.AllowedSchemes)
+}
+
+func clonePolicy(p netguard.Policy) netguard.Policy {
+	cp := p
+	cp.AllowedCIDRs = slices.Clone(p.AllowedCIDRs)
+	cp.DeniedCIDRs = slices.Clone(p.DeniedCIDRs)
+	cp.AllowedSchemes = slices.Clone(p.AllowedSchemes)
+	return cp
+}
+
+func (r *Registry) effectivePolicy() netguard.Policy {
+	if r == nil {
+		return netguard.DefaultStrictPolicy()
+	}
+	if r.policySet || !isZeroPolicy(r.Policy) {
+		return r.Policy
+	}
+	return netguard.DefaultStrictPolicy()
+}
+
+func (r *Registry) sharedTransport(pol netguard.Policy, insecure bool) *http.Transport {
+	if r == nil {
+		return netguard.NewTransport(pol, insecure)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if insecure {
+		if r.insecureTransport != nil && policyEqual(r.insecurePolicy, pol) {
+			return r.insecureTransport
+		}
+		if r.insecureTransport != nil {
+			r.insecureTransport.CloseIdleConnections()
+		}
+		r.insecureTransport = netguard.NewTransport(pol, true)
+		r.insecurePolicy = clonePolicy(pol)
+		return r.insecureTransport
+	}
+	if r.strictTransport != nil && policyEqual(r.strictPolicy, pol) {
+		return r.strictTransport
+	}
+	if r.strictTransport != nil {
+		r.strictTransport.CloseIdleConnections()
+	}
+	r.strictTransport = netguard.NewTransport(pol, false)
+	r.strictPolicy = clonePolicy(pol)
+	return r.strictTransport
+}
+
+// Close releases idle HTTP connections on pooled transports owned by the Registry.
+func (r *Registry) Close() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.strictTransport != nil {
+		r.strictTransport.CloseIdleConnections()
+	}
+	if r.insecureTransport != nil {
+		r.insecureTransport.CloseIdleConnections()
 	}
 }
 
@@ -81,11 +182,8 @@ func (r *Registry) httpClient(insecure bool) *http.Client {
 	if r != nil && r.HTTPClient != nil {
 		return r.HTTPClient
 	}
-	pol := netguard.DefaultStrictPolicy()
-	if r != nil && (r.Policy.AllowLoopback || r.Policy.AllowPrivate || len(r.Policy.AllowedCIDRs) > 0) {
-		pol = r.Policy
-	}
-	tr := netguard.NewTransport(pol, insecure)
+	pol := r.effectivePolicy()
+	tr := r.sharedTransport(pol, insecure)
 	return netguard.NewHTTPClientWithTransport(pol, tr, 30*time.Second)
 }
 
@@ -117,14 +215,120 @@ func (r *Registry) For(sourceType string) (SourceCollector, error) {
 	}
 }
 
+func isUNCOrDevicePath(raw string) bool {
+	if len(raw) < 2 {
+		return false
+	}
+	return (raw[0] == '\\' || raw[0] == '/') && (raw[1] == '\\' || raw[1] == '/')
+}
+
+// readConfinedFile opens filePath strictly confined inside rootDir via os.OpenRoot,
+// rejecting symlinks/traversals escaping rootDir and capping the read to maxBytes.
+// Fails closed when rootDir is empty.
+func readConfinedFile(rootDir, filePath string, maxBytes int64, kind string) ([]byte, error) {
+	rootTrim := strings.TrimSpace(rootDir)
+	if rootTrim == "" {
+		return nil, fmt.Errorf("%s local file reads disabled: allowed root directory is not configured", kind)
+	}
+	rawPath := strings.TrimSpace(filePath)
+	if rawPath == "" {
+		return nil, fmt.Errorf("%s path is empty", kind)
+	}
+	if isUNCOrDevicePath(rawPath) {
+		return nil, fmt.Errorf("%s path %q rejected: UNC or device path", kind, rawPath)
+	}
+	cleaned := filepath.FromSlash(rawPath)
+	if isUNCOrDevicePath(cleaned) {
+		return nil, fmt.Errorf("%s path %q rejected: UNC or device path", kind, rawPath)
+	}
+
+	rootAbs, err := filepath.Abs(rootTrim)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %s root: %w", kind, err)
+	}
+	rootCanonical, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %s root: %w", kind, err)
+	}
+	rootCanonical = filepath.Clean(rootCanonical)
+
+	var rel string
+	if filepath.IsAbs(cleaned) {
+		// Reject mismatched volume/drive letters up front before touching the filesystem.
+		if vol := filepath.VolumeName(cleaned); !strings.EqualFold(vol, filepath.VolumeName(rootAbs)) &&
+			!strings.EqualFold(vol, filepath.VolumeName(rootCanonical)) {
+			return nil, fmt.Errorf("%s path %q escapes root directory %q", kind, rawPath, rootCanonical)
+		}
+		var rErr error
+		rel, rErr = filepath.Rel(rootCanonical, filepath.Clean(cleaned))
+		if rErr != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			rel, rErr = filepath.Rel(rootAbs, filepath.Clean(cleaned))
+		}
+		if rErr != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("%s path %q escapes root directory %q", kind, rawPath, rootCanonical)
+		}
+	} else {
+		rel = filepath.Clean(cleaned)
+		if rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("%s path %q escapes root directory %q", kind, rawPath, rootCanonical)
+		}
+	}
+
+	root, err := os.OpenRoot(rootCanonical)
+	if err != nil {
+		return nil, fmt.Errorf("open %s root %q: %w", kind, rootCanonical, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, fmt.Errorf("open %s %q: %w", kind, rawPath, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if info, statErr := f.Stat(); statErr == nil {
+		if info.IsDir() {
+			return nil, fmt.Errorf("%s path %q is a directory", kind, rawPath)
+		}
+		if info.Size() > maxBytes {
+			return nil, fmt.Errorf("%s file %q exceeds maximum size of %d bytes", kind, rawPath, maxBytes)
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s %q: %w", kind, rawPath, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s file %q exceeds maximum size of %d bytes", kind, rawPath, maxBytes)
+	}
+	return data, nil
+}
+
 // LoadCredentials reads credentials referenced by CredentialsEnv or CredentialsFile.
+// Local CredentialsFile reads fail closed unless a confined directory is supplied via
+// LoadCredentialsInDir or Registry.LoadCredentials.
 func LoadCredentials(src domain.CollectorSource) (Credentials, error) {
+	return LoadCredentialsInDir(src, "")
+}
+
+// LoadCredentials reads credentials for src using r.CredentialsDir to confine CredentialsFile.
+func (r *Registry) LoadCredentials(src domain.CollectorSource) (Credentials, error) {
+	dir := ""
+	if r != nil {
+		dir = r.CredentialsDir
+	}
+	return LoadCredentialsInDir(src, dir)
+}
+
+// LoadCredentialsInDir reads credentials referenced by CredentialsEnv or CredentialsFile,
+// confining any CredentialsFile path inside credentialsDir via os.OpenRoot (fail-closed if empty).
+func LoadCredentialsInDir(src domain.CollectorSource, credentialsDir string) (Credentials, error) {
 	var raw string
 	if envName := strings.TrimSpace(src.CredentialsEnv); envName != "" {
 		raw = strings.TrimSpace(os.Getenv(envName))
 	}
 	if raw == "" && strings.TrimSpace(src.CredentialsFile) != "" {
-		b, err := os.ReadFile(strings.TrimSpace(src.CredentialsFile)) // #nosec G304 -- operator-configured credentials_file path
+		b, err := readConfinedFile(credentialsDir, src.CredentialsFile, maxCredentialsFileBytes, "credentials_file")
 		if err != nil {
 			return Credentials{}, fmt.Errorf("read credentials_file: %w", err)
 		}
@@ -187,7 +391,13 @@ func SyncSource(
 	started := time.Now().UTC()
 	runID := "crun-" + uuid.New().String()
 
-	creds, credErr := LoadCredentials(src)
+	credDir := ""
+	if rp, ok := collector.(registryProvider); ok {
+		if reg := rp.registry(); reg != nil {
+			credDir = reg.CredentialsDir
+		}
+	}
+	creds, credErr := LoadCredentialsInDir(src, credDir)
 	if credErr != nil {
 		run := store.CollectorRun{
 			ID: runID, SourceName: src.Name, SourceType: src.SourceType,
@@ -208,8 +418,9 @@ func SyncSource(
 		return SyncOutcome{Run: run}, err
 	}
 
-	// Filter rules if the source restricts which rules apply.
+	// Filter rules if the source restricts which rules apply, and precompile once per sync.
 	rules := filterSourceRules(allRules, src.Rules)
+	ruleMatcher := discovery.CompileRules(rules)
 
 	outPath := strings.TrimSpace(src.OutputFile)
 	if outPath == "" {
@@ -368,7 +579,7 @@ func SyncSource(
 		}
 
 		// Apply discovery rules (including labels, folder, host_pattern, OS, ports, banner).
-		matched := MatchRulesForAsset(asset, rules)
+		matched := matchRulesWithMatcher(asset, ruleMatcher)
 		templates := mergeUnique(asset.Templates, matched.Templates)
 		groups := mergeUnique(asset.Groups, matched.HostGroups)
 		realm := firstNonEmpty(matched.Realm, asset.Realm, src.Realm)
@@ -643,98 +854,32 @@ type RuleMatchResult struct {
 	Realm        string
 }
 
-// MatchRulesForAsset evaluates all Shinken discovery rules against a CollectedAsset,
-// supporting ports, banners, OS, labels/tags, VMware/cloud folder, and host_pattern.
+// MatchRulesForAsset evaluates all Shinken discovery rules against a CollectedAsset
+// using the unified discovery.RuleMatcher (OR port semantics, precompiled regexes,
+// PortsPattern, IsUp, CreationType, OS, NotOS, banner, labels/tags, folder, and host_pattern).
 func MatchRulesForAsset(asset CollectedAsset, rules []domain.DiscoveryRule) RuleMatchResult {
-	var out RuleMatchResult
-	openPorts := make(map[int]bool, len(asset.OpenPorts))
-	for _, p := range asset.OpenPorts {
-		openPorts[p] = true
-	}
-	osLower := strings.ToLower(asset.OS)
-	bannerLower := strings.ToLower(strings.TrimSpace(strings.Join([]string{asset.OS, asset.Banner, asset.Folder}, " ")))
-	folderLower := strings.ToLower(asset.Folder)
-	assetLabels := collectAssetLabels(asset)
-	labelSet := make(map[string]bool, len(assetLabels))
-	for _, l := range assetLabels {
-		labelSet[strings.ToLower(l)] = true
-	}
+	return matchRulesWithMatcher(asset, discovery.CompileRules(rules))
+}
 
-	for _, r := range rules {
-		if len(r.MatchesPorts) > 0 {
-			allPresent := true
-			for _, p := range r.MatchesPorts {
-				if !openPorts[p] {
-					allPresent = false
-					break
-				}
-			}
-			if !allPresent {
-				continue
-			}
-		}
-		if r.OS != "" && !strings.Contains(osLower, strings.ToLower(strings.TrimSpace(r.OS))) {
-			continue
-		}
-		if r.NotOS != "" && strings.Contains(osLower, strings.ToLower(strings.TrimSpace(r.NotOS))) {
-			continue
-		}
-		if r.MatchesBanner != "" {
-			if re, err := regexp.Compile("(?i)" + r.MatchesBanner); err == nil {
-				if !re.MatchString(bannerLower) {
-					continue
-				}
-			} else if !strings.Contains(bannerLower, strings.ToLower(r.MatchesBanner)) {
-				continue
-			}
-		}
-		if r.MatchesFolder != "" {
-			wantFolder := strings.ToLower(strings.TrimSpace(r.MatchesFolder))
-			if ok, mErr := path.Match(wantFolder, folderLower); (mErr != nil || !ok) && !strings.Contains(folderLower, wantFolder) {
-				continue
-			}
-		}
-		if r.HostPattern != "" {
-			pat := strings.TrimSpace(r.HostPattern)
-			matchedHost := false
-			if ok, mErr := path.Match(strings.ToLower(pat), strings.ToLower(asset.HostName)); mErr == nil && ok {
-				matchedHost = true
-			} else if re, err := regexp.Compile("(?i)" + pat); err == nil && re.MatchString(asset.HostName) {
-				matchedHost = true
-			}
-			if !matchedHost {
-				continue
-			}
-		}
-		if len(r.MatchesLabels) > 0 {
-			okAll := true
-			for _, want := range r.MatchesLabels {
-				if !labelSet[strings.ToLower(strings.TrimSpace(want))] {
-					okAll = false
-					break
-				}
-			}
-			if !okAll {
-				continue
-			}
-		}
-
-		out.MatchedRules = append(out.MatchedRules, r.Name)
-		if r.HostTemplate != "" {
-			out.Templates = append(out.Templates, r.HostTemplate)
-		}
-		out.Templates = append(out.Templates, r.UseTemplates...)
-		out.HostGroups = append(out.HostGroups, r.AddHostGroups...)
-		out.Services = append(out.Services, r.AddServices...)
-		if out.Realm == "" && r.Realm != "" {
-			out.Realm = r.Realm
-		}
+func matchRulesWithMatcher(asset CollectedAsset, matcher *discovery.RuleMatcher) RuleMatchResult {
+	isUp := true
+	banner := strings.TrimSpace(strings.Join([]string{asset.OS, asset.Banner, asset.Folder}, " "))
+	m := matcher.Match(discovery.RuleTarget{
+		HostName:  asset.HostName,
+		OS:        asset.OS,
+		Banner:    banner,
+		Folder:    asset.Folder,
+		OpenPorts: asset.OpenPorts,
+		Labels:    collectAssetLabels(asset),
+		IsUp:      &isUp,
+	})
+	return RuleMatchResult{
+		MatchedRules: m.MatchedRules,
+		Templates:    m.Templates,
+		HostGroups:   m.HostGroups,
+		Services:     m.Services,
+		Realm:        m.Realm,
 	}
-
-	out.Templates = mergeUnique(out.Templates, nil)
-	out.HostGroups = mergeUnique(out.HostGroups, nil)
-	out.Services = mergeUnique(out.Services, nil)
-	return out
 }
 
 func filterSourceRules(all []domain.DiscoveryRule, allow []string) []domain.DiscoveryRule {
@@ -831,9 +976,11 @@ func sanitizeCfgIdent(s string) string {
 	return strings.Trim(sb.String(), "-")
 }
 
+var cfgValReplacer = strings.NewReplacer("\r", "", "\n", " ", ";", "", "#", "", "{", "", "}", "", `\`, "")
+
 func cleanCfgVal(s string) string {
-	repl := strings.NewReplacer("\r", "", "\n", " ", ";", "", "#", "", "{", "", "}", "")
-	return strings.TrimSpace(repl.Replace(s))
+	cleaned := strings.TrimSpace(cfgValReplacer.Replace(s))
+	return strings.ReplaceAll(cleaned, "$", "$$")
 }
 
 func firstNonEmpty(vals ...string) string {

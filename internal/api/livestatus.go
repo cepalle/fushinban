@@ -102,7 +102,7 @@ func queryStoreFor(st livestatus.QueryStore, role string) livestatus.QueryStore 
 
 // livestatusCommandError gives the refusals of a command the status the engine answers with.
 func livestatusCommandError(err error) error {
-	if errors.Is(err, errOutOfScope) {
+	if errors.Is(err, errOutOfScope) || errors.Is(err, errAdminCommand) {
 		return &livestatus.QueryError{Code: http.StatusForbidden, Message: err.Error()}
 	}
 	return err

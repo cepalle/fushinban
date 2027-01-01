@@ -4,11 +4,14 @@ package plugins
 
 import (
 	"bufio"
+	"bytes"
+	"container/list"
 	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,8 +30,10 @@ const (
 	snmpEnterpriseSpecific = 6
 	// snmpTimeWindow is how late a signed message may be (RFC 3414, section 2.2.3).
 	snmpTimeWindow = 150
-	// maxTrapEngines bounds the devices whose clock and keys are remembered.
+	// maxTrapEngines bounds the devices whose clock and anti-replay state are remembered.
 	maxTrapEngines = 20000
+	// maxSeenPerEngine bounds per-engine anti-replay msgID tracking inside the 150s window.
+	maxSeenPerEngine = 512
 )
 
 // ErrTrapRefused is returned for traps that carry no accepted community or user.
@@ -50,33 +55,58 @@ type TrapVariable struct{ OID, Value string }
 // TrapUser is an SNMPv3 user allowed to send traps.
 type TrapUser struct {
 	Name, AuthProto, AuthPass, PrivProto, PrivPass string
+	// EngineID optionally binds this user to one authoritative engineID (-e in snmptrapd.conf).
+	EngineID []byte
 }
 
 // TrapDecoder reads traps, and refuses those of unknown senders. It is safe for concurrent use.
 type TrapDecoder struct {
 	communities []string
-	users       map[string]snmpV3Config
+	users       map[string][]snmpV3Config
 	now         func() time.Time
+	maxEngines  int
 
-	mu      sync.Mutex
-	keys    map[string][]byte // key made from a password, slow to compute
-	engines map[string]trapEngine
+	mu          sync.Mutex
+	keys        map[string][]byte // key made from a password, slow to compute
+	engines     map[string]*list.Element
+	engineOrder *list.List // front = most recently seen, back = least recently seen
 }
 
-// trapEngine is the clock of a device, as its last signed trap told it.
+type trapMsgKey struct {
+	boots int64
+	time  int64
+	msgID int64
+}
+
+// trapEngine is the clock and recent-message anti-replay state of a device.
 type trapEngine struct {
-	boots, time int64
-	seenAt      time.Time
+	key    string
+	boots  int64
+	time   int64
+	seenAt time.Time
+	seen   map[trapMsgKey]struct{}
 }
 
 // NewTrapDecoder accepts versions 1 and 2c with one of the communities, and version 3 from the users.
 func NewTrapDecoder(communities []string, users []TrapUser) (*TrapDecoder, error) {
 	d := &TrapDecoder{
-		communities: communities, users: make(map[string]snmpV3Config, len(users)), now: time.Now,
-		keys: make(map[string][]byte), engines: make(map[string]trapEngine),
+		communities: communities,
+		users:       make(map[string][]snmpV3Config, len(users)),
+		now:         time.Now,
+		maxEngines:  maxTrapEngines,
+		keys:        make(map[string][]byte),
+		engines:     make(map[string]*list.Element),
+		engineOrder: list.New(),
 	}
 	for _, u := range users {
-		cfg := snmpV3Config{User: u.Name, SecLevel: "noAuthNoPriv", AuthPass: u.AuthPass, PrivPass: u.PrivPass, traps: d}
+		cfg := snmpV3Config{
+			User:         u.Name,
+			SecLevel:     "noAuthNoPriv",
+			AuthPass:     u.AuthPass,
+			PrivPass:     u.PrivPass,
+			AuthEngineID: slices.Clone(u.EngineID),
+			traps:        d,
+		}
 		var err error
 		if u.AuthProto != "" {
 			cfg.SecLevel = "authNoPriv"
@@ -93,17 +123,19 @@ func NewTrapDecoder(communities []string, users []TrapUser) (*TrapDecoder, error
 		if err := cfg.validate(); err != nil {
 			return nil, fmt.Errorf("SNMPv3 user %q: %w", u.Name, err)
 		}
-		if _, dup := d.users[u.Name]; dup {
-			return nil, fmt.Errorf("SNMPv3 user %q appears twice", u.Name)
+		for _, existing := range d.users[u.Name] {
+			if bytes.Equal(existing.AuthEngineID, cfg.AuthEngineID) {
+				return nil, fmt.Errorf("SNMPv3 user %q appears twice", u.Name)
+			}
 		}
-		d.users[u.Name] = cfg
+		d.users[u.Name] = append(d.users[u.Name], cfg)
 	}
 	return d, nil
 }
 
 // ReadTrapUsers reads the createUser lines of a snmptrapd.conf file:
 //
-//	createUser name [SHA|SHA256|MD5 "password" [AES|DES "password"]]
+//	createUser [-e engineID] name [SHA|SHA256|MD5 "password" [AES|DES "password"]]
 func ReadTrapUsers(r io.Reader) ([]TrapUser, error) {
 	var users []TrapUser
 	scanner := bufio.NewScanner(r)
@@ -116,14 +148,29 @@ func ReadTrapUsers(r io.Reader) ([]TrapUser, error) {
 			continue
 		}
 		fields = fields[1:]
-		if len(fields) >= 2 && fields[0] == "-e" {
-			fields = fields[2:] // the users are accepted from any device
+		var engineID []byte
+		if len(fields) >= 1 && fields[0] == "-e" {
+			if len(fields) < 2 {
+				return nil, fmt.Errorf("line %d: missing engineID after -e", n)
+			}
+			engineID, err = parseHexEngineID(fields[1])
+			if err != nil || len(engineID) == 0 {
+				return nil, fmt.Errorf("line %d: invalid engineID %q", n, fields[1])
+			}
+			fields = fields[2:]
 		}
 		if len(fields) != 1 && len(fields) != 3 && len(fields) != 5 {
 			return nil, fmt.Errorf("line %d: expected createUser name [method \"password\" [method \"password\"]]", n)
 		}
 		fields = append(fields, "", "", "", "")
-		users = append(users, TrapUser{Name: fields[0], AuthProto: fields[1], AuthPass: fields[2], PrivProto: fields[3], PrivPass: fields[4]})
+		users = append(users, TrapUser{
+			Name:      fields[0],
+			AuthProto: fields[1],
+			AuthPass:  fields[2],
+			PrivProto: fields[3],
+			PrivPass:  fields[4],
+			EngineID:  engineID,
+		})
 	}
 	return users, scanner.Err()
 }
@@ -344,20 +391,44 @@ func trapOf(vars []snmpVarBind) (*Trap, error) {
 	return trap, nil
 }
 
+func (d *TrapDecoder) lookupUser(userName string, engineID []byte) (snmpV3Config, bool, bool) {
+	cfgs, known := d.users[userName]
+	if !known {
+		return snmpV3Config{}, false, false
+	}
+	var wildcard *snmpV3Config
+	for i := range cfgs {
+		if len(cfgs[i].AuthEngineID) == 0 {
+			wildcard = &cfgs[i]
+			continue
+		}
+		if bytes.Equal(cfgs[i].AuthEngineID, engineID) {
+			return cfgs[i], true, true
+		}
+	}
+	if wildcard != nil {
+		return *wildcard, true, true
+	}
+	return snmpV3Config{}, true, false
+}
+
 func (d *TrapDecoder) decodeV3(packet []byte, source netip.Addr) (*Trap, error) {
 	usm, err := readUSM(packet)
 	if err != nil {
 		return nil, err
 	}
-	cfg, known := d.users[usm.UserName]
-	if !known {
+	cfg, userKnown, engineOK := d.lookupUser(usm.UserName, usm.EngineID)
+	if !userKnown {
 		return nil, fmt.Errorf("%w: unknown user", ErrTrapRefused)
+	}
+	if !engineOK {
+		return nil, fmt.Errorf("%w: engineID mismatch for user %q", ErrTrapRefused, usm.UserName)
 	}
 	msg, err := decodeSNMPv3Packet(packet, cfg, true)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrTrapRefused, err)
 	}
-	if cfg.SecLevel != "noAuthNoPriv" && !d.inTimeWindow(&msg.USM) {
+	if cfg.SecLevel != "noAuthNoPriv" && !d.inTimeWindow(&msg.USM, msg.MsgID) {
 		return nil, fmt.Errorf("%w: the message is too old, or was already received", ErrTrapRefused)
 	}
 	trap, err := trapOf(msg.VarBinds)
@@ -387,25 +458,88 @@ func readUSM(packet []byte) (snmpUSMParams, error) {
 	return decodeUSMSecurityParams(raw)
 }
 
-// inTimeWindow refuses old signed messages sent again by someone else.
-func (d *TrapDecoder) inTimeWindow(usm *snmpUSMParams) bool {
+// pruneSeenTrapMsgs drops entries outside the active time window and enforces maxSeenPerEngine.
+func pruneSeenTrapMsgs(eng *trapEngine, minValidTime int64) {
+	for k := range eng.seen {
+		if k.boots < eng.boots || k.time < minValidTime {
+			delete(eng.seen, k)
+		}
+	}
+	for len(eng.seen) >= maxSeenPerEngine {
+		var oldest trapMsgKey
+		first := true
+		for k := range eng.seen {
+			if first || k.boots < oldest.boots || (k.boots == oldest.boots && (k.time < oldest.time || (k.time == oldest.time && k.msgID < oldest.msgID))) {
+				oldest = k
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(eng.seen, oldest)
+	}
+}
+
+// inTimeWindow refuses old or replayed signed messages per RFC 3414 section 2.2.3,
+// tracking seen (boots, time, msgID) inside the 150s window and using bounded LRU
+// eviction across engines so new unknown engines cannot wipe all anti-replay state.
+func (d *TrapDecoder) inTimeWindow(usm *snmpUSMParams, msgID int64) bool {
+	if usm.EngineBoots < 0 || usm.EngineTime < 0 {
+		return false
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	key, now := string(usm.EngineID), d.now()
-	last, known := d.engines[key]
-	if known {
-		expected := last.time + int64(now.Sub(last.seenAt)/time.Second)
-		if usm.EngineBoots < last.boots || (usm.EngineBoots == last.boots && usm.EngineTime < expected-snmpTimeWindow) {
+	msgKey := trapMsgKey{boots: usm.EngineBoots, time: usm.EngineTime, msgID: msgID}
+	if elem, known := d.engines[key]; known {
+		eng := elem.Value.(*trapEngine)
+		expected := eng.time + int64(now.Sub(eng.seenAt)/time.Second)
+		if usm.EngineBoots < eng.boots || (usm.EngineBoots == eng.boots && usm.EngineTime < expected-snmpTimeWindow) {
 			return false
 		}
-		if usm.EngineBoots == last.boots && usm.EngineTime <= last.time {
+		if usm.EngineBoots == eng.boots {
+			if _, dup := eng.seen[msgKey]; dup {
+				return false
+			}
+			if usm.EngineTime > eng.time {
+				eng.time = usm.EngineTime
+				eng.seenAt = now
+			}
+			pruneSeenTrapMsgs(eng, max(eng.time, expected)-snmpTimeWindow)
+			eng.seen[msgKey] = struct{}{}
+			d.engineOrder.MoveToFront(elem)
 			return true
 		}
+		// Authoritative engine rebooted: advance boots/time and reset seen cache.
+		eng.boots = usm.EngineBoots
+		eng.time = usm.EngineTime
+		eng.seenAt = now
+		eng.seen = map[trapMsgKey]struct{}{msgKey: {}}
+		d.engineOrder.MoveToFront(elem)
+		return true
 	}
-	if !known && len(d.engines) >= maxTrapEngines {
-		clear(d.engines)
+
+	limit := d.maxEngines
+	if limit <= 0 {
+		limit = maxTrapEngines
 	}
-	d.engines[key] = trapEngine{boots: usm.EngineBoots, time: usm.EngineTime, seenAt: now}
+	for len(d.engines) >= limit {
+		oldest := d.engineOrder.Back()
+		if oldest == nil {
+			break
+		}
+		d.engineOrder.Remove(oldest)
+		delete(d.engines, oldest.Value.(*trapEngine).key)
+	}
+	eng := &trapEngine{
+		key:    key,
+		boots:  usm.EngineBoots,
+		time:   usm.EngineTime,
+		seenAt: now,
+		seen:   map[trapMsgKey]struct{}{msgKey: {}},
+	}
+	d.engines[key] = d.engineOrder.PushFront(eng)
 	return true
 }
 

@@ -241,16 +241,36 @@ func (s *Store) ListNotificationsKeyset(ctx context.Context, f store.HistoryFilt
 }
 
 func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, details json.RawMessage) error {
+	return s.PutAuditEntry(ctx, domain.AuditEntry{
+		Actor:      actor,
+		Action:     action,
+		Target:     target,
+		Details:    details,
+		OccurredAt: time.Now().UTC(),
+	})
+}
+
+// PutAuditEntry implements store.AuditEntryWriter, preserving entry.OccurredAt when non-zero.
+func (s *Store) PutAuditEntry(ctx context.Context, entry domain.AuditEntry) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
 	s.histMu.Lock()
 	defer s.histMu.Unlock()
-	if len(details) == 0 {
-		details = json.RawMessage(`{}`)
+	if len(entry.Details) == 0 {
+		entry.Details = json.RawMessage(`{}`)
+	}
+	occ := entry.OccurredAt
+	if occ.IsZero() {
+		occ = time.Now().UTC()
 	}
 	s.audit = append(s.audit, domain.AuditEntry{
-		ID: s.nextID.Add(1), Actor: actor, Action: action, Target: target, Details: append(json.RawMessage(nil), details...), OccurredAt: time.Now().UTC(),
+		ID:         s.nextID.Add(1),
+		Actor:      entry.Actor,
+		Action:     entry.Action,
+		Target:     entry.Target,
+		Details:    append(json.RawMessage(nil), entry.Details...),
+		OccurredAt: occ.UTC(),
 	})
 	if s.opts.MaxAuditRows > 0 && len(s.audit) > s.opts.MaxAuditRows {
 		s.audit = trimOldestSlice(s.audit, s.opts.MaxAuditRows)

@@ -16,8 +16,10 @@ import (
 )
 
 func (d *Daemon) updateDirtyGraphHostLocked(name string, h *domain.HostStatus) {
+	hk := hostCheckKey(name)
 	if h == nil {
 		delete(d.dirtyGraphHosts, name)
+		delete(d.suppressedNodes, hk)
 		return
 	}
 	if h.State.IsProblem() || h.IsProblem || h.IsImpact || len(h.SourceProblems) > 0 ||
@@ -29,11 +31,21 @@ func (d *Daemon) updateDirtyGraphHostLocked(name string, h *domain.HostStatus) {
 	} else {
 		delete(d.dirtyGraphHosts, name)
 	}
+	if h.IsImpact && !h.IsProblem {
+		if d.suppressedNodes == nil {
+			d.suppressedNodes = make(map[checkKey]struct{}, 8)
+		}
+		d.suppressedNodes[hk] = struct{}{}
+	} else {
+		delete(d.suppressedNodes, hk)
+	}
 }
 
 func (d *Daemon) updateDirtyGraphSvcLocked(key domain.ServiceKey, s *domain.ServiceStatus) {
+	sk := serviceCheckKey(key)
 	if s == nil {
 		delete(d.dirtyGraphSvcs, key)
+		delete(d.suppressedNodes, sk)
 		return
 	}
 	if s.State.IsProblem() || s.IsProblem || s.IsImpact || len(s.SourceProblems) > 0 ||
@@ -44,6 +56,14 @@ func (d *Daemon) updateDirtyGraphSvcLocked(key domain.ServiceKey, s *domain.Serv
 		d.dirtyGraphSvcs[key] = struct{}{}
 	} else {
 		delete(d.dirtyGraphSvcs, key)
+	}
+	if s.IsImpact && !s.IsProblem {
+		if d.suppressedNodes == nil {
+			d.suppressedNodes = make(map[checkKey]struct{}, 16)
+		}
+		d.suppressedNodes[sk] = struct{}{}
+	} else {
+		delete(d.suppressedNodes, sk)
 	}
 }
 
@@ -109,18 +129,6 @@ func (d *Daemon) analyzeImpactLocked(changed []checkKey, now time.Time) (affecte
 	if len(changed) == 0 || d.depGraph == nil {
 		return nil, nil
 	}
-	suppressed := make(map[checkKey]bool)
-	note := func(key checkKey) {
-		if st, ok := d.statusLocked(key); ok && st.impactOnly {
-			suppressed[key] = true
-		}
-	}
-	for name := range d.dirtyGraphHosts {
-		note(hostCheckKey(name))
-	}
-	for k := range d.dirtyGraphSvcs {
-		note(serviceCheckKey(k))
-	}
 
 	var hosts []string
 	var svcs []domain.ServiceKey
@@ -140,13 +148,14 @@ func (d *Daemon) analyzeImpactLocked(changed []checkKey, now time.Time) (affecte
 		affected = append(affected, serviceCheckKey(k))
 	}
 	for _, key := range affected {
+		_, wasSuppressed := d.suppressedNodes[key]
 		d.updateDirtyGraphLocked(key)
 		st, ok := d.statusLocked(key)
 		if !ok {
 			continue
 		}
 		d.countStateLocked(key, &st)
-		if suppressed[key] && st.rootProblem && !st.soft && *st.notificationNumber == 0 {
+		if wasSuppressed && st.rootProblem && !st.soft && *st.notificationNumber == 0 {
 			promoted = append(promoted, key)
 		}
 	}

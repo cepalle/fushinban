@@ -176,8 +176,9 @@ func (s *Store) checkUnused(ctx context.Context) error {
 
 var errInUse = errors.New("stop all the services first: a service that writes at the same time could lose what it writes")
 
-// ReencryptAll re-writes every non-meta document across all docstore tables
-// using the active primary encryption key (used by `fushinban db-encrypt`).
+// ReencryptAll re-writes every non-meta document across all docstore tables that is not
+// already encrypted with the active primary key and expected AAD (used by `fushinban db-encrypt`).
+// Documents already under the primary key are skipped without rewriting.
 // It refuses to run while a service uses the database: an alert marked as sent in the meantime
 // could be marked as unsent again.
 func (s *Store) ReencryptAll(ctx context.Context) (int64, error) {
@@ -187,6 +188,10 @@ func (s *Store) ReencryptAll(ctx context.Context) (int64, error) {
 	if err := s.checkUnused(ctx); err != nil {
 		return 0, err
 	}
+	rawEng := s.eng
+	if ee, ok := s.eng.(*encryptedEngine); ok {
+		rawEng = ee.base
+	}
 	var count int64
 	for _, t := range Tables() {
 		if t.Name == metaTable.Name {
@@ -194,11 +199,23 @@ func (s *Store) ReencryptAll(ctx context.Context) (int64, error) {
 		}
 		var after string
 		for {
-			docs, err := s.eng.Scan(ctx, t, Range{From: after, After: after != "", Limit: reencryptBatch})
+			rawDocs, err := rawEng.Scan(ctx, t, Range{From: after, After: after != "", Limit: reencryptBatch})
 			if err != nil {
 				return count, fmt.Errorf("scan %s: %w", t.Name, err)
 			}
-			for rest := docs; len(rest) > 0; {
+			var toRewrite []Doc
+			for _, d := range rawDocs {
+				aad := docAAD(t, d.Key)
+				if len(d.Body) == 0 || s.crypto.IsCurrentBytes(d.Body, aad) {
+					continue
+				}
+				plain, err := s.crypto.DecryptBytes(d.Body, aad)
+				if err != nil {
+					return count, fmt.Errorf("decrypt %s document: %w", t.Name, err)
+				}
+				toRewrite = append(toRewrite, Doc{Key: d.Key, Group: d.Group, Body: plain})
+			}
+			for rest := toRewrite; len(rest) > 0; {
 				part := firstWithin(rest, s.eng.MaxWrite())
 				if err := s.eng.Update(ctx, func(tx Tx) error { return tx.Put(ctx, t, part) }); err != nil {
 					return count, fmt.Errorf("reencrypt %s: %w", t.Name, err)
@@ -206,10 +223,10 @@ func (s *Store) ReencryptAll(ctx context.Context) (int64, error) {
 				count += int64(len(part))
 				rest = rest[len(part):]
 			}
-			if len(docs) < reencryptBatch {
+			if len(rawDocs) < reencryptBatch {
 				break
 			}
-			after = docs[len(docs)-1].Key
+			after = rawDocs[len(rawDocs)-1].Key
 		}
 	}
 	return count, nil

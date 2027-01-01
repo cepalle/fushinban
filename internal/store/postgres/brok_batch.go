@@ -668,24 +668,98 @@ func flushBrokServicesPreparedTx(ctx context.Context, tx pgx.Tx, svcs []domain.S
 }
 
 func applyOtherBroksTx(ctx context.Context, tx pgx.Tx, codecStore *Store, schedulerName string, epoch int64, other []domain.Brok) error {
+	const batchChunk = 500
+	var (
+		histNotifBatch *pgx.Batch
+		queued         int
+	)
+	flushHistNotif := func() error {
+		if queued == 0 {
+			return nil
+		}
+		br := tx.SendBatch(ctx, histNotifBatch)
+		for range queued {
+			if _, err := br.Exec(); err != nil {
+				_ = br.Close()
+				return err
+			}
+		}
+		histNotifBatch = nil
+		queued = 0
+		return br.Close()
+	}
+
+	var histBox *cryptobox.Box
+	if codecStore.encryptOutputs {
+		histBox = codecStore.crypto
+	}
+
 	for _, b := range other {
 		src := b.Source
 		if src == "" {
 			src = schedulerName
 		}
+		seq := int64(b.Seq)
+		var idempSrc *string
+		if src != "" && seq > 0 {
+			s := src
+			idempSrc = &s
+		}
+
+		switch b.Type {
+		case domain.BrokStateHistory:
+			var e domain.StateHistoryEntry
+			if err := json.Unmarshal(b.Payload, &e); err != nil {
+				return err
+			}
+			sql, args, err := stateHistoryInsertSQLAndArgs(histBox, e, idempSrc, epoch, seq, 0)
+			if err != nil {
+				return err
+			}
+			if histNotifBatch == nil {
+				histNotifBatch = &pgx.Batch{}
+			}
+			histNotifBatch.Queue(sql, args...)
+			queued++
+			if queued >= batchChunk {
+				if err := flushHistNotif(); err != nil {
+					return err
+				}
+			}
+			continue
+		case domain.BrokNotification:
+			var n store.NotificationLogEntry
+			if err := json.Unmarshal(b.Payload, &n); err != nil {
+				return err
+			}
+			sql, args := notificationInsertSQLAndArgs(n, idempSrc, epoch, seq, 0)
+			if histNotifBatch == nil {
+				histNotifBatch = &pgx.Batch{}
+			}
+			histNotifBatch.Queue(sql, args...)
+			queued++
+			if queued >= batchChunk {
+				if err := flushHistNotif(); err != nil {
+					return err
+				}
+			}
+			continue
+		default:
+		}
+
 		target := &txBrokTarget{
 			store:      codecStore,
 			tx:         tx,
 			epoch:      epoch,
 			brokSource: src,
-			brokSeq:    int64(b.Seq),
+			brokSeq:    seq,
 			brokTime:   b.Timestamp,
 		}
 		if err := store.ApplyBrokTo(ctx, target, b); err != nil {
 			return err
 		}
 	}
-	return nil
+	return flushHistNotif()
 }
 
 func (s *Store) buildBatchState(ctx context.Context, schedulerName string, epoch int64, broks []domain.Brok) (*brokBatchState, error) {

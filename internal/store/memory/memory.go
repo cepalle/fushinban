@@ -215,20 +215,21 @@ type Store struct {
 	trainWG         sync.WaitGroup
 
 	// perfMu protects perfdata time series, hourly rollups, metric catalog, and retention run metadata.
-	perfMu             sync.RWMutex
-	perfSeries         map[domain.ServiceKey]map[string][]storedPerfPoint
-	perfdataCount      int64
-	perfIdemp          map[perfIdempKey]struct{}
-	metricCatalog      map[metricCatalogKey]time.Time
-	perfdataHourly     map[hourlyKey]hourlyBucket
-	peakPerfSeries     int
-	peakPerfIdemp      int
-	peakMetricCatalog  int
-	peakPerfdataHourly int
-	lastRunAt          *time.Time
-	lastRollupHour     *time.Time
-	prunedLastRun      int64
-	rolledUpLastRun    int64
+	perfMu              sync.RWMutex
+	perfSeries          map[domain.ServiceKey]map[string][]storedPerfPoint
+	perfdataCount       int64
+	perfIdemp           map[perfIdempKey]struct{}
+	metricCatalog       map[domain.ServiceKey]map[string]time.Time
+	perfdataHourly      map[domain.ServiceKey]map[string]map[time.Time]hourlyBucket
+	perfdataHourlyCount int64
+	peakPerfSeries      int
+	peakPerfIdemp       int
+	peakMetricCatalog   int
+	peakPerfdataHourly  int
+	lastRunAt           *time.Time
+	lastRollupHour      *time.Time
+	prunedLastRun       int64
+	rolledUpLastRun     int64
 
 	// histMu protects append-only state_history, notifications, and audit_log.
 	histMu           sync.RWMutex
@@ -310,6 +311,14 @@ var (
 	_ store.CompactRetentionStore     = (*Store)(nil)
 	_ store.SavedViewStore            = (*Store)(nil)
 	_ store.UserDelegationStore       = (*Store)(nil)
+	_ store.CanonicalConfigBatchStore = (*Store)(nil)
+	_ store.ScheduleQueueStatsStore   = (*Store)(nil)
+	_ store.AuditEntryWriter          = (*Store)(nil)
+	_ store.UserTokenVersionSetter    = (*Store)(nil)
+	_ store.LeaseLister               = (*Store)(nil)
+	_ store.FencingEpochAdvancer      = (*Store)(nil)
+	_ store.RawPerfdataReader         = (*Store)(nil)
+	_ store.HourlyPerfdataCopier      = (*Store)(nil)
 )
 
 func checkCtx(ctx context.Context) error {
@@ -439,8 +448,8 @@ func NewWithOptions(opts Options) *Store {
 		historyIdemp:     make(map[brokIdempKey]time.Time),
 		perfSeries:       make(map[domain.ServiceKey]map[string][]storedPerfPoint),
 		perfIdemp:        make(map[perfIdempKey]struct{}),
-		metricCatalog:    make(map[metricCatalogKey]time.Time),
-		perfdataHourly:   make(map[hourlyKey]hourlyBucket),
+		metricCatalog:    make(map[domain.ServiceKey]map[string]time.Time),
+		perfdataHourly:   make(map[domain.ServiceKey]map[string]map[time.Time]hourlyBucket),
 		downtimes:        make(map[string]domain.Downtime),
 		contactDowntimes: make(map[string]domain.ContactDowntime),
 		overrides:        make(map[domain.OverrideKey]domain.RuntimeOverride),

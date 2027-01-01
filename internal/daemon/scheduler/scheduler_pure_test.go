@@ -135,13 +135,13 @@ func TestCompactRegisterOps(t *testing.T) {
 			wantHitHardCap: false,
 		},
 		{
-			name: "pass 3 drops oldest terminal ops when journalSafe and preserves non-terminal ops",
+			name: "pass 3 drops oldest journaled terminal ops when journalSafe and preserves non-terminal ops",
 			ops: []registerOp{
-				{kind: opDelivered, id: "a", attempt: 1, entry: entryA},
+				{kind: opDelivered, id: "a", attempt: 1, entry: entryA, onJournal: true},
 				{kind: opDispatched, id: "b", entry: entryB},
-				{kind: opUnconfirmed, id: "c", attempt: 1, entry: entryC},
+				{kind: opUnconfirmed, id: "c", attempt: 1, entry: entryC, onJournal: true},
 				{kind: opRetry, id: "d", attempt: 1, deadLetter: false},
-				{kind: opRetry, id: "e", attempt: 3, deadLetter: true},
+				{kind: opRetry, id: "e", attempt: 3, deadLetter: true, onJournal: true},
 				{kind: opReplaced, id: "f", entry: entryD},
 			},
 			limit:       3,
@@ -153,6 +153,22 @@ func TestCompactRegisterOps(t *testing.T) {
 				{kind: opReplaced, id: "f"},
 			},
 			wantDropped:    3,
+			wantHitHardCap: false,
+		},
+		{
+			name: "pass 3 does not drop pre-outage unjournaled terminal ops even when journalSafe",
+			ops: []registerOp{
+				{kind: opDelivered, id: "pre-outage", attempt: 1, entry: entryA, onJournal: false},
+				{kind: opDelivered, id: "journaled", attempt: 1, entry: entryB, onJournal: true},
+				{kind: opDispatched, id: "c", entry: entryC},
+			},
+			limit:       2,
+			journalSafe: true,
+			want: []opSummary{
+				{kind: opDelivered, id: "pre-outage", attempt: 1},
+				{kind: opDispatched, id: "c"},
+			},
+			wantDropped:    1,
 			wantHitHardCap: false,
 		},
 		{
@@ -192,13 +208,13 @@ func TestCompactRegisterOps(t *testing.T) {
 		{
 			name: "multi-pass cascade through all 4 passes",
 			ops: []registerOp{
-				{kind: opEnqueue, id: "coal", entry: entryA},    // Pass 1 coalesced (0 drop)
-				{kind: opRetry, id: "r1", attempt: 1},           // Pass 1 coalesced (0 drop)
-				{kind: opEnqueue, id: "enq", entry: entryB},     // Pass 2 dropped (+1)
-				{kind: opDelivered, id: "term", attempt: 1},     // Pass 3 dropped (+1)
-				{kind: opDispatched, id: "coal", entry: entryA}, // Pass 4 trimmed (+1)
-				{kind: opRetry, id: "r1", attempt: 2},           // kept
-				{kind: opDispatched, id: "keep", entry: entryE}, // kept
+				{kind: opEnqueue, id: "coal", entry: entryA},                 // Pass 1 coalesced (0 drop)
+				{kind: opRetry, id: "r1", attempt: 1},                        // Pass 1 coalesced (0 drop)
+				{kind: opEnqueue, id: "enq", entry: entryB},                  // Pass 2 dropped (+1)
+				{kind: opDelivered, id: "term", attempt: 1, onJournal: true}, // Pass 3 dropped (+1)
+				{kind: opDispatched, id: "coal", entry: entryA},              // Pass 4 trimmed (+1)
+				{kind: opRetry, id: "r1", attempt: 2},                        // kept
+				{kind: opDispatched, id: "keep", entry: entryE},              // kept
 			},
 			limit:       2,
 			journalSafe: true,

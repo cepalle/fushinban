@@ -307,6 +307,15 @@ type record struct {
 // errOvertaken ends a write that another process came in the middle of.
 var errOvertaken = fmt.Errorf("%w: another process changed the live state at the same time", store.ErrTransient)
 
+func (u *unit) hasWrites(t Table) bool {
+	for _, c := range u.tables[t] {
+		if c.changed {
+			return true
+		}
+	}
+	return false
+}
+
 // change runs a write of the live state: fn applies it to the mirror, and what the mirror tells it
 // changed is written in the same transaction.
 //
@@ -315,6 +324,14 @@ var errOvertaken = fmt.Errorf("%w: another process changed the live state at the
 // that the whole is done, in the last one. Before each of them, still tells whether nothing changed
 // in the meantime.
 func (s *Store) change(ctx context.Context, fn func(*unit, *memory.Store) error, still ...func(*unit) error) error {
+	return s.changeWithLock(ctx, "", fn, still...)
+}
+
+// changeWithLock behaves like change, acquiring preLock (if non-empty, e.g. lockLease+key)
+// strictly BEFORE lockState in every transaction, and refusing to split a fenced or
+// cursor-updating transaction across multiple partial commits so uncommitted-cursor state
+// can never leak durably.
+func (s *Store) changeWithLock(ctx context.Context, preLock string, fn func(*unit, *memory.Store) error, still ...func(*unit) error) error {
 	if ctx == nil {
 		ctx = context.Background() //nolint:contextcheck // for a caller without a context
 	}
@@ -344,6 +361,11 @@ func (s *Store) change(ctx context.Context, fn func(*unit, *memory.Store) error,
 	err := s.eng.Update(ctx, func(tx Tx) error {
 		m.distrust()
 		m.journal.reset(s)
+		if preLock != "" {
+			if err := tx.Lock(ctx, preLock); err != nil {
+				return err
+			}
+		}
 		if err := tx.Lock(ctx, lockState); err != nil {
 			return err
 		}
@@ -367,6 +389,11 @@ func (s *Store) change(ctx context.Context, fn func(*unit, *memory.Store) error,
 			revision = first + 1
 			return finish(written, batches[0])
 		default:
+			// Never silently leave partial records durable ahead of a fenced lease or
+			// cursorTable update when the engine enforces a per-transaction MaxWrite limit.
+			if preLock != "" || written.hasWrites(cursorTable) {
+				return fmt.Errorf("%w: fenced batch (%d chunks) exceeds engine single-transaction write limit (%d bytes)", store.ErrValidation, len(batches), s.eng.MaxWrite())
+			}
 			revision = first + 1
 			u := newUnit(tx)
 			if err := writeRecords(ctx, u, batches[0], revision); err != nil {
@@ -378,6 +405,11 @@ func (s *Store) change(ctx context.Context, fn func(*unit, *memory.Store) error,
 	for i := 1; err == nil && i < len(batches); i++ {
 		revision = first + int64(i) + 1
 		err = s.eng.Update(ctx, func(tx Tx) error {
+			if preLock != "" {
+				if err := tx.Lock(ctx, preLock); err != nil {
+					return err
+				}
+			}
 			if err := tx.Lock(ctx, lockState); err != nil {
 				return err
 			}

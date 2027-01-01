@@ -66,6 +66,33 @@ Web UI container image reference.
 {{- end }}
 
 {{/*
+ServiceAccount name for Fushinban workloads (empty when create=false and name=""
+so the default ServiceAccount is used without emitting an empty field).
+*/}}
+{{- define "fushinban.serviceAccountName" -}}
+{{- $sa := .Values.serviceAccount | default dict -}}
+{{- if $sa.create -}}
+{{- default (include "fushinban.fullname" .) $sa.name -}}
+{{- else -}}
+{{- default "" $sa.name -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Pod spec ServiceAccount settings. Always sets automountServiceAccountToken
+(defaulting strictly to false for zero-RBAC least privilege), and renders
+serviceAccountName when serviceAccount.create is true or serviceAccount.name is set.
+*/}}
+{{- define "fushinban.podServiceAccount" -}}
+{{- $sa := .Values.serviceAccount | default dict -}}
+{{- $saName := include "fushinban.serviceAccountName" . -}}
+{{- if $saName -}}
+serviceAccountName: {{ $saName }}
+{{ end -}}
+automountServiceAccountToken: {{ if and (hasKey $sa "automountServiceAccountToken") (eq (toString $sa.automountServiceAccountToken) "true") }}true{{ else }}false{{ end }}
+{{- end }}
+
+{{/*
 Secret name holding cluster credentials.
 */}}
 {{- define "fushinban.secretName" -}}
@@ -137,7 +164,7 @@ and idempotent across concurrent pod starts).
       i=0
       until /app/fushinban migrate; do
         i=$((i + 1))
-        if [ "$i" -ge 15 ]; then
+        if [ "$i" -ge 60 ]; then
           echo "wait-and-migrate: exceeded retry limit waiting for PostgreSQL" >&2
           exit 1
         fi

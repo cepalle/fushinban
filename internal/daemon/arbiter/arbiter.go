@@ -373,8 +373,21 @@ func New(opts Options) (*Daemon, error) {
 	if opts.Version == "" {
 		opts.Version = "1.0.0"
 	}
+	if opts.HeartbeatInterval < 0 {
+		return nil, fmt.Errorf("arbiter heartbeat_interval (%s) must be >= 0", opts.HeartbeatInterval)
+	}
+	if opts.LeaseTTL < 0 {
+		return nil, fmt.Errorf("arbiter lease_ttl (%s) must be >= 0", opts.LeaseTTL)
+	}
+	if opts.HeartbeatInterval > 0 && opts.LeaseTTL > 0 && opts.LeaseTTL < 3*opts.HeartbeatInterval {
+		return nil, fmt.Errorf("arbiter lease_ttl (%s) must be at least 3x heartbeat_interval (%s)", opts.LeaseTTL, opts.HeartbeatInterval)
+	}
 	if opts.HeartbeatInterval <= 0 {
-		opts.HeartbeatInterval = 3 * time.Second
+		if opts.LeaseTTL > 0 && opts.LeaseTTL < 3*3*time.Second {
+			opts.HeartbeatInterval = max(opts.LeaseTTL/3, time.Millisecond)
+		} else {
+			opts.HeartbeatInterval = 3 * time.Second
+		}
 	}
 	if opts.MaxMissed <= 0 {
 		opts.MaxMissed = 3
@@ -681,6 +694,21 @@ func (d *Daemon) reloadWithoutReconcile(ctx context.Context) (rpc.ReloadResponse
 	d.mutateMu.Lock()
 	defer d.mutateMu.Unlock()
 
+	var (
+		renewCtx    context.Context
+		renewCancel context.CancelFunc
+		stopRenewer = func() {}
+	)
+	if d.leaseStore != nil && d.Active() {
+		renewBase, cancelBase := d.detachReconcileContext(ctx)
+		renewCancel = cancelBase
+		renewCtx, stopRenewer = d.startLeaseRenewer(renewBase, d.leaderEpoch.Load())
+		defer func() {
+			stopRenewer()
+			renewCancel()
+		}()
+	}
+
 	d.fileMu.RLock()
 	compiled, val, err := d.loadDir(d.opts.ConfigDir)
 	needCanonicalSync := err == nil && !d.opts.ReadOnlyConfig && d.canonicalStore != nil && d.Active()
@@ -699,13 +727,23 @@ func (d *Daemon) reloadWithoutReconcile(ctx context.Context) (rpc.ReloadResponse
 	if listErr != nil {
 		return rpc.ReloadResponse{OK: false, Message: listErr.Error()}, listErr
 	}
+	if renewCtx != nil && (renewCtx.Err() != nil || !d.Active()) {
+		if !d.Active() {
+			return rpc.ReloadResponse{OK: false, Message: errNotActiveLeader.Error()}, errNotActiveLeader
+		}
+		return rpc.ReloadResponse{OK: false, Message: renewCtx.Err().Error()}, renewCtx.Err()
+	}
 
 	// Sync on-disk edits to canonical storage BEFORE swapping live d.cfg/snapshot so
 	// Arbiter in-memory state never diverges from the canonical DB or Schedulers on error.
 	if needCanonicalSync {
-		syncCtx, syncCancel := d.detachReconcileContext(ctx)
+		syncCtx := renewCtx
+		var syncCancel context.CancelFunc
+		if syncCtx == nil {
+			syncCtx, syncCancel = d.detachReconcileContext(ctx)
+			defer syncCancel()
+		}
 		syncErr := d.syncEntriesToCanonical(syncCtx, entries)
-		syncCancel()
 		if syncErr != nil {
 			d.logger.Warn("failed to sync on-disk config edits to canonical store on reload; preserving live config", "err", syncErr)
 			return rpc.ReloadResponse{
@@ -713,6 +751,12 @@ func (d *Daemon) reloadWithoutReconcile(ctx context.Context) (rpc.ReloadResponse
 				Message: fmt.Sprintf("failed to sync canonical config before reload: %v", syncErr),
 			}, syncErr
 		}
+	}
+	if renewCtx != nil && (renewCtx.Err() != nil || !d.Active()) {
+		if !d.Active() {
+			return rpc.ReloadResponse{OK: false, Message: errNotActiveLeader.Error()}, errNotActiveLeader
+		}
+		return rpc.ReloadResponse{OK: false, Message: renewCtx.Err().Error()}, renewCtx.Err()
 	}
 
 	return d.applyCompiledConfig(compiled, val), nil

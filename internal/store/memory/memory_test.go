@@ -767,3 +767,108 @@ func TestMemoryStore_MetricCatalogPrunedOnCapEviction(t *testing.T) {
 		t.Fatalf("evicted metrics leaked in catalog: %v", metrics)
 	}
 }
+
+func TestMemoryStore_ExportImportOverrideO1(t *testing.T) {
+	ctx := context.Background()
+	src := memory.New()
+	defer src.Close()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	ov1 := domain.RuntimeOverride{
+		Scope: domain.ScopeObject, HostName: "web-01", ServiceDesc: "HTTP",
+		Attribute: domain.AttrNotifications, Value: "0", Author: "alice", UpdatedAt: now,
+	}
+	ov2 := domain.RuntimeOverride{
+		Scope:     domain.ScopeProgram,
+		Attribute: domain.AttrExecuteHostChecks, Value: "1", Author: "bob", UpdatedAt: now,
+	}
+	if err := src.UpsertRuntimeOverride(ctx, ov1); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.UpsertRuntimeOverride(ctx, ov2); err != nil {
+		t.Fatal(err)
+	}
+
+	key1 := strings.Join([]string{string(ov1.Scope), ov1.HostName, ov1.ServiceDesc, ov1.ContactName, string(ov1.Attribute)}, "\x00")
+	raw1, ok, err := src.ExportRecord(memory.KindOverride, key1)
+	if err != nil || !ok || len(raw1) == 0 {
+		t.Fatalf("ExportRecord(KindOverride, key1): ok=%v len=%d err=%v", ok, len(raw1), err)
+	}
+	if _, okMissing, err := src.ExportRecord(memory.KindOverride, "object\x00missing\x00HTTP\x00\x00notifications"); err != nil || okMissing {
+		t.Fatalf("ExportRecord missing override expected ok=false, got ok=%v err=%v", okMissing, err)
+	}
+	if _, okMalformed, err := src.ExportRecord(memory.KindOverride, "not-a-5-part-key"); err == nil || okMalformed {
+		t.Fatalf("ExportRecord malformed override key expected error and ok=false, got ok=%v err=%v", okMalformed, err)
+	}
+
+	dst := memory.New()
+	defer dst.Close()
+	if err := dst.ImportRecord(memory.KindOverride, key1, raw1); err != nil {
+		t.Fatalf("ImportRecord(KindOverride): %v", err)
+	}
+	got, err := dst.ListObjectOverrides(ctx, []string{"web-01"})
+	if err != nil || len(got) != 1 || got[0].HostName != "web-01" || got[0].ServiceDesc != "HTTP" || got[0].Value != "0" {
+		t.Fatalf("imported override mismatch: %+v err=%v", got, err)
+	}
+}
+
+func TestMemoryStore_PerfdataLargeCapEvictionAndIndexedQueries(t *testing.T) {
+	ctx := context.Background()
+	st := memory.NewWithOptions(memory.Options{
+		DisableOutputCodec: true,
+		MaxPerfdataPoints:  2000,
+		MaxHourlyBuckets:   1000,
+	})
+	defer st.Close()
+
+	// Insert 6,000 points (>4096 sampling threshold) across 10 services spanning 48 hours.
+	now := time.Now().UTC().Truncate(time.Hour)
+	pts := make([]domain.PerfdataPoint, 0, 6000)
+	for i := range 6000 {
+		svcIdx := i % 10
+		ts := now.Add(-48*time.Hour + time.Duration(i)*25*time.Second)
+		pts = append(pts, domain.PerfdataPoint{
+			Time:        ts,
+			HostName:    fmt.Sprintf("h-%02d", svcIdx),
+			ServiceDesc: "CPU",
+			Metric:      fmt.Sprintf("m_%d", i%3),
+			Value:       float64(i),
+			UOM:         "%",
+		})
+	}
+	if err := st.InsertPerfdata(ctx, pts); err != nil {
+		t.Fatalf("InsertPerfdata 6000 pts: %v", err)
+	}
+	stats, err := st.GetRetentionStats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.PerfdataRows > 2000 || stats.PerfdataRows < 1000 {
+		t.Fatalf("expected PerfdataRows trimmed to <= 2000 (around cap), got %d", stats.PerfdataRows)
+	}
+
+	// Verify ServiceKey-indexed ListPerfdataMetrics only returns metrics for the queried service.
+	metrics, err := st.ListPerfdataMetrics(ctx, "h-03", "CPU")
+	if err != nil || len(metrics) != 3 {
+		t.Fatalf("ListPerfdataMetrics(h-03, CPU) = %v err=%v", metrics, err)
+	}
+	if none, err := st.ListPerfdataMetrics(ctx, "h-99", "CPU"); err != nil || len(none) != 0 {
+		t.Fatalf("ListPerfdataMetrics missing service expected empty, got %v err=%v", none, err)
+	}
+
+	// Verify ServiceKey-indexed hourly rollup queries (>24h).
+	pol := store.DefaultRetentionPolicy()
+	pol.PerfdataDays = 30
+	pol.HourlyRollupDays = 90
+	pol.BackfillRollups = true
+	if _, err := st.RunRetentionMaintenance(ctx, pol); err != nil {
+		t.Fatalf("RunRetentionMaintenance: %v", err)
+	}
+	hourly, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: "h-03", ServiceDesc: "CPU", Metric: "m_0",
+		From: now.Add(-50 * time.Hour), To: now.Add(time.Hour),
+	})
+	if err != nil || len(hourly) == 0 {
+		t.Fatalf("QueryPerfdata >24h hourly for h-03/CPU/m_0 returned len=%d err=%v", len(hourly), err)
+	}
+}

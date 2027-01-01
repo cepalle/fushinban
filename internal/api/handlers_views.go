@@ -61,8 +61,8 @@ func (s *Server) userInAnyContactGroup(ctx context.Context, claims *Claims, grou
 	if claims == nil || len(groups) == 0 {
 		return false
 	}
-	contact := strings.TrimSpace(claims.ContactName)
-	if contact == "" {
+	contact, err := s.contactOf(ctx, claims)
+	if err != nil || contact == "" {
 		return false
 	}
 	snap, err := s.getConfigSnapshot(ctx)
@@ -79,6 +79,49 @@ func (s *Server) userInAnyContactGroup(ctx context.Context, claims *Claims, grou
 		}
 	}
 	return false
+}
+
+func (s *Server) userInAllContactGroups(ctx context.Context, claims *Claims, groups []string) bool {
+	if claims == nil || len(groups) == 0 {
+		return false
+	}
+	contact, err := s.contactOf(ctx, claims)
+	if err != nil || contact == "" {
+		return false
+	}
+	snap, err := s.getConfigSnapshot(ctx)
+	if err != nil || snap == nil || snap.catalog == nil {
+		return false
+	}
+	for _, g := range groups {
+		g = strings.TrimSpace(g)
+		if g == "" {
+			continue
+		}
+		if !snap.catalog.InGroup(contact, g) && !strings.EqualFold(contact, g) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) authorizeSavedViewSharing(ctx context.Context, claims *Claims, shareScope string, shareGroups []string, defaultForTeam bool) (code, detail string) {
+	if claims == nil {
+		return "forbidden", "authentication required"
+	}
+	if isAdminRole(claims.Role) {
+		return "", ""
+	}
+	if shareScope == "all" {
+		return "forbidden", "admin role is required to share a view with all users"
+	}
+	if shareScope == "groups" && !s.userInAllContactGroups(ctx, claims, shareGroups) {
+		return "forbidden", "you must belong to every target contact group to share a view with those groups"
+	}
+	if defaultForTeam && isViewerRole(claims.Role) {
+		return "forbidden", "operator or admin role is required to set default_for_team"
+	}
+	return "", ""
 }
 
 func normalizeShareScope(scope string, shared bool) string {
@@ -266,6 +309,10 @@ func (s *Server) handleCreateSavedView(w http.ResponseWriter, r *http.Request) {
 	shareAccess := normalizeShareAccess(rawAccess)
 
 	claims := currentClaims(r)
+	if code, detail := s.authorizeSavedViewSharing(r.Context(), claims, shareScope, shareGroups, req.DefaultForTeam); code != "" {
+		writeProblemReq(w, r, http.StatusForbidden, code, detail)
+		return
+	}
 	saved, err := sv.SaveSavedView(r.Context(), store.SavedView{
 		ID:             "view-" + uuid.New().String(),
 		Name:           req.Name,
@@ -390,6 +437,12 @@ func (s *Server) handleUpdateSavedView(w http.ResponseWriter, r *http.Request) {
 	if next.Name == "" || !store.ValidateSavedViewKind(next.Kind) {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid name or kind")
 		return
+	}
+	if req.Shared != nil || req.ShareScope != nil || req.ShareGroups != nil || req.DefaultForTeam != nil {
+		if code, detail := s.authorizeSavedViewSharing(r.Context(), claims, next.ShareScope, next.ShareGroups, next.DefaultForTeam); code != "" {
+			writeProblemReq(w, r, http.StatusForbidden, code, detail)
+			return
+		}
 	}
 	saved, err := sv.SaveSavedView(r.Context(), next)
 	if err != nil {

@@ -12,7 +12,9 @@ import {
   setBearerToken,
   setSession,
 } from './client';
+import { enterpriseApi } from './enterprise';
 import {
+  DiscoveryRuleSchema,
   PaginatedResponseSchema,
   ProblemDetailsSchema,
   StreamEventSchema,
@@ -83,11 +85,16 @@ describe('API runtime validation: valid payloads & forward-compatible extra fiel
     expect(loginRes).toHaveProperty('future_session_flag', true);
 
     fetchMock.mockResolvedValueOnce(
-      jsonResponse({ authenticated: true, user: sampleAdmin, tenant: 'eu-west' }),
+      jsonResponse({
+        authenticated: true,
+        user: { ...sampleAdmin, role: 'operator', can_manage_config: true },
+        tenant: 'eu-west',
+      }),
     );
     const sessionAuthed = await api.session();
     expect(sessionAuthed.authenticated).toBe(true);
-    expect(sessionAuthed.user?.role).toBe('admin');
+    expect(sessionAuthed.user?.role).toBe('operator');
+    expect(sessionAuthed.user?.can_manage_config).toBe(true);
 
     fetchMock.mockResolvedValueOnce(jsonResponse({ authenticated: false }));
     const sessionAnon = await api.session();
@@ -404,6 +411,127 @@ describe('API runtime validation: valid payloads & forward-compatible extra fiel
     });
     expect(badEnvelope.success).toBe(false);
   });
+
+  it('validates listDowntimes, listComments, listAcknowledgements, and report endpoints via Zod', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse([
+        {
+          id: 'dt-1',
+          object_type: 'host',
+          host_name: 'web-01',
+          author: 'admin',
+          comment: 'Maint',
+          start_time: '2027-01-01T00:00:00Z',
+          end_time: '2027-01-01T01:00:00Z',
+          active: true,
+          cancelled: false,
+        },
+      ]),
+    );
+    expect(await api.listDowntimes({ host: 'web-01' })).toHaveLength(1);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse([
+        {
+          id: 'c-1',
+          object_type: 'host',
+          host_name: 'web-01',
+          author: 'admin',
+          content: 'Note',
+          persistent: true,
+          created_at: '2027-01-01T00:00:00Z',
+        },
+      ]),
+    );
+    expect(await api.listComments({ host: 'web-01' })).toHaveLength(1);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse([
+        {
+          id: 'a-1',
+          object_type: 'service',
+          host_name: 'web-01',
+          service_desc: 'HTTP',
+          author: 'admin',
+          comment: 'Ack',
+          sticky: true,
+          persistent: false,
+          created_at: '2027-01-01T00:00:00Z',
+        },
+      ]),
+    );
+    expect(await api.listAcknowledgements({ active: true })).toHaveLength(1);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        from: '2027-01-01T00:00:00Z',
+        to: '2027-01-02T00:00:00Z',
+        include_soft: false,
+        items: [
+          {
+            object_type: 'host',
+            host_name: 'web-01',
+            total_seconds: 86400,
+            state_seconds: { UP: 86400 },
+            state_percent: { UP: 100 },
+            scheduled_downtime_seconds: 0,
+            scheduled_downtime_percent: 0,
+            indeterminate_seconds: 0,
+            indeterminate_percent: 0,
+            availability_percent: 100,
+            transitions: 0,
+          },
+        ],
+      }),
+    );
+    expect((await api.availabilityReport({ from: '24h' })).items).toHaveLength(1);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        from: '2027-01-01T00:00:00Z',
+        to: '2027-01-02T00:00:00Z',
+        total: 2,
+        items: [
+          {
+            object_type: 'host',
+            host_name: 'web-01',
+            total_alerts: 2,
+            hard_alerts: 1,
+            soft_alerts: 1,
+            counts: { DOWN: 2 },
+          },
+        ],
+      }),
+    );
+    expect((await api.alertSummaryReport({ from: '24h' })).total).toBe(2);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        from: '2027-01-01T00:00:00Z',
+        to: '2027-01-02T00:00:00Z',
+        bucket: 'hour',
+        total: 1,
+        buckets: [
+          {
+            timestamp: '2027-01-01T01:00:00Z',
+            label: '01:00',
+            total: 1,
+            counts: { CRITICAL: 1 },
+          },
+        ],
+      }),
+    );
+    expect((await api.histogramReport({ from: '24h', bucket: 'hour' })).buckets).toHaveLength(1);
+
+    // Malformed payloads on these validated endpoints throw ResponseValidationError
+    fetchMock.mockResolvedValueOnce(jsonResponse([{ id: 123 }]));
+    await expect(api.listDowntimes()).rejects.toBeInstanceOf(ResponseValidationError);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ from: 'x', to: 'y', items: 'bad' }));
+    await expect(api.availabilityReport()).rejects.toBeInstanceOf(ResponseValidationError);
+  });
 });
 
 describe('API runtime validation: malformed 2xx payloads rejected cleanly', () => {
@@ -602,6 +730,7 @@ describe('204 No Content & 401 unauthorized event dispatch', () => {
         () => api.oidcConfig(),
         () => api.session(),
         () => api.me(),
+        () => api.createStreamTicket(),
       ]) {
         fetchMock.mockResolvedValueOnce(
           jsonResponse({ detail: 'unauthorized' }, 401),
@@ -626,5 +755,396 @@ describe('204 No Content & 401 unauthorized event dispatch', () => {
     } finally {
       window.removeEventListener('fushinban:unauthorized', listener);
     }
+  });
+});
+
+describe('Enterprise API runtime validation', () => {
+  const sampleView = {
+    id: 'view-1',
+    name: 'Payments Wall',
+    kind: 'portal',
+    owner: 'admin',
+    shared: true,
+    share_scope: 'groups',
+    share_groups: ['team-pay'],
+    share_access: 'edit',
+    default_for_team: true,
+    filters: { realm: 'eu-west' },
+    layout: { widgets: [] },
+    created_at: '2027-01-01T00:00:00Z',
+    updated_at: '2027-01-01T00:00:00Z',
+  };
+
+  const sampleDraft = {
+    id: 'draft-1',
+    title: 'Stage web-03',
+    author: 'admin',
+    status: 'draft',
+    changes: [{ path: 'hosts.cfg', action: 'upsert', content: 'define host {}' }],
+    created_at: '2027-01-01T00:00:00Z',
+    updated_at: '2027-01-01T00:00:00Z',
+    applied_at: null,
+  };
+
+  const sampleRun = {
+    id: 'crun-1',
+    source_name: 'vcenter-prod',
+    source_type: 'vmware',
+    status: 'ok',
+    assets_seen: 2,
+    added_count: 1,
+    changed_count: 0,
+    missing_count: 1,
+    draft_id: 'draft-1',
+    details: { added: ['web-03'] },
+    started_at: '2027-01-01T00:00:00Z',
+    completed_at: '2027-01-01T00:00:02Z',
+  };
+
+  it('validates all JSON-returning enterpriseApi endpoints and normalizes Go null/omitted fields', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        from: '2027-01-01T00:00:00Z',
+        to: '2027-01-31T00:00:00Z',
+        summary: { total: 1, met: 1, warning: 0, breached: 0 },
+        items: [
+          {
+            object_type: 'service',
+            host_name: 'pay-01',
+            service_desc: 'Checkout',
+            status: 'met',
+            target_pct: 99.9,
+            warning_threshold_pct: 99.95,
+            actual_pct: 99.99,
+            margin_pct: 0.09,
+            total_seconds: 86400,
+            known_seconds: 86400,
+            unplanned_downtime_seconds: 0,
+            error_budget_seconds: 86.4,
+            downtime_budget_remaining_seconds: 86.4,
+            scheduled_downtime_seconds: 0,
+            indeterminate_seconds: 0,
+            transitions: 0,
+            configured: true,
+          },
+        ],
+        alerts: null,
+      }),
+    );
+    const sla = await enterpriseApi.slaCompliance({ window: '30d' });
+    expect(sla.items).toHaveLength(1);
+    expect(sla.alerts).toEqual([]);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        from: '2027-01-01T00:00:00Z',
+        to: '2027-01-31T00:00:00Z',
+        window: '30d',
+        points: null,
+      }),
+    );
+    const trend = await enterpriseApi.slaTrend({ window: '30d' });
+    expect(trend.points).toEqual([]);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse([{ ...sampleView, filters: null, layout: null }]));
+    const views = await enterpriseApi.listViews({ kind: 'portal' });
+    expect(views[0]?.filters).toEqual({});
+    expect(views[0]?.layout).toEqual({});
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ view: null }));
+    expect((await enterpriseApi.defaultView()).view).toBeNull();
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(sampleView, 201));
+    expect((await enterpriseApi.createView({ name: 'Payments Wall', kind: 'portal' })).id).toBe(
+      'view-1',
+    );
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ...sampleView, name: 'Updated Wall' }));
+    expect((await enterpriseApi.updateView('view-1', { name: 'Updated Wall' })).name).toBe(
+      'Updated Wall',
+    );
+
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(enterpriseApi.deleteView('view-1')).resolves.toBeUndefined();
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        from: '2027-01-01T00:00:00Z',
+        to: '2027-01-01T01:00:00Z',
+        series: [{ host: 'web-01', service: 'HTTP', metric: 'time', label: 'web-01', points: null }],
+      }),
+    );
+    const batch = await enterpriseApi.perfdataBatch({ targets: [{ host: 'web-01' }] });
+    expect(batch.series[0]?.points).toEqual([]);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        group_by: 'realm',
+        generated_at: '2027-01-01T00:00:00Z',
+        tiles: [
+          {
+            key: 'eu-west',
+            group_by: 'realm',
+            weather: 'sun',
+            worst_state: 'OK',
+            health_pct: 100,
+            hosts_total: 2,
+            hosts_up: 2,
+            hosts_down: 0,
+            services_total: 4,
+            services_ok: 4,
+            services_warning: 0,
+            services_critical: 0,
+            services_unknown: 0,
+            root_problems: 0,
+            acknowledged: 0,
+            in_downtime: 0,
+            max_business_impact: 3,
+          },
+        ],
+      }),
+    );
+    const weather = await enterpriseApi.weather('realm');
+    expect(weather.tiles[0]?.hosts_pending).toBe(0);
+    expect(weather.tiles[0]?.handled_problems).toBe(0);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        total: 1,
+        events: [
+          {
+            id: 'prob-1',
+            kind: 'problem',
+            object_type: 'host',
+            host_name: 'core-01',
+            state: 'DOWN',
+            realm: 'eu-west',
+            message: 'Unreachable',
+            occurred_at: '2027-01-01T00:00:00Z',
+          },
+        ],
+      }),
+    );
+    const events = await enterpriseApi.events({ unhandled: true });
+    expect(events.open_problems_count).toBe(0);
+    expect(events.next_cursor).toBe('');
+    expect(events.events[0]?.realm).toBe('eu-west');
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        normalized: '(web-01,HTTP)',
+        state: 'OK',
+        explanation: '1/1 OK',
+        dependencies: [{ host_name: 'web-01', service_desc: 'HTTP', state: 'OK' }],
+        generated_cfg: 'define service {}',
+      }),
+    );
+    expect(
+      (await enterpriseApi.previewBPRule({ expression: 'web-01,HTTP' })).normalized,
+    ).toBe('(web-01,HTTP)');
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse([
+        {
+          name: 'linux-web',
+          matches_ports: [80, 443],
+          ports_pattern: '^(80|443)$',
+          matches_labels: ['prod'],
+          matches_folder: '/dc/web',
+          host_pattern: '^web-',
+          creation_type: 'host',
+          os: 'linux',
+          not_os: 'windows',
+          isup: true,
+          use_templates: ['linux-base', 'http-check'],
+        },
+      ]),
+    );
+    const rules = await enterpriseApi.listDiscoveryRules();
+    expect(rules[0]?.ports_pattern).toBe('^(80|443)$');
+    expect(rules[0]?.use_templates).toEqual(['linux-base', 'http-check']);
+    expect(DiscoveryRuleSchema.safeParse({ name: 'minimal', isup: null }).success).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        id: 'scan-1',
+        targets: 'inventory',
+        ports: [443],
+        triggered_by: 'admin',
+        started_at: '2027-01-01T00:00:00Z',
+        completed_at: '2027-01-01T00:00:01Z',
+        hosts_found: 1,
+        results: [],
+        generated_cfg: '',
+      }),
+    );
+    expect(
+      (await enterpriseApi.analyzeInventory({ assets: [{ host_name: 'app-1', address: '10.0.0.1' }] }))
+        .id,
+    ).toBe('scan-1');
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        schemas: { host: [{ key: 'host_name', label: 'Host', kind: 'text', required: true }] },
+        templates: { host: ['linux-base'], service: [], contact: [] },
+        time_periods: ['24x7'],
+        contacts: ['admin'],
+        contact_groups: [],
+        realms: ['All'],
+      }),
+    );
+    expect((await enterpriseApi.configObjectSchema()).templates.host).toEqual(['linux-base']);
+
+    // ComputeProvenance in Go serializes nil Templates slice as null when no `use` template is set
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        type: 'host',
+        name: 'web-01',
+        file: 'hosts.cfg',
+        line: 3,
+        templates: null,
+        fields: [{ key: 'host_name', value: 'web-01', source_type: 'local', source_name: 'web-01' }],
+      }),
+    );
+    const prov = await enterpriseApi.configProvenance({ type: 'host', name: 'web-01' });
+    expect(prov.templates).toEqual([]);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        path: 'hosts.cfg',
+        matched: true,
+        previous_content: '',
+        content: 'define host {}',
+        expected_sha256: 'abc',
+        diff: '+define host {}',
+      }),
+    );
+    expect(
+      (await enterpriseApi.renderConfigBlock({ path: 'hosts.cfg', object_type: 'host' })).matched,
+    ).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse([sampleDraft]));
+    expect(await enterpriseApi.listConfigDrafts()).toHaveLength(1);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(sampleDraft, 201));
+    expect(
+      (await enterpriseApi.createConfigDraft({ title: 'Stage web-03', changes: [] })).id,
+    ).toBe('draft-1');
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(sampleDraft, 201));
+    expect(
+      (
+        await enterpriseApi.createBulkConfigDraft({
+          object_type: 'host',
+          targets: [{ name: 'web-01' }],
+          set_directives: { realm: 'eu-west' },
+        })
+      ).id,
+    ).toBe('draft-1');
+
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(enterpriseApi.deleteConfigDraft('draft-1')).resolves.toBeUndefined();
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        draft_id: 'draft-1',
+        valid: true,
+        errors: [],
+        warnings: [],
+        counts: { hosts: 1 },
+        diffs: [{ path: 'hosts.cfg', action: 'upsert', diff: '+host' }],
+      }),
+    );
+    expect((await enterpriseApi.validateConfigDraft('draft-1')).valid).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ...sampleDraft, status: 'pending_review' }));
+    expect((await enterpriseApi.submitConfigDraft('draft-1')).status).toBe('pending_review');
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        ok: true,
+        draft: { ...sampleDraft, status: 'applied' },
+        applied_paths: ['hosts.cfg'],
+      }),
+    );
+    expect((await enterpriseApi.applyConfigDraft('draft-1', 'LGTM')).applied_paths).toEqual([
+      'hosts.cfg',
+    ]);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse([
+        {
+          source: {
+            name: 'vcenter-prod',
+            source_type: 'vmware',
+            address: 'https://vc.local',
+            interval: 60_000_000_000,
+            enabled: true,
+          },
+          last_run: sampleRun,
+        },
+      ]),
+    );
+    expect((await enterpriseApi.listSources())[0]?.last_run?.id).toBe('crun-1');
+
+    fetchMock.mockResolvedValueOnce(jsonResponse([sampleRun]));
+    expect(await enterpriseApi.listSourceRuns('vcenter-prod')).toHaveLength(1);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        run: sampleRun,
+        added_assets: ['web-03'],
+        changed_assets: null,
+        missing_assets: [],
+        draft: sampleDraft,
+      }),
+    );
+    const syncOutcome = await enterpriseApi.runSource('vcenter-prod');
+    expect(syncOutcome.changed_assets).toEqual([]);
+    expect(syncOutcome.draft?.id).toBe('draft-1');
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        host_name: 'win-01',
+        address: '10.0.0.5',
+        protocol: 'winrm',
+        detected_os: 'Windows Server 2022',
+        discovered_disks: ['C:'],
+        discovered_services: ['W3SVC'],
+        interfaces: null,
+        suggested_templates: ['pack-windows-host'],
+        suggested_packs: ['windows'],
+        generated_cfg: 'define host {}',
+      }),
+    );
+    const analysis = await enterpriseApi.analyzeSingleHost({
+      address: '10.0.0.5',
+      protocol: 'winrm',
+    });
+    expect(analysis.interfaces).toEqual([]);
+  });
+
+  it('rejects malformed enterprise API 2xx responses with ResponseValidationError', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ group_by: 'invalid_grouping', generated_at: '2027-01-01T00:00:00Z', tiles: [] }),
+    );
+    await expect(enterpriseApi.weather('realm')).rejects.toBeInstanceOf(ResponseValidationError);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse([{ id: 'draft-1', status: 'bogus_status' }]));
+    await expect(enterpriseApi.listConfigDrafts()).rejects.toBeInstanceOf(ResponseValidationError);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ok: 'yes' }));
+    await expect(enterpriseApi.applyConfigDraft('draft-1')).rejects.toBeInstanceOf(
+      ResponseValidationError,
+    );
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ run: { id: 'bad', status: 'unknown' } }));
+    await expect(enterpriseApi.runSource('vcenter-prod')).rejects.toBeInstanceOf(
+      ResponseValidationError,
+    );
   });
 });

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/cepalle/fushinban/internal/collectors"
 	"github.com/cepalle/fushinban/internal/domain"
@@ -22,15 +23,24 @@ func (s *Server) collectorRunStore() store.CollectorRunStore {
 	return nil
 }
 
+func (s *Server) effectiveDiscoveryPolicy() netguard.Policy {
+	if s.discoveryPolicy.AllowLoopback || s.discoveryPolicy.AllowPrivate || s.discoveryPolicy.AllowLinkLocal ||
+		len(s.discoveryPolicy.AllowedCIDRs) > 0 || len(s.discoveryPolicy.DeniedCIDRs) > 0 ||
+		len(s.discoveryPolicy.AllowedSchemes) > 0 || s.discoveryPolicy.RequireHTTPS ||
+		s.discoveryPolicy.DialTimeout > 0 {
+		return s.discoveryPolicy
+	}
+	return netguard.DefaultStrictPolicy()
+}
+
 func (s *Server) collectorsRegistry() *collectors.Registry {
 	if s.collectorReg != nil {
 		return s.collectorReg
 	}
-	pol := netguard.DefaultStrictPolicy()
-	if s.discoveryScanner != nil {
-		pol = s.discoveryPolicy
-	}
-	return collectors.NewDefaultRegistry(pol)
+	pol := s.effectiveDiscoveryPolicy()
+	reg := collectors.NewDefaultRegistry(pol)
+	reg.HTTPClient = netguard.NewHTTPClient(pol, 30*time.Second, false)
+	return reg
 }
 
 func (s *Server) loadCompiledSourcesAndRules(ctx context.Context) ([]domain.CollectorSource, []domain.DiscoveryRule, error) {
@@ -177,10 +187,7 @@ func (s *Server) handleRunSource(w http.ResponseWriter, r *http.Request) {
 		"draft_id": outcome.Run.DraftID,
 	}))
 	if syncErr != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{
-			"error": syncErr.Error(),
-			"run":   outcome.Run,
-		})
+		writeProblemReq(w, r, http.StatusBadGateway, "collector_sync_failed", syncErr.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, outcome)
@@ -194,13 +201,10 @@ func (s *Server) handleHostAnalyze(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, r, err)
 		return
 	}
-	pol := netguard.DefaultStrictPolicy()
-	if s.discoveryPolicy.AllowLoopback || s.discoveryPolicy.AllowPrivate || len(s.discoveryPolicy.AllowedCIDRs) > 0 {
-		pol = s.discoveryPolicy
-	}
+	pol := s.effectiveDiscoveryPolicy()
 	var httpClient *http.Client
-	if s.collectorReg != nil {
-		httpClient = s.collectorReg.HTTPClient
+	if reg := s.collectorsRegistry(); reg != nil {
+		httpClient = reg.HTTPClient
 	}
 	res, err := collectors.AnalyzeHost(r.Context(), req, httpClient, pol)
 	if err != nil {

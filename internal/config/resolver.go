@@ -71,6 +71,8 @@ type objectBuilder struct {
 	ruleOptions map[domain.ServiceKey]ruleNotificationOptions
 	// hostGroupRealms are the realms that host groups give to their members.
 	hostGroupRealms map[string]string
+	// hasServiceSLA records whether any service configured fushinban_sla_target > 0.
+	hasServiceSLA bool
 }
 
 // commonFlapThresholds are the flap thresholds of the objects that have none.
@@ -490,6 +492,16 @@ func (b *objectBuilder) build(blocks []*RawBlock) (*CompiledConfig, []Validation
 	b.targetIdx = nil
 
 	return b.cfg, b.issues, b.warns
+}
+
+func (b *objectBuilder) recordLoc(obj string, blk *RawBlock) {
+	if blk == nil || (blk.File == "" && blk.Line == 0) {
+		return
+	}
+	if b.cfg.locations == nil {
+		b.cfg.locations = make(map[string]sourceLoc)
+	}
+	b.cfg.locations[obj] = sourceLoc{File: blk.File, Line: blk.Line}
 }
 
 func (b *objectBuilder) addErr(obj string, blk *RawBlock, msg string) {

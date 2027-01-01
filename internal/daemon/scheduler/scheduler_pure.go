@@ -24,7 +24,8 @@ type freshnessEvalInput struct {
 	svcs                 map[domain.ServiceKey]*domain.ServiceStatus
 	lastFreshnessTrigger map[checkKey]time.Time
 	queuedKeys           map[checkKey]*scheduledItem
-	inflight             map[string]*inflightLease
+	leased               map[checkKey]int          // O(1) active lease counts maintained by checkQueue
+	inflight             map[string]*inflightLease // legacy fallback when leased is nil
 }
 
 type freshnessCandidate struct {
@@ -33,7 +34,8 @@ type freshnessCandidate struct {
 }
 
 // evaluateFreshnessCandidates decides which hosts and services are due for an active
-// freshness check. It performs zero heap allocations when no candidate is stale.
+// freshness check. It performs zero heap allocations when no candidate is stale or when
+// in.leased is supplied directly.
 func evaluateFreshnessCandidates(in *freshnessEvalInput) []freshnessCandidate {
 	if in == nil || (len(in.freshHosts) == 0 && len(in.freshSvcs) == 0) {
 		return nil
@@ -48,6 +50,20 @@ func evaluateFreshnessCandidates(in *freshnessEvalInput) []freshnessCandidate {
 		inflightKeys  map[checkKey]struct{}
 		due           []freshnessCandidate
 	)
+	isLeased := func(key checkKey) bool {
+		if in.leased != nil {
+			return in.leased[key] > 0
+		}
+		if len(in.inflight) == 0 {
+			return false
+		}
+		if !inflightBuilt {
+			inflightBuilt = true
+			inflightKeys = buildInflightKeySet(in.inflight)
+		}
+		_, ok := inflightKeys[key]
+		return ok
+	}
 
 	for _, name := range in.freshHosts {
 		cfg, okC := in.hostCfg[name]
@@ -59,14 +75,8 @@ func evaluateFreshnessCandidates(in *freshnessEvalInput) []freshnessCandidate {
 		if !freshnessStaleAndUnthrottled(in.now, baseRef, st.LastCheck, cfg.FreshnessThreshold, key, in.lastFreshnessTrigger, in.queuedKeys) {
 			continue
 		}
-		if len(in.inflight) > 0 {
-			if !inflightBuilt {
-				inflightBuilt = true
-				inflightKeys = buildInflightKeySet(in.inflight)
-			}
-			if _, ok := inflightKeys[key]; ok {
-				continue
-			}
+		if isLeased(key) {
+			continue
 		}
 		due = append(due, freshnessCandidate{key: key, realm: cfg.Realm})
 	}
@@ -81,14 +91,8 @@ func evaluateFreshnessCandidates(in *freshnessEvalInput) []freshnessCandidate {
 		if !freshnessStaleAndUnthrottled(in.now, baseRef, st.LastCheck, cfg.FreshnessThreshold, key, in.lastFreshnessTrigger, in.queuedKeys) {
 			continue
 		}
-		if len(in.inflight) > 0 {
-			if !inflightBuilt {
-				inflightBuilt = true
-				inflightKeys = buildInflightKeySet(in.inflight)
-			}
-			if _, ok := inflightKeys[key]; ok {
-				continue
-			}
+		if isLeased(key) {
+			continue
 		}
 		due = append(due, freshnessCandidate{key: key, realm: cfg.Realm})
 	}

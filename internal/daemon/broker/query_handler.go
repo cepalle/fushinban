@@ -12,6 +12,7 @@ import (
 
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/queryhandler"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 const coreHelp = "Query handler for manipulating nagios core.\n" +
@@ -91,28 +92,47 @@ func (d *Daemon) queryQueue(ctx context.Context, c *queryhandler.Conn) int {
 	if d.store == nil {
 		return http.StatusServiceUnavailable
 	}
-	snapshot, err := d.store.LoadRetention(ctx, nil)
-	if err != nil {
-		return http.StatusInternalServerError
-	}
 	counts := map[string]int{}
-	for i := range snapshot.Hosts {
-		if h := &snapshot.Hosts[i]; h.ActiveChecksEnabled && h.NextCheck != nil {
-			counts["HOST_CHECK"]++
+	if qs, ok := d.store.(store.ScheduleQueueStatsStore); ok {
+		stats, err := qs.GetScheduleQueueStats(ctx)
+		if err != nil {
+			return http.StatusInternalServerError
 		}
-	}
-	for i := range snapshot.Services {
-		if s := &snapshot.Services[i]; s.ActiveChecksEnabled && s.NextCheck != nil {
-			counts["SERVICE_CHECK"]++
+		counts["HOST_CHECK"] = stats.HostChecks
+		counts["SERVICE_CHECK"] = stats.ServiceChecks
+		counts["SCHEDULED_DOWNTIME_START"] = stats.ScheduledDowntimeStart
+		counts["SCHEDULED_DOWNTIME_END"] = stats.ScheduledDowntimeEnd
+	} else {
+		hosts, err := d.store.ListHosts(ctx, store.HostFilter{OmitLongOutput: true})
+		if err != nil {
+			return http.StatusInternalServerError
 		}
-	}
-	now := time.Now()
-	for i := range snapshot.Downtimes {
-		switch dt := &snapshot.Downtimes[i]; {
-		case dt.StartTime.After(now):
-			counts["SCHEDULED_DOWNTIME_START"]++
-		case dt.EndTime.After(now):
-			counts["SCHEDULED_DOWNTIME_END"]++
+		for i := range hosts {
+			if hosts[i].ActiveChecksEnabled && hosts[i].NextCheck != nil {
+				counts["HOST_CHECK"]++
+			}
+		}
+		services, err := d.store.ListServices(ctx, store.ServiceFilter{OmitLongOutput: true})
+		if err != nil {
+			return http.StatusInternalServerError
+		}
+		for i := range services {
+			if services[i].ActiveChecksEnabled && services[i].NextCheck != nil {
+				counts["SERVICE_CHECK"]++
+			}
+		}
+		downtimes, err := d.store.ListDowntimes(ctx, "", "", true)
+		if err != nil {
+			return http.StatusInternalServerError
+		}
+		now := time.Now()
+		for i := range downtimes {
+			switch dt := &downtimes[i]; {
+			case dt.StartTime.After(now):
+				counts["SCHEDULED_DOWNTIME_START"]++
+			case dt.EndTime.After(now):
+				counts["SCHEDULED_DOWNTIME_END"]++
+			}
 		}
 	}
 	var out strings.Builder

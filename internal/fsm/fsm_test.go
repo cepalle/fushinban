@@ -716,9 +716,9 @@ func TestFSM_IndexedDepsAndInheritsParentWithEmptyOrNoneCriteria(t *testing.T) {
 	}
 	hostDeps := []domain.HostDependency{
 		{HostName: "router", DependentHostName: "switch", ExecutionFailureCriteria: []string{"d"}, NotificationFailureCriteria: []string{"d"}},
-		// Empty criteria with InheritsParent must still inherit suppression from switch -> router.
+		// Empty criteria with InheritsParent must inherit suppression from switch -> router per Nagios semantics.
 		{HostName: "switch", DependentHostName: "leaf1", InheritsParent: true},
-		// ["n"] criteria with InheritsParent must still inherit suppression from switch -> router.
+		// Explicit ["n"] criteria disables suppression on this dependency and must NOT recurse into InheritsParent.
 		{HostName: "switch", DependentHostName: "leaf2", ExecutionFailureCriteria: []string{"n"}, NotificationFailureCriteria: []string{"n"}, InheritsParent: true},
 	}
 	byDep := map[string][]domain.HostDependency{
@@ -731,32 +731,43 @@ func TestFSM_IndexedDepsAndInheritsParentWithEmptyOrNoneCriteria(t *testing.T) {
 		HostDepsByDependent: byDep,
 		HostStates:          hostStates,
 	}
-	if ctx.IsExecutionSuppressed(domain.ObjectHost, "leaf1", "", now) {
-		t.Fatal("expected leaf1 NOT suppressed via InheritsParent when criteria is empty")
+	if !ctx.IsExecutionSuppressed(domain.ObjectHost, "leaf1", "", now) {
+		t.Fatal("expected leaf1 suppressed via InheritsParent when criteria is empty")
 	}
-	if !ctx.IsNotificationSuppressed(domain.ObjectHost, "leaf2", "", now) {
-		t.Fatal("expected leaf2 suppressed via InheritsParent with [\"n\"] criteria")
+	if ctx.IsNotificationSuppressed(domain.ObjectHost, "leaf2", "", now) {
+		t.Fatal("expected leaf2 NOT suppressed when criteria is explicitly [\"n\"]")
+	}
+	if ctx.IsExecutionSuppressed(domain.ObjectHost, "leaf2", "", now) {
+		t.Fatal("expected leaf2 execution NOT suppressed when criteria is explicitly [\"n\"]")
 	}
 	if ctx.IsExecutionSuppressed(domain.ObjectHost, "router", "", now) {
 		t.Fatal("expected router not suppressed")
 	}
 
 	svcStates := map[domain.ServiceKey]*domain.ServiceStatus{
-		{HostName: "db", Description: "PG"}:    {HostName: "db", Description: "PG", State: domain.ServiceCritical},
-		{HostName: "api", Description: "REST"}: {HostName: "api", Description: "REST", State: domain.ServiceOK},
-		{HostName: "web", Description: "UI"}:   {HostName: "web", Description: "UI", State: domain.ServiceOK},
+		{HostName: "db", Description: "PG"}:      {HostName: "db", Description: "PG", State: domain.ServiceCritical},
+		{HostName: "api", Description: "REST"}:   {HostName: "api", Description: "REST", State: domain.ServiceOK},
+		{HostName: "web", Description: "UI"}:     {HostName: "web", Description: "UI", State: domain.ServiceOK},
+		{HostName: "web", Description: "Static"}: {HostName: "web", Description: "Static", State: domain.ServiceOK},
 	}
 	svcDeps := []domain.ServiceDependency{
 		{HostName: "db", ServiceDescription: "PG", DependentHostName: "api", DependentServiceDescription: "REST", ExecutionFailureCriteria: []string{"c"}},
-		{HostName: "api", ServiceDescription: "REST", DependentHostName: "web", DependentServiceDescription: "UI", ExecutionFailureCriteria: []string{"n"}, InheritsParent: true},
+		// Empty criteria with InheritsParent inherits parent suppression from api/REST -> db/PG.
+		{HostName: "api", ServiceDescription: "REST", DependentHostName: "web", DependentServiceDescription: "UI", InheritsParent: true},
+		// Explicit ["n"] criteria must NOT recurse into InheritsParent.
+		{HostName: "api", ServiceDescription: "REST", DependentHostName: "web", DependentServiceDescription: "Static", ExecutionFailureCriteria: []string{"n"}, InheritsParent: true},
 	}
 	ctx.SvcDepsByDependent = map[domain.ServiceKey][]domain.ServiceDependency{
-		{HostName: "api", Description: "REST"}: {svcDeps[0]},
-		{HostName: "web", Description: "UI"}:   {svcDeps[1]},
+		{HostName: "api", Description: "REST"}:   {svcDeps[0]},
+		{HostName: "web", Description: "UI"}:     {svcDeps[1]},
+		{HostName: "web", Description: "Static"}: {svcDeps[2]},
 	}
 	ctx.ServiceStates = svcStates
 	if !ctx.IsExecutionSuppressed(domain.ObjectService, "web", "UI", now) {
 		t.Fatal("expected web/UI suppressed via indexed service deps and InheritsParent")
+	}
+	if ctx.IsExecutionSuppressed(domain.ObjectService, "web", "Static", now) {
+		t.Fatal("expected web/Static NOT suppressed when ExecutionFailureCriteria is explicitly [\"n\"]")
 	}
 }
 
@@ -1236,5 +1247,88 @@ func TestFSM_FirstNotificationDelayMeasuredFromLastHardStateChange(t *testing.T)
 	fbNotifs = EvaluateServiceNotifications(fallbackSt, cfg, CheckOutcome{Now: t0.Add(5 * time.Minute)}, nil, EvalContext{Now: t0.Add(5 * time.Minute)})
 	if len(fbNotifs) != 1 || fbNotifs[0].Type != domain.NotificationProblem {
 		t.Fatalf("expected ProblemStartedAt fallback to notify at +5m, got %+v", fbNotifs)
+	}
+}
+
+func TestFSM_LastStateStateTimesAckMetadataAndIndexedModulations(t *testing.T) {
+	t0 := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Minute)
+	t2 := t0.Add(2 * time.Minute)
+	t3 := t0.Add(3 * time.Minute)
+
+	// 1. Host PENDING -> DOWN stamps StateTimes[HostDown] (NOT HostUp!) and sets LastState=HostPending.
+	hCfg := domain.Host{Name: "h1", MaxCheckAttempts: 1}
+	hSt := &domain.HostStatus{Name: "h1", State: domain.HostPending, LastHardState: domain.HostPending}
+	ApplyHostCheck(hSt, hCfg, domain.CheckResult{ExitCode: 2, Output: "down", CheckTime: t0}, EvalContext{Now: t0})
+	if hSt.State != domain.HostDown || hSt.LastState != domain.HostPending {
+		t.Fatalf("host PENDING->DOWN: state=%s lastState=%s", hSt.State, hSt.LastState)
+	}
+	if hSt.StateTimes[domain.HostUp] != 0 || hSt.StateTimes[domain.HostDown] != t0.Unix() {
+		t.Fatalf("host PENDING->DOWN StateTimes = %v, want UP=0 DOWN=%d", hSt.StateTimes, t0.Unix())
+	}
+
+	// Acknowledge host, then recover DOWN -> UP: LastState=HostDown, StateTimes[HostUp]=t1, Ack metadata cleared!
+	hSt.Acknowledged = true
+	hSt.AckAuthor = "alice"
+	hSt.AckComment = "investigating"
+	hSt.AckType = 2
+	ApplyHostCheck(hSt, hCfg, domain.CheckResult{ExitCode: 0, Output: "up", CheckTime: t1}, EvalContext{Now: t1})
+	if hSt.LastState != domain.HostDown || hSt.StateTimes[domain.HostUp] != t1.Unix() || hSt.StateTimes[domain.HostDown] != t0.Unix() {
+		t.Fatalf("host DOWN->UP: lastState=%s stateTimes=%v", hSt.LastState, hSt.StateTimes)
+	}
+	if hSt.Acknowledged || hSt.AckAuthor != "" || hSt.AckComment != "" || hSt.AckType != 0 {
+		t.Fatalf("host ack metadata not cleared on recovery: ack=%v author=%q comment=%q type=%d",
+			hSt.Acknowledged, hSt.AckAuthor, hSt.AckComment, hSt.AckType)
+	}
+
+	// UP -> DOWN stamps StateTimes[HostDown]=t2 (NOT HostUp!) and LastState=HostUp.
+	ApplyHostCheck(hSt, hCfg, domain.CheckResult{ExitCode: 2, Output: "down again", CheckTime: t2}, EvalContext{Now: t2})
+	if hSt.LastState != domain.HostUp || hSt.StateTimes[domain.HostUp] != t1.Unix() || hSt.StateTimes[domain.HostDown] != t2.Unix() {
+		t.Fatalf("host UP->DOWN: lastState=%s stateTimes=%v", hSt.LastState, hSt.StateTimes)
+	}
+
+	// 2. Service PENDING -> CRITICAL stamps StateTimes[ServiceCritical] (NOT ServiceOK!), LastState=ServicePending.
+	sCfg := domain.Service{HostName: "h1", Description: "HTTP", MaxCheckAttempts: 1}
+	sSt := &domain.ServiceStatus{HostName: "h1", Description: "HTTP", State: domain.ServicePending, LastHardState: domain.ServicePending}
+	ApplyServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 2, Output: "crit", CheckTime: t0}, EvalContext{Now: t0})
+	if sSt.State != domain.ServiceCritical || sSt.LastState != domain.ServicePending {
+		t.Fatalf("svc PENDING->CRIT: state=%s lastState=%s", sSt.State, sSt.LastState)
+	}
+	if sSt.StateTimes[domain.ServiceOK] != 0 || sSt.StateTimes[domain.ServiceCritical] != t0.Unix() {
+		t.Fatalf("svc PENDING->CRIT StateTimes = %v, want OK=0 CRIT=%d", sSt.StateTimes, t0.Unix())
+	}
+
+	// Non-sticky ack on CRITICAL -> WARNING clears AckAuthor/AckComment/AckType and updates LastState/StateTimes.
+	sSt.Acknowledged = true
+	sSt.AckAuthor = "bob"
+	sSt.AckComment = "working on it"
+	sSt.AckType = 1
+	ApplyServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 1, Output: "warn", CheckTime: t1}, EvalContext{Now: t1, AckSticky: false})
+	if sSt.LastState != domain.ServiceCritical || sSt.StateTimes[domain.ServiceWarning] != t1.Unix() {
+		t.Fatalf("svc CRIT->WARN: lastState=%s stateTimes=%v", sSt.LastState, sSt.StateTimes)
+	}
+	if sSt.Acknowledged || sSt.AckAuthor != "" || sSt.AckComment != "" || sSt.AckType != 0 {
+		t.Fatalf("svc ack metadata not cleared on non-sticky transition: ack=%v author=%q comment=%q type=%d",
+			sSt.Acknowledged, sSt.AckAuthor, sSt.AckComment, sSt.AckType)
+	}
+
+	// 3. Indexed modulations (ResultModulationsByName / BIModulationsByName) work identically to slice scan.
+	rmIdx := IndexResultModulations([]domain.ResultModulation{
+		{Name: "c2w", CriticalIsWarning: true},
+	})
+	bmIdx := IndexBIModulations([]domain.BusinessImpactModulation{
+		{Name: "boost", BusinessImpact: domain.ImpactCritical},
+	})
+	sModCfg := domain.Service{
+		HostName: "h1", Description: "HTTP", MaxCheckAttempts: 1,
+		BusinessImpact: domain.ImpactLow, ResultModulations: []string{"c2w"}, BIModulations: []string{"boost"},
+	}
+	ApplyServiceCheck(sSt, sModCfg, domain.CheckResult{ExitCode: 2, Output: "crit", CheckTime: t3}, EvalContext{
+		Now:                     t3,
+		ResultModulationsByName: rmIdx,
+		BIModulationsByName:     bmIdx,
+	})
+	if sSt.State != domain.ServiceWarning || sSt.BusinessImpact != domain.ImpactCritical {
+		t.Fatalf("indexed modulations failed: state=%s bi=%d", sSt.State, sSt.BusinessImpact)
 	}
 }

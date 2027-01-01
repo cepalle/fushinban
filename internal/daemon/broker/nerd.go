@@ -156,7 +156,8 @@ type nerdModule struct {
 	paths map[string]string
 }
 
-func (m *nerdModule) Name() string { return nerdModuleName }
+func (m *nerdModule) Name() string          { return nerdModuleName }
+func (m *nerdModule) NeedsLongOutput() bool { return false }
 
 func (m *nerdModule) setBroker(d *Daemon) { m.broker = d }
 

@@ -195,6 +195,33 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
     });
     expect(steadyKeys).toEqual([]);
 
+    const expectedHostTransitionKeys = [
+      ['overview'],
+      ['problems'],
+      ['hosts'],
+      ['history'],
+      ['impact-graph'],
+      ['weather'],
+      ['event-console'],
+      ['portal-weather'],
+      ['portal-problems'],
+      ['portal-events'],
+      ['portal-sla'],
+    ];
+    const expectedServiceTransitionKeys = [
+      ['overview'],
+      ['problems'],
+      ['services'],
+      ['history'],
+      ['impact-graph'],
+      ['weather'],
+      ['event-console'],
+      ['portal-weather'],
+      ['portal-problems'],
+      ['portal-events'],
+      ['portal-sla'],
+    ];
+
     // Flapping / state_type / is_impact changes count as transitions
     expect(
       patchCacheFromStreamEvent(qc, {
@@ -203,7 +230,7 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
         timestamp: '2026-12-28T12:00:45Z',
         data: { name: 'web-01', flapping: true },
       }),
-    ).toEqual([['overview'], ['problems'], ['hosts'], ['history'], ['impact-graph']]);
+    ).toEqual(expectedHostTransitionKeys);
 
     // Real state transition invalidates hosts/history/impact-graph via coalesced debounce
     const hostKeys = patchCacheFromStreamEvent(qc, {
@@ -212,7 +239,7 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
       timestamp: '2026-12-28T12:01:00Z',
       data: { name: 'web-01', state: 1, output: 'PING CRITICAL', is_problem: true },
     });
-    expect(hostKeys).toEqual([['overview'], ['problems'], ['hosts'], ['history'], ['impact-graph']]);
+    expect(hostKeys).toEqual(expectedHostTransitionKeys);
 
     const updatedHosts = qc.getQueryData<PaginatedResponse<HostStatus>>(['hosts', { limit: 100 }]);
     expect(updatedHosts?.items[0]?.state).toBe(1);
@@ -243,7 +270,7 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
       timestamp: '2026-12-28T12:01:02Z',
       data: { name: 'page2-host', state: 1, output: 'DOWN on page 2' },
     });
-    expect(infHostKeys).toEqual([['overview'], ['problems'], ['hosts'], ['history'], ['impact-graph']]);
+    expect(infHostKeys).toEqual(expectedHostTransitionKeys);
     const patchedInfHosts = qc.getQueryData<InfiniteData<PaginatedResponse<HostStatus>>>([
       'hosts',
       { infinite: true },
@@ -267,7 +294,7 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
       timestamp: '2026-12-28T12:01:04Z',
       data: { host_name: 'page2-host', description: 'HTTP', state_type: 0, output: 'SOFT warn' },
     });
-    expect(infSvcKeys).toEqual([['overview'], ['problems'], ['services'], ['history'], ['impact-graph']]);
+    expect(infSvcKeys).toEqual(expectedServiceTransitionKeys);
     const patchedInfSvcs = qc.getQueryData<InfiniteData<PaginatedResponse<ServiceStatus>>>([
       'services',
       { infinite: true },
@@ -283,7 +310,7 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
         timestamp: '2026-12-28T12:01:04Z',
         data: { host_name: 'unknown-host', description: 'Ping', transitioned: true },
       }),
-    ).toEqual([['overview'], ['problems'], ['services'], ['history'], ['impact-graph']]);
+    ).toEqual(expectedServiceTransitionKeys);
 
     const svcKeys = patchCacheFromStreamEvent(qc, {
       type: 'service_status',
@@ -291,13 +318,13 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
       timestamp: '2026-12-28T12:01:05Z',
       data: { host_name: 'web-01', description: 'HTTP', state: 2, output: 'HTTP 503' },
     });
-    expect(svcKeys).toEqual([['overview'], ['problems'], ['services'], ['history'], ['impact-graph']]);
+    expect(svcKeys).toEqual(expectedServiceTransitionKeys);
 
     const updatedSvcs = qc.getQueryData<PaginatedResponse<ServiceStatus>>(['services', { limit: 100 }]);
     expect(updatedSvcs?.items[0]?.state).toBe(2);
     expect(updatedSvcs?.items[0]?.output).toBe('HTTP 503');
 
-    // perfdata frame coalesce-invalidates ['perfdata']
+    // perfdata frame coalesce-invalidates ['perfdata'] and ['portal-perfdata-batch']
     expect(
       patchCacheFromStreamEvent(qc, {
         type: 'perfdata',
@@ -305,7 +332,7 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
         timestamp: '2026-12-28T12:01:06Z',
         data: {},
       }),
-    ).toEqual([['perfdata']]);
+    ).toEqual([['perfdata'], ['portal-perfdata-batch']]);
   });
 
   it('guards createStreamTicket with monotonic connectEpoch and clears duplicate reconnect timers', async () => {
@@ -402,7 +429,7 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
           type: 'host_status',
           source: 'sched-1',
           timestamp: '2026-12-28T12:01:00Z',
-          data: { name: 'web-01', state: 1 },
+          data: { name: 'web-01', state: 1, transitioned: true },
         }),
         '42',
       );
@@ -426,7 +453,7 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
             type: 'host_status',
             source: 'sched-1',
             timestamp: `2026-12-28T12:01:0${i}Z`,
-            data: { name: `burst-${i}`, state: 1 },
+            data: { name: `burst-${i}`, state: 1, transitioned: true },
           }),
           String(50 + i),
         );
@@ -914,7 +941,9 @@ describe('ConfigFileEditor RFC 7807 422 ProblemDetails & optimistic locking', ()
     const viewer: AuthUser = { id: 2, username: 'viewer', role: 'viewer', display_name: 'Viewer' };
     const { unmount } = renderWithProviders(<ConfigFileEditor user={viewer} />);
     expect(
-      screen.getByText('Administrator access required to inspect or edit config files.'),
+      screen.getByText(
+        'Administrator or delegated config editor access required to inspect or edit config files.',
+      ),
     ).toBeInTheDocument();
     expect(screen.queryByText('No editable .cfg files found.')).not.toBeInTheDocument();
     unmount();

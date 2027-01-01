@@ -41,6 +41,27 @@ func newHTTPServer(addr string, handler http.Handler, tlsCfg *tls.Config) *http.
 	}
 }
 
+// newRPCServer builds an inter-daemon RPC HTTP server whose ReadTimeout exceeds Arbiter's
+// 60s maxPushTimeout (aligned with AllInOne's embedded RPC servers) so large 250k-service
+// /rpc/config pushes are never aborted prematurely at 30s.
+func newRPCServer(addr string, handler http.Handler, tlsCfg *tls.Config) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		TLSConfig:         tlsCfg,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       65 * time.Second,
+		WriteTimeout:      0, // Long-poll RPCs and streamed responses use per-request context deadlines
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+}
+
+func isDisabledListenAddr(addr string) bool {
+	s := strings.TrimSpace(addr)
+	return s == "" || strings.EqualFold(s, "none")
+}
+
 func newPprofServer(addr string) *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/debug/pprof/", pprof.Index)
@@ -344,6 +365,34 @@ func setupQueryHandlerAuxListener(sockPath string, qh *queryhandler.Server, logg
 	}
 }
 
+func servePassiveDaemonWithContext(
+	ctx context.Context,
+	pprofCfg *pprofFlags,
+	auxListeners []managedAuxListener,
+	runFn func(context.Context) error,
+	preShutdownDrain func(context.Context),
+	logger *slog.Logger,
+	role, name string,
+) error {
+	var httpServers []managedHTTPServer
+	if pprofSrv, err := setupPprofServer(ctx, pprofCfg, logger); err != nil {
+		return err
+	} else if pprofSrv != nil {
+		httpServers = append(httpServers, *pprofSrv)
+	}
+	if logger != nil {
+		logger.Debug("passive daemon lifecycle initialized without inbound RPC socket", "role", role, "name", name)
+	}
+	return runOrderedLifecycle(
+		ctx,
+		httpServers,
+		auxListeners,
+		runFn,
+		preShutdownDrain,
+		defaultShutdownTimeout,
+	)
+}
+
 func serveDaemonWithContext(
 	ctx context.Context,
 	addr string,
@@ -361,7 +410,7 @@ func serveDaemonWithContext(
 		return err
 	}
 	httpServers := []managedHTTPServer{{
-		srv: newHTTPServer(addr, handler, serverTLS),
+		srv: newRPCServer(addr, handler, serverTLS),
 		ln:  ln,
 		onListen: func() {
 			logger.Info("daemon listening", "role", role, "name", name, "addr", addr, "tls", serverTLS != nil)

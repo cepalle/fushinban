@@ -215,6 +215,40 @@ func (s *haMemoryStore) DeleteCanonicalConfigFileFenced(ctx context.Context, pat
 	return nil
 }
 
+func (s *haMemoryStore) ApplyCanonicalConfigBatchFenced(_ context.Context, leaseKey string, leaderEpoch int64, puts []domain.ConfigFileEntry, deletes []string) error {
+	s.haMu.Lock()
+	defer s.haMu.Unlock()
+	if leaseKey != "" {
+		cur, ok := s.leases[leaseKey]
+		if !ok || !cur.ExpiresAt.After(time.Now().UTC()) || cur.Epoch != leaderEpoch {
+			return store.ErrLeaseNotHeld
+		}
+	}
+	now := time.Now().UTC()
+	for _, path := range deletes {
+		delete(s.canonical, path)
+	}
+	for _, p := range puts {
+		sha := p.SHA256
+		if sha == "" {
+			sha = sha256Hex([]byte(p.Content))
+		}
+		ts := p.UpdatedAt
+		if ts.IsZero() {
+			ts = now
+		}
+		cur := s.canonical[p.Path]
+		s.canonical[p.Path] = store.CanonicalConfigFile{
+			Path:      p.Path,
+			Content:   p.Content,
+			SHA256:    sha,
+			Version:   cur.Version + 1,
+			UpdatedAt: ts,
+		}
+	}
+	return nil
+}
+
 func (s *haMemoryStore) SeedCanonicalConfigFiles(_ context.Context, files []store.CanonicalConfigFile) (bool, error) {
 	s.haMu.Lock()
 	defer s.haMu.Unlock()

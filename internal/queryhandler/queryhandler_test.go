@@ -197,3 +197,63 @@ func TestAWorkerThatLeavesFailsItsChecks(t *testing.T) {
 		t.Errorf("result: %v %+v", ok, res)
 	}
 }
+
+func TestIdleNonStreamingClosesAndStreamingBounded(t *testing.T) {
+	s := New(Handler{
+		Name:        "nerd",
+		Description: "test nerd",
+		Serve: func(_ context.Context, c *Conn, query string) int {
+			if strings.HasPrefix(query, "subscribe ") {
+				return Answered
+			}
+			return BadRequest
+		},
+	})
+	s.idleTimeout = 40 * time.Millisecond
+	s.streamSlots = make(chan struct{}, 1)
+
+	// 1. A non-streaming client that sends one query and goes idle must be disconnected
+	//    after idleTimeout instead of holding a connection slot forever.
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); s.ServeConn(t.Context(), server) }()
+	send(t, client, "@echo hi\x00")
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(client, buf); err != nil || string(buf) != "hi" {
+		t.Fatalf("echo read: %q %v", buf, err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		_ = client.Close()
+		t.Fatal("idle non-streaming connection did not close after idleTimeout")
+	}
+	_ = client.Close()
+
+	// 2. A streaming @nerd subscribe connection stays open past idleTimeout, and a second
+	//    streaming subscriber past streamSlots cap is rejected with 503.
+	sub1Client, sub1Server := net.Pipe()
+	sub1Done := make(chan struct{})
+	go func() { defer close(sub1Done); s.ServeConn(t.Context(), sub1Server) }()
+	send(t, sub1Client, "@nerd subscribe hostchecks\x00")
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-sub1Done:
+		t.Fatal("streaming @nerd subscriber was prematurely closed by idle timeout")
+	default:
+	}
+
+	sub2Client, sub2Server := net.Pipe()
+	sub2Done := make(chan struct{})
+	go func() { defer close(sub2Done); s.ServeConn(t.Context(), sub2Server) }()
+	send(t, sub2Client, "@nerd subscribe hostchecks\x00")
+	got, err := bufio.NewReader(sub2Client).ReadString(0)
+	if err != nil || !strings.Contains(got, "503:") {
+		t.Fatalf("expected 503 when streaming cap reached, got %q (%v)", got, err)
+	}
+	<-sub2Done
+	_ = sub2Client.Close()
+
+	_ = sub1Client.Close()
+	<-sub1Done
+}

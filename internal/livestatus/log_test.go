@@ -5,6 +5,7 @@ package livestatus
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,5 +95,44 @@ func TestLogRefusesToCountWhatItDidNotRead(t *testing.T) {
 	}
 	if got := queryAs(t, st, few, "GET log\nFilter: host_name = quiet\nStats: state = DOWN\n")[0][0]; got != 1 {
 		t.Errorf("counted %v entries of quiet, want 1", got)
+	}
+}
+
+func TestLogRedactsEventHandlerArgsForNonAdmin(t *testing.T) {
+	st, at := memory.New(), time.Unix(1_700_000_000, 0).UTC()
+	must(t, st.AppendNotification(t.Context(), domain.NotificationLogEntry{
+		ObjectType:       domain.ObjectHost,
+		HostName:         "web",
+		NotificationType: domain.NotificationEventHandler,
+		State:            "DOWN",
+		CommandName:      "restart_db",
+		Command:          "restart_db!admin!topsecretpw",
+		OccurredAt:       at,
+	}))
+
+	// Operator must NOT see secret !args in event handler log message.
+	opRows := queryAs(t, st, ExecuteOptions{Role: "operator"}, "GET log\nColumns: message\n")
+	if len(opRows) != 1 {
+		t.Fatalf("expected 1 row for operator, got %v", opRows)
+	}
+	opMsg := fmt.Sprint(opRows[0][0])
+	if strings.Contains(opMsg, "topsecretpw") || !strings.Contains(opMsg, "restart_db![REDACTED]![REDACTED]") {
+		t.Fatalf("expected redacted !args for operator, got %q", opMsg)
+	}
+
+	// Viewer must NOT see any event handler command arguments.
+	vRows := queryAs(t, st, ExecuteOptions{Role: "viewer"}, "GET log\nColumns: message\n")
+	if len(vRows) != 1 {
+		t.Fatalf("expected 1 row for viewer, got %v", vRows)
+	}
+	vMsg := fmt.Sprint(vRows[0][0])
+	if strings.Contains(vMsg, "topsecretpw") || strings.Contains(vMsg, "!") {
+		t.Fatalf("expected no command args for viewer, got %q", vMsg)
+	}
+
+	// Admin still sees the full event handler command.
+	aRows := queryAs(t, st, ExecuteOptions{Role: "admin"}, "GET log\nColumns: message\n")
+	if len(aRows) != 1 || !strings.Contains(fmt.Sprint(aRows[0][0]), "restart_db!admin!topsecretpw") {
+		t.Fatalf("expected full event handler for admin, got %v", aRows)
 	}
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/cepalle/fushinban/internal/config"
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
 	"github.com/cepalle/fushinban/internal/rpc"
 	"github.com/cepalle/fushinban/internal/store/memory"
 )
@@ -214,7 +215,9 @@ func collectLDAP(t *testing.T, answers ...[]byte) ([]CollectedAsset, [][]byte, e
 		_, _ = io.Copy(io.Discard, in)
 	}()
 	src := domain.CollectorSource{Name: "ad", Address: "ldap://" + ln.Addr().String(), Options: map[string]string{"base_dn": "dc=example"}}
-	assets, err := (&ldapInventoryCollector{}).Collect(t.Context(), src, Credentials{Username: "u", Password: "p"})
+	reg := NewDefaultRegistry(netguard.Policy{AllowLoopback: true})
+	defer reg.Close()
+	assets, err := (&ldapInventoryCollector{reg: reg}).Collect(t.Context(), src, Credentials{Username: "u", Password: "p"})
 	return assets, <-requests, err
 }
 

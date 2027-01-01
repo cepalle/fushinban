@@ -189,6 +189,7 @@ func (b *objectBuilder) buildHostDependencies() {
 					DependencyPeriod:            depPeriod,
 					InheritsParent:              inheritsParent,
 				})
+				b.recordLoc(fmt.Sprintf("hostdependency:%s->%s", m, d), blk)
 			}
 		}
 	}
@@ -297,6 +298,7 @@ func (b *objectBuilder) buildServiceDependencies() {
 					DependencyPeriod:            depPeriod,
 					InheritsParent:              inheritsParent,
 				})
+				b.recordLoc(fmt.Sprintf("servicedependency:%s/%s->%s/%s", mk.HostName, mk.Description, dk.HostName, dk.Description), blk)
 			}
 		}
 	}
@@ -467,6 +469,7 @@ func (b *objectBuilder) buildHostEscalations() {
 				return
 			}
 			b.cfg.HostEscs = append(b.cfg.HostEscs, b.hostEscalation(&terms, h))
+			b.recordLoc("hostescalation:"+h, blk)
 		}
 	}
 }
@@ -523,6 +526,7 @@ func (b *objectBuilder) buildServiceEscalations() {
 				return
 			}
 			b.cfg.ServiceEscs = append(b.cfg.ServiceEscs, b.serviceEscalation(&terms, k))
+			b.recordLoc(fmt.Sprintf("serviceescalation:%s/%s", k.HostName, k.Description), blk)
 		}
 	}
 }

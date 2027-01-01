@@ -26,7 +26,7 @@ spec:
         {{- $labels | nindent 8 }}
         {{- include "fushinban.selectorLabels" (dict "root" . "component" "migrate") | nindent 8 }}
     spec:
-      automountServiceAccountToken: false
+      {{- include "fushinban.podServiceAccount" . | nindent 6 }}
       restartPolicy: OnFailure
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:

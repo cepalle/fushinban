@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -336,11 +337,12 @@ func (s *Store) SaveDiscoveryRun(ctx context.Context, run domain.DiscoveryRun) e
 		completed = started
 	}
 	pg := textenc.SanitizeUTF8
-	encCfg, err := s.encryptText(pg(run.GeneratedCfg))
+	cleanID := pg(run.ID)
+	encCfg, err := s.crypto.EncryptWithAAD(pg(run.GeneratedCfg), "discovery_runs|"+cleanID+"|generated_cfg")
 	if err != nil {
 		return err
 	}
-	encResults, err := s.encryptJSON(json.RawMessage(mustJSON(run.Results, "[]")))
+	encResults, err := s.crypto.EncryptJSONWithAAD(json.RawMessage(mustJSON(run.Results, "[]")), "discovery_runs|"+cleanID+"|results")
 	if err != nil {
 		return err
 	}
@@ -386,14 +388,14 @@ func (s *Store) ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.Disc
 		if err := unmarshalJSONB(portsRaw, &run.Ports); err != nil {
 			return nil, fmt.Errorf("decode discovery run %s ports: %w", run.ID, err)
 		}
-		decResults, err := s.decryptJSON(resultsRaw)
+		decResults, err := s.crypto.DecryptJSONWithAADOrLegacy(resultsRaw, "discovery_runs|"+run.ID+"|results")
 		if err != nil {
 			return nil, fmt.Errorf("decrypt discovery run %s results: %w", run.ID, err)
 		}
 		if err := unmarshalJSONB(decResults, &run.Results); err != nil {
 			return nil, fmt.Errorf("decode discovery run %s results: %w", run.ID, err)
 		}
-		decCfg, err := s.decryptText(run.GeneratedCfg)
+		decCfg, err := s.crypto.DecryptWithAADOrLegacy(run.GeneratedCfg, "discovery_runs|"+run.ID+"|generated_cfg")
 		if err != nil {
 			return nil, fmt.Errorf("decrypt discovery run %s cfg: %w", run.ID, err)
 		}
@@ -460,7 +462,7 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 		if err != nil {
 			return snap, mapPGError(err)
 		}
-		chunkRaw, scanErr := scanRows(rows, scanHostRaw)
+		chunkRaw, scanErr := scanRows(rows, scanHostRawWithBox(s.crypto))
 		if scanErr != nil {
 			return snap, mapPGError(scanErr)
 		}
@@ -509,7 +511,7 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 		if err != nil {
 			return snap, mapPGError(err)
 		}
-		chunkRaw, scanErr := scanRows(rows, scanServiceRaw)
+		chunkRaw, scanErr := scanRows(rows, scanServiceRawWithBox(s.crypto))
 		if scanErr != nil {
 			return snap, mapPGError(scanErr)
 		}
@@ -831,24 +833,51 @@ func (s *Store) SaveConfigRevision(ctx context.Context, rev domain.ConfigRevisio
 	pg := textenc.SanitizeUTF8
 	plainContent := pg(rev.Content)
 	plainPrev := pg(rev.PreviousContent)
-	encContent, err := s.encryptText(plainContent)
-	if err != nil {
-		return nil, err
-	}
-	encPrev, err := s.encryptText(plainPrev)
-	if err != nil {
-		return nil, err
-	}
+
 	var out domain.ConfigRevision
-	err = s.pool.QueryRow(ctx, `
-		INSERT INTO config_revisions (path, content, previous_content, author, message, sha256, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)
-		RETURNING id, path, content, previous_content, author, message, sha256, created_at
-	`, pg(rev.Path), encContent, encPrev, pg(rev.Author), pg(rev.Message), pg(rev.SHA256), created).Scan(
-		&out.ID, &out.Path, &out.Content, &out.PreviousContent, &out.Author, &out.Message, &out.SHA256, &out.CreatedAt,
-	)
-	if err != nil {
-		return nil, err
+	if s.crypto.Enabled() {
+		var id int64
+		if err := s.pool.QueryRow(ctx, "SELECT nextval(pg_get_serial_sequence('config_revisions', 'id'))").Scan(&id); err != nil {
+			return nil, mapPGError(err)
+		}
+		idStr := strconv.FormatInt(id, 10)
+		encContent, err := s.crypto.EncryptWithAAD(plainContent, "config_revisions|"+idStr+"|content")
+		if err != nil {
+			return nil, err
+		}
+		encPrev, err := s.crypto.EncryptWithAAD(plainPrev, "config_revisions|"+idStr+"|previous_content")
+		if err != nil {
+			return nil, err
+		}
+		err = s.pool.QueryRow(ctx, `
+			INSERT INTO config_revisions (id, path, content, previous_content, author, message, sha256, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+			RETURNING id, path, content, previous_content, author, message, sha256, created_at
+		`, id, pg(rev.Path), encContent, encPrev, pg(rev.Author), pg(rev.Message), pg(rev.SHA256), created).Scan(
+			&out.ID, &out.Path, &out.Content, &out.PreviousContent, &out.Author, &out.Message, &out.SHA256, &out.CreatedAt,
+		)
+		if err != nil {
+			return nil, mapPGError(err)
+		}
+	} else {
+		encContent, err := s.crypto.EncryptWithAAD(plainContent, "")
+		if err != nil {
+			return nil, err
+		}
+		encPrev, err := s.crypto.EncryptWithAAD(plainPrev, "")
+		if err != nil {
+			return nil, err
+		}
+		err = s.pool.QueryRow(ctx, `
+			INSERT INTO config_revisions (path, content, previous_content, author, message, sha256, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)
+			RETURNING id, path, content, previous_content, author, message, sha256, created_at
+		`, pg(rev.Path), encContent, encPrev, pg(rev.Author), pg(rev.Message), pg(rev.SHA256), created).Scan(
+			&out.ID, &out.Path, &out.Content, &out.PreviousContent, &out.Author, &out.Message, &out.SHA256, &out.CreatedAt,
+		)
+		if err != nil {
+			return nil, mapPGError(err)
+		}
 	}
 	out.Content = plainContent
 	out.PreviousContent = plainPrev
@@ -892,12 +921,13 @@ func (s *Store) ListConfigRevisions(ctx context.Context, path string, limit int)
 		if err := rows.Scan(&rev.ID, &rev.Path, &rev.Content, &rev.PreviousContent, &rev.Author, &rev.Message, &rev.SHA256, &rev.CreatedAt); err != nil {
 			return nil, err
 		}
-		if dec, err := s.decryptText(rev.Content); err != nil {
+		idStr := strconv.FormatInt(rev.ID, 10)
+		if dec, err := s.crypto.DecryptWithAADOrLegacy(rev.Content, "config_revisions|"+idStr+"|content"); err != nil {
 			return nil, fmt.Errorf("decrypt config revision %d content: %w", rev.ID, err)
 		} else {
 			rev.Content = dec
 		}
-		if dec, err := s.decryptText(rev.PreviousContent); err != nil {
+		if dec, err := s.crypto.DecryptWithAADOrLegacy(rev.PreviousContent, "config_revisions|"+idStr+"|previous_content"); err != nil {
 			return nil, fmt.Errorf("decrypt config revision %d previous content: %w", rev.ID, err)
 		} else {
 			rev.PreviousContent = dec
@@ -920,12 +950,13 @@ func (s *Store) GetConfigRevision(ctx context.Context, id int64) (*domain.Config
 		}
 		return nil, err
 	}
-	if dec, err := s.decryptText(rev.Content); err != nil {
+	idStr := strconv.FormatInt(rev.ID, 10)
+	if dec, err := s.crypto.DecryptWithAADOrLegacy(rev.Content, "config_revisions|"+idStr+"|content"); err != nil {
 		return nil, fmt.Errorf("decrypt config revision %d content: %w", rev.ID, err)
 	} else {
 		rev.Content = dec
 	}
-	if dec, err := s.decryptText(rev.PreviousContent); err != nil {
+	if dec, err := s.crypto.DecryptWithAADOrLegacy(rev.PreviousContent, "config_revisions|"+idStr+"|previous_content"); err != nil {
 		return nil, fmt.Errorf("decrypt config revision %d previous content: %w", rev.ID, err)
 	} else {
 		rev.PreviousContent = dec

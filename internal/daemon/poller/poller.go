@@ -4,6 +4,7 @@ package poller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -214,23 +215,49 @@ func newSchedulerResultHub(d *Daemon, runCtx, flushCtx context.Context, queueCap
 		},
 		Submit: func(ctx context.Context, schedURL string, batch []domain.CheckResult) error {
 			le, se := d.epochsForSchedulerURL(schedURL)
-			err := d.client.SubmitResults(ctx, schedURL, rpc.SubmitResultsRequest{
+			return d.client.SubmitResults(ctx, schedURL, rpc.SubmitResultsRequest{
 				PollerName:     d.opts.Name,
 				Results:        batch,
 				LeaderEpoch:    le,
 				SchedulerEpoch: se,
 			})
-			if err != nil && d.spool != nil {
-				if spErr := d.spool.Push(schedURL, batch); spErr == nil {
-					d.logger.Warn("scheduler unreachable; spooled check results locally for replay",
-						"scheduler", schedURL, "count", len(batch), "spool_pending", d.spool.Pending())
-					return nil
-				}
+		},
+		OnSubmitExhausted: func(schedURL string, batch []domain.CheckResult, err error) bool {
+			if d.spool == nil || !isSpoolableSubmitError(err) {
+				return false
 			}
-			return err
+			if spErr := d.spool.Push(schedURL, batch); spErr == nil {
+				d.logger.Warn("scheduler unreachable; spooled check results locally for replay",
+					"scheduler", schedURL, "count", len(batch), "spool_pending", d.spool.Pending(), "err", err)
+				return true
+			}
+			return false
 		},
 	})
 	return &schedulerResultHub{ResultHub: hub}
+}
+
+func isSpoolableSubmitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if satellite.IsTransientSubmitError(err) {
+		return true
+	}
+	return rpc.IsHTTPStatus(err, http.StatusConflict)
+}
+
+func isPermanentSpooledError(err error) bool {
+	switch rpc.HTTPStatusCode(err) {
+	case http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
+	}
 }
 
 func (h *schedulerResultHub) enqueue(schedURL string, res domain.CheckResult) bool {
@@ -299,44 +326,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 // CheckinOnce performs one outbound check-in against the configured Arbiters,
 // pulling active status and Scheduler endpoints without opening any inbound port.
 func (d *Daemon) CheckinOnce(ctx context.Context) error {
-	if len(d.opts.ArbiterURLs) == 0 {
-		return nil
-	}
-	info := d.Info()
-	req := rpc.SatelliteCheckinRequest{Info: info, ConfigHash: info.ConfigHash}
-	var lastErr error
-	for _, arbURL := range d.opts.ArbiterURLs {
-		resp, err := d.client.CheckinSatellite(ctx, arbURL, req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if resp.Config != nil {
-			_ = d.ApplyConfig(*resp.Config)
-		}
-		return nil
-	}
-	return lastErr
+	return satellite.CheckinOnce(ctx, d.client, d.opts.ArbiterURLs, d.Info(), d.ApplyConfig)
 }
 
 func (d *Daemon) runPassiveCheckinLoop(ctx context.Context) {
-	if err := d.CheckinOnce(ctx); err != nil && ctx.Err() == nil {
-		d.logger.Debug("initial passive poller checkin failed", "err", err)
-	}
-	ticker := time.NewTicker(d.opts.CheckinInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			if err := d.CheckinOnce(cCtx); err != nil && ctx.Err() == nil {
-				d.logger.Debug("passive poller checkin failed", "err", err)
-			}
-			cancel()
-		}
-	}
+	satellite.RunPassiveCheckinLoop(ctx, d.opts.CheckinInterval, d.CheckinOnce, d.logger, "poller")
 }
 
 // DrainSpoolOnce replays locally spooled check results (preserving original CheckTime)
@@ -346,6 +340,9 @@ func (d *Daemon) DrainSpoolOnce(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	return d.spool.Drain(func(schedURL string, batch []domain.CheckResult) error {
+		if len(batch) == 0 {
+			return nil
+		}
 		targets := []string{schedURL}
 		if active := d.activePollTargets(); len(active) > 0 && !slices.Contains(active, schedURL) {
 			// The Scheduler was replaced. Any of the others may have its hosts: each keeps the results
@@ -356,24 +353,68 @@ func (d *Daemon) DrainSpoolOnce(ctx context.Context) (int, error) {
 		if d.replay.key != key {
 			d.replay.key, d.replay.sent = key, make(map[string]bool)
 		}
+		var quarantined bool
 		for _, target := range targets {
 			if d.replay.sent[target] {
 				continue // the batch is tried again because another Scheduler did not answer
 			}
-			le, se := d.epochsForSchedulerURL(target)
-			if err := d.client.SubmitResults(ctx, target, rpc.SubmitResultsRequest{
-				PollerName:     d.opts.Name,
-				Results:        batch,
-				LeaderEpoch:    le,
-				SchedulerEpoch: se,
-				Replayed:       true,
-			}); err != nil {
+			if err := d.submitReplayedBatch(ctx, target, batch); err != nil {
+				if errors.Is(err, satellite.ErrQuarantineBatch) {
+					quarantined = true
+					d.replay.sent[target] = true
+					continue
+				}
 				return err
 			}
 			d.replay.sent[target] = true
 		}
+		if quarantined {
+			return satellite.ErrQuarantineBatch
+		}
 		return nil
 	})
+}
+
+func (d *Daemon) submitReplayedBatch(ctx context.Context, target string, batch []domain.CheckResult) error {
+	le, se := d.epochsForSchedulerURL(target)
+	err := d.client.SubmitResults(ctx, target, rpc.SubmitResultsRequest{
+		PollerName:     d.opts.Name,
+		Results:        batch,
+		LeaderEpoch:    le,
+		SchedulerEpoch: se,
+		Replayed:       true,
+	})
+	if err == nil {
+		return nil
+	}
+	if rpc.IsHTTPStatus(err, http.StatusRequestEntityTooLarge) {
+		if len(batch) > 1 {
+			mid := len(batch) / 2
+			leftErr := d.submitReplayedBatch(ctx, target, batch[:mid])
+			if leftErr != nil && !errors.Is(leftErr, satellite.ErrQuarantineBatch) {
+				return leftErr
+			}
+			rightErr := d.submitReplayedBatch(ctx, target, batch[mid:])
+			if rightErr != nil && !errors.Is(rightErr, satellite.ErrQuarantineBatch) {
+				return rightErr
+			}
+			if leftErr != nil {
+				return leftErr
+			}
+			return rightErr
+		}
+		d.errors.Add(1)
+		d.logger.Warn("quarantining oversized single spooled check result (HTTP 413)",
+			"scheduler", target, "request_id", batch[0].RequestID, "err", err)
+		return satellite.ErrQuarantineBatch
+	}
+	if isPermanentSpooledError(err) {
+		d.errors.Add(1)
+		d.logger.Warn("quarantining permanently rejected spooled check batch",
+			"scheduler", target, "count", len(batch), "status", rpc.HTTPStatusCode(err), "err", err)
+		return satellite.ErrQuarantineBatch
+	}
+	return err
 }
 
 // replayProgress remembers which Schedulers have the oldest batch of the spool.
@@ -580,16 +621,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 
 // ApplyConfig applies a pushed or pulled PushConfigRequest with leader-epoch monotonicity.
 func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) bool {
-	maxSchedEpoch := req.SchedulerEpoch
-	activeURLs := make(map[string]bool, len(req.Peers.Schedulers))
-	for _, s := range req.Peers.Schedulers {
-		if s.SchedulerEpoch > maxSchedEpoch {
-			maxSchedEpoch = s.SchedulerEpoch
-		}
-		if req.Active && s.Active {
-			activeURLs[s.BaseURL()] = true
-		}
-	}
+	maxSchedEpoch, activeURLs := satellite.ExtractActiveSchedulerTargets(req)
 
 	d.mu.Lock()
 	curLeader := d.leaderEpoch.Load()
@@ -608,12 +640,7 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) bool {
 	hub := d.flusher.Load()
 	d.mu.Unlock()
 	if hub != nil {
-		d.pruneMu.Lock()
-		if gen >= d.prunedGen {
-			d.prunedGen = gen
-			hub.prune(activeURLs)
-		}
-		d.pruneMu.Unlock()
+		satellite.PruneIfLatest(&d.pruneMu, &d.prunedGen, gen, hub.prune, activeURLs)
 	}
 	return true
 }

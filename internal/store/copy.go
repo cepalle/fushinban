@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -27,36 +28,40 @@ type CopyOptions struct {
 
 // CopyReport summarizes the number of records copied by Copy.
 type CopyReport struct {
-	Dictionaries     int `json:"dictionaries"`
-	Users            int `json:"users"`
-	UsersSkipped     int `json:"users_skipped,omitempty"`
-	ConfigSnapshots  int `json:"config_snapshots"`
-	ConfigFiles      int `json:"config_files"`
-	ConfigRevisions  int `json:"config_revisions"`
-	Hosts            int `json:"hosts"`
-	Services         int `json:"services"`
-	Downtimes        int `json:"downtimes"`
-	ContactDowntimes int `json:"contact_downtimes"`
-	Acknowledgements int `json:"acknowledgements"`
-	Comments         int `json:"comments"`
-	Overrides        int `json:"overrides"`
-	StateHistory     int `json:"state_history"`
-	Notifications    int `json:"notifications"`
-	AuditEntries     int `json:"audit_entries"`
-	PerfdataPoints   int `json:"perfdata_points"`
-	DiscoveryRuns    int `json:"discovery_runs"`
-	SavedViews       int `json:"saved_views"`
-	SLADailyRollups  int `json:"sla_daily_rollups"`
-	ConfigDrafts     int `json:"config_drafts"`
-	CollectorRuns    int `json:"collector_runs"`
+	Dictionaries     int      `json:"dictionaries"`
+	Users            int      `json:"users"`
+	UsersSkipped     int      `json:"users_skipped,omitempty"`
+	ConfigSnapshots  int      `json:"config_snapshots"`
+	ConfigFiles      int      `json:"config_files"`
+	ConfigRevisions  int      `json:"config_revisions"`
+	Hosts            int      `json:"hosts"`
+	Services         int      `json:"services"`
+	Downtimes        int      `json:"downtimes"`
+	ContactDowntimes int      `json:"contact_downtimes"`
+	Acknowledgements int      `json:"acknowledgements"`
+	Comments         int      `json:"comments"`
+	Overrides        int      `json:"overrides"`
+	StateHistory     int      `json:"state_history"`
+	Notifications    int      `json:"notifications"`
+	AuditEntries     int      `json:"audit_entries"`
+	PerfdataPoints   int      `json:"perfdata_points"`
+	HourlyRollups    int      `json:"hourly_rollups,omitempty"`
+	DiscoveryRuns    int      `json:"discovery_runs"`
+	SavedViews       int      `json:"saved_views"`
+	SLADailyRollups  int      `json:"sla_daily_rollups"`
+	ConfigDrafts     int      `json:"config_drafts"`
+	CollectorRuns    int      `json:"collector_runs"`
+	LeaderEpoch      int64    `json:"leader_epoch,omitempty"`
+	SchedulerEpoch   int64    `json:"scheduler_epoch,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
 }
 
 const (
-	copyPageSize      = 500
-	copyPerfBatchSize = 1000
-	copyMaxRevisions  = 10000
-	copyMaxDiscovery  = 1000
-	copyMaxPerfPoints = 1_000_000
+	copyPageSize            = 500
+	copyPerfBatchSize       = 1000
+	copyMaxListLimit        = 500
+	copyMaxPerfQueryWindow  = 23 * time.Hour
+	copyPerfQueryPointLimit = 1000
 )
 
 // Copy transfers persistent state, accounts, configuration, history, and performance data from
@@ -67,6 +72,12 @@ func Copy(ctx context.Context, src, dst Store, opts CopyOptions) (CopyReport, er
 	var rep CopyReport
 	if src == nil || dst == nil {
 		return rep, errors.New("source and destination stores are required")
+	}
+	if err := checkActiveLeases(ctx, "source", src, opts.Force, &rep); err != nil {
+		return rep, err
+	}
+	if err := checkActiveLeases(ctx, "destination", dst, opts.Force, &rep); err != nil {
+		return rep, err
 	}
 	if !opts.Force {
 		if err := ensureEmptyDestination(ctx, dst); err != nil {
@@ -86,6 +97,9 @@ func Copy(ctx context.Context, src, dst Store, opts CopyOptions) (CopyReport, er
 	snap, err := copyRetention(ctx, src, dst, &rep)
 	if err != nil {
 		return rep, fmt.Errorf("copy runtime state: %w", err)
+	}
+	if err := copyCoordinationState(ctx, src, dst, snap, &rep); err != nil {
+		return rep, fmt.Errorf("copy HA coordination state: %w", err)
 	}
 	if !opts.SkipHistory {
 		if err := copyHistory(ctx, src, dst, &rep); err != nil {
@@ -107,6 +121,82 @@ func Copy(ctx context.Context, src, dst Store, opts CopyOptions) (CopyReport, er
 		return rep, fmt.Errorf("copy enterprise data: %w", err)
 	}
 	return rep, nil
+}
+
+func checkActiveLeases(ctx context.Context, role string, st Store, force bool, rep *CopyReport) error {
+	ll, ok := st.(LeaseLister)
+	if !ok {
+		return nil
+	}
+	active, err := ll.ListActiveLeases(ctx)
+	if err != nil {
+		return fmt.Errorf("check %s active leases: %w", role, err)
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	msg := fmt.Sprintf("%s database has %d active HA lease(s) (e.g. %s held by %s)", role, len(active), active[0].Key, active[0].Holder)
+	if !force {
+		return fmt.Errorf("%w: %s; stop running daemons before copying or pass --force", ErrConflict, msg)
+	}
+	warn := msg + "; proceeding because --force was set"
+	rep.Warnings = append(rep.Warnings, warn)
+	slog.Warn("store copy detected active HA leases", "role", role, "count", len(active), "sample_key", active[0].Key, "sample_holder", active[0].Holder)
+	return nil
+}
+
+func copyCoordinationState(ctx context.Context, src, dst Store, snap domain.RetentionSnapshot, rep *CopyReport) error {
+	leaderEpoch, schedEpoch, err := src.MaxFencingEpochs(ctx)
+	if err != nil {
+		return fmt.Errorf("read source fencing epochs: %w", err)
+	}
+	schedNames := make(map[string]struct{})
+	for _, h := range snap.Hosts {
+		if h.SchedulerName != "" {
+			schedNames[h.SchedulerName] = struct{}{}
+		}
+	}
+	for _, s := range snap.Services {
+		if s.SchedulerName != "" {
+			schedNames[s.SchedulerName] = struct{}{}
+		}
+	}
+	if daemons, err := src.ListDaemons(ctx); err == nil {
+		for _, d := range daemons {
+			if d.Role == domain.RoleScheduler && d.Name != "" {
+				schedNames[d.Name] = struct{}{}
+			}
+		}
+	}
+	for name := range schedNames {
+		cur, err := src.GetBrokCursor(ctx, name)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return fmt.Errorf("read brok cursor %s: %w", name, err)
+		}
+		if cur != nil {
+			if err := dst.SaveBrokCursor(ctx, *cur); err != nil && !errors.Is(err, ErrStaleEpoch) {
+				return fmt.Errorf("save brok cursor %s: %w", name, err)
+			}
+			if cur.SchedulerEpoch > schedEpoch {
+				schedEpoch = cur.SchedulerEpoch
+			}
+		}
+	}
+	if leaderEpoch > 0 || schedEpoch > 0 {
+		if adv, ok := dst.(FencingEpochAdvancer); ok {
+			if err := adv.EnsureMinFencingEpochs(ctx, leaderEpoch, schedEpoch); err != nil {
+				return fmt.Errorf("advance destination fencing epochs: %w", err)
+			}
+		} else {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("destination store does not support advancing minimum fencing epochs (source leader=%d scheduler=%d)", leaderEpoch, schedEpoch))
+		}
+	}
+	rep.LeaderEpoch = leaderEpoch
+	rep.SchedulerEpoch = schedEpoch
+	return nil
 }
 
 func ensureEmptyDestination(ctx context.Context, dst Store) error {
@@ -182,6 +272,19 @@ func copyUsers(ctx context.Context, src, dst Store, force bool, rep *CopyReport)
 				return err
 			}
 		}
+		if created != nil && full.TokenVersion > created.TokenVersion {
+			if setter, ok := dst.(UserTokenVersionSetter); ok {
+				if err := setter.SetUserTokenVersion(ctx, created.ID, full.TokenVersion); err != nil {
+					return err
+				}
+			} else {
+				for v := created.TokenVersion; v < full.TokenVersion; v++ {
+					if err := dst.BumpUserTokenVersion(ctx, created.ID); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		rep.Users++
 	}
 	return nil
@@ -210,9 +313,12 @@ func copyConfig(ctx context.Context, src, dst Store, rep *CopyReport) error {
 		rep.ConfigFiles++
 	}
 
-	revs, err := src.ListConfigRevisions(ctx, "", copyMaxRevisions)
+	revs, err := src.ListConfigRevisions(ctx, "", copyMaxListLimit)
 	if err != nil {
 		return err
+	}
+	if len(revs) >= copyMaxListLimit {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("config_revisions reached list cap (%d); older revisions may have been truncated", copyMaxListLimit))
 	}
 	// ListConfigRevisions returns newest-first; replay oldest-first to preserve order.
 	slices.Reverse(revs)
@@ -289,46 +395,57 @@ func copyHistory(ctx context.Context, src, dst Store, rep *CopyReport) error {
 		return err
 	}
 
-	notifs, err := drainKeyset(ctx, src.ListNotificationsKeyset)
-	if err != nil {
-		return err
-	}
-	slices.Reverse(notifs)
-	for _, n := range notifs {
-		n.ID = 0
-		if err := dst.AppendNotification(ctx, n); err != nil {
-			return err
+	// Stream notifications page-by-page in bounded memory (never buffering the entire log in RAM).
+	if err := streamKeyset(ctx, src.ListNotificationsKeyset, func(page []NotificationLogEntry) error {
+		slices.Reverse(page)
+		for _, n := range page {
+			n.ID = 0
+			if err := dst.AppendNotification(ctx, n); err != nil {
+				return err
+			}
+			rep.Notifications++
 		}
-		rep.Notifications++
+		return nil
+	}); err != nil {
+		return err
 	}
 
-	audits, err := drainKeyset(ctx, src.ListAuditKeyset)
-	if err != nil {
-		return err
-	}
-	slices.Reverse(audits)
-	for _, a := range audits {
-		if err := dst.AppendAudit(ctx, a.Actor, a.Action, a.Target, a.Details); err != nil {
-			return err
+	// Stream audit_log page-by-page, preserving historical OccurredAt timestamps when supported.
+	auditWriter, hasAuditWriter := dst.(AuditEntryWriter)
+	if err := streamKeyset(ctx, src.ListAuditKeyset, func(page []domain.AuditEntry) error {
+		slices.Reverse(page)
+		for _, a := range page {
+			a.ID = 0
+			if hasAuditWriter {
+				if err := auditWriter.PutAuditEntry(ctx, a); err != nil {
+					return err
+				}
+			} else if err := dst.AppendAudit(ctx, a.Actor, a.Action, a.Target, a.Details); err != nil {
+				return err
+			}
+			rep.AuditEntries++
 		}
-		rep.AuditEntries++
+		return nil
+	}); err != nil {
+		return err
 	}
 	return nil
 }
 
-func drainKeyset[T any](ctx context.Context, list func(context.Context, HistoryFilter) ([]T, string, error)) ([]T, error) {
-	var (
-		out    []T
-		cursor string
-	)
+func streamKeyset[T any](ctx context.Context, list func(context.Context, HistoryFilter) ([]T, string, error), fn func([]T) error) error {
+	var cursor string
 	for {
 		page, next, err := list(ctx, HistoryFilter{Limit: copyPageSize, Cursor: cursor})
 		if err != nil {
-			return nil, err
+			return err
 		}
-		out = append(out, page...)
+		if len(page) > 0 {
+			if err := fn(page); err != nil {
+				return err
+			}
+		}
 		if next == "" || len(page) == 0 {
-			return out, nil
+			return nil
 		}
 		cursor = next
 	}
@@ -340,29 +457,75 @@ func copyPerfdata(ctx context.Context, src, dst Store, snap domain.RetentionSnap
 		from = now.AddDate(-1, 0, 0)
 	}
 	to := now.Add(time.Minute)
+
+	rawReader, hasRawReader := src.(RawPerfdataReader)
+	srcHourly, srcHasHourly := src.(HourlyPerfdataCopier)
+	dstHourly, dstHasHourly := dst.(HourlyPerfdataCopier)
+	downsampledWarned := false
+
 	copyObject := func(hostName, serviceDesc string) error {
 		metrics, err := src.ListPerfdataMetrics(ctx, hostName, serviceDesc)
 		if err != nil {
 			return err
 		}
 		for _, metric := range metrics {
-			pts, err := src.QueryPerfdata(ctx, PerfdataQuery{
-				HostName:    hostName,
-				ServiceDesc: serviceDesc,
-				Metric:      metric,
-				From:        from,
-				To:          to,
-				MaxPoints:   copyMaxPerfPoints,
-			})
-			if err != nil {
-				return err
-			}
-			for i := 0; i < len(pts); i += copyPerfBatchSize {
-				end := min(i+copyPerfBatchSize, len(pts))
-				if err := dst.InsertPerfdata(ctx, pts[i:end]); err != nil {
+			if hasRawReader {
+				if err := rawReader.EachRawPerfdata(ctx, hostName, serviceDesc, metric, from, to, func(batch []domain.PerfdataPoint) error {
+					for i := 0; i < len(batch); i += copyPerfBatchSize {
+						end := min(i+copyPerfBatchSize, len(batch))
+						if err := dst.InsertPerfdata(ctx, batch[i:end]); err != nil {
+							return err
+						}
+						rep.PerfdataPoints += end - i
+					}
+					return nil
+				}); err != nil {
 					return err
 				}
-				rep.PerfdataPoints += end - i
+			} else {
+				// Fallback for stores without RawPerfdataReader: chunk into <=23h windows so
+				// QueryPerfdata never substitutes >24h hourly rollups into raw perfdata_points.
+				for wStart := from; wStart.Before(to); {
+					wEnd := wStart.Add(copyMaxPerfQueryWindow)
+					if wEnd.After(to) {
+						wEnd = to
+					}
+					pts, err := src.QueryPerfdata(ctx, PerfdataQuery{
+						HostName:    hostName,
+						ServiceDesc: serviceDesc,
+						Metric:      metric,
+						From:        wStart,
+						To:          wEnd,
+						MaxPoints:   copyPerfQueryPointLimit,
+					})
+					if err != nil {
+						return err
+					}
+					if len(pts) >= copyPerfQueryPointLimit && !downsampledWarned {
+						downsampledWarned = true
+						rep.Warnings = append(rep.Warnings, "perfdata fallback hit 1000-point window cap; some dense raw series may be downsampled")
+					}
+					for i := 0; i < len(pts); i += copyPerfBatchSize {
+						end := min(i+copyPerfBatchSize, len(pts))
+						if err := dst.InsertPerfdata(ctx, pts[i:end]); err != nil {
+							return err
+						}
+						rep.PerfdataPoints += end - i
+					}
+					wStart = wEnd.Add(time.Nanosecond)
+				}
+			}
+
+			if srcHasHourly && dstHasHourly {
+				if err := srcHourly.EachHourlyPerfdata(ctx, hostName, serviceDesc, metric, from, to, func(batch []HourlyPerfdataBucket) error {
+					if err := dstHourly.UpsertHourlyPerfdata(ctx, batch); err != nil {
+						return err
+					}
+					rep.HourlyRollups += len(batch)
+					return nil
+				}); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -382,9 +545,12 @@ func copyPerfdata(ctx context.Context, src, dst Store, snap domain.RetentionSnap
 }
 
 func copyDiscovery(ctx context.Context, src, dst Store, rep *CopyReport) error {
-	runs, err := src.ListDiscoveryRuns(ctx, copyMaxDiscovery)
+	runs, err := src.ListDiscoveryRuns(ctx, copyMaxListLimit)
 	if err != nil {
 		return err
+	}
+	if len(runs) >= copyMaxListLimit {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("discovery_runs reached list cap (%d); older runs may have been truncated", copyMaxListLimit))
 	}
 	slices.Reverse(runs)
 	for _, r := range runs {
@@ -431,9 +597,12 @@ func copyEnterpriseLots(ctx context.Context, src, dst Store, rep *CopyReport) er
 		}
 		rep.ConfigDrafts++
 	}
-	cRuns, err := src.ListCollectorRuns(ctx, "", 500)
+	cRuns, err := src.ListCollectorRuns(ctx, "", copyMaxListLimit)
 	if err != nil {
 		return err
+	}
+	if len(cRuns) >= copyMaxListLimit {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("collector_runs reached list cap (%d); older runs may have been truncated", copyMaxListLimit))
 	}
 	slices.Reverse(cRuns)
 	for _, r := range cRuns {

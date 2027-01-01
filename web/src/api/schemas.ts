@@ -1,10 +1,45 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { z } from 'zod';
+import type { components } from './openapi.generated';
+import type {
+  ApplyConfigDraftResponse,
+  BPRulePreviewResponse,
+  CollectorRun,
+  CollectorSource,
+  ConfigDraft,
+  ConfigDraftChange,
+  ConfigObjectSchemaResponse,
+  ConsoleEvent,
+  DefaultSavedViewResponse,
+  DraftValidationResponse,
+  EventConsoleResponse,
+  FieldProvenance,
+  FormFieldSchema,
+  HostAnalysisResult,
+  ObjectProvenance,
+  PerfdataBatchResponse,
+  PerfdataBatchSeries,
+  RenderBlockResponse,
+  SLAComplianceAlert,
+  SLAComplianceItem,
+  SLAComplianceResponse,
+  SLADailyRollupPoint,
+  SLATrendResponse,
+  SavedView,
+  SourceListItem,
+  SourceSyncOutcome,
+  WeatherResponse,
+  WeatherTile,
+} from './enterprise';
 import type {
   Acknowledgement,
+  AlertSummaryEntry,
+  AlertSummaryReport,
   AuditEntry,
   AuthUser,
+  AvailabilityEntry,
+  AvailabilityReport,
   CommandOkResponse,
   Comment,
   ConfigFileEntry,
@@ -14,8 +49,11 @@ import type {
   ContactDowntime,
   DaemonInfo,
   DiscoveryHostResult,
+  DiscoveryRule,
   DiscoveryRun,
   Downtime,
+  HistogramBucket,
+  HistogramReport,
   HistoryEntry,
   HostDetailResponse,
   HostStatus,
@@ -171,6 +209,7 @@ export const AuthUserSchema = z.looseObject({
   role: UserRoleSchema,
   display_name: z.string(),
   contact_name: z.string().optional(),
+  can_manage_config: z.boolean().optional(),
   auth_source: z.enum(['local', 'oidc']).optional(),
   oidc_issuer: z.string().optional(),
   oidc_subject: z.string().optional(),
@@ -1025,15 +1064,37 @@ const MacroModulationSchema = z.looseObject({
   macros: z.record(z.string(), z.string()),
 });
 
-const DiscoveryRuleSchema = z.looseObject({
+function nullishToUndefined<T extends z.ZodType>(schema: T) {
+  return schema.nullish().transform((v) => v ?? undefined);
+}
+
+function nullishArray<T extends z.ZodType>(itemSchema: T) {
+  return z
+    .array(itemSchema)
+    .nullish()
+    .transform((v) => v ?? []);
+}
+
+export const DiscoveryRuleSchema = z.looseObject({
   name: z.string(),
-  matches_ports: z.array(z.number()).optional(),
+  matches_ports: nullishToUndefined(z.array(z.number())),
+  ports_pattern: z.string().optional(),
   matches_banner: z.string().optional(),
+  matches_labels: nullishToUndefined(z.array(z.string())),
+  matches_folder: z.string().optional(),
+  host_pattern: z.string().optional(),
   host_template: z.string().optional(),
-  add_host_groups: z.array(z.string()).optional(),
-  add_services: z.array(z.string()).optional(),
+  add_host_groups: nullishToUndefined(z.array(z.string())),
+  add_services: nullishToUndefined(z.array(z.string())),
   realm: z.string().optional(),
+  creation_type: z.string().optional(),
+  os: z.string().optional(),
+  not_os: z.string().optional(),
+  isup: z.boolean().nullable().optional(),
+  use_templates: nullishToUndefined(z.array(z.string())),
 });
+
+export const DiscoveryRuleListSchema = z.array(DiscoveryRuleSchema);
 
 const ConfigServiceKeySchema = z.looseObject({
   host_name: z.string(),
@@ -1060,10 +1121,6 @@ const ConfigServiceGroupSchema = z.looseObject({
   members: z.array(ConfigServiceKeySchema).optional(),
   servicegroup_members: z.array(z.string()).optional(),
 });
-
-function nullishToUndefined<T extends z.ZodType>(schema: T) {
-  return schema.nullish().transform((v) => v ?? undefined);
-}
 
 export const ConfigObjectsResponseSchema = z.looseObject({
   hash: z.string(),
@@ -1093,17 +1150,440 @@ export const ConfigObjectsResponseSchema = z.looseObject({
   user_macros: nullishToUndefined(z.record(z.string(), z.string())),
 });
 
+export const AvailabilityEntrySchema = z.looseObject({
+  object_type: ObjectTypeSchema,
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  total_seconds: z.number(),
+  state_seconds: z.record(z.string(), z.number()),
+  state_percent: z.record(z.string(), z.number()),
+  scheduled_downtime_seconds: z.number(),
+  scheduled_downtime_percent: z.number(),
+  indeterminate_seconds: z.number(),
+  indeterminate_percent: z.number(),
+  availability_percent: z.number(),
+  transitions: z.number(),
+});
+
+export const AvailabilityReportSchema = z.looseObject({
+  from: z.string(),
+  to: z.string(),
+  include_soft: z.boolean(),
+  items: z.array(AvailabilityEntrySchema),
+});
+
+export const AlertSummaryEntrySchema = z.looseObject({
+  object_type: ObjectTypeSchema,
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  total_alerts: z.number(),
+  hard_alerts: z.number(),
+  soft_alerts: z.number(),
+  counts: z.record(z.string(), z.number()),
+  last_alert_at: z.string().nullable().optional(),
+});
+
+export const AlertSummaryReportSchema = z.looseObject({
+  from: z.string(),
+  to: z.string(),
+  total: z.number(),
+  items: z.array(AlertSummaryEntrySchema),
+});
+
+export const HistogramBucketSchema = z.looseObject({
+  timestamp: z.string(),
+  label: z.string(),
+  total: z.number(),
+  counts: z.record(z.string(), z.number()),
+});
+
+export const HistogramReportSchema = z.looseObject({
+  from: z.string(),
+  to: z.string(),
+  bucket: z.string(),
+  total: z.number(),
+  buckets: z.array(HistogramBucketSchema),
+});
+
 export const StringArraySchema = z.array(z.string());
 export const AuthUserListSchema = z.array(AuthUserSchema);
 export const DiscoveryRunListSchema = z.array(DiscoveryRunSchema);
 export const HostStatusListSchema = z.array(HostStatusSchema);
 export const ServiceStatusListSchema = z.array(ServiceStatusSchema);
 export const ProblemSummaryListSchema = z.array(ProblemSummarySchema);
+export const DowntimeListSchema = z.array(DowntimeSchema);
+export const CommentListSchema = z.array(CommentSchema);
+export const AcknowledgementListSchema = z.array(AcknowledgementSchema);
 export const ContactDowntimeListSchema = z.array(ContactDowntimeSchema);
 export const ConfigRevisionListSchema = z.array(ConfigRevisionSchema);
 export const PackManifestListSchema = z.array(PackManifestSchema);
 
-// Compile-time assertions verifying every Zod output type is assignable to its domain TS type.
+// --- Enterprise APIs (SLA, Portals, Weather, Events, BP Rules, Forms/Drafts, Collectors) ---
+
+export const SLAComplianceStatusSchema = z.enum(['met', 'warning', 'breached']);
+
+export const SLAComplianceItemSchema = z.looseObject({
+  object_type: ObjectTypeSchema,
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  status: SLAComplianceStatusSchema,
+  target_pct: z.number(),
+  warning_threshold_pct: z.number(),
+  actual_pct: z.number(),
+  margin_pct: z.number(),
+  total_seconds: z.number(),
+  known_seconds: z.number(),
+  unplanned_downtime_seconds: z.number(),
+  error_budget_seconds: z.number(),
+  downtime_budget_remaining_seconds: z.number(),
+  scheduled_downtime_seconds: z.number(),
+  indeterminate_seconds: z.number(),
+  transitions: z.number(),
+  window: z.string().optional(),
+  period: z.string().optional(),
+  configured: z.boolean(),
+});
+
+export const SLAComplianceAlertSchema = z.looseObject({
+  severity: z.enum(['critical', 'warning']),
+  object_type: ObjectTypeSchema,
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  target_pct: z.number(),
+  actual_pct: z.number(),
+  margin_pct: z.number(),
+  message: z.string(),
+});
+
+export const SLAComplianceSummarySchema = z.looseObject({
+  total: z.number(),
+  met: z.number(),
+  warning: z.number(),
+  breached: z.number(),
+});
+
+export const SLAComplianceResponseSchema = z.looseObject({
+  from: z.string(),
+  to: z.string(),
+  summary: SLAComplianceSummarySchema,
+  items: nullishArray(SLAComplianceItemSchema),
+  alerts: nullishArray(SLAComplianceAlertSchema),
+});
+
+export const SLADailyRollupPointSchema = z.looseObject({
+  day: z.string(),
+  object_type: ObjectTypeSchema,
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  time_period: z.string().optional(),
+  total_seconds: z.number(),
+  available_seconds: z.number(),
+  unplanned_downtime_seconds: z.number(),
+  scheduled_downtime_seconds: z.number(),
+  indeterminate_seconds: z.number(),
+  transitions: z.number(),
+});
+
+export const SLATrendResponseSchema = z.looseObject({
+  from: z.string(),
+  to: z.string(),
+  window: z.string(),
+  points: nullishArray(SLADailyRollupPointSchema),
+});
+
+export const SavedViewKindSchema = z.enum(['portal', 'list', 'events', 'weather']);
+export const ShareScopeSchema = z.enum(['private', 'groups', 'all']);
+export const ShareAccessSchema = z.enum(['view', 'edit']);
+
+export const SavedViewSchema = z.looseObject({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().optional(),
+  kind: SavedViewKindSchema,
+  owner: z.string(),
+  team: z.string().optional(),
+  shared: z.boolean(),
+  share_scope: ShareScopeSchema.optional(),
+  share_groups: nullishToUndefined(z.array(z.string())),
+  share_access: ShareAccessSchema.optional(),
+  default_for_team: z.boolean().optional(),
+  filters: z
+    .record(z.string(), z.unknown())
+    .nullish()
+    .transform((v) => v ?? {}),
+  layout: z
+    .record(z.string(), z.unknown())
+    .nullish()
+    .transform((v) => v ?? {}),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
+export const SavedViewListSchema = z.array(SavedViewSchema);
+
+export const DefaultSavedViewResponseSchema = z.looseObject({
+  view: SavedViewSchema.nullable().default(null),
+});
+
+export const PerfdataBatchSeriesSchema = z.looseObject({
+  host: z.string(),
+  service: z.string().optional(),
+  metric: z.string(),
+  label: z.string(),
+  points: nullishArray(PerfdataPointSchema),
+});
+
+export const PerfdataBatchResponseSchema = z.looseObject({
+  from: z.string(),
+  to: z.string(),
+  series: nullishArray(PerfdataBatchSeriesSchema),
+});
+
+export const WeatherGroupBySchema = z.enum([
+  'realm',
+  'hostgroup',
+  'servicegroup',
+  'business_impact',
+]);
+
+export const WeatherTileSchema = z.looseObject({
+  key: z.string(),
+  group_by: WeatherGroupBySchema,
+  weather: z.enum(['sun', 'partly_cloudy', 'cloudy', 'storm', 'pending']),
+  worst_state: z.string(),
+  health_pct: z.number(),
+  hosts_total: z.number(),
+  hosts_up: z.number(),
+  hosts_down: z.number(),
+  hosts_pending: z.number().default(0),
+  services_total: z.number(),
+  services_ok: z.number(),
+  services_warning: z.number(),
+  services_critical: z.number(),
+  services_unknown: z.number(),
+  services_pending: z.number().default(0),
+  root_problems: z.number(),
+  unhandled_critical: z.number().default(0),
+  unhandled_warning: z.number().default(0),
+  handled_problems: z.number().default(0),
+  acknowledged: z.number(),
+  in_downtime: z.number(),
+  max_business_impact: z.number(),
+});
+
+export const WeatherResponseSchema = z.looseObject({
+  group_by: WeatherGroupBySchema,
+  generated_at: z.string(),
+  tiles: nullishArray(WeatherTileSchema),
+});
+
+export const ConsoleEventSchema = z.looseObject({
+  id: z.string(),
+  kind: z.enum(['problem', 'state_change', 'notification']),
+  object_type: ObjectTypeSchema,
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  state: z.string(),
+  state_type: z.string().optional(),
+  realm: z.string().optional(),
+  message: z.string(),
+  is_root_problem: z.boolean().optional(),
+  acknowledged: z.boolean().optional(),
+  in_downtime: z.boolean().optional(),
+  business_impact: z.number().optional(),
+  occurred_at: z.string(),
+});
+
+export const EventConsoleResponseSchema = z.looseObject({
+  total: z.number(),
+  open_problems_count: z.number().default(0),
+  next_cursor: z.string().default(''),
+  has_more: z.boolean().optional(),
+  events: nullishArray(ConsoleEventSchema),
+});
+
+export const BPRuleDependencySchema = z.looseObject({
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  state: z.string(),
+});
+
+export const BPRulePreviewResponseSchema = z.looseObject({
+  normalized: z.string(),
+  state: z.string(),
+  explanation: z.string(),
+  dependencies: nullishArray(BPRuleDependencySchema),
+  generated_cfg: z.string(),
+});
+
+export const FormFieldSchemaSchema = z.looseObject({
+  key: z.string(),
+  label: z.string(),
+  kind: z.enum(['text', 'number', 'select', 'csv', 'template']),
+  required: z.boolean().optional(),
+  placeholder: z.string().optional(),
+  help: z.string().optional(),
+  options: nullishToUndefined(z.array(z.string())),
+});
+
+export const ConfigObjectSchemaResponseSchema = z.looseObject({
+  schemas: z.record(z.string(), z.array(FormFieldSchemaSchema)),
+  templates: z.looseObject({
+    host: nullishToUndefined(z.array(z.string())),
+    service: nullishToUndefined(z.array(z.string())),
+    contact: nullishToUndefined(z.array(z.string())),
+  }),
+  time_periods: nullishArray(z.string()),
+  contacts: nullishArray(z.string()),
+  contact_groups: nullishArray(z.string()),
+  realms: nullishArray(z.string()),
+});
+
+export const FieldProvenanceSchema = z.looseObject({
+  key: z.string(),
+  value: z.string(),
+  source_type: z.enum(['local', 'template']),
+  source_name: z.string(),
+  file: z.string().optional(),
+  line: z.number().optional(),
+});
+
+export const ObjectProvenanceSchema = z.looseObject({
+  type: z.string(),
+  name: z.string(),
+  host_name: z.string().optional(),
+  file: z.string(),
+  line: z.number(),
+  templates: nullishArray(z.string()),
+  fields: nullishArray(FieldProvenanceSchema),
+});
+
+export const RenderBlockResponseSchema = z.looseObject({
+  path: z.string(),
+  matched: z.boolean(),
+  previous_content: z.string(),
+  content: z.string(),
+  expected_sha256: z.string(),
+  diff: z.string(),
+});
+
+export const ConfigDraftChangeSchema = z.looseObject({
+  path: z.string(),
+  action: z.enum(['upsert', 'delete']),
+  content: z.string().optional(),
+  previous_content: z.string().optional(),
+  expected_sha256: z.string().optional(),
+  summary: z.string().optional(),
+});
+
+export const ConfigDraftSchema = z.looseObject({
+  id: z.string(),
+  title: z.string(),
+  description: z.string().optional(),
+  author: z.string(),
+  delegated_contact: z.string().optional(),
+  status: z.enum(['draft', 'pending_review', 'applied', 'discarded']),
+  changes: nullishArray(ConfigDraftChangeSchema),
+  reviewer: z.string().optional(),
+  review_note: z.string().optional(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  applied_at: z.string().nullable().optional(),
+});
+
+export const ConfigDraftListSchema = z.array(ConfigDraftSchema);
+
+export const ConfigDraftDiffEntrySchema = z.looseObject({
+  path: z.string(),
+  action: z.string(),
+  diff: z.string(),
+});
+
+export const DraftValidationResponseSchema = z.looseObject({
+  draft_id: z.string(),
+  valid: z.boolean(),
+  errors: nullishArray(ValidationIssueSchema),
+  warnings: nullishArray(ValidationIssueSchema),
+  counts: z
+    .record(z.string(), z.number())
+    .nullish()
+    .transform((v) => v ?? {}),
+  diffs: nullishArray(ConfigDraftDiffEntrySchema),
+});
+
+export const ApplyConfigDraftResponseSchema = z.looseObject({
+  ok: z.boolean(),
+  draft: ConfigDraftSchema,
+  applied_paths: nullishArray(z.string()),
+});
+
+export const CollectorSourceSchema = z.looseObject({
+  name: z.string(),
+  source_type: z.string(),
+  address: z.string(),
+  credentials_env: z.string().optional(),
+  credentials_file: z.string().optional(),
+  interval: z.number(),
+  rules: nullishToUndefined(z.array(z.string())),
+  output_file: z.string().optional(),
+  realm: z.string().optional(),
+  enabled: z.boolean(),
+  options: nullishToUndefined(z.record(z.string(), z.string())),
+});
+
+export const CollectorRunSchema = z.looseObject({
+  id: z.string(),
+  source_name: z.string(),
+  source_type: z.string(),
+  status: z.enum(['ok', 'error']),
+  assets_seen: z.number(),
+  added_count: z.number(),
+  changed_count: z.number(),
+  missing_count: z.number(),
+  draft_id: z.string().optional(),
+  error_message: z.string().optional(),
+  details: nullishToUndefined(z.record(z.string(), z.unknown())),
+  started_at: z.string(),
+  completed_at: z.string(),
+});
+
+export const CollectorRunListSchema = z.array(CollectorRunSchema);
+
+export const SourceListItemSchema = z.looseObject({
+  source: CollectorSourceSchema,
+  last_run: nullishToUndefined(CollectorRunSchema),
+});
+
+export const SourceListSchema = z.array(SourceListItemSchema);
+
+export const SourceSyncOutcomeSchema = z.looseObject({
+  run: CollectorRunSchema,
+  added_assets: nullishArray(z.string()),
+  changed_assets: nullishArray(z.string()),
+  missing_assets: nullishArray(z.string()),
+  proposed_path: z.string().optional(),
+  proposed_cfg: z.string().optional(),
+  diff: z.string().optional(),
+  draft: nullishToUndefined(ConfigDraftSchema),
+});
+
+export const HostAnalysisResultSchema = z.looseObject({
+  host_name: z.string(),
+  address: z.string(),
+  protocol: z.string(),
+  detected_os: z.string(),
+  system_description: z.string().optional(),
+  discovered_disks: nullishArray(z.string()),
+  discovered_services: nullishArray(z.string()),
+  interfaces: nullishArray(z.string()),
+  suggested_templates: nullishArray(z.string()),
+  suggested_packs: nullishArray(z.string()),
+  generated_cfg: z.string(),
+});
+
+// Compile-time assertions verifying every Zod output type is assignable to its domain TS type
+// and generated OpenAPI schema type.
+type _OpenAPISchemas = components['schemas'];
 type _AssertAssignable<From, To> = From extends To ? true : never;
 type _SchemaTypeAlignment = [
   _AssertAssignable<z.output<typeof ValidationIssueSchema>, ValidationIssue>,
@@ -1167,5 +1647,95 @@ type _SchemaTypeAlignment = [
   _AssertAssignable<z.output<typeof DiscoveryRunSchema>, DiscoveryRun>,
   _AssertAssignable<z.output<typeof RetentionStatsSchema>, RetentionStats>,
   _AssertAssignable<z.output<typeof ConfigObjectsResponseSchema>, ConfigObjectsResponse>,
+  _AssertAssignable<z.output<typeof AvailabilityEntrySchema>, AvailabilityEntry>,
+  _AssertAssignable<z.output<typeof AvailabilityReportSchema>, AvailabilityReport>,
+  _AssertAssignable<z.output<typeof AlertSummaryEntrySchema>, AlertSummaryEntry>,
+  _AssertAssignable<z.output<typeof AlertSummaryReportSchema>, AlertSummaryReport>,
+  _AssertAssignable<z.output<typeof HistogramBucketSchema>, HistogramBucket>,
+  _AssertAssignable<z.output<typeof HistogramReportSchema>, HistogramReport>,
+  _AssertAssignable<z.output<typeof DiscoveryRuleSchema>, DiscoveryRule>,
+  _AssertAssignable<z.output<typeof DiscoveryRuleSchema>, _OpenAPISchemas['DiscoveryRule']>,
+  _AssertAssignable<z.output<typeof SLAComplianceItemSchema>, SLAComplianceItem>,
+  _AssertAssignable<z.output<typeof SLAComplianceAlertSchema>, SLAComplianceAlert>,
+  _AssertAssignable<z.output<typeof SLAComplianceResponseSchema>, SLAComplianceResponse>,
+  _AssertAssignable<
+    z.output<typeof SLAComplianceResponseSchema>,
+    _OpenAPISchemas['ComplianceResult']
+  >,
+  _AssertAssignable<z.output<typeof SLADailyRollupPointSchema>, SLADailyRollupPoint>,
+  _AssertAssignable<z.output<typeof SLATrendResponseSchema>, SLATrendResponse>,
+  _AssertAssignable<z.output<typeof SLATrendResponseSchema>, _OpenAPISchemas['SLATrendResponse']>,
+  _AssertAssignable<z.output<typeof SavedViewSchema>, SavedView>,
+  _AssertAssignable<z.output<typeof SavedViewSchema>, _OpenAPISchemas['SavedView']>,
+  _AssertAssignable<z.output<typeof DefaultSavedViewResponseSchema>, DefaultSavedViewResponse>,
+  _AssertAssignable<
+    z.output<typeof DefaultSavedViewResponseSchema>,
+    _OpenAPISchemas['DefaultSavedViewResponse']
+  >,
+  _AssertAssignable<z.output<typeof PerfdataBatchSeriesSchema>, PerfdataBatchSeries>,
+  _AssertAssignable<z.output<typeof PerfdataBatchResponseSchema>, PerfdataBatchResponse>,
+  _AssertAssignable<
+    z.output<typeof PerfdataBatchResponseSchema>,
+    _OpenAPISchemas['PerfdataBatchResponse']
+  >,
+  _AssertAssignable<z.output<typeof WeatherTileSchema>, WeatherTile>,
+  _AssertAssignable<z.output<typeof WeatherResponseSchema>, WeatherResponse>,
+  _AssertAssignable<z.output<typeof WeatherResponseSchema>, _OpenAPISchemas['WeatherResponse']>,
+  _AssertAssignable<z.output<typeof ConsoleEventSchema>, ConsoleEvent>,
+  _AssertAssignable<z.output<typeof EventConsoleResponseSchema>, EventConsoleResponse>,
+  _AssertAssignable<
+    z.output<typeof EventConsoleResponseSchema>,
+    _OpenAPISchemas['EventConsoleResponse']
+  >,
+  _AssertAssignable<z.output<typeof BPRulePreviewResponseSchema>, BPRulePreviewResponse>,
+  _AssertAssignable<
+    z.output<typeof BPRulePreviewResponseSchema>,
+    _OpenAPISchemas['BPRulePreview']
+  >,
+  _AssertAssignable<z.output<typeof FormFieldSchemaSchema>, FormFieldSchema>,
+  _AssertAssignable<z.output<typeof ConfigObjectSchemaResponseSchema>, ConfigObjectSchemaResponse>,
+  _AssertAssignable<
+    z.output<typeof ConfigObjectSchemaResponseSchema>,
+    _OpenAPISchemas['ConfigObjectSchemaResponse']
+  >,
+  _AssertAssignable<z.output<typeof FieldProvenanceSchema>, FieldProvenance>,
+  _AssertAssignable<z.output<typeof ObjectProvenanceSchema>, ObjectProvenance>,
+  _AssertAssignable<
+    z.output<typeof ObjectProvenanceSchema>,
+    _OpenAPISchemas['ObjectProvenance']
+  >,
+  _AssertAssignable<z.output<typeof RenderBlockResponseSchema>, RenderBlockResponse>,
+  _AssertAssignable<
+    z.output<typeof RenderBlockResponseSchema>,
+    _OpenAPISchemas['RenderConfigBlockResponse']
+  >,
+  _AssertAssignable<z.output<typeof ConfigDraftChangeSchema>, ConfigDraftChange>,
+  _AssertAssignable<z.output<typeof ConfigDraftSchema>, ConfigDraft>,
+  _AssertAssignable<z.output<typeof ConfigDraftSchema>, _OpenAPISchemas['ConfigDraft']>,
+  _AssertAssignable<z.output<typeof DraftValidationResponseSchema>, DraftValidationResponse>,
+  _AssertAssignable<
+    _OpenAPISchemas['ValidateConfigDraftResponse'],
+    DraftValidationResponse
+  >,
+  _AssertAssignable<z.output<typeof ApplyConfigDraftResponseSchema>, ApplyConfigDraftResponse>,
+  _AssertAssignable<
+    z.output<typeof ApplyConfigDraftResponseSchema>,
+    _OpenAPISchemas['ApplyConfigDraftResponse']
+  >,
+  _AssertAssignable<z.output<typeof CollectorSourceSchema>, CollectorSource>,
+  _AssertAssignable<z.output<typeof CollectorRunSchema>, CollectorRun>,
+  _AssertAssignable<z.output<typeof CollectorRunSchema>, _OpenAPISchemas['CollectorRun']>,
+  _AssertAssignable<z.output<typeof SourceListItemSchema>, SourceListItem>,
+  _AssertAssignable<
+    z.output<typeof SourceListItemSchema>,
+    _OpenAPISchemas['CollectorSourceView']
+  >,
+  _AssertAssignable<z.output<typeof SourceSyncOutcomeSchema>, SourceSyncOutcome>,
+  _AssertAssignable<z.output<typeof SourceSyncOutcomeSchema>, _OpenAPISchemas['SyncOutcome']>,
+  _AssertAssignable<z.output<typeof HostAnalysisResultSchema>, HostAnalysisResult>,
+  _AssertAssignable<
+    z.output<typeof HostAnalysisResultSchema>,
+    _OpenAPISchemas['HostAnalysisResult']
+  >,
 ];
 export type SchemaTypeAlignmentVerified = _SchemaTypeAlignment;

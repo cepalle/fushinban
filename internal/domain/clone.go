@@ -138,6 +138,7 @@ func (s SatelliteConfig) Clone() SatelliteConfig {
 func (r CheckRequest) Clone() CheckRequest {
 	cp := r
 	cp.CommandArgs = CloneStrings(r.CommandArgs)
+	cp.Env = CloneStringMap(r.Env)
 	return cp
 }
 
@@ -152,6 +153,7 @@ func (r CheckResult) Clone() CheckResult {
 func (r NotificationRequest) Clone() NotificationRequest {
 	cp := r
 	cp.CommandArgs = CloneStrings(r.CommandArgs)
+	cp.Env = CloneStringMap(r.Env)
 	return cp
 }
 
@@ -270,7 +272,8 @@ func (h Host) Clone() Host {
 	return cp
 }
 
-func (o ObjectOptions) cloneOptions() ObjectOptions {
+// Clone returns a deep copy of ObjectOptions with all nested pointers and slices cloned.
+func (o ObjectOptions) Clone() ObjectOptions {
 	if o.BusinessRuleOptions != nil {
 		rule := *o.BusinessRuleOptions
 		o.BusinessRuleOptions = &rule
@@ -285,6 +288,10 @@ func (o ObjectOptions) cloneOptions() ObjectOptions {
 		o.Snapshot = &snap
 	}
 	return o
+}
+
+func (o ObjectOptions) cloneOptions() ObjectOptions {
+	return o.Clone()
 }
 
 // Clone returns a deep copy of Service with all slices and maps independently allocated.

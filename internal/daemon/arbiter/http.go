@@ -68,7 +68,12 @@ func (d *Daemon) handleSatelliteCheckin(w http.ResponseWriter, r *http.Request) 
 		rpc.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "satellite not registered in arbiter configuration"})
 		return
 	}
-	if req.Info.Role != "" && req.Info.Role != sat.cfg.Role {
+	if !sat.cfg.Passive || (sat.cfg.Role != domain.RolePoller && sat.cfg.Role != domain.RoleReactionner) {
+		d.mu.Unlock()
+		rpc.WriteJSON(w, http.StatusForbidden, map[string]string{"error": "satellite is not configured as a passive poller or reactionner"})
+		return
+	}
+	if req.Info.Role == "" || req.Info.Role != sat.cfg.Role {
 		d.mu.Unlock()
 		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "satellite role mismatch"})
 		return
@@ -77,47 +82,82 @@ func (d *Daemon) handleSatelliteCheckin(w http.ResponseWriter, r *http.Request) 
 	sat.everHealthy = true
 	sat.missed = 0
 	sat.healthyStreak++
-	if !sat.cfg.Spare {
+	if !sat.cfg.Spare && !sat.active && sat.healthyStreak >= primaryFailbackHysteresis {
 		sat.active = true
 	}
-	sat.info = req.Info
-	sat.info.Active = sat.active
-	sat.info.Healthy = true
-	sat.info.LastHeartbeat = now
+	info := req.Info
+	info.Name = sat.cfg.Name
+	info.Role = sat.cfg.Role
+	info.Realm = sat.cfg.Realm
+	info.Address = sat.cfg.Address
+	info.Port = sat.cfg.Port
+	info.Spare = sat.cfg.Spare
+	info.Active = sat.active
+	info.Healthy = true
+	info.LastHeartbeat = now
+	info.Stats.MissedHeartbeats = 0
+	sat.info = info
 	sat.configHash = req.ConfigHash
 
+	satActive := sat.active
+	satModules := cloneModuleNames(sat.cfg.Modules)
+	selfActive := d.active
 	leaderEpoch := d.leaderEpoch.Load()
 	schedEpoch := d.schedulerEpoch.Load()
 	cfgHash := ""
 	if d.cfg != nil {
 		cfgHash = d.cfg.Hash
 	}
-	peers := buildPeerDirectory(peerDirInput{
-		selfName:       d.opts.Name,
-		selfAddress:    d.opts.Address,
-		selfPort:       d.opts.Port,
-		selfSpare:      d.opts.Spare,
-		selfActive:     d.active,
-		urls:           urls,
-		arbiters:       snapshotSatStates(d.arbiters),
-		satellites:     snapshotSatStates(d.satellites),
-		hostedRealms:   d.placement.hostedRealms,
-		leaderEpoch:    leaderEpoch,
-		schedulerEpoch: schedEpoch,
-	})
+
+	var (
+		peers           rpc.PeerDirectory
+		haveCachedPeers bool
+		arbsSnap        map[string]satState
+		satsSnap        map[string]satState
+		hostedRealms    map[string][]string
+	)
+	if d.peerCache.valid &&
+		d.peerCache.cfg == d.cfg &&
+		d.peerCache.cfgHash == cfgHash &&
+		d.peerCache.leaderEpoch == leaderEpoch &&
+		d.peerCache.schedEpoch == schedEpoch &&
+		d.peerCache.arbiterActive == selfActive {
+		peers = d.peerCache.satellitePeers
+		haveCachedPeers = true
+	} else {
+		arbsSnap = snapshotSatStates(d.arbiters)
+		satsSnap = snapshotSatStates(d.satellites)
+		hostedRealms = d.placement.hostedRealms
+	}
+	d.mu.Unlock()
+
+	if !haveCachedPeers {
+		peers = buildPeerDirectory(peerDirInput{
+			selfName:       d.opts.Name,
+			selfAddress:    d.opts.Address,
+			selfPort:       d.opts.Port,
+			selfSpare:      d.opts.Spare,
+			selfActive:     selfActive,
+			urls:           urls,
+			arbiters:       arbsSnap,
+			satellites:     satsSnap,
+			hostedRealms:   hostedRealms,
+			leaderEpoch:    leaderEpoch,
+			schedulerEpoch: schedEpoch,
+		})
+	}
 	pushCfg := rpc.PushConfigRequest{
 		ConfigHash:        cfgHash,
-		Active:            sat.active,
-		Modules:           cloneModuleNames(sat.cfg.Modules),
+		Active:            satActive,
+		Modules:           satModules,
 		Peers:             peers,
 		HeartbeatLeaseTTL: hbLeaseTTL,
 		LeaderEpoch:       leaderEpoch,
 		SchedulerEpoch:    schedEpoch,
 	}
-	d.mu.Unlock()
 
 	rpc.WriteJSON(w, http.StatusOK, rpc.SatelliteCheckinResponse{
-		Active: sat.active,
+		Active: satActive,
 		Config: &pushCfg,
 	})
 }

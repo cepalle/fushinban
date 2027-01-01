@@ -76,6 +76,8 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := scopeOf(r)
+	role := currentRole(r)
+	viewerRole := isViewerRole(role)
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	qLower := strings.ToLower(q)
 	stateFilter := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("state")))
@@ -132,7 +134,7 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 			s.writeInternalError(w, r, "list root problems for event console failed", pErr)
 			return
 		}
-		for _, p := range problemsInScope(scope, problems) {
+		for _, p := range redactProblemsForRole(problemsInScope(scope, problems), role) {
 			if unhandledOnly && (p.Acknowledged || p.InDowntime) {
 				continue
 			}
@@ -213,6 +215,7 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			nextCur.HistCursor = next
+			hist = redactStateHistoryForRole(hist, role)
 			for _, h := range hist {
 				ev := ConsoleEvent{
 					ID:          fmt.Sprintf("hist:%d", h.ID),
@@ -224,6 +227,9 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 					StateType:   h.StateType.String(),
 					Message:     h.Output,
 					OccurredAt:  h.OccurredAt,
+				}
+				if viewerRole && qLower != "" && !eventMatchesFilter(ev, "", qLower) {
+					continue
 				}
 				historyEvents = append(historyEvents, consoleHistoryEvent{ev, store.StateChangePosition(&h)})
 			}
@@ -249,6 +255,7 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			nextCur.NotifCursor = next
+			notifs = redactNotificationsForRole(notifs, role)
 			for _, n := range notifs {
 				ev := ConsoleEvent{
 					ID:          fmt.Sprintf("notif:%d", n.ID),
@@ -259,6 +266,9 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 					State:       strings.ToUpper(n.State),
 					Message:     fmt.Sprintf("[%s -> %s] %s", n.NotificationType, n.ContactName, n.Output),
 					OccurredAt:  n.OccurredAt,
+				}
+				if viewerRole && qLower != "" && !eventMatchesFilter(ev, "", qLower) {
+					continue
 				}
 				historyEvents = append(historyEvents, consoleHistoryEvent{ev, store.NotificationPosition(&n)})
 			}

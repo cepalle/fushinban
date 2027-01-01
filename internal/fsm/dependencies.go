@@ -3,10 +3,21 @@
 package fsm
 
 import (
+	"strings"
 	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
 )
+
+func criteriaExplicitlyNone(criteria []string) bool {
+	for _, raw := range criteria {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "n", "none":
+			return true
+		}
+	}
+	return false
+}
 
 func (ctx EvalContext) depHostState(h *domain.HostStatus) domain.HostState {
 	if ctx.SoftStateDependencies != nil && !*ctx.SoftStateDependencies {
@@ -109,12 +120,14 @@ func (ctx EvalContext) isDependencySuppressed(
 			if forNotif {
 				criteria = dep.NotificationFailureCriteria
 			}
-			if len(criteria) == 0 {
+			if criteriaExplicitlyNone(criteria) {
 				continue
 			}
-			if master := ctx.HostStates[dep.HostName]; master != nil {
-				if OptionAllowed(criteria, hostStateCriteriaCode(ctx.depHostState(master))) {
-					return true
+			if len(criteria) > 0 {
+				if master := ctx.HostStates[dep.HostName]; master != nil {
+					if OptionAllowed(criteria, hostStateCriteriaCode(ctx.depHostState(master))) {
+						return true
+					}
 				}
 			}
 			if dep.InheritsParent {
@@ -159,12 +172,14 @@ func (ctx EvalContext) isDependencySuppressed(
 		if forNotif {
 			criteria = dep.NotificationFailureCriteria
 		}
-		if len(criteria) == 0 {
+		if criteriaExplicitlyNone(criteria) {
 			continue
 		}
-		if master := ctx.ServiceStates[domain.ServiceKey{HostName: dep.HostName, Description: dep.ServiceDescription}]; master != nil {
-			if OptionAllowed(criteria, serviceStateCriteriaCode(ctx.depSvcState(master))) {
-				return true
+		if len(criteria) > 0 {
+			if master := ctx.ServiceStates[domain.ServiceKey{HostName: dep.HostName, Description: dep.ServiceDescription}]; master != nil {
+				if OptionAllowed(criteria, serviceStateCriteriaCode(ctx.depSvcState(master))) {
+					return true
+				}
 			}
 		}
 		if dep.InheritsParent {

@@ -9,6 +9,36 @@ import (
 	"github.com/cepalle/fushinban/internal/domain"
 )
 
+// IndexResultModulations builds a name-indexed map (preserving first-definition precedence)
+// for O(1) lookup via EvalContext.ResultModulationsByName.
+func IndexResultModulations(mods []domain.ResultModulation) map[string]domain.ResultModulation {
+	if len(mods) == 0 {
+		return nil
+	}
+	idx := make(map[string]domain.ResultModulation, len(mods))
+	for _, m := range mods {
+		if _, exists := idx[m.Name]; !exists {
+			idx[m.Name] = m
+		}
+	}
+	return idx
+}
+
+// IndexBIModulations builds a name-indexed map (preserving first-definition precedence)
+// for O(1) lookup via EvalContext.BIModulationsByName.
+func IndexBIModulations(mods []domain.BusinessImpactModulation) map[string]domain.BusinessImpactModulation {
+	if len(mods) == 0 {
+		return nil
+	}
+	idx := make(map[string]domain.BusinessImpactModulation, len(mods))
+	for _, m := range mods {
+		if _, exists := idx[m.Name]; !exists {
+			idx[m.Name] = m
+		}
+	}
+	return idx
+}
+
 func applyModulations(
 	exitCode int,
 	baseBI domain.BusinessImpact,
@@ -23,63 +53,89 @@ func applyModulations(
 
 	var activeMods []string
 
-	if len(allowedResultMods) > 0 && len(ctx.ResultModulations) > 0 {
-		for _, name := range allowedResultMods {
+	if len(allowedResultMods) > 0 && (len(ctx.ResultModulationsByName) > 0 || len(ctx.ResultModulations) > 0) {
+		rmByName := ctx.ResultModulationsByName
+		if rmByName == nil && len(allowedResultMods) > 1 && len(ctx.ResultModulations) > 8 {
+			rmByName = IndexResultModulations(ctx.ResultModulations)
+		}
+		lookupRM := func(name string) (domain.ResultModulation, bool) {
+			if rmByName != nil {
+				m, ok := rmByName[name]
+				return m, ok
+			}
 			for i := range ctx.ResultModulations {
-				m := &ctx.ResultModulations[i]
-				if m.Name == name {
-					if !ctx.Periods.IsActive(m.ModulationPeriod, now) {
-						break
-					}
-					if len(m.ExitCodesTranslate) > 0 {
-						if mapped, ok := m.ExitCodesTranslate[exitCode]; ok {
-							exitCode = mapped
-							if m.Name != "" {
-								activeMods = appendUniqueString(activeMods, m.Name)
-							}
-							goto doneResultMods
-						}
-					}
-					if m.CriticalIsWarning && exitCode == int(domain.ServiceCritical) {
-						exitCode = int(domain.ServiceWarning)
-						if m.Name != "" {
-							activeMods = appendUniqueString(activeMods, m.Name)
-						}
-						goto doneResultMods
-					}
-					if slices.Contains(m.ExitCodesMatch, exitCode) {
-						exitCode = m.ExitCodeModulation
-						if m.Name != "" {
-							activeMods = appendUniqueString(activeMods, m.Name)
-						}
-						goto doneResultMods
+				if ctx.ResultModulations[i].Name == name {
+					return ctx.ResultModulations[i], true
+				}
+			}
+			return domain.ResultModulation{}, false
+		}
+		for _, name := range allowedResultMods {
+			m, ok := lookupRM(name)
+			if !ok {
+				continue
+			}
+			if !ctx.Periods.IsActive(m.ModulationPeriod, now) {
+				continue
+			}
+			if len(m.ExitCodesTranslate) > 0 {
+				if mapped, ok := m.ExitCodesTranslate[exitCode]; ok {
+					exitCode = mapped
+					if m.Name != "" {
+						activeMods = appendUniqueString(activeMods, m.Name)
 					}
 					break
 				}
 			}
+			if m.CriticalIsWarning && exitCode == int(domain.ServiceCritical) {
+				exitCode = int(domain.ServiceWarning)
+				if m.Name != "" {
+					activeMods = appendUniqueString(activeMods, m.Name)
+				}
+				break
+			}
+			if slices.Contains(m.ExitCodesMatch, exitCode) {
+				exitCode = m.ExitCodeModulation
+				if m.Name != "" {
+					activeMods = appendUniqueString(activeMods, m.Name)
+				}
+				break
+			}
 		}
 	}
-doneResultMods:
 
 	bi := baseBI
-	if len(allowedBIMods) > 0 && len(ctx.BIModulations) > 0 {
-		for _, name := range allowedBIMods {
+	if len(allowedBIMods) > 0 && (len(ctx.BIModulationsByName) > 0 || len(ctx.BIModulations) > 0) {
+		bmByName := ctx.BIModulationsByName
+		if bmByName == nil && len(allowedBIMods) > 1 && len(ctx.BIModulations) > 8 {
+			bmByName = IndexBIModulations(ctx.BIModulations)
+		}
+		lookupBM := func(name string) (domain.BusinessImpactModulation, bool) {
+			if bmByName != nil {
+				m, ok := bmByName[name]
+				return m, ok
+			}
 			for i := range ctx.BIModulations {
-				m := &ctx.BIModulations[i]
-				if m.Name == name {
-					if ctx.Periods.IsActive(m.ModulationPeriod, now) {
-						bi = m.BusinessImpact.Clamp()
-						if m.Name != "" {
-							activeMods = appendUniqueString(activeMods, m.Name)
-						}
-						goto doneBIMods
-					}
-					break
+				if ctx.BIModulations[i].Name == name {
+					return ctx.BIModulations[i], true
 				}
+			}
+			return domain.BusinessImpactModulation{}, false
+		}
+		for _, name := range allowedBIMods {
+			m, ok := lookupBM(name)
+			if !ok {
+				continue
+			}
+			if ctx.Periods.IsActive(m.ModulationPeriod, now) {
+				bi = m.BusinessImpact.Clamp()
+				if m.Name != "" {
+					activeMods = appendUniqueString(activeMods, m.Name)
+				}
+				break
 			}
 		}
 	}
-doneBIMods:
 
 	return exitCode, bi, activeMods
 }

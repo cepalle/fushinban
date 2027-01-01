@@ -503,6 +503,13 @@ func (d *Daemon) commitConfigFiles(ctx context.Context, absBase string, req rpc.
 		}
 	}
 
+	mutCtx := ctx
+	stopRenewer := func() {}
+	if d.leaseStore != nil {
+		mutCtx, stopRenewer = d.startLeaseRenewer(ctx, d.leaderEpoch.Load())
+	}
+	defer stopRenewer()
+
 	// Concurrent readers are never blocked by the compilation or the database.
 	d.fileMu.RLock()
 	before, virtualFiles, err := readBeforeChanges(absBase, req.Changes)
@@ -529,13 +536,23 @@ func (d *Daemon) commitConfigFiles(ctx context.Context, absBase string, req rpc.
 			}
 		}
 	}
+	if mutCtx.Err() != nil || !d.Active() {
+		if !d.Active() {
+			return fail(errNotActiveLeader)
+		}
+		return fail(mutCtx.Err())
+	}
 
 	// The database comes first, outside fileMu: other Arbiters read the files from it.
-	for i, ch := range req.Changes {
-		if err := d.writeCanonicalChange(ctx, ch, req.Author); err != nil {
-			d.restoreCanonical(ctx, req.Changes[:i], before)
-			return fail(err)
+	if err := d.writeCanonicalChanges(mutCtx, req.Changes, before, req.Author); err != nil {
+		return fail(err)
+	}
+	if mutCtx.Err() != nil || !d.Active() {
+		d.restoreCanonical(ctx, req.Changes, before)
+		if !d.Active() {
+			return fail(errNotActiveLeader)
 		}
+		return fail(mutCtx.Err())
 	}
 	d.fileMu.Lock()
 	err = d.writeChangesToDisk(absBase, req.Changes, before)
@@ -598,6 +615,61 @@ func readBeforeChanges(absBase string, changes []rpc.ConfigFileChange) ([]fileBe
 		return nil, nil, err
 	}
 	return before, files, nil
+}
+
+// writeCanonicalChanges writes one or more configuration changes to the shared database.
+// Multi-file batches use store.CanonicalConfigBatchStore when available so all puts and deletes
+// commit atomically in a single fenced transaction ("all of them, or none").
+func (d *Daemon) writeCanonicalChanges(ctx context.Context, changes []rpc.ConfigFileChange, before []fileBefore, author string) error {
+	if d.canonicalStore == nil || len(changes) == 0 {
+		return nil
+	}
+	if len(changes) > 1 {
+		if batchStore, ok := d.canonicalStore.(store.CanonicalConfigBatchStore); ok {
+			now := d.clk.Now().UTC()
+			var (
+				puts    []domain.ConfigFileEntry
+				deletes []string
+			)
+			for _, ch := range changes {
+				if ch.Delete {
+					deletes = append(deletes, ch.Path)
+				} else {
+					puts = append(puts, domain.ConfigFileEntry{
+						Path:      ch.Path,
+						Content:   ch.Content,
+						SHA256:    sha256Hex([]byte(ch.Content)),
+						UpdatedAt: now,
+					})
+				}
+			}
+			var leaseKey string
+			var leaseEpoch int64
+			if d.leaseStore != nil {
+				leaseKey = arbiterLeaderLeaseKey
+				leaseEpoch = d.LeaderEpoch()
+			}
+			err := batchStore.ApplyCanonicalConfigBatchFenced(ctx, leaseKey, leaseEpoch, puts, deletes)
+			switch {
+			case err == nil:
+				return nil
+			case errors.Is(err, store.ErrLeaseNotHeld):
+				d.handleLostLeaseOnConfigWrite()
+				return fmt.Errorf("%w: %w", ErrConflict, err)
+			case errors.Is(err, store.ErrConflict):
+				return fmt.Errorf("%w: %w", ErrConflict, err)
+			default:
+				return fmt.Errorf("%w: %w", ErrStoreUnavailable, err)
+			}
+		}
+	}
+	for i, ch := range changes {
+		if err := d.writeCanonicalChange(ctx, ch, author); err != nil {
+			d.restoreCanonical(ctx, changes[:i], before)
+			return err
+		}
+	}
+	return nil
 }
 
 // writeCanonicalChange writes a change to the database that Arbiters share, if there is one.

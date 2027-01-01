@@ -167,7 +167,7 @@ func TestTimeperiod_InvalidDatesEmptyRangeExcludeJumpAndDST(t *testing.T) {
 		t.Fatal("expected base blocked at 10:00 via 3-level exclusion chain")
 	}
 	wantNested := time.Date(2026, 5, 4, 12, 0, 0, 0, time.UTC)
-	if got := evNested.activeBlockEnd(evNested.periods["ex1"], nestedStart, []string{"base"}); !got.Equal(wantNested) {
+	if got := evNested.activeBlockEnd(evNested.compiled["ex1"], nestedStart, []string{"base"}); !got.Equal(wantNested) {
 		t.Fatalf("activeBlockEnd(ex1, 10:00) = %v, want %v", got, wantNested)
 	}
 	if got, ok := evNested.NextValidTime("base", nestedStart); !ok || !got.Equal(wantNested) {
@@ -489,5 +489,153 @@ func TestNextValidTime_MissingExcludedPeriodShortCircuits(t *testing.T) {
 	ts := time.Date(2026, 5, 4, 10, 0, 0, 0, time.UTC)
 	if next, ok := ev.NextValidTime("workhours", ts); ok || !next.IsZero() {
 		t.Fatalf("expected (zero, false) for permanently blocked missing exclusion, got (%v, %v)", next, ok)
+	}
+}
+
+func TestEvaluator_HistoricalQueriesDoNotThrashLiveCaches(t *testing.T) {
+	rWork, err := ParseRanges("09:00-17:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := NewEvaluator([]domain.TimePeriod{{
+		Name: "workhours",
+		Weekdays: map[time.Weekday][]domain.TimeRange{
+			time.Monday: rWork, time.Tuesday: rWork, time.Wednesday: rWork,
+			time.Thursday: rWork, time.Friday: rWork,
+		},
+	}})
+
+	liveActiveTS := time.Date(2026, time.May, 4, 10, 0, 0, 0, time.UTC) // Monday 10:00 (active)
+	liveNextTS := time.Date(2026, time.May, 4, 18, 0, 0, 0, time.UTC)   // Monday 18:00 (next Tue 09:00)
+	histTS := time.Date(2026, time.April, 1, 12, 0, 0, 0, time.UTC)     // Earlier historical query
+	histOffTS := time.Date(2026, time.April, 4, 12, 0, 0, 0, time.UTC)  // Earlier Saturday (inactive)
+
+	if !ev.IsActive("workhours", liveActiveTS) {
+		t.Fatal("expected liveActiveTS active")
+	}
+	wantNext, ok := ev.NextValidTime("workhours", liveNextTS)
+	if !ok {
+		t.Fatal("expected NextValidTime for liveNextTS")
+	}
+
+	cp := ev.compiled["workhours"]
+	liveActiveMin := liveActiveTS.Unix() / 60
+	liveNextMin := liveNextTS.Unix() / 60
+
+	// Run historical IsActive, NextValidTime, and ActiveUntil queries (as SLA Parts() does).
+	if !ev.IsActive("workhours", histTS) {
+		t.Fatal("expected histTS active")
+	}
+	if ev.IsActive("workhours", histOffTS) {
+		t.Fatal("expected histOffTS inactive")
+	}
+	if _, ok := ev.NextValidTime("workhours", histOffTS); !ok {
+		t.Fatal("expected NextValidTime for histOffTS")
+	}
+	until := ev.ActiveUntil("workhours", histTS, 24*time.Hour)
+	if !until.Equal(time.Date(2026, time.April, 1, 17, 0, 0, 0, time.UTC)) {
+		t.Fatalf("ActiveUntil(histTS) = %v, want 2026-04-01 17:00 UTC", until)
+	}
+
+	// Live caches must still hold the latest timestamps rather than being overwritten by historical ones.
+	gotActive := cp.lastActive.Load()
+	if gotActive == nil || gotActive.unixMin != liveActiveMin || !gotActive.active {
+		t.Fatalf("lastActive cache was thrashed by historical query: %+v (want unixMin=%d)", gotActive, liveActiveMin)
+	}
+	gotNext := cp.lastNext.Load()
+	if gotNext == nil || gotNext.unixMin != liveNextMin || !gotNext.next.Equal(wantNext) {
+		t.Fatalf("lastNext cache was thrashed by historical query: %+v (want unixMin=%d next=%v)", gotNext, liveNextMin, wantNext)
+	}
+}
+
+func TestEvaluator_ActiveBlockEndMemoWithCompiledExceptions(t *testing.T) {
+	rAll, _ := ParseRanges("00:00-24:00")
+	exact, err := ParseException("2026-05-04", "10:00-14:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subExc, err := ParseException("2026-05-04", "11:30-12:30")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := NewEvaluator([]domain.TimePeriod{
+		{
+			Name:     "base",
+			Weekdays: map[time.Weekday][]domain.TimeRange{time.Monday: rAll},
+			Exclude:  []string{"maint"},
+		},
+		{
+			Name:       "maint",
+			Exceptions: []domain.DateException{exact},
+			Exclude:    []string{"maint_override"},
+		},
+		{
+			Name:       "maint_override",
+			Exceptions: []domain.DateException{subExc},
+		},
+	})
+	// At 10:00, maint is active (blocking base) until maint_override starts at 11:30.
+	start := time.Date(2026, time.May, 4, 10, 0, 0, 0, time.UTC)
+	want := time.Date(2026, time.May, 4, 11, 30, 0, 0, time.UTC)
+	got, ok := ev.NextValidTime("base", start)
+	if !ok || !got.Equal(want) {
+		t.Fatalf("NextValidTime(base, 10:00) = (%v, %v), want (%v, true)", got, ok, want)
+	}
+	// ActiveUntil from 11:30 should stop at 12:30 when maint_override ends and maint resumes.
+	until := ev.ActiveUntil("base", want, 12*time.Hour)
+	wantEnd := time.Date(2026, time.May, 4, 12, 30, 0, 0, time.UTC)
+	if !until.Equal(wantEnd) {
+		t.Fatalf("ActiveUntil(base, 11:30) = %v, want %v", until, wantEnd)
+	}
+}
+
+func TestInMonthlyRange_WrapAroundAndShortMonths(t *testing.T) {
+	mustExc := func(key string) domain.DateException {
+		t.Helper()
+		e, err := ParseException(key, "00:00-24:00")
+		if err != nil {
+			t.Fatalf("ParseException(%q): %v", key, err)
+		}
+		return e
+	}
+	ev := NewEvaluator([]domain.TimePeriod{
+		{Name: "d31_to_d5", Exceptions: []domain.DateException{mustExc("day 31 - day 5")}},
+		{Name: "d25_to_d5", Exceptions: []domain.DateException{mustExc("day 25 - day 5")}},
+		{Name: "d28_to_d3_skip2", Exceptions: []domain.DateException{mustExc("day 28 - day 3 / 2")}},
+	})
+	dt := func(y int, m time.Month, d int) time.Time {
+		return time.Date(y, m, d, 12, 0, 0, 0, time.UTC)
+	}
+	cases := []struct {
+		name   string
+		period string
+		ts     time.Time
+		want   bool
+	}{
+		// day 31 - day 5: January has a 31st, so Jan 31..Feb 5 is active.
+		{"d31_to_d5 jan 31", "d31_to_d5", dt(2026, time.January, 31), true},
+		{"d31_to_d5 feb 3", "d31_to_d5", dt(2026, time.February, 3), true},
+		{"d31_to_d5 feb 5", "d31_to_d5", dt(2026, time.February, 5), true},
+		{"d31_to_d5 feb 6", "d31_to_d5", dt(2026, time.February, 6), false},
+		// February has no day 31, so Mar 1..Mar 5 must NOT match.
+		{"d31_to_d5 mar 3", "d31_to_d5", dt(2026, time.March, 3), false},
+		// March has day 31, so Apr 2 matches.
+		{"d31_to_d5 apr 2", "d31_to_d5", dt(2026, time.April, 2), true},
+		// Year boundary Dec 25 -> Jan 5.
+		{"d25_to_d5 dec 25", "d25_to_d5", dt(2025, time.December, 25), true},
+		{"d25_to_d5 jan 2", "d25_to_d5", dt(2026, time.January, 2), true},
+		{"d25_to_d5 jan 6", "d25_to_d5", dt(2026, time.January, 6), false},
+		// Skip interval across Feb 28 -> Mar 3 (non-leap 2026: Feb 28=day0, Mar 1=day1, Mar 2=day2, Mar 3=day3).
+		{"d28_to_d3_skip2 feb 28", "d28_to_d3_skip2", dt(2026, time.February, 28), true},
+		{"d28_to_d3_skip2 mar 1", "d28_to_d3_skip2", dt(2026, time.March, 1), false},
+		{"d28_to_d3_skip2 mar 2", "d28_to_d3_skip2", dt(2026, time.March, 2), true},
+		{"d28_to_d3_skip2 mar 3", "d28_to_d3_skip2", dt(2026, time.March, 3), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ev.IsActive(tc.period, tc.ts); got != tc.want {
+				t.Fatalf("IsActive(%q, %v) = %v, want %v", tc.period, tc.ts, got, tc.want)
+			}
+		})
 	}
 }

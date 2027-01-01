@@ -196,7 +196,7 @@ func CompactWithMin(s, hostHint string, minBytes int) CompactText {
 
 	chunks := make([]unique.Handle[string], len(sc.spans))
 	for i, sp := range sc.spans {
-		chunks[i] = unique.Make(unsafe.String(&sc.arena[sp.start], sp.end-sp.start))
+		chunks[i] = unique.Make(string(sc.arena[sp.start:sp.end]))
 	}
 
 	return CompactText{

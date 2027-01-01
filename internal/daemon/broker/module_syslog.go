@@ -67,7 +67,8 @@ func localSyslogSocket() string {
 
 func (m *syslogModule) setBroker(d *Daemon) { m.broker = d }
 
-func (m *syslogModule) Name() string { return "syslog" }
+func (m *syslogModule) Name() string          { return "syslog" }
+func (m *syslogModule) NeedsLongOutput() bool { return false }
 
 func (m *syslogModule) Init(_ context.Context, cfg map[string]any) error {
 	if m.format == "local" {

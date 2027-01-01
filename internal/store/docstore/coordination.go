@@ -93,6 +93,90 @@ func (s *Store) GetLease(ctx context.Context, key string) (*store.Lease, error) 
 	return &lease, nil
 }
 
+// ListActiveLeases implements store.LeaseLister.
+func (s *Store) ListActiveLeases(ctx context.Context) ([]store.Lease, error) {
+	var out []store.Lease
+	err := s.eng.Update(ctx, func(tx Tx) error {
+		now, err := tx.Now(ctx)
+		if err != nil {
+			return err
+		}
+		all, err := readAll[store.Lease](ctx, tx, leaseTable, Range{})
+		if err != nil {
+			return err
+		}
+		out = out[:0]
+		for _, l := range all {
+			if l.ExpiresAt.After(now) {
+				out = append(out, l)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(out, func(a, b store.Lease) int { return strings.Compare(a.Key, b.Key) })
+	return out, nil
+}
+
+// EnsureMinFencingEpochs implements store.FencingEpochAdvancer.
+func (s *Store) EnsureMinFencingEpochs(ctx context.Context, minLeaderEpoch, minSchedulerEpoch int64) error {
+	if minLeaderEpoch > 0 {
+		for _, key := range []string{"arbiter:leader", "__copy_epoch_floor__"} {
+			if err := s.update(ctx, lockLease+key, func(u *unit) error {
+				current, exists, err := getJSON[store.Lease](ctx, u, leaseTable, nameKey(key))
+				if err != nil {
+					return err
+				}
+				if exists && current.Epoch >= minLeaderEpoch {
+					return nil
+				}
+				now, err := u.Now(ctx)
+				if err != nil {
+					return err
+				}
+				current.Key = key
+				if current.Holder == "" {
+					current.Holder = "db-copy"
+				}
+				current.Epoch = minLeaderEpoch
+				if !current.ExpiresAt.After(now) {
+					current.ExpiresAt = now.Add(-time.Second)
+				}
+				return putJSON(u, leaseTable, nameKey(key), "", current)
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	if minSchedulerEpoch > 0 {
+		const floorKey = "__copy_epoch_floor__"
+		if err := s.update(ctx, lockState, func(u *unit) error {
+			current, exists, err := getJSON[store.BrokCursor](ctx, u, cursorTable, nameKey(floorKey))
+			if err != nil {
+				return err
+			}
+			if exists && current.SchedulerEpoch >= minSchedulerEpoch {
+				return nil
+			}
+			now, err := u.Now(ctx)
+			if err != nil {
+				return err
+			}
+			return putJSON(u, cursorTable, nameKey(floorKey), "", store.BrokCursor{
+				SchedulerName:  floorKey,
+				SchedulerEpoch: minSchedulerEpoch,
+				LastSeq:        current.LastSeq,
+				UpdatedAt:      now,
+			})
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // verifyLease returns the lease of key if it still has the given epoch.
 func verifyLease(ctx context.Context, u *unit, key string, epoch int64) (store.Lease, error) {
 	lease, exists, err := getJSON[store.Lease](ctx, u, leaseTable, nameKey(key))
@@ -263,6 +347,83 @@ func (s *Store) SeedCanonicalConfigFiles(ctx context.Context, files []store.Cano
 		return nil
 	})
 	return seeded && err == nil, err
+}
+
+// ApplyCanonicalConfigBatchFenced implements store.CanonicalConfigBatchStore atomically in one transaction.
+func (s *Store) ApplyCanonicalConfigBatchFenced(ctx context.Context, leaseKey string, leaseEpoch int64, puts []domain.ConfigFileEntry, deletes []string) error {
+	now := time.Now().UTC()
+	cleanPuts := make([]store.CanonicalConfigFile, len(puts))
+	for i, p := range puts {
+		path := strings.TrimSpace(p.Path)
+		if path == "" {
+			return store.ErrValidation
+		}
+		f := store.CanonicalConfigFile{
+			Path:      path,
+			Content:   p.Content,
+			SHA256:    p.SHA256,
+			UpdatedAt: p.UpdatedAt,
+		}
+		f.SHA256 = contentSHA256(f)
+		if f.UpdatedAt.IsZero() {
+			f.UpdatedAt = now
+		}
+		cleanPuts[i] = f
+	}
+	cleanDeletes := make([]string, len(deletes))
+	for i, d := range deletes {
+		path := strings.TrimSpace(d)
+		if path == "" {
+			return store.ErrValidation
+		}
+		cleanDeletes[i] = path
+	}
+
+	return s.updateConfig(ctx, leaseKey, leaseEpoch, func(u *unit) error {
+		keys := make([]string, 0, len(cleanPuts)+len(cleanDeletes))
+		for _, p := range cleanPuts {
+			keys = append(keys, nameKey(p.Path))
+		}
+		for _, d := range cleanDeletes {
+			keys = append(keys, nameKey(d))
+		}
+		if err := u.load(ctx, configTable, keys...); err != nil {
+			return err
+		}
+		// Pre-check stale epoch across every target path before mutating anything.
+		for _, p := range cleanPuts {
+			current, exists, err := getJSON[configDoc](ctx, u, configTable, nameKey(p.Path))
+			if err != nil {
+				return err
+			}
+			if exists && current.Epoch > leaseEpoch {
+				return store.ErrStaleEpoch
+			}
+		}
+		for _, d := range cleanDeletes {
+			current, exists, err := getJSON[configDoc](ctx, u, configTable, nameKey(d))
+			if err != nil {
+				return err
+			}
+			if exists && current.Epoch > leaseEpoch {
+				return store.ErrStaleEpoch
+			}
+		}
+		for _, d := range cleanDeletes {
+			u.remove(configTable, nameKey(d))
+		}
+		for _, f := range cleanPuts {
+			current, _, err := getJSON[configDoc](ctx, u, configTable, nameKey(f.Path))
+			if err != nil {
+				return err
+			}
+			f.Version = current.File.Version + 1
+			if err := putJSON(u, configTable, nameKey(f.Path), "", configDoc{File: f, Epoch: leaseEpoch}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // MaxFencingEpochs implements store.FencingEpochStore.

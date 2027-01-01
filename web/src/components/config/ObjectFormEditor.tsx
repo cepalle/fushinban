@@ -9,6 +9,7 @@ import {
   type ObjectProvenance,
   type RenderBlockResponse,
 } from '../../api/enterprise';
+import type { AuthUser } from '../../api/types';
 import { ToastBanner, type ToastNotice } from '../ToastBanner';
 
 const OBJECT_TYPES = [
@@ -19,10 +20,14 @@ const OBJECT_TYPES = [
   { id: 'contact', label: 'Contact', defaultPath: 'contacts.cfg' },
 ] as const;
 
-export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => void }> = ({
-  onDraftCreated,
-}) => {
+export const ObjectFormEditor: React.FC<{
+  user?: AuthUser;
+  onDraftCreated?: (draftId: string) => void;
+}> = ({ user, onDraftCreated }) => {
   const qc = useQueryClient();
+  const isAdmin = user === undefined ? true : user.role === 'admin';
+  const canEditConfig =
+    user === undefined ? true : user.role === 'admin' || user.can_manage_config === true;
   const [objectType, setObjectType] = useState<string>('host');
   const [targetPath, setTargetPath] = useState('hosts.cfg');
   const [fields, setFields] = useState<Record<string, string>>({});
@@ -47,6 +52,7 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
   const schemaQuery = useQuery({
     queryKey: ['config-object-schema'],
     queryFn: () => enterpriseApi.configObjectSchema(),
+    enabled: canEditConfig,
   });
 
   const activeSchema = schemaQuery.data?.schemas[objectType] ?? [];
@@ -181,9 +187,22 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
     });
   };
 
+  if (!canEditConfig) {
+    return (
+      <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-6 text-xs text-amber-700 dark:text-amber-300">
+        Administrator or delegated config editor access is required to use Structured Object Forms and Bulk Attribute Edit.
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-5">
       {notice && <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />}
+      {!isAdmin && (
+        <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-700 dark:text-sky-300">
+          Delegated editor mode — staged drafts are scoped to your assigned contact objects and can be submitted for admin review.
+        </div>
+      )}
 
       <div className="grid gap-5 lg:grid-cols-3">
         <div className="space-y-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 lg:col-span-2">

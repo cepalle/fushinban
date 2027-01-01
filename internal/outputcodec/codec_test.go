@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/dict"
 	"github.com/klauspost/compress/zstd"
@@ -1405,4 +1406,55 @@ func TestCodecFamilyRetrainCleanupOnEviction(t *testing.T) {
 	if codec.NeedsSample(d3.FamilyKey) {
 		t.Fatal("expected LRU-evicted active family to respect cooldown / family cap without immediate retrain thrash")
 	}
+}
+
+func TestRecordSample_TruncatesOnValidUTF8Boundary(t *testing.T) {
+	codec, err := NewCodec(CodecOptions{
+		TrainMinSamples:      1,
+		MaxSampleBufferBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("NewCodec: %v", err)
+	}
+	defer codec.Close()
+
+	// Place a 3-byte UTF-8 rune ("€" = E2 82 AC) straddling DefaultMaxRawDictBytes.
+	prefix := strings.Repeat("a", DefaultMaxRawDictBytes-1)
+	payload := prefix + strings.Repeat("€", 100)
+	samples, shouldTrain := codec.RecordSample("cmd:utf8", payload)
+	if !shouldTrain || len(samples) != 1 {
+		t.Fatalf("expected 1 sample ready to train, got train=%v len=%d", shouldTrain, len(samples))
+	}
+	if len(samples[0]) > DefaultMaxRawDictBytes {
+		t.Fatalf("sample exceeded DefaultMaxRawDictBytes: %d > %d", len(samples[0]), DefaultMaxRawDictBytes)
+	}
+	if !utf8.Valid(samples[0]) {
+		t.Fatalf("truncated sample is not valid UTF-8 (last bytes=%x)", samples[0][len(samples[0])-4:])
+	}
+	if len(samples[0]) != DefaultMaxRawDictBytes-1 {
+		t.Fatalf("expected truncation at rune boundary %d, got %d", DefaultMaxRawDictBytes-1, len(samples[0]))
+	}
+}
+
+func TestCompact_ConcurrentSafeWithoutUnsafeStringAliasing(t *testing.T) {
+	const workers = 8
+	const iters = 30
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Go(func() {
+			for i := range iters {
+				s := makeSyntheticCustomOutput(fmt.Sprintf("host-%d-%d", w, i), w*100+i)
+				ct := Compact(s, fmt.Sprintf("host-%d-%d", w, i))
+				if !ct.IsCompacted() {
+					t.Errorf("expected compacted output for w=%d i=%d", w, i)
+					return
+				}
+				if got := ct.String(); got != s {
+					t.Errorf("round-trip mismatch for w=%d i=%d (got len=%d want len=%d)", w, i, len(got), len(s))
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

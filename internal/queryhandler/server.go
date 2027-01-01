@@ -24,9 +24,10 @@ import (
 )
 
 const (
-	maxQueryBytes = 64 << 10
-	maxConns      = 256
-	// queryTimeout is how long a client may take to send its first query, or to read an answer.
+	maxQueryBytes     = 64 << 10
+	maxConns          = 256
+	maxStreamingConns = 64
+	// queryTimeout is how long a non-streaming client may sit idle between queries, or take to read an answer.
 	queryTimeout = 10 * time.Second
 )
 
@@ -77,12 +78,18 @@ func (c *Conn) Read(p []byte) (int, error) { return c.in.Read(p) }
 
 // Server answers with the handlers it was given, plus "echo" and "help".
 type Server struct {
-	handlers map[string]Handler
+	handlers    map[string]Handler
+	streamSlots chan struct{}
+	idleTimeout time.Duration
 }
 
 // New returns a Server.
 func New(handlers ...Handler) *Server {
-	s := &Server{handlers: make(map[string]Handler, len(handlers)+2)}
+	s := &Server{
+		handlers:    make(map[string]Handler, len(handlers)+2),
+		streamSlots: make(chan struct{}, maxStreamingConns),
+		idleTimeout: queryTimeout,
+	}
 	for _, h := range append(handlers,
 		Handler{Name: "echo", Description: "The Echo Service - What You Put Is What You Get", Serve: echo},
 		Handler{Name: "help", Description: "Help for the query handler", Serve: s.help},
@@ -90,6 +97,13 @@ func New(handlers ...Handler) *Server {
 		s.handlers[h.Name] = h
 	}
 	return s
+}
+
+func (s *Server) readIdleTimeout() time.Duration {
+	if s != nil && s.idleTimeout > 0 {
+		return s.idleTimeout
+	}
+	return queryTimeout
 }
 
 func echo(_ context.Context, c *Conn, query string) int {
@@ -171,8 +185,20 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 
 	c := &Conn{Conn: conn, in: bufio.NewReaderSize(conn, 4096)}
-	_ = conn.SetReadDeadline(time.Now().Add(queryTimeout))
+	streaming := false
+	defer func() {
+		if streaming && s.streamSlots != nil {
+			<-s.streamSlots
+		}
+	}()
 	for {
+		// Refresh idle read deadline before every query on non-streaming connections so
+		// idle clients cannot hold connection slots indefinitely and exhaust maxConns.
+		if streaming {
+			_ = conn.SetReadDeadline(time.Time{})
+		} else {
+			_ = conn.SetReadDeadline(time.Now().Add(s.readIdleTimeout()))
+		}
 		raw, err := readQuery(c.in)
 		if errors.Is(err, bufio.ErrTooLong) {
 			c.Reply("413: Query too large")
@@ -181,7 +207,10 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		_ = conn.SetReadDeadline(time.Time{})
-		once, answer := s.query(ctx, c, raw)
+		once, answer, becameStreaming := s.query(ctx, c, raw, streaming)
+		if becameStreaming {
+			streaming = true
+		}
 		if answer >= 100 {
 			c.Reply(fmt.Sprintf("%d: %s", answer, statusText(answer)))
 		}
@@ -217,16 +246,35 @@ func readQuery(in *bufio.Reader) (string, error) {
 	}
 }
 
-func (s *Server) query(ctx context.Context, c *Conn, raw string) (once bool, answer int) {
+func (s *Server) query(ctx context.Context, c *Conn, raw string, alreadyStreaming bool) (once bool, answer int, becameStreaming bool) {
 	once = strings.HasPrefix(raw, "#")
 	if !once && !strings.HasPrefix(raw, "@") {
-		return false, BadRequest
+		return false, BadRequest, false
 	}
 	name, query, _ := strings.Cut(strings.TrimRight(raw[1:], "\r\n"), " ")
 	h, ok := s.handlers[name]
 	if !ok {
 		c.Reply("404: " + name + ": No such handler")
-		return true, Answered
+		return true, Answered, false
 	}
-	return once, h.Serve(ctx, c, query)
+	wantsStream := !once && !alreadyStreaming && name == "nerd" && strings.HasPrefix(query, "subscribe ")
+	reservedStream := false
+	if wantsStream && s.streamSlots != nil {
+		select {
+		case s.streamSlots <- struct{}{}:
+			reservedStream = true
+		default:
+			c.Reply("503: Too many streaming subscribers")
+			return true, Answered, false
+		}
+	}
+	answer = h.Serve(ctx, c, query)
+	if wantsStream {
+		if answer == Answered {
+			becameStreaming = true
+		} else if reservedStream {
+			<-s.streamSlots
+		}
+	}
+	return once, answer, becameStreaming
 }

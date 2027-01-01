@@ -13,6 +13,7 @@ export type StreamStatus =
 export type SseTimerKind = 'batch' | 'debounce' | 'max_wait' | 'resync' | 'reconnect';
 
 export const MAX_RECENT_EVENTS = 40;
+export const MAX_PENDING_UPDATES = 500;
 export const UPDATE_BATCH_MS = 150;
 export const COALESCE_DEBOUNCE_MS = 500;
 export const COALESCE_MAX_WAIT_MS = 2000;
@@ -37,7 +38,56 @@ export const RESYNC_QUERY_KEYS: readonly (readonly string[])[] = [
   ['contact-downtimes'],
   ['config'],
   ['perfdata'],
+  ['weather'],
+  ['event-console'],
+  ['portal-weather'],
+  ['portal-problems'],
+  ['portal-events'],
+  ['portal-perfdata-batch'],
+  ['portal-sla'],
 ];
+
+export interface PendingUpdateNode {
+  readonly event: StreamEvent;
+  readonly prev: PendingUpdateNode | null;
+}
+
+/**
+ * Persistent O(1)-append queue for buffered SSE burst frames, avoiding O(N^2)
+ * array copying across hot 150ms coalescing windows while preserving strict immutability.
+ */
+export interface PendingUpdateQueue {
+  readonly length: number;
+  readonly tail: PendingUpdateNode | null;
+}
+
+const EMPTY_PENDING_UPDATES: PendingUpdateQueue = {
+  length: 0,
+  tail: null,
+};
+
+function appendPendingUpdate(
+  queue: PendingUpdateQueue,
+  event: StreamEvent,
+): PendingUpdateQueue {
+  return {
+    length: queue.length + 1,
+    tail: { event, prev: queue.tail },
+  };
+}
+
+function materializePendingUpdates(queue: PendingUpdateQueue): StreamEvent[] {
+  if (queue.length === 0) return [];
+  const out = new Array<StreamEvent>(queue.length);
+  let idx = queue.length - 1;
+  let node = queue.tail;
+  while (node !== null && idx >= 0) {
+    out[idx] = node.event;
+    node = node.prev;
+    idx -= 1;
+  }
+  return out;
+}
 
 export interface SseModel {
   readonly status: StreamStatus;
@@ -48,7 +98,7 @@ export interface SseModel {
   readonly lastEventId: string;
   readonly usingCookieFallback: boolean;
   readonly events: readonly StreamEvent[];
-  readonly pendingUpdates: readonly StreamEvent[];
+  readonly pendingUpdates: PendingUpdateQueue;
   readonly pendingInvalidationKeys: ReadonlyMap<string, readonly string[]>;
   readonly batchTimerActive: boolean;
   readonly debounceTimerActive: boolean;
@@ -227,7 +277,7 @@ export function createInitialSseModel(): SseModel {
     lastEventId: '',
     usingCookieFallback: false,
     events: [],
-    pendingUpdates: [],
+    pendingUpdates: EMPTY_PENDING_UPDATES,
     pendingInvalidationKeys: new Map<string, readonly string[]>(),
     batchTimerActive: false,
     debounceTimerActive: false,
@@ -277,7 +327,7 @@ function applyUnauthorized(model: SseModel): SseTransition {
       status: 'unauthorized',
       events: [],
       lastEventId: '',
-      pendingUpdates: [],
+      pendingUpdates: EMPTY_PENDING_UPDATES,
       pendingInvalidationKeys: new Map<string, readonly string[]>(),
       batchTimerActive: false,
       debounceTimerActive: false,
@@ -434,7 +484,7 @@ export function updateSseModel(
           status: 'disconnected',
           events: [],
           lastEventId: '',
-          pendingUpdates: [],
+          pendingUpdates: EMPTY_PENDING_UPDATES,
           pendingInvalidationKeys: new Map<string, readonly string[]>(),
           batchTimerActive: false,
           debounceTimerActive: false,
@@ -529,7 +579,7 @@ export function updateSseModel(
           ? msg.lastEventId
           : model.lastEventId;
 
-      if (msg.event === undefined) {
+      if (msg.event === undefined || model.resyncTimerActive) {
         return {
           model: {
             ...model,
@@ -546,7 +596,9 @@ export function updateSseModel(
         if (model.batchTimerActive) {
           effects.push({ type: 'cancel_timer', timer: 'batch' });
         }
-        const ordered = coalesceStreamBatch([...model.pendingUpdates, msg.event]);
+        const pending = materializePendingUpdates(model.pendingUpdates);
+        pending.push(msg.event);
+        const ordered = coalesceStreamBatch(pending);
         const nextRecent = prependRecentEvents(model.events, ordered);
         effects.push({ type: 'apply_stream_batch', events: ordered });
         if (statusChanged) {
@@ -562,7 +614,7 @@ export function updateSseModel(
             status: 'live',
             lastEventId: nextLastEventId,
             events: nextRecent.events,
-            pendingUpdates: [],
+            pendingUpdates: EMPTY_PENDING_UPDATES,
             batchTimerActive: false,
           },
           effects,
@@ -571,7 +623,9 @@ export function updateSseModel(
 
       if (!model.batchTimerActive) {
         // Leading-edge apply keeps single events immediate while coalescing bursts over 150ms.
-        const ordered = coalesceStreamBatch([...model.pendingUpdates, msg.event]);
+        const pending = materializePendingUpdates(model.pendingUpdates);
+        pending.push(msg.event);
+        const ordered = coalesceStreamBatch(pending);
         const nextRecent = prependRecentEvents(model.events, ordered);
         const effects: SseEffect[] = [
           { type: 'schedule_timer', timer: 'batch', delayMs: UPDATE_BATCH_MS },
@@ -590,8 +644,36 @@ export function updateSseModel(
             status: 'live',
             lastEventId: nextLastEventId,
             events: nextRecent.events,
-            pendingUpdates: [],
+            pendingUpdates: EMPTY_PENDING_UPDATES,
             batchTimerActive: true,
+          },
+          effects,
+        };
+      }
+
+      // Burst backpressure circuit breaker: if a single 150ms window exceeds MAX_PENDING_UPDATES,
+      // drop the buffered burst and schedule a single jittered resync instead of unbounded parsing.
+      if (model.pendingUpdates.length >= MAX_PENDING_UPDATES) {
+        const effects: SseEffect[] = [
+          { type: 'cancel_timer', timer: 'batch' },
+          {
+            type: 'schedule_timer',
+            timer: 'resync',
+            delayMs: computeResyncDelayMs(rng),
+          },
+        ];
+        if (statusChanged) {
+          effects.push({ type: 'notify_status' });
+        }
+        return {
+          model: {
+            ...model,
+            attempt: 0,
+            status: 'live',
+            lastEventId: nextLastEventId,
+            pendingUpdates: EMPTY_PENDING_UPDATES,
+            batchTimerActive: false,
+            resyncTimerActive: true,
           },
           effects,
         };
@@ -603,7 +685,7 @@ export function updateSseModel(
           attempt: 0,
           status: 'live',
           lastEventId: nextLastEventId,
-          pendingUpdates: [...model.pendingUpdates, msg.event],
+          pendingUpdates: appendPendingUpdate(model.pendingUpdates, msg.event),
         },
         effects: statusChanged ? [{ type: 'notify_status' }] : [],
       };
@@ -623,7 +705,7 @@ export function updateSseModel(
       let nextEvents = model.events;
       let eventsChanged = false;
       if (model.pendingUpdates.length > 0) {
-        const ordered = coalesceStreamBatch(model.pendingUpdates);
+        const ordered = coalesceStreamBatch(materializePendingUpdates(model.pendingUpdates));
         const recent = prependRecentEvents(model.events, ordered);
         nextEvents = recent.events;
         eventsChanged = recent.changed;
@@ -654,7 +736,7 @@ export function updateSseModel(
           lastEventId: '',
           status: 'live',
           events: nextEvents,
-          pendingUpdates: [],
+          pendingUpdates: EMPTY_PENDING_UPDATES,
           batchTimerActive: false,
           resyncTimerActive: nextResyncTimerActive,
         },
@@ -707,7 +789,7 @@ export function updateSseModel(
           effects: [],
         };
       }
-      const ordered = coalesceStreamBatch(model.pendingUpdates);
+      const ordered = coalesceStreamBatch(materializePendingUpdates(model.pendingUpdates));
       const nextRecent = prependRecentEvents(model.events, ordered);
       const effects: SseEffect[] = [{ type: 'apply_stream_batch', events: ordered }];
       if (nextRecent.changed) {
@@ -717,7 +799,7 @@ export function updateSseModel(
         model: {
           ...model,
           events: nextRecent.events,
-          pendingUpdates: [],
+          pendingUpdates: EMPTY_PENDING_UPDATES,
           batchTimerActive: false,
         },
         effects,

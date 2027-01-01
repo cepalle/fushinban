@@ -347,15 +347,41 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 		}
 	}
 	expectedSHA, fromHeader := extractExpectedSHA256(r, optBody.ExpectedSHA256)
+	delegated := delegatedContact(r)
 
 	rev, err := s.configRevStore.GetConfigRevision(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
+			if delegated != "" {
+				// Return the exact same uniform 403 as an out-of-scope revision so delegated
+				// users cannot enumerate revision IDs via a 404 vs 403/409 oracle.
+				writeProblemReq(w, r, http.StatusForbidden, "forbidden", "config revision is not accessible")
+				return
+			}
 			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config revision not found")
 			return
 		}
 		s.writeInternalError(w, r, "get config revision failed", err)
 		return
+	}
+
+	if delegated != "" {
+		// Authorize revision file/content scope BEFORE checking preconditions so ETag/SHA
+		// mismatches cannot leak existence or hashes of out-of-scope configuration files.
+		curContent := ""
+		if cur, getErr := cf.GetConfigFile(r.Context(), rev.Path); getErr == nil && cur != nil {
+			curContent = cur.Content
+		}
+		previewTarget := rev.Content
+		if curContent != "" && curContent == rev.Content && rev.PreviousContent != "" {
+			previewTarget = rev.PreviousContent
+		} else if curContent == "" && rev.Content == "" && rev.PreviousContent != "" {
+			previewTarget = rev.PreviousContent
+		}
+		if status, _, _ := s.validateDelegatedWrite(r.Context(), rev.Path, curContent, previewTarget, delegated, scopeOf(r)); status != 0 {
+			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "config revision is not accessible")
+			return
+		}
 	}
 
 	targetContent := rev.Content
@@ -374,12 +400,13 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 		// The revision deleted the file: bring it back.
 		targetContent = rev.PreviousContent
 	}
-	if delegatedContact(r) != "" {
+	if delegated != "" {
 		curContent := ""
 		if foundCurrent {
 			curContent = current.Content
 		}
-		if !s.checkDelegatedWrite(w, r, rev.Path, curContent, targetContent) {
+		if status, _, _ := s.validateDelegatedWrite(r.Context(), rev.Path, curContent, targetContent, delegated, scopeOf(r)); status != 0 {
+			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "config revision is not accessible")
 			return
 		}
 	}

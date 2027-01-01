@@ -298,6 +298,12 @@ func NewServer(opts Options) *Server {
 	if maxScans <= 0 {
 		maxScans = defaultMaxConcurrentScans
 	}
+	discPolicy := netguard.DefaultStrictPolicy()
+	if opts.DiscoveryPolicy != nil {
+		discPolicy = *opts.DiscoveryPolicy
+	}
+	collectorReg := collectors.NewDefaultRegistry(discPolicy)
+	collectorReg.HTTPClient = netguard.NewHTTPClient(discPolicy, 30*time.Second, false)
 	discScanner := opts.DiscoveryScanner
 	if discScanner == nil {
 		discScanner = discovery.NewScanner(discovery.ScannerOptions{
@@ -342,6 +348,12 @@ func NewServer(opts Options) *Server {
 		retPolicy = store.DefaultRetentionPolicy()
 	}
 
+	sseTickets := newSSETicketStore(authSt, authMgr.secret, nil)
+	if opts.PreviousJWTSecret != "" {
+		sseTickets.SetPreviousSecret([]byte(opts.PreviousJWTSecret))
+	}
+	sseTickets.previousSecretFn = authMgr.previousSecretCopy
+
 	s := &Server{
 		store:                st,
 		authStore:            authSt,
@@ -366,10 +378,12 @@ func NewServer(opts Options) *Server {
 		ticketLimiter:        ticketLimiter,
 		streamLimiter:        streamLimiter,
 		loginBackoff:         newLoginBackoff(nil),
-		sseTickets:           newSSETicketStore(authSt, authMgr.secret, nil),
+		sseTickets:           sseTickets,
 		sseHeartbeatInterval: defaultSSEHeartbeatInterval,
 		discoverySem:         make(chan struct{}, maxScans),
 		discoveryScanner:     discScanner,
+		discoveryPolicy:      discPolicy,
+		collectorReg:         collectorReg,
 		cors:                 append([]string(nil), opts.CORSOrigins...),
 		trustedProxies:       trusted,
 		metricsToken:         strings.TrimSpace(opts.MetricsToken),
@@ -438,6 +452,9 @@ func (s *Server) Close() {
 	}
 	if s.oidc != nil {
 		s.oidc.Close()
+	}
+	if s.collectorReg != nil && s.collectorReg.HTTPClient != nil {
+		s.collectorReg.HTTPClient.CloseIdleConnections()
 	}
 }
 

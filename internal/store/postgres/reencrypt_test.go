@@ -46,14 +46,17 @@ func TestPostgresStore_KeyRotation(t *testing.T) {
 	must(err)
 	must(st.UpsertComment(ctx, domain.Comment{ID: "c1", ObjectType: domain.ObjectHost, HostName: "h", Content: "secret", CreatedAt: now}))
 	must(st.UpsertDowntime(ctx, domain.Downtime{ID: "d1", ObjectType: domain.ObjectHost, HostName: "h", Comment: "secret", StartTime: now, EndTime: now.Add(time.Hour), CreatedAt: now}))
+	must(st.UpsertHostStatus(ctx, domain.HostStatus{Name: "h", State: domain.HostDown, AckComment: "secret-host-ack", UpdatedAt: now}))
+	must(st.UpsertServiceStatus(ctx, domain.ServiceStatus{HostName: "h", Description: "HTTP", State: domain.ServiceCritical, AckComment: "secret-svc-ack", UpdatedAt: now}))
+	must(st.SaveOIDCState(ctx, "oidc-rot-1", store.OIDCState{CodeVerifier: "secret-verifier", Nonce: "n1", CookieBinding: "cb1", ExpiresAt: now.Add(time.Hour)}))
 	must(st.AppendAudit(ctx, "op", "ACT", "x", json.RawMessage(`{"v":"secret"}`)))
 	must(st.SaveConfigSnapshot(ctx, domain.ConfigSnapshot{Hash: "abc", RawSummary: json.RawMessage(`{"v":"secret"}`)}))
-	must(st.SaveDiscoveryRun(ctx, domain.DiscoveryRun{ID: "r1", GeneratedCfg: "secret"}))
+	must(st.SaveDiscoveryRun(ctx, domain.DiscoveryRun{ID: "r1", GeneratedCfg: "secret", Results: []domain.DiscoveryHostResult{{Address: "10.0.0.1"}}}))
 	must(st.SaveCollectorRun(ctx, store.CollectorRun{ID: "k1", SourceName: "s", SourceType: "ldap", Status: "ok", Details: json.RawMessage(`{"v":"secret"}`)}))
 	_, err = st.SaveConfigDraft(ctx, store.ConfigDraft{ID: "w1", Title: "t", Author: "op", Status: "draft", Changes: []store.ConfigDraftChange{{Path: "a.cfg", Action: "upsert", Content: "secret"}}})
 	must(err)
 	must(st.AppendStateHistory(ctx, domain.StateHistoryEntry{ObjectType: domain.ObjectHost, HostName: "h", State: "DOWN", Output: "secret", OccurredAt: now}))
-	// More revisions than any list returns.
+	// More revisions than any list returns (using legacy unbound AAD to verify seamless upgrade to AAD-bound).
 	const revisions = 1203
 	enc, err := st.encryptText("secret")
 	must(err)
@@ -109,6 +112,31 @@ func TestPostgresStore_KeyRotation(t *testing.T) {
 	must(err)
 	if len(history) != 1 || history[0].Output != "secret" {
 		t.Errorf("history lost: %+v", history)
+	}
+	hostAfter, err := after.GetHost(ctx, "h")
+	must(err)
+	if hostAfter.AckComment != "secret-host-ack" {
+		t.Errorf("host ack_comment lost: %q", hostAfter.AckComment)
+	}
+	svcAfter, err := after.GetService(ctx, "h", "HTTP")
+	must(err)
+	if svcAfter.AckComment != "secret-svc-ack" {
+		t.Errorf("service ack_comment lost: %q", svcAfter.AckComment)
+	}
+	oidcAfter, ok, err := after.ConsumeOIDCState(ctx, "oidc-rot-1")
+	must(err)
+	if !ok || oidcAfter.CodeVerifier != "secret-verifier" {
+		t.Errorf("oidc code_verifier lost: ok=%v %+v", ok, oidcAfter)
+	}
+	audits, err := after.ListAudit(ctx, store.HistoryFilter{Limit: 5})
+	must(err)
+	if len(audits) != 1 || !strings.Contains(string(audits[0].Details), "secret") {
+		t.Errorf("audit details lost: %+v", audits)
+	}
+	runs, err := after.ListDiscoveryRuns(ctx, 5)
+	must(err)
+	if len(runs) != 1 || runs[0].GeneratedCfg != "secret" || len(runs[0].Results) != 1 {
+		t.Errorf("discovery run lost: %+v", runs)
 	}
 
 	// A value written by someone else in the meantime wins.

@@ -34,8 +34,9 @@ type basicAuthCache struct {
 }
 
 type basicAuthEntry struct {
-	claims *Claims
-	until  time.Time
+	claims       *Claims
+	htpasswdHash string
+	until        time.Time
 }
 
 // fingerprint of credentials, which means nothing to another process.
@@ -52,22 +53,28 @@ func (c *basicAuthCache) fingerprint(username, password string) (sum [sha256.Siz
 	return sum
 }
 
-func (c *basicAuthCache) get(sum [sha256.Size]byte) *Claims {
+func (c *basicAuthCache) get(sum [sha256.Size]byte) (basicAuthEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e, known := c.entries[sum]; known && time.Now().Before(e.until) {
-		return e.claims
+		return e, true
 	}
-	return nil
+	return basicAuthEntry{}, false
 }
 
-func (c *basicAuthCache) put(sum [sha256.Size]byte, claims *Claims) {
+func (c *basicAuthCache) delete(sum [sha256.Size]byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.entries, sum)
+}
+
+func (c *basicAuthCache) put(sum [sha256.Size]byte, claims *Claims, htpasswdHash string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.entries) >= basicAuthMaxEntries || c.entries == nil {
 		c.entries = make(map[[sha256.Size]byte]basicAuthEntry)
 	}
-	c.entries[sum] = basicAuthEntry{claims, time.Now().Add(basicAuthTTL)}
+	c.entries[sum] = basicAuthEntry{claims: claims, htpasswdHash: htpasswdHash, until: time.Now().Add(basicAuthTTL)}
 }
 
 // basicClaims verifies the credentials of a request: known is false when they are wrong, and
@@ -75,8 +82,21 @@ func (c *basicAuthCache) put(sum [sha256.Size]byte, claims *Claims) {
 func (s *Server) basicClaims(r *http.Request, username, password string) (claims *Claims, known bool, retryAfter time.Duration, err error) {
 	username = strings.TrimSpace(username)
 	sum := s.basicAuth.fingerprint(username, password)
-	if claims = s.basicAuth.get(sum); claims != nil {
-		return claims, true, 0, nil
+	if entry, ok := s.basicAuth.get(sum); ok && entry.claims != nil {
+		valid := true
+		if entry.claims.AuthSource == htpasswdAuthSource {
+			// Re-check current htpasswd file entry so deleted or password-changed htpasswd users
+			// are invalidated immediately instead of being accepted for basicAuthTTL (60s).
+			if s.htpasswd == nil {
+				valid = false
+			} else if curHash, exists := s.htpasswd.lookup(username); !exists || curHash != entry.htpasswdHash {
+				valid = false
+			}
+		}
+		if valid {
+			return entry.claims, true, 0, nil
+		}
+		s.basicAuth.delete(sum)
 	}
 	clientIP := ClientIPWithTrustedProxies(r, s.trustedProxies)
 	if blocked, after := s.loginBackoff.Check(username, clientIP); blocked {
@@ -101,7 +121,11 @@ func (s *Server) basicClaims(r *http.Request, username, password string) (claims
 	if claims, err = s.auth.VerifyToken(token); err != nil {
 		return nil, false, 0, err
 	}
-	s.basicAuth.put(sum, claims)
+	var htHash string
+	if claims.AuthSource == htpasswdAuthSource && s.htpasswd != nil {
+		htHash, _ = s.htpasswd.lookup(username)
+	}
+	s.basicAuth.put(sum, claims, htHash)
 	return claims, true, 0, nil
 }
 
@@ -198,10 +222,11 @@ func (s *Server) withCGIRights(next http.HandlerFunc) http.HandlerFunc {
 		all, viewer := scope.Unrestricted(), isViewerRole(claims.Role)
 		access := &cgiAccess{config: cfg, commands: scope, rights: nagcgi.Rights{
 			AllHosts: all, AllServices: all, HostCommands: all && !viewer, ServiceCommands: all && !viewer,
-			SystemCommands: all && !viewer, SystemInformation: all, ConfigurationSee: all, ReadOnly: viewer,
+			SystemCommands: isAdminRole(claims.Role), SystemInformation: all, ConfigurationSee: all, ReadOnly: viewer,
 		}}
+		var cat *catalog.Catalog
 		if s.cgiConfig.path != "" && s.config != nil {
-			cat, err := s.configCatalog(r.Context())
+			cat, err = s.configCatalog(r.Context())
 			if err != nil {
 				s.writeBadGatewayError(w, r, "read the configuration failed", err)
 				return
@@ -211,18 +236,21 @@ func (s *Server) withCGIRights(next http.HandlerFunc) http.HandlerFunc {
 				s.writeBadGatewayError(w, r, "read the contact failed", err)
 				return
 			}
-			access.add(cfg.Granted(claims.Username, contact, cat))
+			access.add(cfg.Granted(claims.Username, contact, cat), cat)
 		}
 		ctx := context.WithValue(r.Context(), cgiAccessKey, access)
-		if access.rights.AllHosts && access.rights.AllServices {
+		switch {
+		case access.rights.AllHosts && access.rights.AllServices:
 			ctx = context.WithValue(ctx, scopeKey, catalog.Everything())
+		case access.rights.AllHosts || access.rights.AllServices:
+			ctx = context.WithValue(ctx, scopeKey, cat.WidenScope(scope, access.rights.AllHosts, access.rights.AllServices))
 		}
 		next(w, r.WithContext(ctx))
 	})
 }
 
 // add gives the rights of cgi.cfg. It only takes one away: that of sending commands.
-func (a *cgiAccess) add(granted nagcgi.Rights) {
+func (a *cgiAccess) add(granted nagcgi.Rights, cat *catalog.Catalog) {
 	r := &a.rights
 	r.AllHosts = r.AllHosts || granted.AllHosts
 	r.AllServices = r.AllServices || granted.AllServices
@@ -231,12 +259,15 @@ func (a *cgiAccess) add(granted nagcgi.Rights) {
 	r.SystemCommands = r.SystemCommands || granted.SystemCommands
 	r.SystemInformation = r.SystemInformation || granted.SystemInformation
 	r.ConfigurationSee = r.ConfigurationSee || granted.ConfigurationSee
-	if granted.HostCommands && granted.ServiceCommands || granted.SystemCommands {
+	if granted.HostCommands || granted.ServiceCommands || granted.SystemCommands {
 		r.ReadOnly = false
 	}
 	r.ReadOnly = r.ReadOnly || granted.ReadOnly
-	if r.HostCommands && r.ServiceCommands {
+	switch {
+	case r.HostCommands && r.ServiceCommands:
 		a.commands = catalog.Everything()
+	case r.HostCommands || r.ServiceCommands:
+		a.commands = cat.WidenScope(a.commands, r.HostCommands, r.ServiceCommands)
 	}
 	a.program = granted.SystemCommands
 }

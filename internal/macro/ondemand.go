@@ -6,9 +6,15 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cepalle/fushinban/internal/domain"
 )
+
+// maxOnDemandGroupBytes caps total expanded byte length of on-demand group macros
+// ($HOSTADDRESS:group:sep$, $SERVICEOUTPUT:group:sep$, etc.) to prevent memory bombs
+// on large groups.
+const maxOnDemandGroupBytes = 64 * 1024
 
 // expandOnDemand expands $PREFIX:target$: the macro $PREFIX$ of the object that target names. The
 // target is "host", "host:service", ":service" for a service of the host of the context, "contact",
@@ -93,22 +99,39 @@ func expandValidTime(upper, target string, ctx *Context) (string, bool) {
 	return strconv.FormatInt(next.Unix(), 10), true
 }
 
-// memberValues joins the values of a macro for the members of a group, those without any left out.
+// memberValues joins the values of a macro for the members of a group, those without any left out,
+// bounded to maxOnDemandGroupBytes.
 type memberValues struct {
 	delimiter string
 	text      strings.Builder
 	some      bool
 }
 
-func (m *memberValues) add(value string, ok bool) {
+func (m *memberValues) add(value string, ok bool) bool {
 	if !ok {
-		return
+		return true
+	}
+	need := len(value)
+	if m.some {
+		need += len(m.delimiter)
+	}
+	if m.text.Len()+need > maxOnDemandGroupBytes {
+		if !m.some && len(value) > maxOnDemandGroupBytes {
+			cut := maxOnDemandGroupBytes
+			for cut > 0 && !utf8.RuneStart(value[cut]) {
+				cut--
+			}
+			m.text.WriteString(value[:cut])
+			m.some = true
+		}
+		return false
 	}
 	if m.some {
 		m.text.WriteString(m.delimiter)
 	}
 	m.some = true
 	m.text.WriteString(value)
+	return true
 }
 
 func expandForHost(prefix, upper, target string, ctx *Context) (string, bool) {
@@ -120,7 +143,9 @@ func expandForHost(prefix, upper, target string, ctx *Context) (string, bool) {
 			all := memberValues{delimiter: delimiter}
 			for _, member := range hg.Members {
 				if h, st := ctx.OnDemand.LookupHost(member); h != nil || st != nil {
-					all.add(onHost(prefix, upper, h, st, ctx))
+					if !all.add(onHost(prefix, upper, h, st, ctx)) {
+						break
+					}
 				}
 			}
 			return all.text.String(), true
@@ -158,7 +183,9 @@ func expandForService(prefix, upper, target string, ctx *Context) (string, bool)
 		all := memberValues{delimiter: rest}
 		for _, member := range sg.Members {
 			if s, st := ctx.OnDemand.LookupService(member.HostName, member.Description); s != nil || st != nil {
-				all.add(onService(prefix, upper, s, st, ctx))
+				if !all.add(onService(prefix, upper, s, st, ctx)) {
+					break
+				}
 			}
 		}
 		return all.text.String(), true
@@ -189,7 +216,9 @@ func expandForContact(prefix, upper, target string, ctx *Context) (string, bool)
 	all := memberValues{delimiter: delimiter}
 	for _, member := range cg.Members {
 		if c := ctx.contact(member); c != nil {
-			all.add(onContact(prefix, upper, c, ctx))
+			if !all.add(onContact(prefix, upper, c, ctx)) {
+				break
+			}
 		}
 	}
 	return all.text.String(), true

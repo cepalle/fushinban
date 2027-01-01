@@ -4,13 +4,17 @@ package broker
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 type queryClient struct {
@@ -148,4 +152,92 @@ func TestNERD(t *testing.T) {
 	_ = c.conn.Close()
 	_ = paths.conn.Close()
 	wait(func() bool { return subscribed()() && len(brk.Modules()) == 0 })
+}
+
+type noLoadRetentionStore struct {
+	*memory.Store
+	loadRetentionCalls atomic.Int64
+}
+
+func (s *noLoadRetentionStore) LoadRetention(ctx context.Context, hostNames []string) (domain.RetentionSnapshot, error) {
+	s.loadRetentionCalls.Add(1)
+	return s.Store.LoadRetention(ctx, hostNames)
+}
+
+type fallbackSqueueStore struct {
+	store.Store
+	loadRetentionCalls atomic.Int64
+	hostsOmitLong      atomic.Bool
+	svcsOmitLong       atomic.Bool
+}
+
+func (s *fallbackSqueueStore) LoadRetention(ctx context.Context, hostNames []string) (domain.RetentionSnapshot, error) {
+	s.loadRetentionCalls.Add(1)
+	return s.Store.LoadRetention(ctx, hostNames)
+}
+
+func (s *fallbackSqueueStore) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
+	if f.OmitLongOutput {
+		s.hostsOmitLong.Store(true)
+	}
+	return s.Store.ListHosts(ctx, f)
+}
+
+func (s *fallbackSqueueStore) ListServices(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
+	if f.OmitLongOutput {
+		s.svcsOmitLong.Store(true)
+	}
+	return s.Store.ListServices(ctx, f)
+}
+
+func TestQueryHandler_SqueuestatsNoLoadRetention(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	soon := now.Add(time.Minute)
+
+	seed := func(t *testing.T, st store.Store) {
+		t.Helper()
+		for _, err := range []error{
+			st.UpsertHostStatus(ctx, domain.HostStatus{Name: "web", ActiveChecksEnabled: true, NextCheck: &soon, LongOutput: "huge-long-output"}),
+			st.UpsertHostStatus(ctx, domain.HostStatus{Name: "passive-host", ActiveChecksEnabled: false, NextCheck: &soon}),
+			st.UpsertServiceStatus(ctx, domain.ServiceStatus{HostName: "web", Description: "HTTP", ActiveChecksEnabled: true, NextCheck: &soon, LongOutput: "huge-svc-long-output"}),
+			// Active in-progress downtime -> counts toward ScheduledDowntimeEnd only.
+			st.UpsertDowntime(ctx, domain.Downtime{ID: "dt-active", ObjectType: domain.ObjectHost, HostName: "web", StartTime: now.Add(-time.Minute), EndTime: now.Add(time.Hour), Active: true}),
+			// Future scheduled downtime -> counts toward BOTH ScheduledDowntimeStart and ScheduledDowntimeEnd.
+			st.UpsertDowntime(ctx, domain.Downtime{ID: "dt-future", ObjectType: domain.ObjectHost, HostName: "web", StartTime: now.Add(10 * time.Minute), EndTime: now.Add(2 * time.Hour), Active: true}),
+		} {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// 1. Fast path via store.ScheduleQueueStatsStore (memory, docstore, postgres).
+	stFast := &noLoadRetentionStore{Store: memory.New()}
+	t.Cleanup(stFast.Close)
+	seed(t, stFast)
+	brkFast := mustNew(t, Options{Name: "broker-sq-fast", Store: stFast, RetentionInterval: -1})
+	cFast := newQueryClient(t, brkFast)
+	cFast.send("@core squeuestats")
+	wantIn(t, cFast.read(0), "SERVICE_CHECK=1;", ";HOST_CHECK=1;", "SCHEDULED_DOWNTIME_START=1;", "SCHEDULED_DOWNTIME_END=1;", "SQUEUE_ENTRIES=4")
+	if stFast.loadRetentionCalls.Load() != 0 {
+		t.Fatalf("squeuestats fast path called LoadRetention %d times (want 0)", stFast.loadRetentionCalls.Load())
+	}
+
+	// 2. Fallback path for stores without ScheduleQueueStatsStore: uses OmitLongOutput=true and never LoadRetention.
+	base := memory.New()
+	t.Cleanup(base.Close)
+	stFallback := &fallbackSqueueStore{Store: base}
+	seed(t, stFallback)
+	brkFallback := mustNew(t, Options{Name: "broker-sq-fallback", Store: stFallback, RetentionInterval: -1})
+	cFallback := newQueryClient(t, brkFallback)
+	cFallback.send("@core squeuestats")
+	wantIn(t, cFallback.read(0), "SERVICE_CHECK=1;", ";HOST_CHECK=1;", "SCHEDULED_DOWNTIME_START=1;", "SCHEDULED_DOWNTIME_END=1;", "SQUEUE_ENTRIES=4")
+	if stFallback.loadRetentionCalls.Load() != 0 {
+		t.Fatalf("squeuestats fallback called LoadRetention %d times (want 0)", stFallback.loadRetentionCalls.Load())
+	}
+	if !stFallback.hostsOmitLong.Load() || !stFallback.svcsOmitLong.Load() {
+		t.Fatalf("squeuestats fallback did not set OmitLongOutput=true (hosts=%v svcs=%v)",
+			stFallback.hostsOmitLong.Load(), stFallback.svcsOmitLong.Load())
+	}
 }

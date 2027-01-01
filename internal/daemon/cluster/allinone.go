@@ -40,6 +40,11 @@ const (
 	defaultAllInOneLeaseTTL   = 15 * time.Second
 )
 
+// ErrSingletonLeaseLost is returned by AllInOne.Run when another instance takes over
+// the allinone:singleton lease on a shared database, triggering immediate shutdown
+// to prevent split-brain duplicate alerting.
+var ErrSingletonLeaseLost = errors.New("all-in-one singleton lease lost")
+
 // AllInOneOptions configures a local 6-daemon Fushinban cluster running over real loopback RPC.
 type AllInOneOptions struct {
 	ConfigDir                  string
@@ -510,7 +515,9 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 			Handler:           h,
 			TLSConfig:         tlsCopy,
 			ReadHeaderTimeout: 5 * time.Second,
-			IdleTimeout:       60 * time.Second,
+			ReadTimeout:       65 * time.Second,
+			WriteTimeout:      0,
+			IdleTimeout:       90 * time.Second,
 			MaxHeaderBytes:    1 << 20,
 		}
 	}
@@ -609,7 +616,7 @@ func (a *AllInOne) Run(ctx context.Context) error {
 	var leaseWG sync.WaitGroup
 	if a.singletonLeaseStore != nil && a.singletonLeaseHolder != "" {
 		leaseWG.Go(func() {
-			renewEvery := max(a.singletonLeaseTTL/3, 500*time.Millisecond)
+			renewEvery := max(a.singletonLeaseTTL/3, 20*time.Millisecond)
 			ticker := time.NewTicker(renewEvery)
 			defer ticker.Stop()
 			warned := false
@@ -618,7 +625,7 @@ func (a *AllInOne) Run(ctx context.Context) error {
 				case <-coreCtx.Done():
 					return
 				case <-ticker.C:
-					rctx, rcancel := context.WithTimeout(coreCtx, min(5*time.Second, a.singletonLeaseTTL/2))
+					rctx, rcancel := context.WithTimeout(coreCtx, min(5*time.Second, max(a.singletonLeaseTTL/2, 50*time.Millisecond)))
 					lease, ok, err := a.singletonLeaseStore.AcquireOrRenewLease(rctx, allInOneSingletonLeaseKey, a.singletonLeaseHolder, a.singletonLeaseTTL)
 					rcancel()
 					if err != nil {
@@ -633,9 +640,14 @@ func (a *AllInOne) Run(ctx context.Context) error {
 						warned = false
 						a.logger.Info("all-in-one singleton lease renewed after database recovery", "key", allInOneSingletonLeaseKey)
 					}
-					if !ok && a.logger != nil {
-						a.logger.Error("all-in-one singleton lease is now held by another instance; duplicate alerts possible",
-							"key", allInOneSingletonLeaseKey, "holder", lease.Holder)
+					if !ok {
+						if a.logger != nil {
+							a.logger.Error("all-in-one singleton lease lost to another instance; shutting down immediately to prevent duplicate alerts",
+								"key", allInOneSingletonLeaseKey, "holder", lease.Holder)
+						}
+						recordErr(fmt.Errorf("%w: held by %q", ErrSingletonLeaseLost, lease.Holder))
+						cancelCore()
+						return
 					}
 				}
 			}

@@ -19,6 +19,9 @@ import (
 //	primary    := '(' orExpr ')' | comparison
 //	comparison := lhs op rhs
 func ParseCondition(expr string) (Condition, error) {
+	if len(expr) > maxSourceBytes {
+		return nil, fmt.Errorf("trigger condition exceeds maximum length of %d bytes", maxSourceBytes)
+	}
 	if strings.TrimSpace(expr) == "" {
 		return nil, fmt.Errorf("empty trigger condition")
 	}

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -72,6 +73,15 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	}
 	if *spare && strings.TrimSpace(dbCfg.DatabaseURL) == "" {
 		return errors.New("spare arbiter HA requires --database-url (FUSHINBAN_DATABASE_URL): arbiters elect the active leader in the database that they share")
+	}
+	if *hb <= 0 {
+		return fmt.Errorf("invalid --heartbeat-interval %s: must be > 0", *hb)
+	}
+	if *leaseTTL < 0 {
+		return fmt.Errorf("invalid --lease-ttl %s: must be >= 0", *leaseTTL)
+	}
+	if *leaseTTL > 0 && *leaseTTL < 3*(*hb) {
+		return fmt.Errorf("invalid --lease-ttl %s: must be at least 3x --heartbeat-interval (%s)", *leaseTTL, *hb)
 	}
 	applyRuntimeMemLimit(logger)
 
@@ -248,7 +258,16 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	}
 	slog.SetDefault(logger)
 
-	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
+	noRPCListener := *passive && isDisabledListenAddr(*listen)
+	var (
+		authOpts  rpc.AuthOptions
+		serverTLS *tls.Config
+	)
+	if noRPCListener {
+		authOpts, err = rpcSec.buildAuthOptions()
+	} else {
+		authOpts, serverTLS, err = rpcSec.prepare(*listen, logger)
+	}
 	if err != nil {
 		return err
 	}
@@ -303,9 +322,9 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
-	if *passive && (strings.TrimSpace(*listen) == "" || strings.EqualFold(strings.TrimSpace(*listen), "none")) {
+	if noRPCListener {
 		logger.Info("starting passive DMZ poller without inbound RPC listener", "name", *name, "arbiters", splitCSV(*arbiterURL))
-		return poll.Run(ctx)
+		return servePassiveDaemonWithContext(ctx, pprofCfg, auxListeners, poll.Run, nil, logger, "poller", *name)
 	}
 	return serveDaemonWithContext(ctx, *listen, poll.Handler(), serverTLS, pprofCfg, auxListeners, poll.Run, nil, logger, "poller", *name)
 }
@@ -342,7 +361,16 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	}
 	slog.SetDefault(logger)
 
-	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
+	noRPCListener := *passive && isDisabledListenAddr(*listen)
+	var (
+		authOpts  rpc.AuthOptions
+		serverTLS *tls.Config
+	)
+	if noRPCListener {
+		authOpts, err = rpcSec.buildAuthOptions()
+	} else {
+		authOpts, serverTLS, err = rpcSec.prepare(*listen, logger)
+	}
 	if err != nil {
 		return err
 	}
@@ -388,9 +416,9 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
-	if *passive && (strings.TrimSpace(*listen) == "" || strings.EqualFold(strings.TrimSpace(*listen), "none")) {
+	if noRPCListener {
 		logger.Info("starting passive DMZ reactionner without inbound RPC listener", "name", *name, "arbiters", splitCSV(*arbiterURL))
-		return react.Run(ctx)
+		return servePassiveDaemonWithContext(ctx, pprofCfg, nil, react.Run, nil, logger, "reactionner", *name)
 	}
 	return serveDaemonWithContext(ctx, *listen, react.Handler(), serverTLS, pprofCfg, nil, react.Run, nil, logger, "reactionner", *name)
 }
@@ -630,7 +658,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		auxListeners = append(auxListeners, *qhAux)
 	}
 
-	rpcSrv := newHTTPServer(*listen, brk.Handler(), serverTLS)
+	rpcSrv := newRPCServer(*listen, brk.Handler(), serverTLS)
 	httpSrv := newHTTPServer(apiCfg.Addr, apiSrv.Handler(), apiTLS)
 	httpServers := []managedHTTPServer{
 		{

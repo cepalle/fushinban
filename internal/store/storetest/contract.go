@@ -17,19 +17,10 @@ import (
 	"github.com/cepalle/fushinban/internal/store"
 )
 
-// FullStore aggregates store.Store and every persistence contract interface.
+// FullStore is the complete persistence contract exercised by RunContractSuite.
+// All required interfaces are embedded directly in store.Store.
 type FullStore interface {
 	store.Store
-	store.BrokBatchStore
-	store.LeaseStore
-	store.BrokCursorStore
-	store.FencedStateStore
-	store.PaginatedStateStore
-	store.KeysetStateStore
-	store.CanonicalConfigStore
-	store.AuthSecurityStore
-	store.NotificationOutboxStore
-	store.FencingEpochStore
 }
 
 // Factory creates an isolated, clean store instance for a subtest and registers any
@@ -124,6 +115,15 @@ func RunContractSuite(t *testing.T, factory Factory) {
 	})
 	t.Run("HistoryFilters", func(t *testing.T) {
 		testHistoryFilters(t, factory(t))
+	})
+	t.Run("CanonicalConfigBatchFenced", func(t *testing.T) {
+		testCanonicalConfigBatchFenced(t, factory(t))
+	})
+	t.Run("ConcurrentLeaseTakeoverVsFencedBatch", func(t *testing.T) {
+		testConcurrentLeaseTakeoverVsFencedBatch(t, factory(t))
+	})
+	t.Run("EventBusPublishSubscribeParity", func(t *testing.T) {
+		testEventBusPublishSubscribeParity(t, factory(t))
 	})
 }
 
@@ -1174,17 +1174,17 @@ func testTicketsCanonicalSeedAndOutboxHosts(t *testing.T, st FullStore) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 
-	// SSE Tickets single-use, SessionExp round-trip & expiry.
+	// SSE Tickets single-use, AuthSource/ContactName/SessionExp round-trip & expiry.
 	sessExp := now.Truncate(time.Microsecond).Add(2 * time.Hour)
 	if err := st.SaveSSETicket(ctx, "hash-valid", store.SSETicket{
-		UserID: 7, Username: "alice", Role: "admin", TokenVersion: 2,
+		UserID: 7, Username: "alice", Role: "admin", AuthSource: "oidc", ContactName: "alice-contact", TokenVersion: 2,
 		ExpiresAt: now.Add(time.Minute), SessionExp: sessExp,
 	}); err != nil {
 		t.Fatalf("SaveSSETicket: %v", err)
 	}
 	tk, ok, err := st.ConsumeSSETicket(ctx, "hash-valid")
-	if err != nil || !ok || tk.UserID != 7 || tk.Username != "alice" || tk.TokenVersion != 2 || !tk.SessionExp.Equal(sessExp) {
-		t.Fatalf("ConsumeSSETicket mismatch: %+v ok=%v err=%v (want SessionExp=%v)", tk, ok, err, sessExp)
+	if err != nil || !ok || tk.UserID != 7 || tk.Username != "alice" || tk.AuthSource != "oidc" || tk.ContactName != "alice-contact" || tk.TokenVersion != 2 || !tk.SessionExp.Equal(sessExp) {
+		t.Fatalf("ConsumeSSETicket mismatch: %+v ok=%v err=%v (want AuthSource=oidc ContactName=alice-contact SessionExp=%v)", tk, ok, err, sessExp)
 	}
 	if _, ok2, err := st.ConsumeSSETicket(ctx, "hash-valid"); err != nil || ok2 {
 		t.Fatalf("ConsumeSSETicket replay expected ok=false, got ok=%v err=%v", ok2, err)
@@ -1858,5 +1858,326 @@ func testParityValidationAndConcurrentRetention(t *testing.T, st FullStore) {
 	close(errCh)
 	for e := range errCh {
 		t.Fatal(e)
+	}
+}
+
+func testCanonicalConfigBatchFenced(t *testing.T, st FullStore) {
+	batchStore, ok := any(st).(store.CanonicalConfigBatchStore)
+	if !ok {
+		t.Fatalf("store %T does not implement store.CanonicalConfigBatchStore", st)
+	}
+	ctx := context.Background()
+
+	l1, held, err := st.AcquireOrRenewLease(ctx, "arbiter:leader", "arb-1", 10*time.Second)
+	if err != nil || !held {
+		t.Fatalf("AcquireOrRenewLease l1: held=%v err=%v", held, err)
+	}
+
+	// 1. Atomic initial multi-file batch put.
+	if err := batchStore.ApplyCanonicalConfigBatchFenced(ctx, "arbiter:leader", l1.Epoch, []domain.ConfigFileEntry{
+		{Path: "hosts/a.cfg", Content: "host a v1"},
+		{Path: "hosts/b.cfg", Content: "host b v1"},
+	}, nil); err != nil {
+		t.Fatalf("initial ApplyCanonicalConfigBatchFenced: %v", err)
+	}
+
+	// 2. Wrong lease epoch -> ErrLeaseNotHeld with zero mutations.
+	if err := batchStore.ApplyCanonicalConfigBatchFenced(ctx, "arbiter:leader", l1.Epoch+1, []domain.ConfigFileEntry{
+		{Path: "hosts/a.cfg", Content: "host a bad"},
+	}, []string{"hosts/b.cfg"}); !errors.Is(err, store.ErrLeaseNotHeld) {
+		t.Fatalf("wrong lease epoch expected ErrLeaseNotHeld, got %v", err)
+	}
+	if a, err := st.GetCanonicalConfigFile(ctx, "hosts/a.cfg"); err != nil || a.Content != "host a v1" {
+		t.Fatalf("wrong lease epoch mutated hosts/a.cfg: %+v err=%v", a, err)
+	}
+	if _, err := st.GetCanonicalConfigFile(ctx, "hosts/b.cfg"); err != nil {
+		t.Fatalf("wrong lease epoch deleted hosts/b.cfg: %v", err)
+	}
+
+	// 3. Validation error mid-batch rolls back earlier valid puts atomically.
+	if err := batchStore.ApplyCanonicalConfigBatchFenced(ctx, "arbiter:leader", l1.Epoch, []domain.ConfigFileEntry{
+		{Path: "hosts/should-rollback.cfg", Content: "temp"},
+		{Path: "   ", Content: "invalid empty path"},
+	}, []string{"hosts/b.cfg"}); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("invalid path in batch expected ErrValidation, got %v", err)
+	}
+	if _, err := st.GetCanonicalConfigFile(ctx, "hosts/should-rollback.cfg"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("failed batch leaked hosts/should-rollback.cfg: err=%v", err)
+	}
+	if _, err := st.GetCanonicalConfigFile(ctx, "hosts/b.cfg"); err != nil {
+		t.Fatalf("failed batch deleted hosts/b.cfg: %v", err)
+	}
+
+	// 4. Atomic upsert + create + delete + idempotent delete of nonexistent path.
+	if err := batchStore.ApplyCanonicalConfigBatchFenced(ctx, "arbiter:leader", l1.Epoch, []domain.ConfigFileEntry{
+		{Path: "hosts/a.cfg", Content: "host a v2"},
+		{Path: "hosts/c.cfg", Content: "host c v1"},
+	}, []string{"hosts/b.cfg", "hosts/does-not-exist.cfg"}); err != nil {
+		t.Fatalf("atomic mixed batch: %v", err)
+	}
+	a, err := st.GetCanonicalConfigFile(ctx, "hosts/a.cfg")
+	if err != nil || a.Content != "host a v2" || a.Version != 2 {
+		t.Fatalf("hosts/a.cfg after batch mismatch: %+v err=%v", a, err)
+	}
+	c, err := st.GetCanonicalConfigFile(ctx, "hosts/c.cfg")
+	if err != nil || c.Content != "host c v1" || c.Version != 1 {
+		t.Fatalf("hosts/c.cfg after batch mismatch: %+v err=%v", c, err)
+	}
+	if _, err := st.GetCanonicalConfigFile(ctx, "hosts/b.cfg"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("hosts/b.cfg should have been deleted, got err=%v", err)
+	}
+
+	// 5. Stale epoch on one file rolls back the entire batch (including a new file).
+	if err := st.ReleaseLease(ctx, "arbiter:leader", "arb-1"); err != nil {
+		t.Fatalf("ReleaseLease arb-1: %v", err)
+	}
+	l2, held, err := st.AcquireOrRenewLease(ctx, "arbiter:leader", "arb-2", 10*time.Second)
+	if err != nil || !held || l2.Epoch <= l1.Epoch {
+		t.Fatalf("AcquireOrRenewLease l2: %+v held=%v err=%v", l2, held, err)
+	}
+	if _, err := st.PutCanonicalConfigFileFenced(ctx, store.CanonicalConfigFile{
+		Path: "hosts/a.cfg", Content: "host a epoch2", UpdatedBy: "arb-2",
+	}, "", "arbiter:leader", l2.Epoch); err != nil {
+		t.Fatalf("PutCanonicalConfigFileFenced l2: %v", err)
+	}
+	if err := batchStore.ApplyCanonicalConfigBatchFenced(ctx, "", l1.Epoch, []domain.ConfigFileEntry{
+		{Path: "hosts/new-stale.cfg", Content: "should not commit"},
+		{Path: "hosts/a.cfg", Content: "stale overwrite"},
+	}, nil); !errors.Is(err, store.ErrStaleEpoch) {
+		t.Fatalf("stale epoch batch expected ErrStaleEpoch, got %v", err)
+	}
+	if _, err := st.GetCanonicalConfigFile(ctx, "hosts/new-stale.cfg"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("stale epoch batch leaked hosts/new-stale.cfg: err=%v", err)
+	}
+	if a2, err := st.GetCanonicalConfigFile(ctx, "hosts/a.cfg"); err != nil || a2.Content != "host a epoch2" {
+		t.Fatalf("stale epoch batch overwrote hosts/a.cfg: %+v err=%v", a2, err)
+	}
+
+	// 6. Released lease -> ErrLeaseNotHeld.
+	if err := st.ReleaseLease(ctx, "arbiter:leader", "arb-2"); err != nil {
+		t.Fatalf("ReleaseLease arb-2: %v", err)
+	}
+	if err := batchStore.ApplyCanonicalConfigBatchFenced(ctx, "arbiter:leader", l2.Epoch, []domain.ConfigFileEntry{
+		{Path: "hosts/after-release.cfg", Content: "nope"},
+	}, nil); !errors.Is(err, store.ErrLeaseNotHeld) {
+		t.Fatalf("released lease expected ErrLeaseNotHeld, got %v", err)
+	}
+}
+
+func testConcurrentLeaseTakeoverVsFencedBatch(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	const leaseKey = "broker:ingest:race-sched"
+
+	// Run multiple rounds racing a fenced batch write under epoch N against an explicit
+	// lease handover to epoch N+1 + immediate state read by the new lease holder.
+	// Linearizability invariant: if the old holder's write commits (err == nil), the new
+	// holder's post-takeover read MUST observe it; if the new holder did NOT observe it at
+	// takeover, the old holder MUST NOT succeed afterward.
+	for round := range 12 {
+		holderA := fmt.Sprintf("broker-a-%d", round)
+		holderB := fmt.Sprintf("broker-b-%d", round)
+		hostName := fmt.Sprintf("race-host-%d", round)
+		outA := fmt.Sprintf("written-by-a-round-%d", round)
+
+		l1, held, err := st.AcquireOrRenewLease(ctx, leaseKey, holderA, 10*time.Second)
+		if err != nil || !held {
+			t.Fatalf("round %d acquire holderA: held=%v err=%v", round, held, err)
+		}
+		hRaw, _ := json.Marshal(domain.HostStatus{
+			Name: hostName, Realm: "All", State: domain.HostUp, Output: outA,
+			SchedulerName: "race-sched", UpdatedAt: time.Now().UTC(),
+		})
+		seq := int64(round + 1)
+
+		start := make(chan struct{})
+		var (
+			wg           sync.WaitGroup
+			writeErr     error
+			takeoverHost *domain.HostStatus
+			takeoverErr  error
+			l2           store.Lease
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			writeErr = st.ApplyBroksBatchFenced(ctx, "race-sched", 1, leaseKey, l1.Epoch, []domain.Brok{
+				{Seq: uint64(seq), Type: domain.BrokHostStatus, Source: "race-sched", Timestamp: time.Now().UTC(), Payload: hRaw},
+			}, seq)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := st.ReleaseLease(ctx, leaseKey, holderA); err != nil {
+				takeoverErr = fmt.Errorf("release: %w", err)
+				return
+			}
+			var ok bool
+			l2, ok, takeoverErr = st.AcquireOrRenewLease(ctx, leaseKey, holderB, 10*time.Second)
+			if takeoverErr != nil {
+				return
+			}
+			if !ok || l2.Epoch <= l1.Epoch {
+				takeoverErr = fmt.Errorf("expected takeover epoch > %d, got %+v ok=%v", l1.Epoch, l2, ok)
+				return
+			}
+			h, gerr := st.GetHost(ctx, hostName)
+			if gerr != nil && !errors.Is(gerr, store.ErrNotFound) {
+				takeoverErr = fmt.Errorf("GetHost: %w", gerr)
+				return
+			}
+			takeoverHost = h
+		}()
+		close(start)
+		wg.Wait()
+
+		if takeoverErr != nil {
+			t.Fatalf("round %d takeover failed: %v", round, takeoverErr)
+		}
+		if err := st.ReleaseLease(ctx, leaseKey, holderB); err != nil {
+			t.Fatalf("round %d cleanup release holderB: %v", round, err)
+		}
+
+		if writeErr == nil {
+			// Old holder committed -> MUST have linearized BEFORE holderB took over!
+			if takeoverHost == nil || takeoverHost.Output != outA {
+				t.Fatalf("round %d FENCING VIOLATION: stale ApplyBroksBatchFenced (epoch %d) committed AFTER takeover (epoch %d) observed %+v!",
+					round, l1.Epoch, l2.Epoch, takeoverHost)
+			}
+		} else {
+			if !errors.Is(writeErr, store.ErrLeaseNotHeld) && !store.IsRetryable(writeErr) {
+				t.Fatalf("round %d unexpected fenced write error: %v", round, writeErr)
+			}
+			// If holderA failed cleanly, no partial write may have appeared afterward.
+			afterHost, gerr := st.GetHost(ctx, hostName)
+			if gerr == nil && takeoverHost == nil {
+				t.Fatalf("round %d failed ApplyBroksBatchFenced (err=%v) leaked host %+v!", round, writeErr, afterHost)
+			}
+		}
+	}
+}
+
+func testEventBusPublishSubscribeParity(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	recv := make(chan []byte, 32)
+	done := make(chan error, 1)
+	go func() {
+		done <- st.SubscribeEvents(subCtx, func(payload []byte) {
+			cp := append([]byte(nil), payload...)
+			select {
+			case recv <- cp:
+			default:
+			}
+		})
+	}()
+
+	// Wait for subscriber readiness by publishing a small probe until received.
+	probe := []byte(`{"type":"probe","id":"eb-ready"}`)
+	ready := false
+	deadline := time.Now().Add(4 * time.Second)
+	for !ready && time.Now().Before(deadline) {
+		if err := st.PublishEvent(ctx, probe); err != nil {
+			t.Fatalf("PublishEvent probe: %v", err)
+		}
+		select {
+		case msg := <-recv:
+			if string(msg) == string(probe) {
+				ready = true
+			}
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+	if !ready {
+		t.Fatal("EventBus subscriber never became ready within 4s")
+	}
+	// Drain any extra queued probes.
+	for {
+		select {
+		case <-recv:
+		default:
+			goto drained
+		}
+	}
+drained:
+
+	// 1. Empty payload is a no-op (never errors, never delivers empty message).
+	if err := st.PublishEvent(ctx, nil); err != nil {
+		t.Fatalf("PublishEvent(nil): %v", err)
+	}
+	if err := st.PublishEvent(ctx, []byte{}); err != nil {
+		t.Fatalf("PublishEvent(empty): %v", err)
+	}
+
+	// 2. Normal JSON event delivery.
+	normal := []byte(`{"type":"host_status","data":{"name":"eb-parity"}}`)
+	if err := st.PublishEvent(ctx, normal); err != nil {
+		t.Fatalf("PublishEvent normal: %v", err)
+	}
+	waitForEvent := func(match func(msg []byte) bool, desc string) []byte {
+		t.Helper()
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case msg := <-recv:
+				if len(msg) == 0 {
+					t.Fatal("EventBus delivered empty payload")
+				}
+				if match(msg) {
+					return msg
+				}
+			case <-timer.C:
+				t.Fatalf("timed out waiting for %s", desc)
+			}
+		}
+	}
+	waitForEvent(func(msg []byte) bool {
+		return string(msg) == string(normal)
+	}, "normal host_status event")
+
+	// 3. Oversized (>7500 B) payload is compacted to valid JSON <= 7500 bytes preserving type.
+	bigBlob := make([]byte, 9000)
+	for i := range bigBlob {
+		bigBlob[i] = 'x'
+	}
+	oversized, _ := json.Marshal(map[string]any{
+		"type": "service_status",
+		"data": map[string]any{"blob": string(bigBlob)},
+	})
+	if err := st.PublishEvent(ctx, oversized); err != nil {
+		t.Fatalf("PublishEvent oversized: %v", err)
+	}
+	compacted := waitForEvent(func(msg []byte) bool {
+		var env struct {
+			Events []struct {
+				Type string `json:"type"`
+				Data struct {
+					OriginalType string `json:"original_type"`
+					Truncated    bool   `json:"truncated"`
+				} `json:"data"`
+			} `json:"events"`
+		}
+		return json.Unmarshal(msg, &env) == nil &&
+			len(env.Events) == 1 &&
+			env.Events[0].Type == "resync_object" &&
+			env.Events[0].Data.OriginalType == "service_status" &&
+			env.Events[0].Data.Truncated
+	}, "compacted oversized service_status event")
+	if len(compacted) > 7500 || !json.Valid(compacted) {
+		t.Fatalf("oversized event was not compacted cleanly: len=%d valid=%v", len(compacted), json.Valid(compacted))
+	}
+
+	// 4. Context cancellation exits SubscribeEvents cleanly with nil error.
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("SubscribeEvents after cancel returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SubscribeEvents did not exit after context cancellation")
 	}
 }

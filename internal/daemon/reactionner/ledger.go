@@ -4,6 +4,7 @@ package reactionner
 
 import (
 	"container/list"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,8 +15,10 @@ import (
 
 const (
 	ledgerTTL             = time.Hour
+	ledgerMinRetention    = 15 * time.Minute // >= scheduler maxAlertWait; protects offerAgainLocked dedup
 	ledgerSweepEvery      = time.Minute
 	ledgerMaxFinished     = 65536
+	ledgerHardMaxFinished = 524288 // 8x memory-bounded safety ceiling during extreme alert storms
 	ledgerShrinkThreshold = 4096
 )
 
@@ -23,15 +26,19 @@ const (
 // when it did not hear back, because either its answer or our report may have been lost on the
 // network. The ledger tells the two apart, so the alert is sent exactly once in both cases.
 type ledger struct {
-	clk           clock.Clock
-	mu            sync.Mutex
-	entries       map[string]ledgerEntry
-	finishedOrder *list.List
-	finished      int
-	peak          int
-	maxFinished   int
-	lastSweep     time.Time
-	nextSweepNano atomic.Int64
+	clk             clock.Clock
+	logger          *slog.Logger
+	mu              sync.Mutex
+	entries         map[string]ledgerEntry
+	finishedOrder   *list.List
+	finished        int
+	peak            int
+	maxFinished     int
+	hardMaxFinished int
+	warnedSoftCap   bool
+	warnedHardCap   bool
+	lastSweep       time.Time
+	nextSweepNano   atomic.Int64
 }
 
 type ledgerEntry struct {
@@ -58,6 +65,41 @@ func (l *ledger) effectiveMaxFinished() int {
 		return l.maxFinished
 	}
 	return ledgerMaxFinished
+}
+
+func (l *ledger) effectiveHardMaxFinished() int {
+	if l.hardMaxFinished > 0 {
+		return max(l.hardMaxFinished, l.effectiveMaxFinished())
+	}
+	if l.maxFinished > 0 {
+		return max(l.maxFinished*8, l.maxFinished)
+	}
+	return max(ledgerHardMaxFinished, ledgerMaxFinished)
+}
+
+type ledgerEvictWarning struct {
+	soft      bool
+	hard      bool
+	finished  int
+	softLimit int
+	hardLimit int
+}
+
+func (l *ledger) emitWarning(w ledgerEvictWarning) {
+	if !w.soft && !w.hard {
+		return
+	}
+	log := l.logger
+	if log == nil {
+		log = slog.Default()
+	}
+	if w.hard {
+		log.Warn("reactionner alert ledger reached hard safety ceiling; evicting entries younger than maxAlertWait",
+			"finished", w.finished, "soft_limit", w.softLimit, "hard_limit", w.hardLimit, "min_retention", ledgerMinRetention)
+		return
+	}
+	log.Warn("reactionner alert ledger exceeded soft capacity; retaining entries younger than maxAlertWait to prevent duplicate sends",
+		"finished", w.finished, "soft_limit", w.softLimit, "hard_limit", w.hardLimit, "min_retention", ledgerMinRetention)
 }
 
 func (l *ledger) notePeakLocked() {
@@ -88,20 +130,86 @@ func (l *ledger) removeFinishedEntryLocked(id string, e ledgerEntry) {
 	delete(l.entries, id)
 }
 
-func (l *ledger) evictExcessFinishedLocked() {
-	limit := l.effectiveMaxFinished()
-	for l.finished > limit && l.finishedOrder != nil && l.finishedOrder.Len() > 0 {
-		front := l.finishedOrder.Front()
-		id := front.Value.(string)
-		if e, ok := l.entries[id]; ok {
-			l.removeFinishedEntryLocked(id, e)
-		} else {
-			l.finishedOrder.Remove(front)
+func (l *ledger) purgeFinishedOlderThanLocked(now time.Time, minAge time.Duration, stopAt int) {
+	if l.finishedOrder == nil {
+		return
+	}
+	for el := l.finishedOrder.Front(); el != nil && l.finished > stopAt; {
+		next := el.Next()
+		id := el.Value.(string)
+		e, ok := l.entries[id]
+		if !ok {
+			l.finishedOrder.Remove(el)
+			el = next
+			continue
 		}
+		if e.result != nil && now.Sub(e.at) >= minAge {
+			l.removeFinishedEntryLocked(id, e)
+			el = next
+			continue
+		}
+		break
 	}
 }
 
-func (l *ledger) sweepLocked(now time.Time) {
+func (l *ledger) evictExcessFinishedLocked(now time.Time) ledgerEvictWarning {
+	softLimit := l.effectiveMaxFinished()
+	hardLimit := l.effectiveHardMaxFinished()
+	if l.finished <= softLimit {
+		l.warnedSoftCap = false
+		l.warnedHardCap = false
+		return ledgerEvictWarning{}
+	}
+
+	// 1. Purge expired entries (>= ledgerTTL) first.
+	l.purgeFinishedOlderThanLocked(now, ledgerTTL, 0)
+	if l.finished <= softLimit {
+		l.warnedSoftCap = false
+		l.warnedHardCap = false
+		return ledgerEvictWarning{}
+	}
+
+	// 2. Evict entries older than maxAlertWait (ledgerMinRetention) down to softLimit.
+	//    Entries older than maxAlertWait can no longer be re-offered by offerAgainLocked.
+	l.purgeFinishedOlderThanLocked(now, ledgerMinRetention, softLimit)
+	if l.finished <= softLimit {
+		l.warnedSoftCap = false
+		l.warnedHardCap = false
+		return ledgerEvictWarning{}
+	}
+
+	// 3. Remaining entries above softLimit are younger than maxAlertWait: keep them up to
+	//    hardLimit so offerAgainLocked cannot trigger duplicate sends within maxAlertWait.
+	var warn ledgerEvictWarning
+	if !l.warnedSoftCap {
+		l.warnedSoftCap = true
+		warn.soft = true
+		warn.finished = l.finished
+		warn.softLimit = softLimit
+		warn.hardLimit = hardLimit
+	}
+	if l.finished > hardLimit && l.finishedOrder != nil {
+		for l.finished > hardLimit && l.finishedOrder.Len() > 0 {
+			front := l.finishedOrder.Front()
+			id := front.Value.(string)
+			if e, ok := l.entries[id]; ok {
+				l.removeFinishedEntryLocked(id, e)
+			} else {
+				l.finishedOrder.Remove(front)
+			}
+		}
+		if !l.warnedHardCap {
+			l.warnedHardCap = true
+			warn.hard = true
+			warn.finished = l.finished
+			warn.softLimit = softLimit
+			warn.hardLimit = hardLimit
+		}
+	}
+	return warn
+}
+
+func (l *ledger) sweepLocked(now time.Time) ledgerEvictWarning {
 	l.lastSweep = now
 	l.nextSweepNano.Store(now.Add(ledgerSweepEvery).UnixNano())
 	if l.finishedOrder != nil {
@@ -117,17 +225,19 @@ func (l *ledger) sweepLocked(now time.Time) {
 			el = next
 		}
 	}
-	l.evictExcessFinishedLocked()
+	warn := l.evictExcessFinishedLocked(now)
 	l.maybeShrinkLocked()
+	return warn
 }
 
-// sweep drops expired finished entries, enforces the finished-entry hard cap, and recreates
+// sweep drops expired finished entries, enforces the finished-entry retention bounds, and recreates
 // the map after storm peaks drain to zero.
 func (l *ledger) sweep() {
 	now := l.clk.Now()
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.sweepLocked(now)
+	warn := l.sweepLocked(now)
+	l.mu.Unlock()
+	l.emitWarning(warn)
 }
 
 // maybeSweep runs sweep at most once per ledgerSweepEvery using a lock-free fast path.
@@ -137,12 +247,14 @@ func (l *ledger) maybeSweep() {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if now.Sub(l.lastSweep) < ledgerSweepEvery {
 		l.nextSweepNano.Store(l.lastSweep.Add(ledgerSweepEvery).UnixNano())
+		l.mu.Unlock()
 		return
 	}
-	l.sweepLocked(now)
+	warn := l.sweepLocked(now)
+	l.mu.Unlock()
+	l.emitWarning(warn)
 }
 
 // receive registers an alert. It returns true when the alert is new and must be sent. When it
@@ -152,16 +264,19 @@ func (l *ledger) receive(id string) (isNew bool, previous *domain.NotificationRe
 		return true, nil
 	}
 	now := l.clk.Now()
+	var warn ledgerEvictWarning
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if e, ok := l.entries[id]; ok {
+		l.mu.Unlock()
 		return false, e.result
 	}
 	if now.Sub(l.lastSweep) >= ledgerSweepEvery {
-		l.sweepLocked(now)
+		warn = l.sweepLocked(now)
 	}
 	l.entries[id] = ledgerEntry{at: now}
 	l.notePeakLocked()
+	l.mu.Unlock()
+	l.emitWarning(warn)
 	return true, nil
 }
 
@@ -172,14 +287,15 @@ func (l *ledger) finish(id string, res domain.NotificationResult) {
 		return
 	}
 	now := l.clk.Now()
+	var warn ledgerEvictWarning
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	prev, existed := l.entries[id]
 	if !res.Success && res.NotSent {
 		if existed {
 			l.removeFinishedEntryLocked(id, prev)
 			l.maybeShrinkLocked()
 		}
+		l.mu.Unlock()
 		return
 	}
 	if l.finishedOrder == nil {
@@ -196,17 +312,8 @@ func (l *ledger) finish(id string, res domain.NotificationResult) {
 	l.entries[id] = ledgerEntry{at: now, result: &res, finEl: finEl}
 	l.notePeakLocked()
 	if l.finished > l.effectiveMaxFinished() {
-		// Evict expired entries from the oldest end first before dropping unexpired ones.
-		for el := l.finishedOrder.Front(); el != nil && l.finished > l.effectiveMaxFinished(); {
-			next := el.Next()
-			eid := el.Value.(string)
-			if e, ok := l.entries[eid]; ok && e.result != nil && now.Sub(e.at) >= ledgerTTL {
-				l.removeFinishedEntryLocked(eid, e)
-				el = next
-				continue
-			}
-			break
-		}
-		l.evictExcessFinishedLocked()
+		warn = l.evictExcessFinishedLocked(now)
 	}
+	l.mu.Unlock()
+	l.emitWarning(warn)
 }

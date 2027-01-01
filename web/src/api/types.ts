@@ -20,9 +20,7 @@ export type MigrationSeverity = Schemas['MigrationItem']['severity'];
  * admin user-management endpoints (`User`).
  */
 export type AuthUser = Schemas['UserSummary'] &
-  Partial<Omit<Schemas['User'], keyof Schemas['UserSummary']>> & {
-    can_manage_config?: boolean;
-  };
+  Partial<Omit<Schemas['User'], keyof Schemas['UserSummary']>>;
 
 export type LoginResponse = Omit<Schemas['LoginResponse'], 'user'> & {
   user: AuthUser;
@@ -49,13 +47,9 @@ export type ProblemDetails = Omit<
   errors?: ValidationIssue[];
 };
 
-export type CreateUserRequest = Schemas['CreateUserRequest'] & {
-  can_manage_config?: boolean;
-};
+export type CreateUserRequest = Schemas['CreateUserRequest'];
 
-export type UpdateUserRequest = Schemas['UpdateUserRequest'] & {
-  can_manage_config?: boolean;
-};
+export type UpdateUserRequest = Schemas['UpdateUserRequest'];
 
 export type DiscoveryHostResult = Schemas['DiscoveryHostResult'];
 
@@ -457,15 +451,7 @@ export interface MacroModulation {
   macros: Record<string, string>;
 }
 
-export interface DiscoveryRule {
-  name: string;
-  matches_ports?: number[];
-  matches_banner?: string;
-  host_template?: string;
-  add_host_groups?: string[];
-  add_services?: string[];
-  realm?: string;
-}
+export type DiscoveryRule = Schemas['DiscoveryRule'];
 
 export interface ConfigServiceKey {
   host_name: string;
@@ -574,6 +560,10 @@ type _OpenAPICompatibilityChecks = [
   _AssertAssignable<LivestatusResult, Schemas['LivestatusResult']>,
   _AssertAssignable<StreamEvent, Schemas['StreamEvent']>,
   _AssertAssignable<PaginatedResponse<unknown>, Schemas['PaginatedResponse']>,
+  _AssertKey<AuthUser, 'can_manage_config'>,
+  _AssertKey<CreateUserRequest, 'can_manage_config'>,
+  _AssertKey<UpdateUserRequest, 'can_manage_config'>,
+  _AssertAssignable<Schemas['DiscoveryRule'], DiscoveryRule>,
   _AssertAssignable<ConfigObjectsResponse, _OpenAPIConfig200>,
 ];
 export type OpenAPITypeCompatibilityVerified = _OpenAPICompatibilityChecks;

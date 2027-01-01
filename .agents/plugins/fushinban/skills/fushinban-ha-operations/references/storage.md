@@ -15,7 +15,7 @@ Fushinban keeps states, history, measurements, accounts and configuration versio
 | Oracle | `oracle://user:password@host:1521/service` | 23ai | All |
 | SQLite | `sqlite:/var/lib/fushinban/fushinban.db` | Built in | `all-in-one` only |
 
-**Without a preference, take PostgreSQL.** The [reference figures](./scaling.md#reference-figures) were measured with it. Take SQLite for a single server that you do not want to add a database to.
+**PostgreSQL is the recommended backend for high-scale and HA deployments (up to 250,000 services).** Its native schema, daily time-series partitions, and the [reference figures](./scaling.md#reference-figures) were built and measured for it. MySQL, MariaDB, Oracle, MongoDB, and SQLite use the shared `docstore` backend, which is suited for small-to-medium installations (and SQLite is `all-in-one` only when you do not want to run an external database).
 
 The features and the guarantees are the same everywhere: an alert is never sent twice, and the same tests run on every database.
 
@@ -83,7 +83,7 @@ It transfers accounts (including password hashes and OIDC bindings), configurati
 ## Under the hood
 
 - With PostgreSQL, measurements are stored in one partition per day, so a day is removed at once, whatever its size. The current states are in compact tables, separate from the descriptions that rarely change.
-- With the other databases, each Broker also keeps the current states in memory: count about 1 KB more per service.
+- With the other databases (MySQL, MariaDB, Oracle, MongoDB, and SQLite), the shared `docstore` engine keeps an in-RAM mirror of live states in each Broker (count about 1 KB more per service) and serializes writes through a single-writer lock. This keeps small-to-medium installations simple and identical in behavior, while PostgreSQL remains the right choice once write concurrency or object counts grow large.
 - These databases share one implementation of the rules. A new one only needs a [small adapter](https://github.com/cepalle/fushinban/blob/main/internal/store/docstore/engine.go), checked by a ready-made test suite.
 - Long outputs that look alike are compressed together. `FUSHINBAN_OUTPUT_MUTUALIZATION=false` turns this off.
 - Upgrades of the tables run one at a time, under a lock, and are verified by a checksum.

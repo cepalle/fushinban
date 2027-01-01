@@ -43,7 +43,7 @@ spec:
         {{- $labels | nindent 8 }}
         {{- include "fushinban.selectorLabels" (dict "root" . "component" "poller") | nindent 8 }}
     spec:
-      automountServiceAccountToken: false
+      {{- include "fushinban.podServiceAccount" . | nindent 6 }}
       terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:

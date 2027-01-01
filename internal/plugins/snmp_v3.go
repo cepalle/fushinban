@@ -44,6 +44,7 @@ type snmpV3Config struct {
 	AuthPass        string
 	PrivProto       string // AES | DES
 	PrivPass        string
+	AuthEngineID    []byte // optional authoritative engineID binding for SNMPv3 trap users (-e)
 	ContextEngineID []byte
 	ContextName     string
 	// traps is set to read notifications, which nothing asked for, in place of answers.

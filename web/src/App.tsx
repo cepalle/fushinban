@@ -75,7 +75,8 @@ const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       staleTime: 2000,
-      retry: 1,
+      retry: (failureCount, err) =>
+        !(err instanceof ApiError && err.status >= 400 && err.status < 500) && failureCount < 1,
     },
   },
 });

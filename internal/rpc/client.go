@@ -487,10 +487,12 @@ func (c *Client) encodeRequestBody(body any, gzipRequests bool, gzipMinBytes int
 	buf := rpcReqBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	if push, ok := body.(PushConfigRequest); ok && push.Slice != nil && gzipRequests {
-		if err := encodeGzip(buf, body); err != nil {
+		rawLen, err := encodeGzipCounted(buf, body)
+		if err != nil {
 			recycleReqBuf(buf)
 			return nil, false, err
 		}
+		c.rawBytesSent.Add(rawLen)
 		return buf, true, nil
 	}
 	enc := json.NewEncoder(buf)
@@ -537,14 +539,14 @@ func decodeResponseBody(resp *http.Response, url string, dst any, maxRespBytes i
 	}
 	var respReader io.Reader = resp.Body
 	if isGzip(resp.Header) {
-		gz, gzErr := acquireGzipReader(io.LimitReader(resp.Body, maxRespBytes))
+		gz, gzErr := acquireGzipReader(&boundedReader{r: resp.Body, remaining: maxRespBytes, limit: maxRespBytes})
 		if gzErr != nil {
 			return fmt.Errorf("decode gzip rpc response from %s: %w", url, gzErr)
 		}
 		defer releaseGzipReader(gz)
 		respReader = gz
 	}
-	dec := json.NewDecoder(io.LimitReader(respReader, maxRespBytes))
+	dec := json.NewDecoder(&boundedReader{r: respReader, remaining: maxRespBytes, limit: maxRespBytes})
 	if decErr := dec.Decode(dst); decErr != nil {
 		if errors.Is(decErr, io.EOF) {
 			return fmt.Errorf("decode rpc response from %s: %w", url, io.ErrUnexpectedEOF)

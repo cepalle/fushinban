@@ -451,11 +451,7 @@ jobs:
           set -euo pipefail
           IMAGE="ghcr.io/${REPO_LOWER}${IMAGE_SUFFIX}"
           SHORT_SHA="${TARGET_SHA::7}"
-          AMD64_TAG="${IMAGE}:${CHART_VERSION}-amd64"
-          ARM64_TAG="${IMAGE}:${CHART_VERSION}-arm64"
           echo "image=${IMAGE}" >> "${GITHUB_OUTPUT}"
-          echo "amd64_tag=${AMD64_TAG}" >> "${GITHUB_OUTPUT}"
-          echo "arm64_tag=${ARM64_TAG}" >> "${GITHUB_OUTPUT}"
           {
             echo "labels<<EOF"
             echo "org.opencontainers.image.title=${TITLE}"
@@ -476,18 +472,17 @@ jobs:
             echo "EOF"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Build local linux/amd64 image (single build, zero TOCTOU)
+      - name: Build & push linux/amd64 by digest with provenance & SBOM (single build, zero TOCTOU)
         id: build_amd64
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64
-          load: true
-          push: false
-          provenance: false
-          tags: ${{ steps.meta.outputs.amd64_tag }}
+          provenance: mode=max
+          sbom: true
           labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             VERSION=${{ needs.version.outputs.tag }}
           # A cached "apk upgrade" would keep packages whose fixes came later.
@@ -495,20 +490,24 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.component }}-amd64
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}-amd64
 
-      - name: Trivy scan linux/amd64 (table + SARIF, defer gate)
+      - name: Trivy scan linux/amd64 digest (table + SARIF, defer gate)
         id: scan_amd64
         env:
-          IMAGE_REF: ${{ steps.meta.outputs.amd64_tag }}
+          IMAGE_REF: ${{ steps.meta.outputs.image }}@${{ steps.build_amd64.outputs.digest }}
           COMPONENT: ${{ matrix.component }}
+          TRIVY_USERNAME: ${{ env.GH_ACTOR }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
           set +e
           trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" \
+            --platform linux/amd64 \
             --format table --exit-code 1 \
             "${IMAGE_REF}"
           gate_rc=$?
           trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" \
+            --platform linux/amd64 \
             --format sarif \
             --output "trivy-${COMPONENT}-amd64.sarif" --exit-code 0 \
             "${IMAGE_REF}"
@@ -518,18 +517,17 @@ jobs:
           echo "sarif_exit_code=${sarif_rc}" >> "${GITHUB_OUTPUT}"
           echo "linux/amd64 Trivy gate_exit_code=${gate_rc} sarif_exit_code=${sarif_rc}"
 
-      - name: Build local linux/arm64 image (single build, zero TOCTOU)
+      - name: Build & push linux/arm64 by digest with provenance & SBOM (single build, zero TOCTOU)
         id: build_arm64
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ${{ matrix.dockerfile }}
           platforms: linux/arm64
-          load: true
-          push: false
-          provenance: false
-          tags: ${{ steps.meta.outputs.arm64_tag }}
+          provenance: mode=max
+          sbom: true
           labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             VERSION=${{ needs.version.outputs.tag }}
           # A cached "apk upgrade" would keep packages whose fixes came later.
@@ -537,20 +535,24 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.component }}-arm64
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}-arm64
 
-      - name: Trivy scan linux/arm64 (table + SARIF, defer gate)
+      - name: Trivy scan linux/arm64 digest (table + SARIF, defer gate)
         id: scan_arm64
         env:
-          IMAGE_REF: ${{ steps.meta.outputs.arm64_tag }}
+          IMAGE_REF: ${{ steps.meta.outputs.image }}@${{ steps.build_arm64.outputs.digest }}
           COMPONENT: ${{ matrix.component }}
+          TRIVY_USERNAME: ${{ env.GH_ACTOR }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
           set +e
           trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" \
+            --platform linux/arm64 \
             --format table --exit-code 1 \
             "${IMAGE_REF}"
           gate_rc=$?
           trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" \
+            --platform linux/arm64 \
             --format sarif \
             --output "trivy-${COMPONENT}-arm64.sarif" --exit-code 0 \
             "${IMAGE_REF}"
@@ -585,7 +587,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Enforce Trivy vulnerability gate (CRITICAL,HIGH block push)
+      - name: Enforce Trivy vulnerability gate (CRITICAL,HIGH block manifest publication)
         env:
           AMD64_GATE_RC: ${{ steps.scan_amd64.outputs.gate_exit_code }}
           AMD64_SARIF_RC: ${{ steps.scan_amd64.outputs.sarif_exit_code }}
@@ -604,28 +606,44 @@ jobs:
             failed=1
           fi
           if [[ "${failed}" -ne 0 ]]; then
-            echo "ERROR: Refusing to push container images due to Trivy gate failure." >&2
+            echo "ERROR: Refusing to publish multi-arch manifest due to Trivy gate failure." >&2
             exit 1
           fi
           echo "Both linux/amd64 and linux/arm64 passed Trivy CRITICAL,HIGH gate."
 
-      - name: Push multi-arch image with SLSA provenance & SBOM attestations
+      - name: Assemble & publish multi-arch manifest from scanned digests (zero rebuild)
         id: push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: mode=max
-          sbom: true
-          tags: ${{ steps.meta.outputs.manifest_tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            VERSION=${{ needs.version.outputs.tag }}
-          cache-from: |
-            type=gha,scope=${{ matrix.component }}-amd64
-            type=gha,scope=${{ matrix.component }}-arm64
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          AMD64_DIGEST: ${{ steps.build_amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ steps.build_arm64.outputs.digest }}
+          MANIFEST_TAGS: ${{ steps.meta.outputs.manifest_tags }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${AMD64_DIGEST}"
+          test -n "${ARM64_DIGEST}"
+          tag_args=()
+          first_tag=""
+          while IFS= read -r tag; do
+            if [[ -n "${tag}" ]]; then
+              tag_args+=(-t "${tag}")
+              if [[ -z "${first_tag}" ]]; then
+                first_tag="${tag}"
+              fi
+            fi
+          done <<< "${MANIFEST_TAGS}"
+          test -n "${first_tag}"
+          docker buildx imagetools create "${tag_args[@]}" \
+            "${IMAGE}@${AMD64_DIGEST}" \
+            "${IMAGE}@${ARM64_DIGEST}"
+          digest="$(docker buildx imagetools inspect "${first_tag}" --format '{{.Manifest.Digest}}' | tr -d '\r\n')"
+          if [[ "${digest}" != sha256:* ]]; then
+            echo "ERROR: unexpected multi-arch manifest digest '${digest}'" >&2
+            exit 1
+          fi
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+          echo "Published multi-arch manifest ${first_tag} (${digest}) from scanned digests ${AMD64_DIGEST} and ${ARM64_DIGEST}"
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -833,7 +851,7 @@ jobs:
           cat > release-notes.md <<EOF
           ## Fushinban ${TAG}
 
-          ${beta_banner}**Drop-in compatible with Nagios 3/4 and Shinken 2.x** (\`.cfg\` syntax, templates, timeperiod exceptions, macros, plugin range thresholds, 57 classic \`nagios.cmd\` commands, Livestatus LQL, NSCA v3, plus \`fushinban migrate-config\` & \`fushinban import-legacy-data\`).
+          ${beta_banner}**Drop-in compatible with Nagios 3/4 and Shinken 2.x** (\`.cfg\` syntax, templates, timeperiod exceptions, macros, plugin range thresholds, 172 classic \`nagios.cmd\` commands, Livestatus LQL, NSCA v3, plus \`fushinban migrate-config\` & \`fushinban import-legacy-data\`).
 
           ### Multi-Arch Container Images (\`linux/amd64\`, \`linux/arm64\`)
           Both architectures are Trivy-scanned (blocking \`HIGH,CRITICAL\`) before push, published with SLSA provenance + SPDX SBOM attestations, and Cosign-signed (keyless):

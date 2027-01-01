@@ -6,6 +6,7 @@ import {
   COALESCE_DEBOUNCE_MS,
   COALESCE_MAX_WAIT_MS,
   MAX_BACKOFF_MS,
+  MAX_PENDING_UPDATES,
   MAX_RECENT_EVENTS,
   RESYNC_JITTER_MAX_MS,
   RESYNC_JITTER_MIN_MS,
@@ -632,9 +633,95 @@ describe('updateSseModel transitions', () => {
       ['contact-downtimes'],
       ['config'],
       ['perfdata'],
+      ['weather'],
+      ['event-console'],
+      ['portal-weather'],
+      ['portal-problems'],
+      ['portal-events'],
+      ['portal-perfdata-batch'],
+      ['portal-sla'],
     ]) {
       expect(RESYNC_QUERY_KEYS).toContainEqual(expectedKey);
     }
+  });
+
+  it('trips jittered resync circuit breaker when a 150ms burst exceeds MAX_PENDING_UPDATES', () => {
+    let model = connectLive();
+
+    // Leading-edge event opens the 150ms batch window
+    model = updateSseModel(model, {
+      type: 'source_update',
+      epoch: model.connectEpoch,
+      event: makeHostEvent('host-0'),
+      lastEventId: '0',
+    }).model;
+    expect(model.batchTimerActive).toBe(true);
+    expect(model.pendingUpdates).toHaveLength(0);
+
+    // Fill pendingUpdates up to MAX_PENDING_UPDATES without tripping resync
+    for (let i = 1; i <= MAX_PENDING_UPDATES; i += 1) {
+      const step = updateSseModel(model, {
+        type: 'source_update',
+        epoch: model.connectEpoch,
+        event: makeHostEvent(`host-${i}`),
+        lastEventId: String(i),
+      });
+      expect(step.effects).toEqual([]);
+      model = step.model;
+    }
+    expect(model.pendingUpdates).toHaveLength(MAX_PENDING_UPDATES);
+    expect(model.resyncTimerActive).toBe(false);
+
+    // Overflowing event clears pendingUpdates, cancels batch timer, and schedules jittered resync
+    const overflow = updateSseModel(
+      model,
+      {
+        type: 'source_update',
+        epoch: model.connectEpoch,
+        event: makeHostEvent('host-overflow'),
+        lastEventId: String(MAX_PENDING_UPDATES + 1),
+      },
+      { rng: () => 0.5 },
+    );
+    expect(overflow.model.pendingUpdates).toHaveLength(0);
+    expect(overflow.model.batchTimerActive).toBe(false);
+    expect(overflow.model.resyncTimerActive).toBe(true);
+    expect(overflow.model.lastEventId).toBe(String(MAX_PENDING_UPDATES + 1));
+    expect(overflow.effects).toEqual([
+      { type: 'cancel_timer', timer: 'batch' },
+      { type: 'schedule_timer', timer: 'resync', delayMs: 300 },
+    ]);
+
+    // Subsequent storm events while resyncTimerActive is true do not re-arm batching or apply
+    const duringCooldown = updateSseModel(overflow.model, {
+      type: 'source_update',
+      epoch: overflow.model.connectEpoch,
+      event: makeHostEvent('host-storm'),
+      lastEventId: String(MAX_PENDING_UPDATES + 2),
+    });
+    expect(duringCooldown.effects).toEqual([]);
+    expect(duringCooldown.model.batchTimerActive).toBe(false);
+    expect(duringCooldown.model.pendingUpdates).toHaveLength(0);
+    expect(duringCooldown.model.lastEventId).toBe(String(MAX_PENDING_UPDATES + 2));
+
+    // Once resync fires, resyncTimerActive clears and live batching resumes
+    const resynced = updateSseModel(duringCooldown.model, { type: 'resync_timer_fired' });
+    expect(resynced.model.resyncTimerActive).toBe(false);
+    expect(resynced.effects).toEqual([
+      { type: 'invalidate_queries', queryKeys: RESYNC_QUERY_KEYS },
+    ]);
+
+    const resumed = updateSseModel(resynced.model, {
+      type: 'source_update',
+      epoch: resynced.model.connectEpoch,
+      event: makeHostEvent('host-after'),
+      lastEventId: String(MAX_PENDING_UPDATES + 3),
+    });
+    expect(resumed.model.batchTimerActive).toBe(true);
+    expect(resumed.effects).toContainEqual({
+      type: 'apply_stream_batch',
+      events: [makeHostEvent('host-after')],
+    });
   });
 
   it('handles source_error backoff/reconnect and cookie-fallback session verification', () => {

@@ -13,7 +13,7 @@ Fushinban garde les états, l'historique, les mesures, les comptes et les versio
 | Oracle | `oracle://user:password@host:1521/service` | 23ai | Toutes |
 | SQLite | `sqlite:/var/lib/fushinban/fushinban.db` | Intégrée | `all-in-one` seulement |
 
-**Sans préférence, prenez PostgreSQL.** Les [chiffres de référence](./scaling.md#chiffres-de-référence) ont été mesurés avec elle. Prenez SQLite pour un serveur unique auquel vous ne voulez pas ajouter de base.
+**PostgreSQL est le moteur recommandé pour les déploiements à grande échelle et en haute disponibilité (jusqu'à 250 000 services).** Son schéma natif, ses partitions journalières de séries temporelles et les [chiffres de référence](./scaling.md#chiffres-de-référence) ont été conçus et mesurés pour lui. MySQL, MariaDB, Oracle, MongoDB et SQLite utilisent le moteur partagé `docstore`, adapté aux petites et moyennes installations (et SQLite reste limité à `all-in-one` lorsque vous ne souhaitez pas ajouter de base externe).
 
 Les fonctions et les garanties sont les mêmes partout : une alerte n'est jamais envoyée deux fois, et les mêmes tests passent sur chaque base.
 
@@ -81,7 +81,7 @@ La commande transfère les comptes (mots de passe hachés et liaisons OIDC compr
 ## Sous le capot
 
 - Avec PostgreSQL, les mesures sont rangées dans une partition par jour : une journée se supprime d'un coup, quelle que soit sa taille. Les états actuels sont dans des tables compactes, séparées des descriptions qui changent rarement.
-- Avec les autres bases, chaque Broker garde aussi les états actuels en mémoire : comptez environ 1 Ko de plus par service.
+- Avec les autres bases (MySQL, MariaDB, Oracle, MongoDB et SQLite), le moteur partagé `docstore` maintient un miroir en RAM des états courants dans chaque Broker (comptez environ 1 Ko de plus par service) et sérialise les écritures via un verrou d'écrivain unique. Les petites et moyennes installations restent ainsi simples et identiques en comportement, tandis que PostgreSQL reste le bon choix dès que la concurrence d'écriture ou le nombre d'objets augmente.
 - Ces bases partagent une seule écriture des règles. Une nouvelle base ne demande qu'un [petit adaptateur](https://github.com/cepalle/fushinban/blob/main/internal/store/docstore/engine.go), vérifié par une suite de tests déjà prête.
 - Les longs messages qui se ressemblent sont compressés ensemble. `FUSHINBAN_OUTPUT_MUTUALIZATION=false` désactive cela.
 - Les mises à jour des tables passent une à la fois, sous un verrou, et sont vérifiées par une somme de contrôle.

@@ -3,10 +3,14 @@
 import { z } from 'zod';
 import { assertNever } from '../utils/assertNever';
 import {
+  AcknowledgementListSchema,
+  AlertSummaryReportSchema,
   AuditEntrySchema,
   AuthUserListSchema,
   AuthUserSchema,
+  AvailabilityReportSchema,
   CommandOkResponseSchema,
+  CommentListSchema,
   ConfigFileEntrySchema,
   ConfigFilesResponseSchema,
   ConfigObjectsResponseSchema,
@@ -14,6 +18,8 @@ import {
   ContactDowntimeListSchema,
   DiscoveryRunListSchema,
   DiscoveryRunSchema,
+  DowntimeListSchema,
+  HistogramReportSchema,
   HostDetailResponseSchema,
   HostStatusListSchema,
   ImpactGraphDataSchema,
@@ -243,7 +249,8 @@ async function performFetch(path: string, init: RequestInit = {}): Promise<Respo
     !path.includes('/auth/logout') &&
     !path.includes('/auth/oidc/config') &&
     !path.includes('/auth/session') &&
-    !path.includes('/auth/me')
+    !path.includes('/auth/me') &&
+    !path.includes('/stream/ticket')
   ) {
     clearSession();
     window.dispatchEvent(new Event('fushinban:unauthorized'));
@@ -305,7 +312,7 @@ async function requestValidatedWithResponse<T>(
   return { data: parsed.data, response: resp };
 }
 
-async function requestValidated<T>(
+export async function requestValidated<T>(
   path: string,
   schema: z.ZodType<T>,
   init: RequestInit = {},
@@ -723,11 +730,11 @@ export const api = {
   // Downtimes, comments, acknowledgements, and reports
   listDowntimes: (params: { host?: string; service?: string; active?: boolean } = {}): Promise<Downtime[]> => {
     const qs = buildQuery({ host: params.host, service: params.service, active: params.active });
-    return apiRequest<Downtime[]>(`/api/v1/downtimes${qs ? `?${qs}` : ''}`);
+    return requestValidated(`/api/v1/downtimes${qs ? `?${qs}` : ''}`, DowntimeListSchema);
   },
   listComments: (params: { host?: string; service?: string } = {}): Promise<Comment[]> => {
     const qs = buildQuery({ host: params.host, service: params.service });
-    return apiRequest<Comment[]>(`/api/v1/comments${qs ? `?${qs}` : ''}`);
+    return requestValidated(`/api/v1/comments${qs ? `?${qs}` : ''}`, CommentListSchema);
   },
   listAcknowledgements: (params: { host?: string; service?: string; active?: boolean } = {}): Promise<Acknowledgement[]> => {
     const qs = new URLSearchParams();
@@ -735,7 +742,7 @@ export const api = {
     if (params.service) qs.set('service', params.service);
     if (params.active !== undefined) qs.set('active', String(params.active));
     const s = qs.toString();
-    return apiRequest<Acknowledgement[]>(`/api/v1/acknowledgements${s ? `?${s}` : ''}`);
+    return requestValidated(`/api/v1/acknowledgements${s ? `?${s}` : ''}`, AcknowledgementListSchema);
   },
   availabilityReport: (params: { from?: string; to?: string; host?: string; service?: string; include_soft?: boolean } = {}): Promise<AvailabilityReport> => {
     const qs = buildQuery({
@@ -745,14 +752,14 @@ export const api = {
       service: params.service,
       include_soft: params.include_soft,
     });
-    return apiRequest<AvailabilityReport>(`/api/v1/reports/availability${qs ? `?${qs}` : ''}`);
+    return requestValidated(`/api/v1/reports/availability${qs ? `?${qs}` : ''}`, AvailabilityReportSchema);
   },
   alertSummaryReport: (params: { from?: string; to?: string; limit?: number } = {}): Promise<AlertSummaryReport> => {
     const qs = buildQuery({ from: params.from, to: params.to, limit: params.limit });
-    return apiRequest<AlertSummaryReport>(`/api/v1/reports/summary${qs ? `?${qs}` : ''}`);
+    return requestValidated(`/api/v1/reports/summary${qs ? `?${qs}` : ''}`, AlertSummaryReportSchema);
   },
   histogramReport: (params: { from?: string; to?: string; bucket?: 'hour' | 'day' } = {}): Promise<HistogramReport> => {
     const qs = buildQuery({ from: params.from, to: params.to, bucket: params.bucket });
-    return apiRequest<HistogramReport>(`/api/v1/reports/histogram${qs ? `?${qs}` : ''}`);
+    return requestValidated(`/api/v1/reports/histogram${qs ? `?${qs}` : ''}`, HistogramReportSchema);
   },
 };

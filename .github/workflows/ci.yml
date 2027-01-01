@@ -384,7 +384,7 @@ jobs:
           test -s /tmp/rendered-strict-prod.yaml
           test "$(grep -c 'scheduler_name scheduler-[123]$' /tmp/rendered-strict-prod.yaml)" = 3
 
-          # 3. Strict external-secret + Prometheus ServiceMonitor profile
+          # 3. Strict external-secret + Prometheus ServiceMonitor + PVC Recreate + Workload Identity SA profile
           helm template fushinban-prod-ext deploy/helm/fushinban \
             --set security.strictSecrets=true \
             --set security.existingSecret=fushinban-external-secrets \
@@ -395,8 +395,18 @@ jobs:
             --set networkPolicy.enabled=true \
             --set networkPolicy.prometheusNamespaceSelector.matchLabels.kubernetes\\.io/metadata\\.name=monitoring \
             --set 'networkPolicy.externalPostgresPeers[0].ipBlock.cidr=10.20.0.0/24' \
+            --set arbiter.readOnlyConfig=false \
+            --set arbiter.persistence.enabled=true \
+            --set serviceAccount.create=true \
+            --set serviceAccount.automountServiceAccountToken=true \
+            --set 'serviceAccount.annotations.eks\.amazonaws\.com/role-arn=arn:aws:iam::123456789012:role/fushinban-poller' \
             > /tmp/rendered-strict-ext.yaml
           test -s /tmp/rendered-strict-ext.yaml
+          test "$(grep -c 'type: Recreate$' /tmp/rendered-strict-ext.yaml)" = 2
+          grep -q 'kind: ServiceAccount$' /tmp/rendered-strict-ext.yaml
+          grep -q 'serviceAccountName: fushinban-prod-ext$' /tmp/rendered-strict-ext.yaml
+          grep -q 'automountServiceAccountToken: false$' /tmp/rendered-default.yaml
+          ! grep -q 'kind: ServiceAccount$' /tmp/rendered-default.yaml
 
           # 4. Negative guards: strictSecrets=true must reject defaults, short jwtSecret, empty trustedProxies under Ingress, missing daemon tlsConfig under rpcTLS; NetworkPolicy & Arbiter DB guards must fail closed unconditionally
           if helm template fushinban-fail deploy/helm/fushinban --set security.strictSecrets=true >/dev/null 2>&1; then

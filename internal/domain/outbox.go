@@ -52,7 +52,7 @@ type OutboxEntry struct {
 // Clone returns a deep copy of e.
 func (e OutboxEntry) Clone() OutboxEntry {
 	out := e
-	out.Request.CommandArgs = CloneStrings(e.Request.CommandArgs)
+	out.Request = e.Request.Clone()
 	if e.HostStatus != nil {
 		out.HostStatus = e.HostStatus.Clone()
 	}

@@ -17,7 +17,22 @@ import (
 	"github.com/cepalle/fushinban/internal/rpc"
 )
 
-const primaryFailbackHysteresis = 2
+const (
+	primaryFailbackHysteresis = 2
+	maxNeedsConfigBackoff     = 60 * time.Second
+)
+
+func needsConfigBackoff(streak int, base time.Duration) time.Duration {
+	if base <= 0 {
+		base = 3 * time.Second
+	}
+	shift := min(max(streak, 1), 5)
+	delay := base << shift
+	if delay <= 0 || delay > maxNeedsConfigBackoff {
+		delay = maxNeedsConfigBackoff
+	}
+	return delay
+}
 
 type peerDirCache struct {
 	valid              bool
@@ -37,18 +52,20 @@ type peerDirCache struct {
 }
 
 type satState struct {
-	cfg           domain.SatelliteConfig
-	info          domain.DaemonInfo
-	active        bool
-	healthy       bool
-	everHealthy   bool
-	healthyStreak int
-	missed        int
-	bootID        string
-	configHash    string
-	leaderEpoch   int64
-	schedEpoch    int64
-	needsConfig   bool
+	cfg                domain.SatelliteConfig
+	info               domain.DaemonInfo
+	active             bool
+	healthy            bool
+	everHealthy        bool
+	healthyStreak      int
+	missed             int
+	bootID             string
+	configHash         string
+	leaderEpoch        int64
+	schedEpoch         int64
+	needsConfig        bool
+	needsConfigStreak  int
+	needsConfigRetryAt time.Time
 	// working is what the satellite last said of itself, where active is what it is meant to be.
 	working bool
 	// epoch numbers the last time this Scheduler was given its hosts, or lost them. It is 0
@@ -324,6 +341,10 @@ func applySatellitePingOutcome(prev satState, oc pingOutcome, maxMissed int, now
 	next.leaderEpoch = oc.resp.LeaderEpoch
 	next.schedEpoch = oc.resp.SchedulerEpoch
 	next.needsConfig = oc.resp.NeedsConfig
+	if !oc.resp.NeedsConfig || wasUnhealthy || restarted {
+		next.needsConfigStreak = 0
+		next.needsConfigRetryAt = time.Time{}
+	}
 	next.working = oc.resp.Info.Active
 	info := oc.resp.Info
 	info.Name = next.cfg.Name
@@ -600,6 +621,13 @@ type epochAssignment struct {
 // those that report being out of step: just started, or refused by the database because it
 // knows a more recent owner.
 func assignSchedulerEpochs(sats map[string]satState, currentEpoch int64, failover failoverTransition) epochAssignment {
+	return assignSchedulerEpochsAt(sats, currentEpoch, failover, time.Time{}, 0)
+}
+
+// assignSchedulerEpochsAt is the time-aware version of assignSchedulerEpochs that applies
+// exponential backoff/cooldown when a degraded Scheduler repeatedly returns NeedsConfig: true
+// so the Arbiter does not hammer it with full 250k-service config pushes on every heartbeat tick.
+func assignSchedulerEpochsAt(sats map[string]satState, currentEpoch int64, failover failoverTransition, now time.Time, baseBackoff time.Duration) epochAssignment {
 	changed := make(map[string]bool, len(failover.demotedScheds)+len(failover.promotedScheds))
 	for _, name := range failover.demotedScheds {
 		changed[name] = true
@@ -617,8 +645,17 @@ func assignSchedulerEpochs(sats map[string]satState, currentEpoch int64, failove
 		if sat.cfg.Role != domain.RoleScheduler {
 			continue
 		}
-		outOfStep := sat.healthy && (sat.epoch == 0 || sat.needsConfig || sat.schedEpoch > sat.epoch)
+		needsCfgDue := sat.needsConfig && (now.IsZero() || sat.needsConfigRetryAt.IsZero() || !now.Before(sat.needsConfigRetryAt))
+		epochReset := sat.epoch == 0 || sat.schedEpoch > sat.epoch
+		outOfStep := sat.healthy && (epochReset || needsCfgDue)
 		if changed[name] || outOfStep {
+			if needsCfgDue && !changed[name] && !epochReset && !now.IsZero() {
+				sat.needsConfigStreak++
+				sat.needsConfigRetryAt = now.Add(needsConfigBackoff(sat.needsConfigStreak, baseBackoff))
+			} else {
+				sat.needsConfigStreak = 0
+				sat.needsConfigRetryAt = time.Time{}
+			}
 			sat.epoch = next
 			sat.needsConfig = false
 			outSats[name] = sat

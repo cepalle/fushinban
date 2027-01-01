@@ -5,12 +5,14 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/textenc"
 )
 
 const userSelectCols = `
@@ -260,6 +262,23 @@ func (s *Store) BumpUserTokenVersion(ctx context.Context, userID int64) error {
 	return nil
 }
 
+// SetUserTokenVersion implements store.UserTokenVersionSetter.
+func (s *Store) SetUserTokenVersion(ctx context.Context, userID, version int64) error {
+	if version < 1 {
+		return store.ErrValidation
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE users SET token_version = $2, updated_at = NOW() WHERE id = $1
+	`, userID, version)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) GetUserByOIDC(ctx context.Context, issuer, subject string) (*store.User, error) {
 	if issuer == "" || subject == "" {
 		return nil, store.ErrNotFound
@@ -300,7 +319,11 @@ func (s *Store) SaveOIDCState(ctx context.Context, state string, data store.OIDC
 	if strings.TrimSpace(state) == "" {
 		return store.ErrValidation
 	}
-	_, err := s.pool.Exec(ctx, `
+	encVerifier, err := s.crypto.EncryptWithAAD(textenc.SanitizeUTF8(data.CodeVerifier), "oidc_states|"+state+"|code_verifier")
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
 		WITH pruned AS (
 			DELETE FROM oidc_states
 			WHERE state IN (
@@ -317,7 +340,7 @@ func (s *Store) SaveOIDCState(ctx context.Context, state string, data store.OIDC
 			nonce = EXCLUDED.nonce,
 			cookie_binding = EXCLUDED.cookie_binding,
 			expires_at = EXCLUDED.expires_at
-	`, state, data.CodeVerifier, data.Nonce, data.CookieBinding, data.ExpiresAt)
+	`, state, encVerifier, data.Nonce, data.CookieBinding, data.ExpiresAt)
 	return err
 }
 
@@ -343,6 +366,11 @@ func (s *Store) ConsumeOIDCState(ctx context.Context, state string) (store.OIDCS
 	if !valid {
 		return store.OIDCState{}, false, nil
 	}
+	decVerifier, err := s.crypto.DecryptWithAAD(data.CodeVerifier, "oidc_states|"+state+"|code_verifier")
+	if err != nil {
+		return store.OIDCState{}, false, fmt.Errorf("decrypt oidc state verifier: %w", err)
+	}
+	data.CodeVerifier = decVerifier
 	return data, true, nil
 }
 
@@ -355,6 +383,7 @@ func (s *Store) SaveSSETicket(ctx context.Context, ticketHash string, t store.SS
 		v := t.SessionExp.UTC()
 		sessionExpPtr = &v
 	}
+	pg := textenc.SanitizeUTF8
 	_, err := s.pool.Exec(ctx, `
 		WITH pruned AS (
 			DELETE FROM sse_tickets
@@ -365,16 +394,18 @@ func (s *Store) SaveSSETicket(ctx context.Context, ticketHash string, t store.SS
 				FOR UPDATE SKIP LOCKED
 			)
 		)
-		INSERT INTO sse_tickets (ticket_hash, user_id, username, role, token_version, expires_at, session_exp)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		INSERT INTO sse_tickets (ticket_hash, user_id, username, role, auth_source, contact_name, token_version, expires_at, session_exp)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 		ON CONFLICT (ticket_hash) DO UPDATE SET
 			user_id = EXCLUDED.user_id,
 			username = EXCLUDED.username,
 			role = EXCLUDED.role,
+			auth_source = EXCLUDED.auth_source,
+			contact_name = EXCLUDED.contact_name,
 			token_version = EXCLUDED.token_version,
 			expires_at = EXCLUDED.expires_at,
 			session_exp = EXCLUDED.session_exp
-	`, ticketHash, t.UserID, t.Username, t.Role, t.TokenVersion, t.ExpiresAt, sessionExpPtr)
+	`, ticketHash, t.UserID, pg(t.Username), pg(t.Role), pg(t.AuthSource), pg(t.ContactName), t.TokenVersion, t.ExpiresAt, sessionExpPtr)
 	return err
 }
 
@@ -390,8 +421,8 @@ func (s *Store) ConsumeSSETicket(ctx context.Context, ticketHash string) (store.
 	err := s.pool.QueryRow(ctx, `
 		DELETE FROM sse_tickets
 		WHERE ticket_hash = $1
-		RETURNING user_id, username, role, token_version, expires_at, session_exp, (expires_at > NOW())
-	`, ticketHash).Scan(&t.UserID, &t.Username, &t.Role, &t.TokenVersion, &t.ExpiresAt, &sessionExp, &valid)
+		RETURNING user_id, username, role, COALESCE(auth_source, ''), COALESCE(contact_name, ''), token_version, expires_at, session_exp, (expires_at > NOW())
+	`, ticketHash).Scan(&t.UserID, &t.Username, &t.Role, &t.AuthSource, &t.ContactName, &t.TokenVersion, &t.ExpiresAt, &sessionExp, &valid)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return store.SSETicket{}, false, nil

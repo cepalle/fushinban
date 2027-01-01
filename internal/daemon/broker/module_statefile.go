@@ -56,7 +56,8 @@ func newRetentionDatModule() BrokerModule {
 	return &stateFileModule{name: "retention-dat", render: nagfmt.Retention, now: time.Now}
 }
 
-func (m *stateFileModule) Name() string { return m.name }
+func (m *stateFileModule) Name() string          { return m.name }
+func (m *stateFileModule) NeedsLongOutput() bool { return false }
 
 func (m *stateFileModule) setBroker(d *Daemon) { m.broker = d }
 

@@ -276,14 +276,22 @@ func TestPluginRewrite_FixPass2EdgeCases(t *testing.T) {
 		}
 	}
 
-	// 3. check_dns -s is now supported natively (no drop warning); check_nrpe -3 still emits explicit warning.
+	// 3. check_dns -s, check_nrpe -3, and check_http -f/--onredirect are now supported natively without drop warnings.
 	afterDNS, convDNS, warnDNS := convertLegacyCommandLine("command:dns", `/usr/lib/nagios/plugins/check_dns -H example.com -s 8.8.8.8`)
 	if convDNS == nil || warnDNS != nil || afterDNS != "builtin://check_dns -H example.com -s 8.8.8.8" {
 		t.Fatalf("expected check_dns -s converted cleanly without warning: after=%q conv=%+v warn=%+v", afterDNS, convDNS, warnDNS)
 	}
 	afterNRPE, convNRPE, warnNRPE := convertLegacyCommandLine("command:nrpe3", `/usr/lib/nagios/plugins/check_nrpe -H 10.0.0.1 -3 -c check_load`)
-	if convNRPE == nil || warnNRPE == nil || !strings.Contains(warnNRPE.Message, "-3") || !strings.HasPrefix(afterNRPE, "builtin://check_nrpe") {
-		t.Fatalf("expected check_nrpe -3 warning: after=%q conv=%+v warn=%+v", afterNRPE, convNRPE, warnNRPE)
+	if convNRPE == nil || warnNRPE != nil || afterNRPE != "builtin://check_nrpe -H 10.0.0.1 -3 -c check_load" {
+		t.Fatalf("expected check_nrpe -3 preserved cleanly without warning: after=%q conv=%+v warn=%+v", afterNRPE, convNRPE, warnNRPE)
+	}
+	afterHTTPF, convHTTPF, warnHTTPF := convertLegacyCommandLine("command:httpf", `/usr/lib/nagios/plugins/check_http -H 10.0.0.1 -f warning -u /`)
+	if convHTTPF == nil || warnHTTPF != nil || afterHTTPF != "builtin://check_http -H 10.0.0.1 -f warning -u /" {
+		t.Fatalf("expected check_http -f preserved cleanly without warning: after=%q conv=%+v warn=%+v", afterHTTPF, convHTTPF, warnHTTPF)
+	}
+	afterHTTPOnRedir, convHTTPOnRedir, warnHTTPOnRedir := convertLegacyCommandLine("command:http_onredir", `/usr/lib/nagios/plugins/check_http -H 10.0.0.1 --onredirect=critical -u /`)
+	if convHTTPOnRedir == nil || warnHTTPOnRedir != nil || afterHTTPOnRedir != "builtin://check_http -H 10.0.0.1 -f critical -u /" {
+		t.Fatalf("expected check_http --onredirect mapped to -f cleanly: after=%q conv=%+v warn=%+v", afterHTTPOnRedir, convHTTPOnRedir, warnHTTPOnRedir)
 	}
 
 	// 4. Mail-pipe heuristic must NOT rewrite log-file or check_mailq pipelines.

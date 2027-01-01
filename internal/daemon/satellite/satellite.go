@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/rpc"
 )
 
@@ -225,33 +226,117 @@ func EpochsForSchedulerURL(leaderEpoch int64, schedulers []rpc.PeerEndpoint, sch
 	return leaderEpoch, schedEpoch
 }
 
+// CheckinOnce performs one outbound check-in against configured Arbiters so a passive
+// DMZ Poller or Reactionner pulls its active role and Scheduler endpoints without opening
+// any inbound listening socket.
+func CheckinOnce(
+	ctx context.Context,
+	client *rpc.Client,
+	arbiterURLs []string,
+	info domain.DaemonInfo,
+	apply func(rpc.PushConfigRequest) bool,
+) error {
+	if len(arbiterURLs) == 0 {
+		return nil
+	}
+	req := rpc.SatelliteCheckinRequest{Info: info, ConfigHash: info.ConfigHash}
+	var lastErr error
+	for _, arbURL := range arbiterURLs {
+		resp, err := client.CheckinSatellite(ctx, arbURL, req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.Config != nil && apply != nil {
+			_ = apply(*resp.Config)
+		}
+		return nil
+	}
+	return lastErr
+}
+
+// RunPassiveCheckinLoop runs periodic outbound Arbiter check-ins until ctx is canceled.
+func RunPassiveCheckinLoop(
+	ctx context.Context,
+	interval time.Duration,
+	checkin func(context.Context) error,
+	logger *slog.Logger,
+	role string,
+) {
+	if err := checkin(ctx); err != nil && ctx.Err() == nil && logger != nil {
+		logger.Debug("initial passive "+role+" checkin failed", "err", err)
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			if err := checkin(cCtx); err != nil && ctx.Err() == nil && logger != nil {
+				logger.Debug("passive "+role+" checkin failed", "err", err)
+			}
+			cancel()
+		}
+	}
+}
+
+// ExtractActiveSchedulerTargets computes the highest scheduler epoch and the set of
+// active scheduler base URLs from a PushConfigRequest.
+func ExtractActiveSchedulerTargets(req rpc.PushConfigRequest) (maxSchedEpoch int64, activeURLs map[string]bool) {
+	maxSchedEpoch = req.SchedulerEpoch
+	activeURLs = make(map[string]bool, len(req.Peers.Schedulers))
+	for _, s := range req.Peers.Schedulers {
+		if s.SchedulerEpoch > maxSchedEpoch {
+			maxSchedEpoch = s.SchedulerEpoch
+		}
+		if req.Active && s.Active {
+			activeURLs[s.BaseURL()] = true
+		}
+	}
+	return maxSchedEpoch, activeURLs
+}
+
+// PruneIfLatest applies pruneFn only if gen is at least *prunedGen, serializing prune calls
+// so out-of-order concurrent ApplyConfig calls can never re-prune with a stale target set.
+func PruneIfLatest(pruneMu *sync.Mutex, prunedGen *uint64, gen uint64, pruneFn func(map[string]bool), activeURLs map[string]bool) {
+	pruneMu.Lock()
+	if gen >= *prunedGen {
+		*prunedGen = gen
+		pruneFn(activeURLs)
+	}
+	pruneMu.Unlock()
+}
+
 // ResultHubConfig parameterizes a generic per-scheduler micro-batching ResultHub.
 type ResultHubConfig[T any] struct {
-	RunCtx         context.Context
-	FlushCtx       context.Context
-	QueueCap       int
-	MinQueueCap    int
-	BatchMaxSize   int
-	BatchMaxBytes  int
-	BatchFlushTime time.Duration
-	OneShotCap     int
-	OneShotTimeout time.Duration
-	OneShotRetries int
-	SubmitTimeout  time.Duration
-	RetryBackoffs  []time.Duration
-	JitterFn       func(time.Duration) time.Duration
-	FlushWorkers   int
-	Logger         *slog.Logger
-	Errors         *atomic.Int64
-	Configured     bool
-	ActiveURLs     map[string]bool
-	QueueFullMsg   string
-	OneShotFullMsg string
-	OneShotErrMsg  string
-	BatchErrMsg    string
-	RequestID      func(T) string
-	ItemSize       func(T) int
-	Submit         func(ctx context.Context, schedURL string, batch []T) error
+	RunCtx            context.Context
+	FlushCtx          context.Context
+	QueueCap          int
+	MinQueueCap       int
+	BatchMaxSize      int
+	BatchMaxBytes     int
+	BatchFlushTime    time.Duration
+	OneShotCap        int
+	OneShotTimeout    time.Duration
+	OneShotRetries    int
+	SubmitTimeout     time.Duration
+	RetryBackoffs     []time.Duration
+	JitterFn          func(time.Duration) time.Duration
+	FlushWorkers      int
+	Logger            *slog.Logger
+	Errors            *atomic.Int64
+	Configured        bool
+	ActiveURLs        map[string]bool
+	QueueFullMsg      string
+	OneShotFullMsg    string
+	OneShotErrMsg     string
+	BatchErrMsg       string
+	RequestID         func(T) string
+	ItemSize          func(T) int
+	Submit            func(ctx context.Context, schedURL string, batch []T) error
+	OnSubmitExhausted func(schedURL string, batch []T, err error) bool
 }
 
 // ResultHub manages independent bounded queues and flush goroutines per
@@ -437,13 +522,18 @@ func (h *ResultHub[T]) submitOneShot(schedURL string, item T) {
 			}
 		}
 	}
-	if err != nil && h.cfg.RunCtx.Err() == nil {
-		if h.cfg.Errors != nil {
-			h.cfg.Errors.Add(1)
+	if err != nil {
+		if h.cfg.OnSubmitExhausted != nil && h.cfg.OnSubmitExhausted(schedURL, []T{item}, err) {
+			return
 		}
-		if h.cfg.Logger != nil {
-			h.cfg.Logger.Warn(h.cfg.OneShotErrMsg,
-				"scheduler", schedURL, "request_id", h.requestID(item), "err", err)
+		if h.cfg.RunCtx.Err() == nil {
+			if h.cfg.Errors != nil {
+				h.cfg.Errors.Add(1)
+			}
+			if h.cfg.Logger != nil {
+				h.cfg.Logger.Warn(h.cfg.OneShotErrMsg,
+					"scheduler", schedURL, "request_id", h.requestID(item), "err", err)
+			}
 		}
 	}
 }
@@ -528,12 +618,17 @@ func (h *ResultHub[T]) SubmitBatchWithRetry(schedURL string, send []T) {
 			}
 		}
 	}
-	if err != nil && h.cfg.RunCtx.Err() == nil {
-		if h.cfg.Errors != nil {
-			h.cfg.Errors.Add(1)
+	if err != nil {
+		if h.cfg.OnSubmitExhausted != nil && h.cfg.OnSubmitExhausted(schedURL, send, err) {
+			return
 		}
-		if h.cfg.Logger != nil {
-			h.cfg.Logger.Warn(h.cfg.BatchErrMsg, "scheduler", schedURL, "count", len(send), "err", err)
+		if h.cfg.RunCtx.Err() == nil {
+			if h.cfg.Errors != nil {
+				h.cfg.Errors.Add(1)
+			}
+			if h.cfg.Logger != nil {
+				h.cfg.Logger.Warn(h.cfg.BatchErrMsg, "scheduler", schedURL, "count", len(send), "err", err)
+			}
 		}
 	}
 }

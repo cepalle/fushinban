@@ -752,3 +752,38 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 	}
 	return stats, nil
 }
+
+// GetScheduleQueueStats implements store.ScheduleQueueStatsStore without hydrating LongOutput or cloning rows.
+func (s *Store) GetScheduleQueueStats(ctx context.Context) (store.ScheduleQueueStats, error) {
+	if err := checkCtx(ctx); err != nil {
+		return store.ScheduleQueueStats{}, err
+	}
+	var out store.ScheduleQueueStats
+	s.stateMu.RLock()
+	for _, h := range s.hosts {
+		if h.ActiveChecksEnabled && h.NextCheck != nil {
+			out.HostChecks++
+		}
+	}
+	for _, svc := range s.services {
+		if svc.ActiveChecksEnabled && svc.NextCheck != nil {
+			out.ServiceChecks++
+		}
+	}
+	s.stateMu.RUnlock()
+
+	now := time.Now()
+	s.opsMu.RLock()
+	for _, dt := range s.downtimes {
+		if dt.Cancelled || !dt.ExpiresAt().After(now) {
+			continue
+		}
+		if dt.StartTime.After(now) {
+			out.ScheduledDowntimeStart++
+		} else if dt.EndTime.After(now) {
+			out.ScheduledDowntimeEnd++
+		}
+	}
+	s.opsMu.RUnlock()
+	return out, nil
+}

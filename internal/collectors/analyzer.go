@@ -78,23 +78,23 @@ func AnalyzeHost(ctx context.Context, req HostAnalyzeRequest, client *http.Clien
 			port = 161
 		}
 		comm := firstNonEmpty(req.Community, "public")
-		sysDescr, ok := snmpGetString(ctx, addr, port, comm, "1.3.6.1.2.1.1.1.0")
-		if !ok {
-			return res, fmt.Errorf("SNMPv2c query failed on %s:%d", addr, port)
+		sysDescr, err := snmpGetString(ctx, policy, addr, port, comm, "1.3.6.1.2.1.1.1.0")
+		if err != nil {
+			return res, fmt.Errorf("SNMPv2c query failed on %s:%d: %w", addr, port, err)
 		}
 		res.SystemDescription = sysDescr
 		res.DetectedOS = detectOSFromSysDescr(sysDescr)
-		if sysName, ok := snmpGetString(ctx, addr, port, comm, "1.3.6.1.2.1.1.5.0"); ok && sysName != "" && req.HostName == "" {
+		if sysName, err := snmpGetString(ctx, policy, addr, port, comm, "1.3.6.1.2.1.1.5.0"); err == nil && sysName != "" && req.HostName == "" {
 			res.HostName = sanitizeCfgIdent(sysName)
 		}
 		// Walk a bounded number of hrStorageDescr & ifDescr entries if exposed.
 		for idx := 1; idx <= 8; idx++ {
-			if d, ok := snmpGetString(ctx, addr, port, comm, fmt.Sprintf("1.3.6.1.2.1.25.2.3.1.3.%d", idx)); ok && d != "" {
+			if d, err := snmpGetString(ctx, policy, addr, port, comm, fmt.Sprintf("1.3.6.1.2.1.25.2.3.1.3.%d", idx)); err == nil && d != "" {
 				if strings.HasPrefix(d, "/") || strings.Contains(d, ":\\") {
 					res.DiscoveredDisks = append(res.DiscoveredDisks, d)
 				}
 			}
-			if ifn, ok := snmpGetString(ctx, addr, port, comm, fmt.Sprintf("1.3.6.1.2.1.2.2.1.2.%d", idx)); ok && ifn != "" {
+			if ifn, err := snmpGetString(ctx, policy, addr, port, comm, fmt.Sprintf("1.3.6.1.2.1.2.2.1.2.%d", idx)); err == nil && ifn != "" {
 				res.Interfaces = append(res.Interfaces, ifn)
 			}
 		}
@@ -112,6 +112,7 @@ func AnalyzeHost(ctx context.Context, req HostAnalyzeRequest, client *http.Clien
 	case "winrm":
 		if client == nil {
 			tr := netguard.NewTransport(policy, req.Insecure)
+			defer tr.CloseIdleConnections()
 			client = netguard.NewHTTPClientWithTransport(policy, tr, 15*time.Second)
 		}
 		endpoint := addr
@@ -225,14 +226,23 @@ func detectOSFromSysDescr(sysDescr string) string {
 	}
 }
 
+func xmlEscapeText(s string) string {
+	var buf bytes.Buffer
+	_ = xml.EscapeText(&buf, []byte(s))
+	return buf.String()
+}
+
+// wqlQuotes preserves literal quotes in WQL text because Windows WinRM cuts queries at &#39;/&#34;.
+var wqlQuotes = strings.NewReplacer("&#39;", "'", "&#34;", `"`)
+
 // Lightweight WinRM WS-Man WQL SOAP helper (compatible with standard WinRM and test mocks).
 func queryWinRMWQL(ctx context.Context, client *http.Client, endpoint, user, pass, wql string) ([]map[string]string, error) {
 	envelope := `<?xml version="1.0" encoding="UTF-8"?>` +
 		`<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:n="http://schemas.xmlsoap.org/ws/2004/09/enumeration" xmlns:w="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd">` +
-		`<s:Header><a:To>` + endpoint + `</a:To><w:ResourceURI>http://schemas.microsoft.com/wbem/wsman/1/wmi/root/cimv2/*</w:ResourceURI>` +
+		`<s:Header><a:To>` + xmlEscapeText(endpoint) + `</a:To><w:ResourceURI>http://schemas.microsoft.com/wbem/wsman/1/wmi/root/cimv2/*</w:ResourceURI>` +
 		`<a:Action>http://schemas.xmlsoap.org/ws/2004/09/enumeration/Enumerate</a:Action></s:Header>` +
 		`<s:Body><n:Enumerate><w:OptimizeEnumeration/><w:MaxElements>100</w:MaxElements>` +
-		`<w:Filter Dialect="http://schemas.microsoft.com/wbem/wsman/1/WQL">` + wql + `</w:Filter></n:Enumerate></s:Body></s:Envelope>`
+		`<w:Filter Dialect="http://schemas.microsoft.com/wbem/wsman/1/WQL">` + wqlQuotes.Replace(xmlEscapeText(wql)) + `</w:Filter></n:Enumerate></s:Body></s:Envelope>`
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBufferString(envelope))
 	if err != nil {
 		return nil, err
@@ -292,28 +302,44 @@ func parseWinRMItemsXML(data []byte) []map[string]string {
 	return rows
 }
 
-// Lightweight SNMPv2c UDP GET for a single string OID (e.g. sysDescr 1.3.6.1.2.1.1.1.0).
-func snmpGetString(ctx context.Context, host string, port int, community, oid string) (string, bool) {
+// Lightweight SNMPv2c UDP GET for a single string OID (e.g. sysDescr 1.3.6.1.2.1.1.1.0),
+// validating the target IP/resolved host against policy via netguard.SafeDialer.
+func snmpGetString(ctx context.Context, policy netguard.Policy, host string, port int, community, oid string) (string, error) {
 	pkt, err := buildSNMPv2GetPacket(community, oid, 42)
 	if err != nil {
-		return "", false
+		return "", err
 	}
-	d := net.Dialer{Timeout: 1500 * time.Millisecond}
-	conn, err := d.DialContext(ctx, "udp", net.JoinHostPort(host, strconv.Itoa(port)))
+	pol := policy
+	if pol.DialTimeout <= 0 || pol.DialTimeout > 1500*time.Millisecond {
+		pol.DialTimeout = 1500 * time.Millisecond
+	}
+	sd := netguard.NewSafeDialer(pol)
+	conn, err := sd.DialContext(ctx, "udp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
-		return "", false
+		return "", err
 	}
 	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	deadline := time.Now().Add(2 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
 	if _, err := conn.Write(pkt); err != nil {
-		return "", false
+		return "", err
 	}
 	buf := make([]byte, 4096)
 	n, err := conn.Read(buf)
 	if err != nil || n == 0 {
-		return "", false
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return "", err
 	}
-	return parseSNMPv2FirstString(buf[:n])
+	val, ok := parseSNMPv2FirstString(buf[:n])
+	if !ok {
+		return "", fmt.Errorf("unexpected SNMPv2c response")
+	}
+	return val, nil
 }
 
 func encodeOID(oid string) ([]byte, error) {

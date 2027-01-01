@@ -23,7 +23,8 @@ type objectsCacheModule struct {
 
 func newObjectsCacheModule() BrokerModule { return &objectsCacheModule{now: time.Now} }
 
-func (m *objectsCacheModule) Name() string { return "objects-cache" }
+func (m *objectsCacheModule) Name() string          { return "objects-cache" }
+func (m *objectsCacheModule) NeedsLongOutput() bool { return false }
 
 func (m *objectsCacheModule) setBroker(d *Daemon) { m.broker = d }
 

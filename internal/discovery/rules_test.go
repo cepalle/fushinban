@@ -67,3 +67,57 @@ func TestDiscoveryRulesWithExpressions(t *testing.T) {
 		t.Fatalf("matched rules: %q", res.MatchedRules)
 	}
 }
+
+func TestRuleMatcher_UnifiedSemantics(t *testing.T) {
+	isUp := true
+	rules := []domain.DiscoveryRule{
+		{
+			Name:          "or-ports",
+			MatchesPorts:  []int{80, 443},
+			AddHostGroups: []string{"web"},
+		},
+		{
+			Name:          "folder-labels-host",
+			OS:            "linux",
+			MatchesFolder: "Production/*",
+			MatchesLabels: []string{"env=prod"},
+			HostPattern:   "pay-api-*",
+			IsUp:          &isUp,
+			HostTemplate:  "pack-linux-host",
+			UseTemplates:  []string{"extra-tpl"},
+			Realm:         "eu-west",
+		},
+		{
+			Name:         "service-only-rule",
+			CreationType: "service",
+			PortsPattern: "^5432$",
+			HostTemplate: "must-not-apply",
+			AddServices:  []string{"PostgreSQL"},
+		},
+	}
+
+	matcher := CompileRules(rules)
+	matched := matcher.Match(RuleTarget{
+		HostName:  "pay-api-01",
+		OS:        "Ubuntu Linux",
+		Folder:    "Production/Payments",
+		OpenPorts: []int{443, 5432},
+		Labels:    []string{"env=prod", "tier=1"},
+		IsUp:      &isUp,
+	})
+	if !slices.Equal(matched.MatchedRules, []string{"or-ports", "folder-labels-host", "service-only-rule"}) {
+		t.Fatalf("matched rules = %v", matched.MatchedRules)
+	}
+	if !slices.Equal(matched.Templates, []string{"pack-linux-host", "extra-tpl"}) {
+		t.Fatalf("templates = %v (service-only rule must not add HostTemplate)", matched.Templates)
+	}
+	if !slices.Equal(matched.HostGroups, []string{"web"}) {
+		t.Fatalf("host groups = %v", matched.HostGroups)
+	}
+	if !slices.Equal(matched.Services, []string{"PostgreSQL"}) {
+		t.Fatalf("services = %v", matched.Services)
+	}
+	if matched.Realm != "eu-west" {
+		t.Fatalf("realm = %q", matched.Realm)
+	}
+}

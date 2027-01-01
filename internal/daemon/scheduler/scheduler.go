@@ -30,11 +30,10 @@ const (
 	defaultLeaseTimeout         = 30 * time.Second
 	defaultStartupSpread        = 3 * time.Second
 	startupChecksPerSecond      = 2000
-	defaultHydrationTimeout     = 15 * time.Second
+	defaultHydrationTimeout     = 30 * time.Second
 	defaultHeartbeatLeaseTTL    = 15 * time.Second
 	defaultMaxActionQueue       = 65536
 	defaultMaxNotificationTries = 5
-	perBrokerHydrationTimeout   = 4 * time.Second
 	brokerHydrationHedgeDelay   = 250 * time.Millisecond
 )
 
@@ -126,6 +125,7 @@ type configCatalog struct {
 	depGraph        *graph.DependencyGraph
 	dirtyGraphHosts map[string]struct{}
 	dirtyGraphSvcs  map[domain.ServiceKey]struct{}
+	suppressedNodes map[checkKey]struct{}
 	// maintenanceObjects are the objects that each maintenance_period is for.
 	maintenanceObjects map[string][]checkKey
 	// maintenanceProbed are the objects that have a maintenance check.
@@ -368,6 +368,7 @@ func New(opts Options) (*Daemon, error) {
 			hostServices:     make(map[string][]string),
 			dirtyGraphHosts:  make(map[string]struct{}),
 			dirtyGraphSvcs:   make(map[domain.ServiceKey]struct{}),
+			suppressedNodes:  make(map[checkKey]struct{}),
 		},
 		checkEngine: checkEngine{
 			checkQueue:           newCheckQueue(),
@@ -749,7 +750,7 @@ func (d *Daemon) checkFreshnessLocked(fx *effects) {
 		svcs:                 d.svcs,
 		lastFreshnessTrigger: d.lastFreshnessTrigger,
 		queuedKeys:           d.queuedKeys,
-		inflight:             d.inflight,
+		leased:               d.leased,
 	})
 	if len(candidates) == 0 {
 		return

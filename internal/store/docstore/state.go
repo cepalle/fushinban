@@ -48,7 +48,11 @@ func (s *Store) ingest(ctx context.Context, leaseKey string, leaseEpoch int64, f
 		}
 		return nil
 	}
-	return s.change(ctx, func(u *unit, mem *memory.Store) error {
+	preLock := ""
+	if leaseKey != "" {
+		preLock = lockLease + leaseKey
+	}
+	return s.changeWithLock(ctx, preLock, func(u *unit, mem *memory.Store) error {
 		var leases []store.Lease
 		if leaseKey != "" {
 			lease, err := verifyLease(ctx, u, leaseKey, leaseEpoch)
@@ -206,14 +210,26 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 		if err != nil {
 			return store.OverviewStats{}, err
 		}
+		overview, err := m.GetOverview(ctx)
+		if err != nil {
+			return store.OverviewStats{}, err
+		}
+		overview.DaemonsTotal = len(daemons)
+		overview.DaemonsHealthy = 0
 		for _, d := range daemons {
-			if err := m.UpsertDaemon(ctx, d); err != nil {
-				return store.OverviewStats{}, err
+			if d.Healthy {
+				overview.DaemonsHealthy++
 			}
 		}
-		overview, err := m.GetOverview(ctx)
 		overview.StorageBackend = s.eng.Name()
-		return overview, err
+		return overview, nil
+	})
+}
+
+// GetScheduleQueueStats implements store.ScheduleQueueStatsStore without hydrating full state copies.
+func (s *Store) GetScheduleQueueStats(ctx context.Context) (store.ScheduleQueueStats, error) {
+	return query(ctx, s, func(m *memory.Store) (store.ScheduleQueueStats, error) {
+		return m.GetScheduleQueueStats(ctx)
 	})
 }
 
@@ -433,6 +449,11 @@ func (s *Store) GetUserTokenVersion(ctx context.Context, userID int64) (int64, e
 // BumpUserTokenVersion implements store.AuthSecurityStore.
 func (s *Store) BumpUserTokenVersion(ctx context.Context, userID int64) error {
 	return s.apply(ctx, func(m *memory.Store) error { return m.BumpUserTokenVersion(ctx, userID) })
+}
+
+// SetUserTokenVersion implements store.UserTokenVersionSetter.
+func (s *Store) SetUserTokenVersion(ctx context.Context, userID, version int64) error {
+	return s.apply(ctx, func(m *memory.Store) error { return m.SetUserTokenVersion(ctx, userID, version) })
 }
 
 // SaveOutputDictionary implements store.OutputDictionaryStore.

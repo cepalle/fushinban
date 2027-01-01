@@ -164,4 +164,122 @@ describe('Lot 3 — Multi-Widget Portals, Weather & Event Console URL sync', () 
     });
     expect(spy).toHaveBeenCalledWith(expect.objectContaining({ state: 'DOWN', unhandled: true }));
   });
+
+  it('preserves array-typed MultiPerfdataWidget targets in editor and surfaces onSaveLayout errors cleanly', async () => {
+    vi.spyOn(enterpriseApi, 'listViews').mockResolvedValue([
+      {
+        id: 'view-arr-1',
+        name: 'Array Targets Wall',
+        kind: 'portal',
+        owner: 'alice',
+        shared: true,
+        filters: {},
+        layout: {
+          widgets: [
+            {
+              id: 'w-perf',
+              type: 'multi_perfdata',
+              title: 'Multi Array Chart',
+              span: 2,
+              config: {
+                from: '1h',
+                targets: [
+                  { host: 'web-01', service: 'HTTP', metric: 'time' },
+                  { host: 'web-02', service: 'HTTP', metric: 'time' },
+                ],
+              },
+            },
+          ],
+        },
+        created_at: '2027-01-01T00:00:00Z',
+        updated_at: '2027-01-01T00:00:00Z',
+      },
+    ]);
+    vi.spyOn(enterpriseApi, 'perfdataBatch').mockResolvedValue({
+      from: '2027-01-01T00:00:00Z',
+      to: '2027-01-01T01:00:00Z',
+      series: [],
+    });
+    vi.spyOn(enterpriseApi, 'updateView').mockRejectedValue(new Error('permission denied'));
+
+    renderAt(<PortalsPage user={adminUser} />, '/portals?view=view-arr-1');
+    await waitFor(() => {
+      expect(screen.getAllByText('Array Targets Wall').length).toBeGreaterThanOrEqual(1);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Widgets' }));
+    const textarea = screen.getByPlaceholderText(/web-01\/HTTP\/time/i);
+    expect(textarea).toHaveValue('web-01/HTTP/time\nweb-02/HTTP/time');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save Layout' }));
+    await waitFor(() => {
+      const alerts = screen.getAllByRole('alert');
+      expect(alerts.some((el) => /permission denied/i.test(el.textContent))).toBe(true);
+    });
+    // Still in edit mode after failure so user edits are not lost
+    expect(screen.getByRole('button', { name: 'Save Layout' })).toBeInTheDocument();
+  });
+
+  it('debounces EventConsolePage search query and virtualizes large event tables', async () => {
+    const manyEvents = Array.from({ length: 150 }, (_, i) => ({
+      id: `ev-${i}`,
+      kind: 'state_change' as const,
+      object_type: 'host' as const,
+      host_name: `host-${String(i).padStart(3, '0')}`,
+      state: 'UP',
+      message: `Event ${i}`,
+      occurred_at: '2027-01-01T00:00:00Z',
+    }));
+    const spy = vi.spyOn(enterpriseApi, 'events').mockImplementation((params) => {
+      if (params.q === 'db-primary') {
+        return Promise.resolve({
+          total: 1,
+          open_problems_count: 0,
+          events: [
+            {
+              id: 'ev-db',
+              kind: 'problem',
+              object_type: 'host',
+              host_name: 'db-primary',
+              state: 'DOWN',
+              message: 'DB down',
+              occurred_at: '2027-01-01T00:01:00Z',
+            },
+          ],
+        });
+      }
+      return Promise.resolve({
+        total: manyEvents.length,
+        open_problems_count: 0,
+        events: manyEvents,
+      });
+    });
+
+    renderAt(<EventConsolePage user={adminUser} />, '/events');
+    await waitFor(() => {
+      expect(screen.getByTestId('event-console-virtual-scroll')).toBeInTheDocument();
+    });
+
+    // Virtualization mounts only the visible slice out of 150 events
+    const rows = document.querySelectorAll('tbody tr[data-index]');
+    expect(rows.length).toBeGreaterThan(5);
+    expect(rows.length).toBeLessThan(60);
+
+    // Rapid typing is debounced (250ms) into a single request
+    const callsBefore = spy.mock.calls.length;
+    const input = screen.getByPlaceholderText(/Filter host, service, message/i);
+    fireEvent.change(input, { target: { value: 'db' } });
+    fireEvent.change(input, { target: { value: 'db-pri' } });
+    fireEvent.change(input, { target: { value: 'db-primary' } });
+    expect(spy.mock.calls.length).toBe(callsBefore);
+
+    await waitFor(
+      () => {
+        expect(screen.getByText('db-primary')).toBeInTheDocument();
+      },
+      { timeout: 1500 },
+    );
+    expect(spy.mock.calls.length).toBe(callsBefore + 1);
+    expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ q: 'db-primary' }));
+  });
 });

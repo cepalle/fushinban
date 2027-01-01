@@ -4,6 +4,7 @@ package docstore
 
 import (
 	"context"
+	"crypto/rand"
 	"slices"
 	"time"
 
@@ -19,11 +20,33 @@ type maintenanceDoc struct {
 	RolledUp       int64     `json:"rolled_up"`
 }
 
-const keptRevisions = 5
+const (
+	keptRevisions     = 5
+	retentionLeaseKey = "docstore:retention"
+	retentionLeaseTTL = 5 * time.Minute
+)
 
-// RunRetentionMaintenance implements store.MaintenanceStore. It works in many short transactions:
-// monitoring goes on in between, and a run that is cut short is finished by the next one.
+// RunRetentionMaintenance implements store.MaintenanceStore. It coordinates cluster-wide via a
+// distributed lease so concurrent HA Brokers never stomp rollups, deletes, or metaMaintenance.
+// It works in many short transactions: monitoring goes on in between, and a run that is cut short
+// is finished by the next one.
 func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.RetentionPolicy) (domain.RetentionStats, error) {
+	holder := s.bus.sender + ":" + rand.Text()
+	if _, held, err := s.AcquireOrRenewLease(ctx, retentionLeaseKey, holder, retentionLeaseTTL); err != nil {
+		return domain.RetentionStats{}, err
+	} else if !held {
+		return s.GetRetentionStats(ctx)
+	}
+	defer func() {
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = s.ReleaseLease(relCtx, retentionLeaseKey, holder) //nolint:errcheck // best-effort release on defer
+	}()
+	renew := func() (bool, error) {
+		_, held, err := s.AcquireOrRenewLease(ctx, retentionLeaseKey, holder, retentionLeaseTTL)
+		return held, err
+	}
+
 	policy = store.NormalizeRetentionPolicy(policy)
 	now := time.Now().UTC()
 	daysAgo := func(days int) time.Time { return now.Add(-time.Duration(days) * 24 * time.Hour) }
@@ -67,11 +90,21 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		func() (int64, error) { return s.pruneRevisions(ctx, history) },
 		func() (int64, error) { return s.pruneState(ctx, policy) },
 	} {
+		if held, rerr := renew(); rerr != nil {
+			return domain.RetentionStats{}, rerr
+		} else if !held {
+			return s.GetRetentionStats(ctx)
+		}
 		n, err := step()
 		pruned += n
 		if err != nil {
 			return domain.RetentionStats{}, err
 		}
+	}
+	if held, rerr := renew(); rerr != nil {
+		return domain.RetentionStats{}, rerr
+	} else if !held {
+		return s.GetRetentionStats(ctx)
 	}
 	err = s.update(ctx, "", func(u *unit) error {
 		return putJSON(u, metaTable, metaMaintenance, "", maintenanceDoc{time.Now().UTC(), currentHour, pruned, rolledUp})

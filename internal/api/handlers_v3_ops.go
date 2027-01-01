@@ -43,7 +43,8 @@ func (s *Server) sendCommand(ctx context.Context, scope *catalog.Scope, actor st
 	if err := s.authorize(ctx, scope, &cmd); err != nil {
 		return err
 	}
-	if claims, _ := ctx.Value(claimsKey).(*Claims); cmd.ForArbiter() && (claims == nil || !isAdminRole(claims.Role)) {
+	norm := cmd.Normalize()
+	if claims, _ := ctx.Value(claimsKey).(*Claims); (norm.ForArbiter() || norm.AboutProgram() || norm.Kind == domain.CmdChangeAttribute || norm.Kind == domain.CmdChangeModifiedAttributes) && (claims == nil || !isAdminRole(claims.Role)) {
 		return errAdminCommand
 	}
 	cmd.Author = actor // always the authenticated user, whatever the command says

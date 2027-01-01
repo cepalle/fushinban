@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/store"
 )
 
@@ -80,6 +81,61 @@ func (s *Store) GetLease(ctx context.Context, key string) (*store.Lease, error) 
 	}
 	cp := existing
 	return &cp, nil
+}
+
+// ListActiveLeases implements store.LeaseLister.
+func (s *Store) ListActiveLeases(ctx context.Context) ([]store.Lease, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	now := time.Now().UTC()
+	var out []store.Lease
+	for _, l := range s.leases {
+		if l.ExpiresAt.After(now) {
+			out = append(out, l)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out, nil
+}
+
+// EnsureMinFencingEpochs implements store.FencingEpochAdvancer.
+func (s *Store) EnsureMinFencingEpochs(ctx context.Context, minLeaderEpoch, minSchedulerEpoch int64) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	now := time.Now().UTC()
+	if minLeaderEpoch > 0 {
+		for _, key := range []string{"arbiter:leader", "__copy_epoch_floor__"} {
+			if cur, ok := s.leases[key]; !ok || cur.Epoch < minLeaderEpoch {
+				cur.Key = key
+				if cur.Holder == "" {
+					cur.Holder = "db-copy"
+				}
+				cur.Epoch = minLeaderEpoch
+				if !cur.ExpiresAt.After(now) {
+					cur.ExpiresAt = now.Add(-time.Second)
+				}
+				s.leases[key] = cur
+			}
+		}
+	}
+	if minSchedulerEpoch > 0 {
+		const floorKey = "__copy_epoch_floor__"
+		if cur, ok := s.brokCursors[floorKey]; !ok || cur.SchedulerEpoch < minSchedulerEpoch {
+			s.brokCursors[floorKey] = store.BrokCursor{
+				SchedulerName:  floorKey,
+				SchedulerEpoch: minSchedulerEpoch,
+				LastSeq:        cur.LastSeq,
+				UpdatedAt:      now,
+			}
+		}
+	}
+	return nil
 }
 
 // --- BrokCursorStore ---
@@ -289,4 +345,75 @@ func (s *Store) SeedCanonicalConfigFiles(ctx context.Context, files []store.Cano
 	s.canonicalConfigs = staged
 	s.canonicalEpochs = make(map[string]int64, len(staged))
 	return true, nil
+}
+
+// ApplyCanonicalConfigBatchFenced implements store.CanonicalConfigBatchStore atomically.
+func (s *Store) ApplyCanonicalConfigBatchFenced(ctx context.Context, leaseKey string, leaseEpoch int64, puts []domain.ConfigFileEntry, deletes []string) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	cleanPuts := make([]store.CanonicalConfigFile, len(puts))
+	for i, p := range puts {
+		path := strings.TrimSpace(p.Path)
+		if path == "" {
+			return store.ErrValidation
+		}
+		sum := p.SHA256
+		if sum == "" {
+			h := sha256.Sum256([]byte(p.Content))
+			sum = hex.EncodeToString(h[:])
+		}
+		ts := p.UpdatedAt
+		if ts.IsZero() {
+			ts = now
+		}
+		cleanPuts[i] = store.CanonicalConfigFile{
+			Path:      path,
+			Content:   p.Content,
+			SHA256:    sum,
+			UpdatedAt: ts,
+		}
+	}
+	cleanDeletes := make([]string, len(deletes))
+	for i, d := range deletes {
+		path := strings.TrimSpace(d)
+		if path == "" {
+			return store.ErrValidation
+		}
+		cleanDeletes[i] = path
+	}
+
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if leaseKey != "" {
+		if err := s.verifyLeaseLocked(leaseKey, leaseEpoch, now); err != nil {
+			return err
+		}
+	}
+	// Pre-check stale epoch across every target path before mutating anything.
+	for _, p := range cleanPuts {
+		if existingEpoch := s.canonicalEpochs[p.Path]; existingEpoch > 0 && existingEpoch > leaseEpoch {
+			return store.ErrStaleEpoch
+		}
+	}
+	for _, p := range cleanDeletes {
+		if existingEpoch := s.canonicalEpochs[p]; existingEpoch > 0 && existingEpoch > leaseEpoch {
+			return store.ErrStaleEpoch
+		}
+	}
+	for _, p := range cleanDeletes {
+		delete(s.canonicalConfigs, p)
+		delete(s.canonicalEpochs, p)
+	}
+	for _, f := range cleanPuts {
+		if existing, exists := s.canonicalConfigs[f.Path]; exists {
+			f.Version = existing.Version + 1
+		} else {
+			f.Version = 1
+		}
+		s.canonicalConfigs[f.Path] = f
+		s.canonicalEpochs[f.Path] = leaseEpoch
+	}
+	return nil
 }

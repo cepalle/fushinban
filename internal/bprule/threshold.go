@@ -126,7 +126,10 @@ func (n *ThresholdNode) judge(t tally) domain.ServiceState {
 	}
 }
 
-var thresholdHeader = regexp.MustCompile(`(?i)^(-?\d+%?),*(-?\d*%?),*(-?\d*%?) *of:`)
+var (
+	thresholdHeader          = regexp.MustCompile(`(?i)^(-?\d+%?)(?:,(-?\d+%?),(-?\d+%?))? *of:`)
+	malformedThresholdHeader = regexp.MustCompile(`(?i)^-?\d+%?(?:,-?\d*%?)+ *of:`)
+)
 
 // tryParseThresholdHeader reads "N of:" or "A,B,C of:". It leaves the position untouched and
 // returns nil when there is no such header.
@@ -138,6 +141,9 @@ func (p *parser) tryParseThresholdHeader() (*ThresholdNode, error) {
 	}
 	m := thresholdHeader.FindStringSubmatch(rest)
 	if m == nil {
+		if bad := malformedThresholdHeader.FindString(rest); bad != "" {
+			return nil, fmt.Errorf("invalid threshold header %q (expected N of: or A,B,C of:)", bad)
+		}
 		return nil, nil
 	}
 	node := &ThresholdNode{Triple: m[2] != "" && m[3] != ""}

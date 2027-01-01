@@ -127,11 +127,12 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			"-w": {takeArg: true}, "--warning": {rename: "-w", takeArg: true},
 			"-c": {takeArg: true}, "--critical": {rename: "-c", takeArg: true},
 			"-S": {takeArg: false}, "--ssl": {rename: "-S", takeArg: false},
+			"-f": {takeArg: true}, "--onredirect": {rename: "-f", takeArg: true},
 			// Nagios legacy `-k` sends a custom HTTP header, whereas builtin://check_http
 			// uses `-k` for skip-TLS-verify and `--header` for custom HTTP headers.
 			"-k": {rename: "--header", takeArg: true}, "--header": {takeArg: true},
 		}
-		httpDrops := map[string]bool{"-t": true, "--timeout": true, "-f": true, "--onredirect": true}
+		httpDrops := map[string]bool{"-t": true, "--timeout": true}
 		after, conv, warn := rewrite("builtin://check_http", httpSpecs, httpDrops,
 			"Converted legacy `check_http` plugin to pure-Go `builtin://check_http` (legacy `-k` headers mapped to `--header`).")
 		return after, conv, warn
@@ -228,7 +229,7 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			"Converted legacy `check_snmp` plugin to pure-Go SNMPv1/v2c/v3 `builtin://check_snmp`.")
 
 	case "check_nrpe":
-		after, conv, warn := rewrite("builtin://check_nrpe", map[string]flagSpec{
+		return rewrite("builtin://check_nrpe", map[string]flagSpec{
 			"-H": {takeArg: true}, "--host": {rename: "-H", takeArg: true},
 			"-p": {takeArg: true}, "--port": {rename: "-p", takeArg: true},
 			"-c": {takeArg: true}, "--command": {rename: "-c", takeArg: true},
@@ -236,13 +237,10 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			"-n": {takeArg: false}, "--no-ssl": {rename: "-n", takeArg: false},
 			"-S": {takeArg: false},
 			"-k": {takeArg: false},
-		}, map[string]bool{"-t": true, "--timeout": true, "-2": false, "-3": false},
-			"Converted legacy `check_nrpe` plugin to pure-Go binary NRPE v2 `builtin://check_nrpe`.")
-		if conv != nil && hasPluginFlag(args, "-3", "", false) {
-			warn = mergeMigrationWarning(warn, objLabel, trimmed, after,
-				"Dropped `-3` (NRPE v3) on legacy `check_nrpe`: pure-Go `builtin://check_nrpe` uses binary NRPE v2; verify the target daemon accepts NRPE v2 or keep external `check_nrpe`.")
-		}
-		return after, conv, warn
+			"-2": {takeArg: false},
+			"-3": {takeArg: false},
+		}, map[string]bool{"-t": true, "--timeout": true},
+			"Converted legacy `check_nrpe` plugin to pure-Go binary NRPE v2/v3 `builtin://check_nrpe`.")
 
 	case "check_ssl_cert":
 		return rewrite("builtin://check_tls", map[string]flagSpec{
@@ -456,23 +454,6 @@ func formatCommandArgs(args []string) string {
 		}
 	}
 	return strings.Join(parts, " ")
-}
-
-func hasPluginFlag(args []string, shortFlag, longFlag string, takesArg bool) bool {
-	for _, tok := range args {
-		if tok == shortFlag || (longFlag != "" && tok == longFlag) {
-			return true
-		}
-		if takesArg {
-			if shortFlag != "" && len(tok) > len(shortFlag) && strings.HasPrefix(tok, shortFlag) {
-				return true
-			}
-			if longFlag != "" && strings.HasPrefix(tok, longFlag+"=") {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func mergeMigrationWarning(existing *MigrationItem, objLabel, before, after, msg string) *MigrationItem {

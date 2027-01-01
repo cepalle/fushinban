@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
@@ -81,13 +82,42 @@ func scaledOnce(limit int) func() int {
 
 const (
 	maxInternLen     = 128  // intern short repeated config tokens; clone longer values
-	maxInternEntries = 8192 // cap per-file interner table size
+	maxInternEntries = 8192 // cap per-worker interner table size
 )
+
+// commonConfigTokens holds immutable, process-wide interned strings for frequent
+// Nagios/Shinken block types, directive keys, and common values so parallel file loads
+// share a single backing string with zero lock contention.
+var commonConfigTokens = func() map[string]string {
+	toks := []string{
+		"host", "service", "command", "contact", "contactgroup", "hostgroup",
+		"servicegroup", "timeperiod", "realm", "hostdependency", "servicedependency",
+		"hostescalation", "serviceescalation", "escalation", "hostextinfo", "serviceextinfo",
+		"host_name", "service_description", "use", "name", "register", "alias", "address",
+		"display_name", "parents", "hostgroups", "hostgroup_name", "servicegroups",
+		"servicegroup_name", "check_command", "check_period", "check_interval",
+		"normal_check_interval", "retry_interval", "retry_check_interval", "max_check_attempts",
+		"active_checks_enabled", "passive_checks_enabled", "notifications_enabled",
+		"notification_interval", "notification_period", "notification_options",
+		"first_notification_delay", "contacts", "contact_groups", "contactgroups",
+		"flap_detection_enabled", "flap_detection_options", "stalking_options",
+		"business_impact", "realm", "event_handler", "event_handler_enabled",
+		"process_perf_data", "retain_status_information", "retain_nonstatus_information",
+		"command_name", "command_line", "timeperiod_name", "contact_name", "members",
+		"0", "1", "2", "3", "5", "10", "15", "30", "60", "24x7", "All",
+		"generic-host", "generic-service", "d,u,r", "w,u,c,r", "w,c,u,r",
+	}
+	m := make(map[string]string, len(toks))
+	for _, t := range toks {
+		m[t] = t
+	}
+	return m
+}()
 
 // stringInterner deduplicates short repeated tokens (directive keys, template names,
 // period names, common values) and detaches all returned strings from raw .cfg file
-// buffers so up-to-16 MiB file contents become immediately eligible for GC after parse.
-// Each parseContentDecoded call owns its own interner (zero lock contention in parallel loads).
+// buffers so large file contents become immediately eligible for GC after parse.
+// Each parser worker owns one interner reused across files (zero lock contention).
 type stringInterner struct {
 	pool map[string]string
 }
@@ -104,6 +134,9 @@ func (si *stringInterner) intern(s string) string {
 	}
 	if len(s) > maxInternLen {
 		return strings.Clone(s)
+	}
+	if v, ok := commonConfigTokens[s]; ok {
+		return v
 	}
 	if v, ok := si.pool[s]; ok {
 		return v
@@ -155,9 +188,10 @@ func ParseFiles(files map[string]string) (*RawConfig, error) {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	intern := newStringInterner()
 	for _, name := range names {
 		rc.Files = append(rc.Files, name)
-		if err := parseContent(name, files[name], rc, func(k, v string) {
+		if err := parseContentWithInterner(name, files[name], rc, intern, func(k, v string) {
 			recordGlobalSetting(rc, k, v)
 		}); err != nil {
 			return nil, err
@@ -609,7 +643,7 @@ func loadFilesParallel(root *os.Root, rootCanonical string, jobs []includeJob, r
 		includes []includeDirective
 	}
 
-	parseOne := func(j includeJob) (*parsedFile, error) {
+	parseOne := func(j includeJob, intern *stringInterner) (*parsedFile, error) {
 		data, err := readRootFile(root, rootCanonical, j.path)
 		if err != nil {
 			if j.isResource {
@@ -623,7 +657,7 @@ func loadFilesParallel(root *os.Root, rootCanonical string, jobs []includeJob, r
 		}
 		baseDir := filepath.Dir(j.path)
 		var nested []includeDirective
-		if err := parseContentDecoded(j.path, textenc.DecodeBytes(data), sub, func(k, v string) {
+		if err := parseContentDecoded(j.path, textenc.DecodeBytes(data), sub, intern, func(k, v string) {
 			recordGlobalSetting(sub, k, v)
 			lk := strings.ToLower(strings.TrimSpace(k))
 			if lk == "cfg_file" || lk == "cfg_dir" || lk == "resource_file" {
@@ -641,8 +675,9 @@ func loadFilesParallel(root *os.Root, rootCanonical string, jobs []includeJob, r
 
 	results := make([]*parsedFile, len(jobs))
 	if len(jobs) < 4 {
+		intern := newStringInterner()
 		for i, j := range jobs {
-			pf, err := parseOne(j)
+			pf, err := parseOne(j, intern)
 			if err != nil {
 				return err
 			}
@@ -650,19 +685,22 @@ func loadFilesParallel(root *os.Root, rootCanonical string, jobs []includeJob, r
 		}
 	} else {
 		var g errgroup.Group
-		limit := max(runtime.GOMAXPROCS(0)*2, 4)
-		g.SetLimit(limit)
-
-		for i, j := range jobs {
-			idx := i
-			job := j
+		workers := min(len(jobs), max(runtime.GOMAXPROCS(0)*2, 4))
+		var nextIdx atomic.Int64
+		for range workers {
 			g.Go(func() error {
-				pf, err := parseOne(job)
-				if err != nil {
-					return err
+				intern := newStringInterner()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(jobs) {
+						return nil
+					}
+					pf, err := parseOne(jobs[idx], intern)
+					if err != nil {
+						return err
+					}
+					results[idx] = pf
 				}
-				results[idx] = pf
-				return nil
 			})
 		}
 		if err := g.Wait(); err != nil {
@@ -704,12 +742,16 @@ func loadFilesParallel(root *os.Root, rootCanonical string, jobs []includeJob, r
 }
 
 func parseContent(file, content string, rc *RawConfig, onGlobal func(k, v string)) error {
+	return parseContentWithInterner(file, content, rc, newStringInterner(), onGlobal)
+}
+
+func parseContentWithInterner(file, content string, rc *RawConfig, intern *stringInterner, onGlobal func(k, v string)) error {
 	content = textenc.SanitizeUTF8(content)
 	if strings.ContainsRune(content, '\r') {
 		content = strings.ReplaceAll(content, "\r\n", "\n")
 		content = strings.ReplaceAll(content, "\r", "\n")
 	}
-	return parseContentDecoded(file, content, rc, onGlobal)
+	return parseContentDecoded(file, content, rc, intern, onGlobal)
 }
 
 func appendRawBlock(rc *RawConfig, cur *RawBlock) error {
@@ -720,8 +762,10 @@ func appendRawBlock(rc *RawConfig, cur *RawBlock) error {
 	return nil
 }
 
-func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v string)) error {
-	intern := newStringInterner()
+func parseContentDecoded(file, content string, rc *RawConfig, intern *stringInterner, onGlobal func(k, v string)) error {
+	if intern == nil {
+		intern = newStringInterner()
+	}
 	var cur *RawBlock
 	var pendingDefineType string
 	var pendingDefineLine int

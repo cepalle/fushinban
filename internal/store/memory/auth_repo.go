@@ -237,6 +237,28 @@ func (s *Store) BumpUserTokenVersion(ctx context.Context, userID int64) error {
 	return store.ErrNotFound
 }
 
+// SetUserTokenVersion implements store.UserTokenVersionSetter.
+func (s *Store) SetUserTokenVersion(ctx context.Context, userID, version int64) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	if version < 1 {
+		return store.ErrValidation
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
+	for uname, u := range s.users {
+		if u.ID == userID {
+			u.TokenVersion = version
+			u.UpdatedAt = time.Now().UTC()
+			s.users[uname] = u
+			s.changed(KindUser, uname)
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
 func (s *Store) GetUserByOIDC(ctx context.Context, issuer, subject string) (*store.User, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err

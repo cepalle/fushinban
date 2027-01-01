@@ -130,6 +130,8 @@ func New(opts Options) (*Daemon, error) {
 		return nil, fmt.Errorf("reactionner rpc tls client: %w", err)
 	}
 
+	ldg := newLedger(opts.Clock)
+	ldg.logger = logger
 	return &Daemon{
 		opts:      opts,
 		clk:       opts.Clock,
@@ -139,7 +141,7 @@ func New(opts Options) (*Daemon, error) {
 		startedAt: opts.Clock.Now(),
 
 		instanceID: uuid.New().String(),
-		ledger:     newLedger(opts.Clock),
+		ledger:     ldg,
 	}, nil
 }
 
@@ -271,44 +273,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 // CheckinOnce performs one outbound check-in against configured Arbiters so a passive
 // DMZ Reactionner pulls Scheduler endpoints without exposing any inbound listener.
 func (d *Daemon) CheckinOnce(ctx context.Context) error {
-	if len(d.opts.ArbiterURLs) == 0 {
-		return nil
-	}
-	info := d.Info()
-	req := rpc.SatelliteCheckinRequest{Info: info, ConfigHash: info.ConfigHash}
-	var lastErr error
-	for _, arbURL := range d.opts.ArbiterURLs {
-		resp, err := d.client.CheckinSatellite(ctx, arbURL, req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if resp.Config != nil {
-			_ = d.ApplyConfig(*resp.Config)
-		}
-		return nil
-	}
-	return lastErr
+	return satellite.CheckinOnce(ctx, d.client, d.opts.ArbiterURLs, d.Info(), d.ApplyConfig)
 }
 
 func (d *Daemon) runPassiveCheckinLoop(ctx context.Context) {
-	if err := d.CheckinOnce(ctx); err != nil && ctx.Err() == nil {
-		d.logger.Debug("initial passive reactionner checkin failed", "err", err)
-	}
-	ticker := time.NewTicker(d.opts.CheckinInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			if err := d.CheckinOnce(cCtx); err != nil && ctx.Err() == nil {
-				d.logger.Debug("passive reactionner checkin failed", "err", err)
-			}
-			cancel()
-		}
-	}
+	satellite.RunPassiveCheckinLoop(ctx, d.opts.CheckinInterval, d.CheckinOnce, d.logger, "reactionner")
 }
 
 // returnUnsent gives an alert back to its Scheduler, which hands it to another Reactionner.
@@ -489,16 +458,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 
 // ApplyConfig applies a pushed or pulled PushConfigRequest with leader-epoch monotonicity.
 func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) bool {
-	maxSchedEpoch := req.SchedulerEpoch
-	activeURLs := make(map[string]bool, len(req.Peers.Schedulers))
-	for _, s := range req.Peers.Schedulers {
-		if s.SchedulerEpoch > maxSchedEpoch {
-			maxSchedEpoch = s.SchedulerEpoch
-		}
-		if req.Active && s.Active {
-			activeURLs[s.BaseURL()] = true
-		}
-	}
+	maxSchedEpoch, activeURLs := satellite.ExtractActiveSchedulerTargets(req)
 
 	d.mu.Lock()
 	curLeader := d.leaderEpoch.Load()
@@ -517,12 +477,7 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) bool {
 	hub := d.flusher.Load()
 	d.mu.Unlock()
 	if hub != nil {
-		d.pruneMu.Lock()
-		if gen >= d.prunedGen {
-			d.prunedGen = gen
-			hub.prune(activeURLs)
-		}
-		d.pruneMu.Unlock()
+		satellite.PruneIfLatest(&d.pruneMu, &d.prunedGen, gen, hub.prune, activeURLs)
 	}
 	return true
 }

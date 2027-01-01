@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/store"
 	"github.com/cepalle/fushinban/internal/textenc"
 )
@@ -100,6 +101,68 @@ func (s *Store) GetLease(ctx context.Context, key string) (*store.Lease, error) 
 		return nil, mapPGError(err)
 	}
 	return &lease, nil
+}
+
+// ListActiveLeases implements store.LeaseLister.
+func (s *Store) ListActiveLeases(ctx context.Context) ([]store.Lease, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT lease_key, holder, epoch, expires_at
+		FROM ha_leases
+		WHERE expires_at > NOW()
+		ORDER BY lease_key ASC
+	`)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer rows.Close()
+	var out []store.Lease
+	for rows.Next() {
+		var l store.Lease
+		if err := rows.Scan(&l.Key, &l.Holder, &l.Epoch, &l.ExpiresAt); err != nil {
+			return nil, mapPGError(err)
+		}
+		out = append(out, l)
+	}
+	return out, mapPGError(rows.Err())
+}
+
+// EnsureMinFencingEpochs implements store.FencingEpochAdvancer.
+func (s *Store) EnsureMinFencingEpochs(ctx context.Context, minLeaderEpoch, minSchedulerEpoch int64) error {
+	if minLeaderEpoch <= 0 && minSchedulerEpoch <= 0 {
+		return nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return mapPGError(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if minLeaderEpoch > 0 {
+		for _, key := range []string{"arbiter:leader", "__copy_epoch_floor__"} {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO ha_leases (lease_key, holder, epoch, expires_at, updated_at)
+				VALUES ($1, 'db-copy', $2, NOW() - INTERVAL '1 second', NOW())
+				ON CONFLICT (lease_key) DO UPDATE SET
+					epoch = GREATEST(ha_leases.epoch, EXCLUDED.epoch),
+					updated_at = NOW()
+				WHERE ha_leases.epoch < EXCLUDED.epoch
+			`, key, minLeaderEpoch); err != nil {
+				return mapPGError(err)
+			}
+		}
+	}
+	if minSchedulerEpoch > 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO brok_cursors (scheduler_name, scheduler_epoch, last_seq, updated_at)
+			VALUES ('__copy_epoch_floor__', $1, 0, NOW())
+			ON CONFLICT (scheduler_name) DO UPDATE SET
+				scheduler_epoch = GREATEST(brok_cursors.scheduler_epoch, EXCLUDED.scheduler_epoch),
+				updated_at = NOW()
+			WHERE brok_cursors.scheduler_epoch < EXCLUDED.scheduler_epoch
+		`, minSchedulerEpoch); err != nil {
+			return mapPGError(err)
+		}
+	}
+	return mapPGError(tx.Commit(ctx))
 }
 
 // --- BrokCursorStore ---
@@ -433,4 +496,142 @@ func (s *Store) SeedCanonicalConfigFiles(ctx context.Context, files []store.Cano
 		return false, err
 	}
 	return true, nil
+}
+
+// ApplyCanonicalConfigBatchFenced implements store.CanonicalConfigBatchStore atomically in one transaction.
+func (s *Store) ApplyCanonicalConfigBatchFenced(ctx context.Context, leaseKey string, leaseEpoch int64, puts []domain.ConfigFileEntry, deletes []string) error {
+	pg := textenc.SanitizeUTF8
+	now := time.Now().UTC()
+
+	type preparedPut struct {
+		path      string
+		content   string
+		enc       string
+		sha       string
+		updatedAt time.Time
+	}
+	cleanPuts := make([]preparedPut, len(puts))
+	allPathsSet := make(map[string]struct{}, len(puts)+len(deletes))
+	for i, p := range puts {
+		path := pg(strings.TrimSpace(p.Path))
+		if path == "" {
+			return store.ErrValidation
+		}
+		content := pg(p.Content)
+		sum := p.SHA256
+		if sum == "" {
+			h := sha256.Sum256([]byte(content))
+			sum = hex.EncodeToString(h[:])
+		}
+		encContent, err := s.crypto.EncryptWithAAD(content, canonicalContentAAD(path))
+		if err != nil {
+			return err
+		}
+		ts := p.UpdatedAt
+		if ts.IsZero() {
+			ts = now
+		}
+		cleanPuts[i] = preparedPut{path: path, content: content, enc: encContent, sha: sum, updatedAt: ts}
+		allPathsSet[path] = struct{}{}
+	}
+	cleanDeletes := make([]string, len(deletes))
+	for i, d := range deletes {
+		path := pg(strings.TrimSpace(d))
+		if path == "" {
+			return store.ErrValidation
+		}
+		cleanDeletes[i] = path
+		allPathsSet[path] = struct{}{}
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return mapPGError(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if leaseKey != "" {
+		if err := verifyLeaseForShareTx(ctx, tx, leaseKey, leaseEpoch); err != nil {
+			return err
+		}
+	}
+
+	if len(allPathsSet) > 0 {
+		allPaths := make([]string, 0, len(allPathsSet))
+		for p := range allPathsSet {
+			allPaths = append(allPaths, p)
+		}
+		sort.Strings(allPaths)
+
+		rows, err := tx.Query(ctx, `
+			SELECT path, leader_epoch
+			FROM canonical_config_files
+			WHERE path = ANY($1::text[])
+			ORDER BY path ASC
+			FOR UPDATE
+		`, allPaths)
+		if err != nil {
+			return mapPGError(err)
+		}
+		for rows.Next() {
+			var (
+				path        string
+				actualEpoch int64
+			)
+			if err := rows.Scan(&path, &actualEpoch); err != nil {
+				rows.Close()
+				return mapPGError(err)
+			}
+			if actualEpoch > 0 && actualEpoch > leaseEpoch {
+				rows.Close()
+				return store.ErrStaleEpoch
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return mapPGError(err)
+		}
+		rows.Close()
+	}
+
+	if len(cleanDeletes) > 0 {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM canonical_config_files
+			WHERE path = ANY($1::text[]) AND (leader_epoch <= $2 OR leader_epoch = 0)
+		`, cleanDeletes, leaseEpoch); err != nil {
+			return mapPGError(err)
+		}
+	}
+	if len(cleanPuts) > 0 {
+		batch := &pgx.Batch{}
+		for _, p := range cleanPuts {
+			batch.Queue(`
+				INSERT INTO canonical_config_files (path, content, sha256, version, updated_by, updated_at, leader_epoch)
+				VALUES ($1, $2, $3, 1, '', $4, $5)
+				ON CONFLICT (path) DO UPDATE SET
+					content = EXCLUDED.content,
+					sha256 = EXCLUDED.sha256,
+					version = canonical_config_files.version + 1,
+					updated_at = EXCLUDED.updated_at,
+					leader_epoch = EXCLUDED.leader_epoch
+				WHERE canonical_config_files.leader_epoch <= EXCLUDED.leader_epoch OR canonical_config_files.leader_epoch = 0
+			`, p.path, p.enc, p.sha, p.updatedAt, leaseEpoch)
+		}
+		br := tx.SendBatch(ctx, batch)
+		for range cleanPuts {
+			tag, execErr := br.Exec()
+			if execErr != nil {
+				_ = br.Close()
+				return mapPGError(execErr)
+			}
+			if tag.RowsAffected() == 0 {
+				_ = br.Close()
+				return store.ErrStaleEpoch
+			}
+		}
+		if err := br.Close(); err != nil {
+			return mapPGError(err)
+		}
+	}
+	return mapPGError(tx.Commit(ctx))
 }

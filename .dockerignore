@@ -6,6 +6,8 @@ web/e2e/
 web/test-results/
 web/playwright-report/
 web/src/__tests__/
+web/src/**/*.test.ts
+web/src/**/*.test.tsx
 site/
 .agents/
 deploy/

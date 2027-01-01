@@ -83,6 +83,20 @@ func overrideRecordKey(k domain.OverrideKey) string {
 	return strings.Join([]string{string(k.Scope), k.HostName, k.ServiceDesc, k.ContactName, string(k.Attribute)}, recordKeySeparator)
 }
 
+func parseOverrideRecordKey(key string) (domain.OverrideKey, error) {
+	parts := strings.Split(key, recordKeySeparator)
+	if len(parts) != 5 {
+		return domain.OverrideKey{}, fmt.Errorf("invalid override key %q", key)
+	}
+	return domain.OverrideKey{
+		Scope:       domain.CommandScope(parts[0]),
+		HostName:    parts[1],
+		ServiceDesc: parts[2],
+		ContactName: parts[3],
+		Attribute:   domain.Attribute(parts[4]),
+	}, nil
+}
+
 // DictionaryKey returns the key of the record of a dictionary.
 func DictionaryKey(id int32) string { return strconv.FormatInt(int64(id), 10) }
 
@@ -160,12 +174,11 @@ func (s *Store) ExportRecord(kind Kind, key string) (raw []byte, exists bool, er
 	case KindComment:
 		return exportFrom(s.comments, key)
 	case KindOverride:
-		for k := range s.overrides {
-			if overrideRecordKey(k) == key {
-				return exportFrom(s.overrides, k)
-			}
+		k, err := parseOverrideRecordKey(key)
+		if err != nil {
+			return nil, false, err
 		}
-		return nil, false, nil
+		return exportFrom(s.overrides, k)
 	case KindUser:
 		u, ok := s.users[key]
 		if !ok {
@@ -255,13 +268,11 @@ func (s *Store) ImportRecord(kind Kind, key string, raw []byte) error {
 	case KindComment:
 		return importInto(s.comments, key, raw)
 	case KindOverride:
-		parts := strings.Split(key, recordKeySeparator)
-		if len(parts) != 5 {
-			return fmt.Errorf("invalid override key %q", key)
+		k, err := parseOverrideRecordKey(key)
+		if err != nil {
+			return err
 		}
-		return importInto(s.overrides, domain.OverrideKey{
-			Scope: domain.CommandScope(parts[0]), HostName: parts[1], ServiceDesc: parts[2], ContactName: parts[3], Attribute: domain.Attribute(parts[4]),
-		}, raw)
+		return importInto(s.overrides, k, raw)
 	case KindUser:
 		if raw == nil {
 			delete(s.users, key)
@@ -483,15 +494,24 @@ func (p HourlyPoint) Improves(prev HourlyPoint) bool {
 // QueryMetric answers a query on one metric from the given measurements, as a store that holds
 // nothing else would.
 func QueryMetric(ctx context.Context, q store.PerfdataQuery, points []domain.PerfdataPoint, hours []HourlyPoint) ([]domain.PerfdataPoint, error) {
-	s := &Store{perfSeries: map[domain.ServiceKey]map[string][]storedPerfPoint{}, perfdataHourly: make(map[hourlyKey]hourlyBucket, len(hours))}
+	sk := domain.ServiceKey{HostName: q.HostName, Description: q.ServiceDesc}
+	s := &Store{
+		perfSeries:     map[domain.ServiceKey]map[string][]storedPerfPoint{},
+		perfdataHourly: map[domain.ServiceKey]map[string]map[time.Time]hourlyBucket{},
+	}
 	series := make([]storedPerfPoint, len(points))
 	for i, p := range points {
 		series[i] = toStoredPerfPoint(p)
 	}
-	s.perfSeries[domain.ServiceKey{HostName: q.HostName, Description: q.ServiceDesc}] = map[string][]storedPerfPoint{q.Metric: series}
-	for _, h := range hours {
-		b := importHourly(h)
-		s.perfdataHourly[hourlyKey{bucket: b.bucket, hostName: b.hostName, serviceDesc: b.serviceDesc, metric: b.metric}] = b
+	s.perfSeries[sk] = map[string][]storedPerfPoint{q.Metric: series}
+	if len(hours) > 0 {
+		byBucket := make(map[time.Time]hourlyBucket, len(hours))
+		for _, h := range hours {
+			b := importHourly(h)
+			byBucket[b.bucket] = b
+		}
+		s.perfdataHourly[sk] = map[string]map[time.Time]hourlyBucket{q.Metric: byBucket}
+		s.perfdataHourlyCount = int64(len(byBucket))
 	}
 	return s.QueryPerfdata(ctx, q)
 }

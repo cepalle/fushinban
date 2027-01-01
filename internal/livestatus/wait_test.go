@@ -4,12 +4,23 @@ package livestatus
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
 )
+
+type countingGetHostStore struct {
+	QueryStore
+	gets atomic.Int32
+}
+
+func (c *countingGetHostStore) GetHost(ctx context.Context, name string) (*domain.HostStatus, error) {
+	c.gets.Add(1)
+	return c.QueryStore.GetHost(ctx, name)
+}
 
 func TestWaitCondition(t *testing.T) {
 	const web02 = "GET hosts\nColumns: state\nFilter: name = web-02\nWaitObject: web-02\n"
@@ -39,5 +50,42 @@ func TestWaitCondition(t *testing.T) {
 	}
 	if _, err := Execute(t.Context(), newConfiguredStore(t), "GET hosts\nWaitTrigger: bogus\n"); StatusCode(err) != 400 {
 		t.Errorf("an unknown WaitTrigger: %v", err)
+	}
+}
+
+func TestWaitValidatesColumnsAndCapsPollsAndConcurrency(t *testing.T) {
+	st := newConfiguredStore(t)
+
+	// 1. Unknown WaitCondition column rejected with 400.
+	if _, err := Execute(t.Context(), st, "GET hosts\nWaitObject: web-02\nWaitCondition: bogus_col = 1\nWaitTimeout: 100\n"); StatusCode(err) != 400 {
+		t.Fatalf("expected 400 for unknown WaitCondition column on host, got %d (%v)", StatusCode(err), err)
+	}
+	if _, err := Execute(t.Context(), st, "GET hosts\nWaitObject: web-01;HTTP\nWaitCondition: nonexistent_svc_col = 1\nWaitTimeout: 100\n"); StatusCode(err) != 400 {
+		t.Fatalf("expected 400 for unknown WaitCondition column on service, got %d (%v)", StatusCode(err), err)
+	}
+
+	// 2. Poll backoff reduces DB polls over a 10s wait well below 100ms polling (<=25 polls instead of 100).
+	synctest.Test(t, func(t *testing.T) {
+		cs := &countingGetHostStore{QueryStore: st}
+		_, err := Execute(t.Context(), cs, "GET hosts\nColumns: state\nFilter: name = web-02\nWaitObject: web-02\nWaitCondition: state = 9\nWaitTimeout: 10000\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cs.gets.Load(); got > 25 {
+			t.Fatalf("expected <= 25 polls over 10s with 250ms->500ms backoff, got %d", got)
+		}
+	})
+
+	// 3. Concurrency cap returns 429 when waitSem is saturated.
+	for range cap(waitSem) {
+		waitSem <- struct{}{}
+	}
+	defer func() {
+		for range cap(waitSem) {
+			<-waitSem
+		}
+	}()
+	if _, err := Execute(t.Context(), st, "GET hosts\nWaitObject: web-02\nWaitCondition: state = 2\nWaitTimeout: 100\n"); StatusCode(err) != 429 {
+		t.Fatalf("expected 429 when concurrent wait limit reached, got %d (%v)", StatusCode(err), err)
 	}
 }

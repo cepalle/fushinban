@@ -748,4 +748,57 @@ func TestClone_ReflectionCompleteness(t *testing.T) {
 	var svc Service
 	populateReflectValue(reflect.ValueOf(&svc).Elem())
 	check("Service", svc, svc.Clone())
+
+	var chkReq CheckRequest
+	populateReflectValue(reflect.ValueOf(&chkReq).Elem())
+	check("CheckRequest", chkReq, chkReq.Clone())
+
+	var notifReq NotificationRequest
+	populateReflectValue(reflect.ValueOf(&notifReq).Elem())
+	check("NotificationRequest", notifReq, notifReq.Clone())
+
+	var outbox OutboxEntry
+	populateReflectValue(reflect.ValueOf(&outbox).Elem())
+	check("OutboxEntry", outbox, outbox.Clone())
+
+	var objOpts ObjectOptions
+	populateReflectValue(reflect.ValueOf(&objOpts).Elem())
+	check("ObjectOptions", objOpts, objOpts.Clone())
+}
+
+func TestClone_EnvMapIsolation(t *testing.T) {
+	cr := CheckRequest{
+		ID:          "chk-1",
+		CommandArgs: []string{"check_http", "-H", "web-1"},
+		Env:         map[string]string{"NAGIOS_HOSTNAME": "web-1"},
+	}
+	crClone := cr.Clone()
+	crClone.Env["NAGIOS_HOSTNAME"] = "mutated"
+	crClone.Env["EXTRA"] = "injected"
+	if cr.Env["NAGIOS_HOSTNAME"] != "web-1" || len(cr.Env) != 1 {
+		t.Fatalf("CheckRequest.Clone mutated original Env: %+v", cr.Env)
+	}
+
+	nr := NotificationRequest{
+		ID:          "notif-1",
+		CommandArgs: []string{"notify_smtp"},
+		Env:         map[string]string{"NAGIOS_CONTACTNAME": "alice"},
+	}
+	nrClone := nr.Clone()
+	nrClone.Env["NAGIOS_CONTACTNAME"] = "mutated"
+	nrClone.Env["EXTRA"] = "injected"
+	if nr.Env["NAGIOS_CONTACTNAME"] != "alice" || len(nr.Env) != 1 {
+		t.Fatalf("NotificationRequest.Clone mutated original Env: %+v", nr.Env)
+	}
+
+	oe := OutboxEntry{
+		ID:      "ob-1",
+		Request: nr,
+	}
+	oeClone := oe.Clone()
+	oeClone.Request.Env["NAGIOS_CONTACTNAME"] = "mutated"
+	oeClone.Request.Env["EXTRA"] = "injected"
+	if oe.Request.Env["NAGIOS_CONTACTNAME"] != "alice" || len(oe.Request.Env) != 1 {
+		t.Fatalf("OutboxEntry.Clone mutated original Request.Env: %+v", oe.Request.Env)
+	}
 }

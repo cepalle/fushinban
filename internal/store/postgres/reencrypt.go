@@ -18,54 +18,63 @@ import (
 // to be listed in encryptedColumns: db-encrypt and the check at startup know no others.
 type encryptedColumn struct {
 	table, column string
-	// key is the primary key, a number unless textKey.
-	key     string
-	textKey bool
-	json    bool
+	// key is the primary key, a number unless textKey. When key2 is non-empty, (key, key2)
+	// forms a composite text primary key (e.g. service_states (host_name, description)).
+	key, key2 string
+	textKey   bool
+	json      bool
 	// context are the columns that aad needs, apart from the key. aad is what the value is bound to.
 	context []string
-	aad     func(key string, context []string) string
+	aad     func(key, key2 string, context []string) string
+	// legacyUnbound enables decrypting legacy enc:v2: rows that were encrypted before AAD binding
+	// was added, upgrading them transparently to bound AAD during ReencryptAll.
+	legacyUnbound bool
 	// outputs tells that encryption is an option of its own: see FUSHINBAN_DB_ENCRYPT_OUTPUTS.
 	outputs bool
 	log     bool // grows with time
 }
 
-func boundToKey(table, column string) func(string, []string) string {
-	return func(key string, _ []string) string { return table + "|" + key + "|" + column }
+func boundToKey(table, column string) func(string, string, []string) string {
+	return func(key, _ string, _ []string) string { return table + "|" + key + "|" + column }
 }
 
-func unbound(string, []string) string { return "" }
+func boundToCompositeKey(table, column string) func(string, string, []string) string {
+	return func(k1, k2 string, _ []string) string { return table + "|" + k1 + "|" + k2 + "|" + column }
+}
 
 var encryptedColumns = []encryptedColumn{
 	{table: "canonical_config_files", column: "content", key: "path", textKey: true, aad: boundToKey("canonical_config_files", "content")},
-	{table: "config_revisions", column: "content", key: "id", aad: unbound},
-	{table: "config_revisions", column: "previous_content", key: "id", aad: unbound},
+	{table: "config_revisions", column: "content", key: "id", aad: boundToKey("config_revisions", "content"), legacyUnbound: true},
+	{table: "config_revisions", column: "previous_content", key: "id", aad: boundToKey("config_revisions", "previous_content"), legacyUnbound: true},
 	{table: "comments", column: "content", key: "id", textKey: true, aad: boundToKey("comments", "content")},
 	{table: "acknowledgements", column: "comment", key: "id", textKey: true, aad: boundToKey("acknowledgements", "comment")},
 	{table: "downtimes", column: "comment", key: "id", textKey: true, aad: boundToKey("downtimes", "comment")},
 	{table: "contact_downtimes", column: "comment", key: "id", textKey: true, aad: boundToKey("contact_downtimes", "comment")},
-	{table: "discovery_runs", column: "generated_cfg", key: "id", textKey: true, aad: unbound},
-	{table: "discovery_runs", column: "results", key: "id", textKey: true, json: true, aad: unbound},
-	{table: "audit_log", column: "details", key: "id", json: true, log: true, aad: unbound},
+	{table: "host_states", column: "ack_comment", key: "name", textKey: true, aad: boundToKey("host_states", "ack_comment")},
+	{table: "service_states", column: "ack_comment", key: "host_name", key2: "description", textKey: true, aad: boundToCompositeKey("service_states", "ack_comment")},
+	{table: "oidc_states", column: "code_verifier", key: "state", textKey: true, aad: boundToKey("oidc_states", "code_verifier")},
+	{table: "discovery_runs", column: "generated_cfg", key: "id", textKey: true, aad: boundToKey("discovery_runs", "generated_cfg"), legacyUnbound: true},
+	{table: "discovery_runs", column: "results", key: "id", textKey: true, json: true, aad: boundToKey("discovery_runs", "results"), legacyUnbound: true},
+	{table: "audit_log", column: "details", key: "id", json: true, log: true, aad: boundToKey("audit_log", "details"), legacyUnbound: true},
 	{table: "config_drafts", column: "changes_json", key: "id", textKey: true, json: true, aad: boundToKey("config_drafts", "changes_json")},
 	{table: "collector_runs", column: "details_json", key: "id", textKey: true, json: true, aad: boundToKey("collector_runs", "details")},
 	{
 		table: "config_snapshots", column: "raw_summary", key: "id", json: true, context: []string{"hash"},
-		aad: func(_ string, c []string) string { return "config_snapshots|" + c[0] + "|raw_summary" },
+		aad: func(_, _ string, c []string) string { return "config_snapshots|" + c[0] + "|raw_summary" },
 	},
 	{
 		table: "state_history", column: "output", key: "id", context: []string{"host_name", "service_desc"}, outputs: true, log: true,
-		aad: func(_ string, c []string) string { return "state_history|" + c[0] + "|" + c[1] + "|output" },
+		aad: func(_, _ string, c []string) string { return "state_history|" + c[0] + "|" + c[1] + "|output" },
 	},
 }
 
 // isEncrypted is the SQL condition that finds the encrypted values of the column.
 func (c encryptedColumn) isEncrypted() string {
-	value := c.column
 	if c.json {
-		value = c.column + "->>'_enc'"
+		return fmt.Sprintf("(jsonb_typeof(%s) = 'object' AND %s ? '_enc' AND (%s - '_enc') = '{}'::jsonb AND (%s->>'_enc' LIKE 'enc:v1:%%' OR %s->>'_enc' LIKE 'enc:v2:%%'))",
+			c.column, c.column, c.column, c.column, c.column)
 	}
-	return fmt.Sprintf("(%s LIKE 'enc:v1:%%' OR %s LIKE 'enc:v2:%%')", value, value)
+	return fmt.Sprintf("(%s LIKE 'enc:v1:%%' OR %s LIKE 'enc:v2:%%')", c.column, c.column)
 }
 
 // verifyEncryptionConfigured refuses to open a PostgreSQL database that already
@@ -122,8 +131,16 @@ func (s *Store) ReencryptAll(ctx context.Context) (int64, error) {
 
 type encryptedRow struct {
 	key     string
+	key2    string
 	context []string
 	value   string
+}
+
+func (r encryptedRow) label() string {
+	if r.key2 != "" {
+		return r.key + "/" + r.key2
+	}
+	return r.key
 }
 
 func (s *Store) reencryptColumn(ctx context.Context, c encryptedColumn) (updated int64, unreadable []string, err error) {
@@ -131,7 +148,13 @@ func (s *Store) reencryptColumn(ctx context.Context, c encryptedColumn) (updated
 	if c.textKey {
 		keyType = "text"
 	}
-	selected := fmt.Sprintf("SELECT %s::text, %s::text", c.key, c.column)
+	composite := c.key2 != ""
+	var selected string
+	if composite {
+		selected = fmt.Sprintf("SELECT %s::text, %s::text, %s::text", c.key, c.key2, c.column)
+	} else {
+		selected = fmt.Sprintf("SELECT %s::text, %s::text", c.key, c.column)
+	}
 	for _, name := range c.context {
 		selected += ", " + name
 	}
@@ -140,14 +163,28 @@ func (s *Store) reencryptColumn(ctx context.Context, c encryptedColumn) (updated
 	if c.outputs && !s.encryptOutputs {
 		filter = " AND " + c.isEncrypted()
 	}
-	// The table is named in ORDER BY because the key alone would mean the text that is selected.
-	first := fmt.Sprintf("%s WHERE TRUE%s ORDER BY %s.%s LIMIT %d", selected, filter, c.table, c.key, reencryptBatch)
-	next := fmt.Sprintf("%s WHERE %s > $1::text::%s%s ORDER BY %s.%s LIMIT %d", selected, c.key, keyType, filter, c.table, c.key, reencryptBatch)
-	one := fmt.Sprintf("%s WHERE %s = $1::text::%s", selected, c.key, keyType)
+
+	var first, next, one string
+	if composite {
+		orderBy := fmt.Sprintf("ORDER BY %s.%s, %s.%s", c.table, c.key, c.table, c.key2)
+		first = fmt.Sprintf("%s WHERE TRUE%s %s LIMIT %d", selected, filter, orderBy, reencryptBatch)
+		next = fmt.Sprintf("%s WHERE (%s, %s) > ($1::text, $2::text)%s %s LIMIT %d", selected, c.key, c.key2, filter, orderBy, reencryptBatch)
+		one = fmt.Sprintf("%s WHERE %s = $1::text AND %s = $2::text", selected, c.key, c.key2)
+	} else {
+		// The table is named in ORDER BY because the key alone would mean the text that is selected.
+		first = fmt.Sprintf("%s WHERE TRUE%s ORDER BY %s.%s LIMIT %d", selected, filter, c.table, c.key, reencryptBatch)
+		next = fmt.Sprintf("%s WHERE %s > $1::text::%s%s ORDER BY %s.%s LIMIT %d", selected, c.key, keyType, filter, c.table, c.key, reencryptBatch)
+		one = fmt.Sprintf("%s WHERE %s = $1::text::%s", selected, c.key, keyType)
+	}
 
 	scan := func(row pgx.CollectableRow) (encryptedRow, error) {
 		r := encryptedRow{context: make([]string, len(c.context))}
-		dest := []any{&r.key, &r.value}
+		var dest []any
+		if composite {
+			dest = []any{&r.key, &r.key2, &r.value}
+		} else {
+			dest = []any{&r.key, &r.value}
+		}
 		for i := range r.context {
 			dest = append(dest, &r.context[i])
 		}
@@ -171,14 +208,19 @@ func (s *Store) reencryptColumn(ctx context.Context, c encryptedColumn) (updated
 			// Someone wrote the value since it was read: start again from the new one.
 			for attempt := 0; errors.Is(rowErr, errValueChanged) && attempt < 5; attempt++ {
 				var again []encryptedRow
-				if again, rowErr = read(one, row.key); rowErr != nil || len(again) == 0 {
+				if composite {
+					again, rowErr = read(one, row.key, row.key2)
+				} else {
+					again, rowErr = read(one, row.key)
+				}
+				if rowErr != nil || len(again) == 0 {
 					break
 				}
 				changed, rowErr = s.reencryptRow(ctx, c, keyType, again[0])
 			}
 			switch {
 			case errors.Is(rowErr, cryptobox.ErrDecryptFailed):
-				unreadable = append(unreadable, c.table+"."+c.column+" "+row.key)
+				unreadable = append(unreadable, c.table+"."+c.column+" "+row.label())
 			case rowErr != nil:
 				return updated, unreadable, rowErr
 			case changed:
@@ -188,21 +230,34 @@ func (s *Store) reencryptColumn(ctx context.Context, c encryptedColumn) (updated
 		if len(batch) < reencryptBatch {
 			return updated, unreadable, nil
 		}
-		batch, err = read(next, batch[len(batch)-1].key)
+		last := batch[len(batch)-1]
+		if composite {
+			batch, err = read(next, last.key, last.key2)
+		} else {
+			batch, err = read(next, last.key)
+		}
 	}
 }
 
 var errValueChanged = errors.New("the value changed while it was encrypted")
 
-// reencryptRow replaces a value, unless it is already under the primary key.
+// reencryptRow replaces a value, unless it is already under the primary key and bound to aad.
 func (s *Store) reencryptRow(ctx context.Context, c encryptedColumn, keyType string, row encryptedRow) (bool, error) {
-	aad := c.aad(row.key, row.context)
+	aad := c.aad(row.key, row.key2, row.context)
 	var sealed string
 	if c.json {
 		if s.crypto.IsCurrentJSON(json.RawMessage(row.value), aad) {
 			return false, nil
 		}
-		plain, err := s.crypto.DecryptJSONWithAAD(json.RawMessage(row.value), aad)
+		var (
+			plain json.RawMessage
+			err   error
+		)
+		if c.legacyUnbound {
+			plain, err = s.crypto.DecryptJSONWithAADOrLegacy(json.RawMessage(row.value), aad)
+		} else {
+			plain, err = s.crypto.DecryptJSONWithAAD(json.RawMessage(row.value), aad)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -215,7 +270,15 @@ func (s *Store) reencryptRow(ctx context.Context, c encryptedColumn, keyType str
 		if s.crypto.IsCurrent(row.value, aad) {
 			return false, nil
 		}
-		plain, err := s.crypto.DecryptWithAAD(row.value, aad)
+		var (
+			plain string
+			err   error
+		)
+		if c.legacyUnbound {
+			plain, err = s.crypto.DecryptWithAADOrLegacy(row.value, aad)
+		} else {
+			plain, err = s.crypto.DecryptWithAAD(row.value, aad)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -230,8 +293,17 @@ func (s *Store) reencryptRow(ctx context.Context, c encryptedColumn, keyType str
 	if c.json {
 		valueType = "jsonb"
 	}
-	tag, err := s.pool.Exec(ctx, fmt.Sprintf("UPDATE %s SET %s = $2::text::%s WHERE %s = $1::text::%s AND %s = $3::text::%s",
-		c.table, c.column, valueType, c.key, keyType, c.column, valueType), row.key, sealed, row.value)
+	var (
+		tag interface{ RowsAffected() int64 }
+		err error
+	)
+	if c.key2 != "" {
+		tag, err = s.pool.Exec(ctx, fmt.Sprintf("UPDATE %s SET %s = $3::text::%s WHERE %s = $1::text AND %s = $2::text AND %s = $4::text::%s",
+			c.table, c.column, valueType, c.key, c.key2, c.column, valueType), row.key, row.key2, sealed, row.value)
+	} else {
+		tag, err = s.pool.Exec(ctx, fmt.Sprintf("UPDATE %s SET %s = $2::text::%s WHERE %s = $1::text::%s AND %s = $3::text::%s",
+			c.table, c.column, valueType, c.key, keyType, c.column, valueType), row.key, sealed, row.value)
+	}
 	if err != nil {
 		return false, err
 	}

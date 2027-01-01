@@ -73,6 +73,7 @@ func (d *Daemon) RunDueCollectorsOnce(ctx context.Context, now time.Time, reg *c
 	}
 	if reg == nil {
 		reg = collectors.NewDefaultRegistry(d.opts.DiscoveryPolicy)
+		defer reg.Close()
 	}
 
 	// The whole configuration, or nothing: a source would propose the hosts of a file that could not

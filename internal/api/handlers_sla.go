@@ -99,7 +99,11 @@ func (s *Server) handleReportSLACompliance(w http.ResponseWriter, r *http.Reques
 				}
 			}
 			avail, aErr := s.measureWithRollupsAndPeriod(r.Context(), scope, obj, win, tgt.Period, tpEval, includeSoft)
-			if aErr != nil || avail == nil {
+			if aErr != nil {
+				s.writeInternalError(w, r, "sla compliance availability query failed", aErr)
+				return
+			}
+			if avail == nil {
 				continue
 			}
 			eval := sla.EvaluateCompliance(win, []sla.Availability{*avail}, map[sla.Object]sla.Target{obj: tgt}, 0, warningMargin)
@@ -152,7 +156,11 @@ func (s *Server) measureWithRollupsAndPeriod(
 	var matched []sla.DailyRollup
 	var lastRolled time.Time
 	if s.store != nil && firstFullDay.Before(todayStart) {
-		if rollups, err := s.store.ListSLADailyRollups(ctx, obj.HostName, obj.ServiceDesc, firstFullDay, todayStart.Add(-24*time.Hour)); err == nil {
+		rollups, err := s.store.ListSLADailyRollups(ctx, obj.HostName, obj.ServiceDesc, firstFullDay, todayStart.Add(-24*time.Hour))
+		if err != nil {
+			s.logger.Warn("sla daily rollups lookup failed; falling back to live calculation",
+				"request_id", RequestIDFromContext(ctx), "host", obj.HostName, "service", obj.ServiceDesc, "err", err)
+		} else {
 			for _, r := range rollups {
 				if r.ObjectType != obj.Type || r.TimePeriod != tpName {
 					continue
@@ -190,12 +198,14 @@ func (s *Server) measureWithRollupsAndPeriod(
 			if tpName != "" && tpEval != nil {
 				leadHow.prepare = func(m *sla.Meter) { m.Within(sla.Parts(tpEval, tpName, leadPeriod)) }
 			}
-			if list, err := s.measureAvailability(ctx, scope, reportTarget{host: obj.HostName, service: obj.ServiceDesc}, leadPeriod, leadHow); err == nil {
-				for i := range list {
-					if list[i].ObjectType == obj.Type && list[i].HostName == obj.HostName && list[i].ServiceDesc == obj.ServiceDesc {
-						matched = append([]sla.DailyRollup{sla.RollupFromAvailability(win.From.Truncate(24*time.Hour), tpName, list[i])}, matched...)
-						break
-					}
+			list, err := s.measureAvailability(ctx, scope, reportTarget{host: obj.HostName, service: obj.ServiceDesc}, leadPeriod, leadHow)
+			if err != nil {
+				return nil, err
+			}
+			for i := range list {
+				if list[i].ObjectType == obj.Type && list[i].HostName == obj.HostName && list[i].ServiceDesc == obj.ServiceDesc {
+					matched = append([]sla.DailyRollup{sla.RollupFromAvailability(win.From.Truncate(24*time.Hour), tpName, list[i])}, matched...)
+					break
 				}
 			}
 		}
@@ -210,13 +220,14 @@ func (s *Server) measureWithRollupsAndPeriod(
 				how.prepare = func(m *sla.Meter) { m.Within(sla.Parts(tpEval, tpName, livePeriod)) }
 			}
 			list, err := s.measureAvailability(ctx, scope, reportTarget{host: obj.HostName, service: obj.ServiceDesc}, livePeriod, how)
-			if err == nil {
-				for i := range list {
-					if list[i].ObjectType == obj.Type && list[i].HostName == obj.HostName && list[i].ServiceDesc == obj.ServiceDesc {
-						cp := list[i]
-						liveAvail = &cp
-						break
-					}
+			if err != nil {
+				return nil, err
+			}
+			for i := range list {
+				if list[i].ObjectType == obj.Type && list[i].HostName == obj.HostName && list[i].ServiceDesc == obj.ServiceDesc {
+					cp := list[i]
+					liveAvail = &cp
+					break
 				}
 			}
 		}

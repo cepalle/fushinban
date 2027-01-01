@@ -35,9 +35,12 @@ func TestLedger_PeriodicSweepHardCapAndShrink(t *testing.T) {
 	// Clean up in-progress entry via NotSent.
 	l.finish("in-progress", domain.NotificationResult{NotSent: true})
 
-	// 2. Hard cap evicts oldest finished entries while retaining newest ones and in-progress entries.
+	// 2. Soft cap retains finished entries younger than ledgerMinRetention (maxAlertWait)
+	// so re-offered alerts inside maxAlertWait cannot duplicate-send, then evicts aged entries
+	// down to maxFinished and enforces hardMaxFinished as an upper memory ceiling.
 	l.mu.Lock()
 	l.maxFinished = 32
+	l.hardMaxFinished = 64
 	l.mu.Unlock()
 
 	l.receive("still-running")
@@ -49,21 +52,52 @@ func TestLedger_PeriodicSweepHardCapAndShrink(t *testing.T) {
 	}
 
 	l.mu.Lock()
+	gotFinishedYoung := l.finished
+	gotTotalYoung := len(l.entries)
+	_, hasOldestYoung := l.entries["a-000"]
+	l.mu.Unlock()
+	if gotFinishedYoung != 50 || gotTotalYoung != 51 || !hasOldestYoung {
+		t.Fatalf("expected all 50 young finished entries retained inside ledgerMinRetention, got finished=%d total=%d oldest=%v",
+			gotFinishedYoung, gotTotalYoung, hasOldestYoung)
+	}
+
+	// Age the first 19 entries past ledgerMinRetention (15m) while keeping newer ones young:
+	// finishing one more entry triggers eviction of entries >= 15m down to maxFinished=32.
+	clk.Advance(ledgerMinRetention)
+	l.receive("a-050")
+	l.finish("a-050", domain.NotificationResult{Success: true})
+
+	l.mu.Lock()
 	gotFinished := l.finished
 	gotTotal := len(l.entries)
 	_, hasOldest := l.entries["a-000"]
-	_, hasEvictedBoundary := l.entries["a-017"]
-	_, hasKeptBoundary := l.entries["a-018"]
-	_, hasNewest := l.entries["a-049"]
+	_, hasEvictedBoundary := l.entries["a-018"]
+	_, hasKeptBoundary := l.entries["a-019"]
+	_, hasNewest := l.entries["a-050"]
 	_, hasRunning := l.entries["still-running"]
 	l.mu.Unlock()
 
 	if gotFinished != 32 || gotTotal != 33 {
-		t.Fatalf("expected 32 finished + 1 in-progress = 33 entries, got finished=%d total=%d", gotFinished, gotTotal)
+		t.Fatalf("expected 32 finished + 1 in-progress = 33 entries after aging past min retention, got finished=%d total=%d", gotFinished, gotTotal)
 	}
 	if hasOldest || hasEvictedBoundary || !hasKeptBoundary || !hasNewest || !hasRunning {
-		t.Fatalf("unexpected eviction window: oldest=%v e17=%v k18=%v newest=%v running=%v",
+		t.Fatalf("unexpected eviction window: oldest=%v e18=%v k19=%v newest=%v running=%v",
 			hasOldest, hasEvictedBoundary, hasKeptBoundary, hasNewest, hasRunning)
+	}
+
+	// Burst exceeding hardMaxFinished inside ledgerMinRetention must still cap at hardMaxFinished.
+	for i := range 80 {
+		id := fmt.Sprintf("burst-%03d", i)
+		l.receive(id)
+		l.finish(id, domain.NotificationResult{Success: true})
+		clk.Advance(time.Millisecond)
+	}
+	l.mu.Lock()
+	gotHardFin := l.finished
+	_, hasRunningAfterBurst := l.entries["still-running"]
+	l.mu.Unlock()
+	if gotHardFin != 64 || !hasRunningAfterBurst {
+		t.Fatalf("expected hard cap 64 finished + in-progress kept, got finished=%d running=%v", gotHardFin, hasRunningAfterBurst)
 	}
 
 	// 3. Peak above 4096 followed by full expiration and sweep() recreates l.entries and resets peak.

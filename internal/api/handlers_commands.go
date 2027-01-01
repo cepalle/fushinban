@@ -395,7 +395,13 @@ func (s *Server) handlePassive(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "output is required")
 		return
 	}
-	if !scopeOf(r).Allows(domain.ObjectHost, req.HostName, req.ServiceDesc) {
+	passiveCmd := domain.ExternalCommand{
+		Kind:        domain.CmdPassiveCheckResult,
+		ObjectType:  domain.ObjectHost,
+		HostName:    req.HostName,
+		ServiceDesc: req.ServiceDesc,
+	}
+	if !scopeOf(r).AllowsCommand(passiveCmd) {
 		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "target is outside your contact scope")
 		return
 	}

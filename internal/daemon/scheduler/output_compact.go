@@ -1105,6 +1105,34 @@ func marshalBrokJSON(v any) (json.RawMessage, error) {
 	return out, nil
 }
 
+// materializeInitialSyncPayloadForLegacyBroker expands Zstd sidecars inline on p for Brokers
+// that do not advertise CapabilityOutputSidecar, avoiding an extra JSON marshal/unmarshal pass.
+func (d *Daemon) materializeInitialSyncPayloadForLegacyBroker(ctx context.Context, p *domain.InitialSyncPayload) {
+	if p == nil {
+		return
+	}
+	if len(p.HostLongSidecars) == len(p.Hosts) {
+		for idx, sc := range p.HostLongSidecars {
+			if sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 && d.outputCodec != nil {
+				if dec, err := d.outputCodec.Decode(ctx, sc.DictID, sc.Blob); err == nil {
+					p.Hosts[idx].LongOutput = dec
+				}
+			}
+		}
+		p.HostLongSidecars = nil
+	}
+	if len(p.ServiceLongSidecars) == len(p.Services) {
+		for idx, sc := range p.ServiceLongSidecars {
+			if sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 && d.outputCodec != nil {
+				if dec, err := d.outputCodec.Decode(ctx, sc.DictID, sc.Blob); err == nil {
+					p.Services[idx].LongOutput = dec
+				}
+			}
+		}
+		p.ServiceLongSidecars = nil
+	}
+}
+
 // materializeBrokBatchForLegacyBroker converts sidecar/unchanged broks into inline Payload.long_output
 // for Brokers that do not advertise CapabilityOutputSidecar during rolling upgrades.
 func (d *Daemon) materializeBrokBatchForLegacyBroker(ctx context.Context, resp rpc.BrokBatchResponse) rpc.BrokBatchResponse {

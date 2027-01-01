@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/macro"
@@ -139,10 +140,73 @@ func (d *Daemon) attributeValueLocked(cmd *domain.ExternalCommand) (string, erro
 		}
 	default:
 	}
+	if containsForbiddenRuntimeMacro(value) {
+		return "", fmt.Errorf("%w: %s value must not reference $USER or on-demand macros", domain.ErrValidation, cmd.Attribute)
+	}
 	if !d.knownReferenceLocked(cmd.Attribute, value) {
 		return "", fmt.Errorf("%w: %s: %q does not exist", ErrNotFound, cmd.Attribute, value)
 	}
 	return value, nil
+}
+
+// containsForbiddenRuntimeMacro reports whether value contains a $USERn$ secret macro
+// reference or an on-demand cross-object macro token ($MACRO:<target>$), mirroring
+// internal/macro's token scanner so runtime CHANGE_* overrides cannot exfiltrate
+// resource secrets or cross-host custom variables.
+func containsForbiddenRuntimeMacro(value string) bool {
+	if strings.IndexByte(value, '$') < 0 {
+		return false
+	}
+	isMacroByte := func(b byte) bool {
+		return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+	}
+	n := len(value)
+	for i := 0; i < n; {
+		rel := strings.IndexByte(value[i:], '$')
+		if rel < 0 {
+			return false
+		}
+		dollar := i + rel
+		// Escaped literal dollar ($$) produces a literal '$' and does not start a macro.
+		if dollar+1 < n && value[dollar+1] == '$' {
+			i = dollar + 2
+			continue
+		}
+		j := dollar + 1
+		for j < n && isMacroByte(value[j]) {
+			j++
+		}
+		if j > dollar+1 && j < n {
+			if value[j] == '$' {
+				name := strings.ToUpper(value[dollar+1 : j])
+				if strings.HasPrefix(name, "USER") && len(name) > 4 {
+					return true
+				}
+			} else if value[j] == ':' {
+				end := j + 1
+				for end < n {
+					b := value[end]
+					if b < utf8.RuneSelf {
+						if b < 0x20 || b == 0x7f || b == '$' {
+							break
+						}
+						end++
+						continue
+					}
+					r, size := utf8.DecodeRuneInString(value[end:])
+					if r == utf8.RuneError && size == 1 {
+						break
+					}
+					end += size
+				}
+				if end > j+1 && end < n && value[end] == '$' {
+					return true
+				}
+			}
+		}
+		i = dollar + 1
+	}
+	return false
 }
 
 // knownReferenceLocked reports whether the command or timeperiod an attribute designates is
@@ -166,6 +230,9 @@ func (d *Daemon) knownReferenceLocked(attr domain.Attribute, value string) bool 
 // changeAttributeLocked gives an attribute another value than the configured one. Going back to
 // the configured value removes the override.
 func (d *Daemon) changeAttributeLocked(owner overrideOwner, attr domain.Attribute, value, author string, fx *effects) error {
+	if containsForbiddenRuntimeMacro(value) {
+		return fmt.Errorf("%w: %s value must not reference $USER or on-demand macros", domain.ErrValidation, attr)
+	}
 	setting, ok := d.configuredSettingLocked(owner, attr)
 	if !ok {
 		return fmt.Errorf("%w: %q cannot be changed here", domain.ErrValidation, attr)
@@ -244,7 +311,7 @@ func (d *Daemon) applyOverridesLocked(owner overrideOwner) (ignored []domain.Run
 			if o.Removed || !ok {
 				continue // some overrides are not settings of the configuration
 			}
-			if !d.knownReferenceLocked(attr, o.Value) || s.Set(o.Value) != nil {
+			if containsForbiddenRuntimeMacro(o.Value) || !d.knownReferenceLocked(attr, o.Value) || s.Set(o.Value) != nil {
 				ignored = append(ignored, o)
 				continue
 			}

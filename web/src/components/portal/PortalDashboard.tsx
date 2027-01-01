@@ -73,17 +73,50 @@ function isBatchTargetRecord(t: unknown): t is Record<string, unknown> {
   return typeof t === 'object' && t !== null && typeof Reflect.get(t, 'host') === 'string';
 }
 
+function formatBatchTargetsInput(raw: unknown): string {
+  if (typeof raw === 'string') return raw;
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (isBatchTargetRecord(item)) {
+          const host = String(item.host).trim();
+          if (!host) return '';
+          const service = typeof item.service === 'string' ? item.service.trim() : '';
+          const metric = typeof item.metric === 'string' ? item.metric.trim() : '';
+          if (metric) return `${host}/${service}/${metric}`;
+          if (service) return `${host}/${service}`;
+          return host;
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
 function parseBatchTargets(raw: unknown): PerfdataBatchTarget[] {
   if (Array.isArray(raw)) {
     return raw
-      .filter(isBatchTargetRecord)
-      .map((t) => ({
-        host: String(t.host).trim(),
-        service: typeof t.service === 'string' ? t.service.trim() : undefined,
-        metric: typeof t.metric === 'string' ? t.metric.trim() : undefined,
-        label: typeof t.label === 'string' ? t.label.trim() : undefined,
-      }))
-      .filter((t) => t.host.length > 0);
+      .flatMap((item): PerfdataBatchTarget[] => {
+        if (typeof item === 'string') {
+          return parseBatchTargets(item);
+        }
+        if (isBatchTargetRecord(item)) {
+          const host = String(item.host).trim();
+          if (!host) return [];
+          return [
+            {
+              host,
+              service: typeof item.service === 'string' ? item.service.trim() || undefined : undefined,
+              metric: typeof item.metric === 'string' ? item.metric.trim() || undefined : undefined,
+              label: typeof item.label === 'string' ? item.label.trim() || undefined : undefined,
+            },
+          ];
+        }
+        return [];
+      });
   }
   if (typeof raw === 'string') {
     return raw
@@ -223,10 +256,12 @@ const EventsWidget: React.FC<{ config: Record<string, unknown> }> = ({ config })
 const MultiPerfdataWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
   const targets = parseBatchTargets(config.targets);
   const from = typeof config.from === 'string' && config.from ? config.from : '1h';
+  const refetchInterval = useFallbackRefetchInterval(30_000, 60_000);
   const q = useQuery({
     queryKey: ['portal-perfdata-batch', from, JSON.stringify(targets)],
     queryFn: () => enterpriseApi.perfdataBatch({ from, points: 120, targets }),
     enabled: targets.length > 0,
+    refetchInterval,
   });
 
   if (targets.length === 0) {
@@ -300,9 +335,11 @@ const MultiPerfdataWidget: React.FC<{ config: Record<string, unknown> }> = ({ co
 
 const SLASummaryWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
   const win = typeof config.window === 'string' ? config.window : '';
+  const refetchInterval = useFallbackRefetchInterval(60_000);
   const q = useQuery({
     queryKey: ['portal-sla', win],
     queryFn: () => enterpriseApi.slaCompliance({ window: win || undefined }),
+    refetchInterval,
   });
   if (q.isLoading) return <div className="text-xs text-slate-400">Evaluating SLAs…</div>;
   if (!q.data) return <div className="text-xs text-slate-500">SLA data unavailable.</div>;
@@ -368,6 +405,17 @@ export const PortalDashboard: React.FC<{
   const [editing, setEditing] = useState(false);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [newWidgetType, setNewWidgetType] = useState<PortalWidgetType>('multi_perfdata');
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const handleSaveLayout = async () => {
+    setSaveError(null);
+    try {
+      await onSaveLayout(widgets);
+      setEditing(false);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Failed to save portal layout');
+    }
+  };
 
   const moveWidget = (from: number, to: number) => {
     if (to < 0 || to >= widgets.length || from === to) return;
@@ -427,7 +475,10 @@ export const PortalDashboard: React.FC<{
             <>
               <button
                 type="button"
-                onClick={() => setEditing((v) => !v)}
+                onClick={() => {
+                  setSaveError(null);
+                  setEditing((v) => !v);
+                }}
                 className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 {editing ? 'Done Editing' : 'Edit Widgets'}
@@ -436,7 +487,7 @@ export const PortalDashboard: React.FC<{
                 <button
                   type="button"
                   disabled={saving}
-                  onClick={() => void onSaveLayout(widgets).then(() => setEditing(false))}
+                  onClick={() => void handleSaveLayout()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
                 >
                   <Save className="h-3.5 w-3.5" aria-hidden="true" />
@@ -447,6 +498,22 @@ export const PortalDashboard: React.FC<{
           )}
         </div>
       </div>
+
+      {saveError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+        >
+          <span>{saveError}</span>
+          <button
+            type="button"
+            onClick={() => setSaveError(null)}
+            className="rounded px-2 py-0.5 text-[11px] font-semibold hover:bg-rose-500/20"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {editing && canEdit && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/35 bg-sky-500/10 p-3 text-xs">
@@ -557,7 +624,7 @@ export const PortalDashboard: React.FC<{
                 </label>
                 <textarea
                   rows={3}
-                  value={typeof w.config.targets === 'string' ? w.config.targets : ''}
+                  value={formatBatchTargetsInput(w.config.targets)}
                   onChange={(e) => updateWidget(w.id, { config: { ...w.config, targets: e.target.value } })}
                   placeholder={'web-01/HTTP/time\nweb-02/HTTP/time'}
                   className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-1.5 font-mono text-[11px]"

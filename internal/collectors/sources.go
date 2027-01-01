@@ -15,7 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +23,7 @@ import (
 
 	"github.com/cepalle/fushinban/internal/discovery"
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
 )
 
 const maxCollectorBodyBytes = 16 << 20 // 16 MiB
@@ -37,6 +38,8 @@ func isInsecureOption(src domain.CollectorSource) bool {
 type vmwareCollector struct {
 	reg *Registry
 }
+
+func (c *vmwareCollector) registry() *Registry { return c.reg }
 
 func (c *vmwareCollector) Collect(ctx context.Context, src domain.CollectorSource, creds Credentials) ([]CollectedAsset, error) {
 	base := strings.TrimRight(strings.TrimSpace(src.Address), "/")
@@ -99,7 +102,7 @@ func (c *vmwareCollector) Collect(ctx context.Context, src domain.CollectorSourc
 
 	vmURL := "/rest/vcenter/vm"
 	if folder := strings.TrimSpace(src.Options["folder"]); folder != "" {
-		vmURL += "?filter.folders.1=" + folder
+		vmURL += "?filter.folders.1=" + url.QueryEscape(folder)
 	}
 	vmBody, err := doGET(vmURL)
 	if err != nil {
@@ -148,6 +151,8 @@ type cloudCollector struct {
 	reg      *Registry
 	provider string
 }
+
+func (c *cloudCollector) registry() *Registry { return c.reg }
 
 func (c *cloudCollector) Collect(ctx context.Context, src domain.CollectorSource, creds Credentials) ([]CollectedAsset, error) {
 	urlStr := strings.TrimSpace(src.Address)
@@ -396,6 +401,8 @@ type kubernetesCollector struct {
 	reg *Registry
 }
 
+func (c *kubernetesCollector) registry() *Registry { return c.reg }
+
 func (c *kubernetesCollector) Collect(ctx context.Context, src domain.CollectorSource, creds Credentials) ([]CollectedAsset, error) {
 	base := strings.TrimRight(strings.TrimSpace(src.Address), "/")
 	client := c.reg.httpClient(isInsecureOption(src))
@@ -476,7 +483,7 @@ func (c *kubernetesCollector) Collect(ctx context.Context, src domain.CollectorS
 	// Services (best-effort if RBAC allows)
 	svcPath := "/api/v1/services"
 	if ns != "" {
-		svcPath = "/api/v1/namespaces/" + ns + "/services"
+		svcPath = "/api/v1/namespaces/" + url.PathEscape(ns) + "/services"
 	}
 	if svcBody, sErr := fetch(svcPath); sErr == nil {
 		var svcList struct {
@@ -530,6 +537,8 @@ type csvCollector struct {
 	reg *Registry
 }
 
+func (c *csvCollector) registry() *Registry { return c.reg }
+
 func (c *csvCollector) Collect(ctx context.Context, src domain.CollectorSource, creds Credentials) ([]CollectedAsset, error) {
 	addr := strings.TrimSpace(src.Address)
 	var data []byte
@@ -554,7 +563,11 @@ func (c *csvCollector) Collect(ctx context.Context, src domain.CollectorSource, 
 		}
 		data, err = io.ReadAll(io.LimitReader(resp.Body, maxCollectorBodyBytes))
 	} else {
-		data, err = os.ReadFile(addr) // #nosec G304 -- operator-configured csv source path
+		csvDir := ""
+		if c.reg != nil {
+			csvDir = c.reg.AllowedCSVDir
+		}
+		data, err = readConfinedFile(csvDir, addr, maxCollectorBodyBytes, "csv source")
 	}
 	if err != nil {
 		return nil, err
@@ -612,6 +625,8 @@ type httpJSONCollector struct {
 	reg *Registry
 }
 
+func (c *httpJSONCollector) registry() *Registry { return c.reg }
+
 func (c *httpJSONCollector) Collect(ctx context.Context, src domain.CollectorSource, creds Credentials) ([]CollectedAsset, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(src.Address), nil)
 	if err != nil {
@@ -661,6 +676,8 @@ func (c *httpJSONCollector) Collect(ctx context.Context, src domain.CollectorSou
 type networkCollector struct {
 	reg *Registry
 }
+
+func (c *networkCollector) registry() *Registry { return c.reg }
 
 // ExpandCIDRChunks splits large CIDR blocks (e.g. /22 = 1024 addresses) into
 // bounded chunks of at most chunkSize addresses so scheduled network discovery
@@ -715,10 +732,7 @@ func (c *networkCollector) Collect(ctx context.Context, src domain.CollectorSour
 			ports = append(ports, p)
 		}
 	}
-	pol := discovery.DefaultPolicy()
-	if c.reg != nil && (c.reg.Policy.AllowLoopback || c.reg.Policy.AllowPrivate || len(c.reg.Policy.AllowedCIDRs) > 0) {
-		pol = c.reg.Policy
-	}
+	pol := c.reg.effectivePolicy()
 	scanner := discovery.NewScanner(discovery.ScannerOptions{Policy: &pol})
 	community := strings.TrimSpace(src.Options["community"])
 
@@ -739,7 +753,7 @@ func (c *networkCollector) Collect(ctx context.Context, src domain.CollectorSour
 			osStr := ""
 			banner := h.HTTPTitle
 			if community != "" {
-				if sysDescr, ok := snmpGetString(ctx, h.Address, 161, community, "1.3.6.1.2.1.1.1.0"); ok {
+				if sysDescr, err := snmpGetString(ctx, pol, h.Address, 161, community, "1.3.6.1.2.1.1.1.0"); err == nil {
 					banner = strings.TrimSpace(banner + " " + sysDescr)
 					osStr = detectOSFromSysDescr(sysDescr)
 				}
@@ -766,42 +780,60 @@ type ldapInventoryCollector struct {
 	reg *Registry
 }
 
+func (c *ldapInventoryCollector) registry() *Registry { return c.reg }
+
 func (c *ldapInventoryCollector) Collect(ctx context.Context, src domain.CollectorSource, creds Credentials) ([]CollectedAsset, error) {
 	addr := strings.TrimSpace(src.Address)
 	// Support HTTP/HTTPS LDAP gateway/bridge JSON endpoints as well as native ldap:// / ldaps:// TCP!
 	if strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://") {
 		return (&httpJSONCollector{reg: c.reg}).Collect(ctx, src, creds)
 	}
-	useTLS := strings.HasPrefix(strings.ToLower(addr), "ldaps://")
-	hostPort := strings.TrimPrefix(strings.TrimPrefix(addr, "ldaps://"), "ldap://")
-	if !strings.Contains(hostPort, ":") {
+	lowerAddr := strings.ToLower(addr)
+	useTLS := strings.HasPrefix(lowerAddr, "ldaps://")
+	hostPort := addr
+	if useTLS {
+		hostPort = addr[len("ldaps://"):]
+	} else if strings.HasPrefix(lowerAddr, "ldap://") {
+		hostPort = addr[len("ldap://"):]
+	}
+	hostPort = strings.TrimRight(hostPort, "/")
+	if _, _, splitErr := net.SplitHostPort(hostPort); splitErr != nil {
+		defaultPort := "389"
 		if useTLS {
-			hostPort += ":636"
-		} else {
-			hostPort += ":389"
+			defaultPort = "636"
 		}
+		hostPort = net.JoinHostPort(strings.Trim(hostPort, "[]"), defaultPort)
+	}
+	host, _, splitErr := net.SplitHostPort(hostPort)
+	if splitErr != nil {
+		return nil, fmt.Errorf("invalid ldap address %q: %w", src.Address, splitErr)
 	}
 	baseDN := strings.TrimSpace(src.Options["base_dn"])
 	if baseDN == "" {
 		return nil, fmt.Errorf("ldap source %q requires base_dn option", src.Name)
 	}
-	dialer := &net.Dialer{Timeout: 8 * time.Second}
-	var conn net.Conn
-	var err error
-	if useTLS {
-		tlsDialer := &tls.Dialer{
-			NetDialer: dialer,
-			Config: &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: isInsecureOption(src), //nolint:gosec // explicitly opted in per source config
-			},
-		}
-		conn, err = tlsDialer.DialContext(ctx, "tcp", hostPort)
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", hostPort)
+
+	pol := c.reg.effectivePolicy()
+	if pol.DialTimeout <= 0 || pol.DialTimeout > 8*time.Second {
+		pol.DialTimeout = 8 * time.Second
 	}
+	safeDialer := netguard.NewSafeDialer(pol)
+	rawConn, err := safeDialer.DialContext(ctx, "tcp", hostPort)
 	if err != nil {
 		return nil, fmt.Errorf("ldap connect %s: %w", hostPort, err)
+	}
+	var conn net.Conn = rawConn
+	if useTLS {
+		tlsConn := tls.Client(rawConn, &tls.Config{
+			ServerName:         host,
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: isInsecureOption(src), //nolint:gosec // explicitly opted in per source config
+		})
+		if hsErr := tlsConn.HandshakeContext(ctx); hsErr != nil {
+			_ = rawConn.Close()
+			return nil, fmt.Errorf("ldap tls handshake %s: %w", hostPort, hsErr)
+		}
+		conn = tlsConn
 	}
 	defer func() { _ = conn.Close() }()
 	deadline := time.Now().Add(30 * time.Second)

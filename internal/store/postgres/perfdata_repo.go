@@ -463,3 +463,164 @@ func (s *Store) ListPerfdataMetrics(ctx context.Context, hostName, serviceDesc s
 	}
 	return out, mapPGError(rows.Err())
 }
+
+// EachRawPerfdata implements store.RawPerfdataReader, streaming raw perfdata samples directly
+// from perfdata_points without hourly rollup substitution or chart downsampling.
+func (s *Store) EachRawPerfdata(ctx context.Context, hostName, serviceDesc, metric string, from, to time.Time, fn func(batch []domain.PerfdataPoint) error) error {
+	if from.IsZero() {
+		from = time.Unix(0, 0).UTC()
+	} else {
+		from = from.UTC()
+	}
+	if to.IsZero() {
+		to = time.Now().UTC().Add(time.Minute)
+	} else {
+		to = to.UTC()
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT time, value, uom, warn, crit, min_val, max_val
+		FROM perfdata_points
+		WHERE host_name = $1 AND service_desc = $2 AND metric = $3
+		  AND time >= $4 AND time <= $5
+		ORDER BY time ASC
+	`, hostName, serviceDesc, metric, from, to)
+	if err != nil {
+		return mapPGError(err)
+	}
+	defer rows.Close()
+
+	const batchSize = 1000
+	batch := make([]domain.PerfdataPoint, 0, batchSize)
+	for rows.Next() {
+		var p domain.PerfdataPoint
+		if err := rows.Scan(&p.Time, &p.Value, &p.UOM, &p.Warn, &p.Crit, &p.Min, &p.Max); err != nil {
+			return mapPGError(err)
+		}
+		p.HostName = hostName
+		p.ServiceDesc = serviceDesc
+		p.Metric = metric
+		batch = append(batch, p)
+		if len(batch) >= batchSize {
+			if err := fn(batch); err != nil {
+				return err
+			}
+			batch = batch[:0]
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return mapPGError(err)
+	}
+	if len(batch) > 0 {
+		return fn(batch)
+	}
+	return nil
+}
+
+// EachHourlyPerfdata implements store.HourlyPerfdataCopier.
+func (s *Store) EachHourlyPerfdata(ctx context.Context, hostName, serviceDesc, metric string, from, to time.Time, fn func(batch []store.HourlyPerfdataBucket) error) error {
+	if from.IsZero() {
+		from = time.Unix(0, 0).UTC()
+	} else {
+		from = from.UTC().Truncate(time.Hour)
+	}
+	if to.IsZero() {
+		to = time.Now().UTC().Add(time.Hour)
+	} else {
+		to = to.UTC()
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT bucket, avg_val, min_val, max_val, samples, uom, warn, crit
+		FROM perfdata_hourly
+		WHERE host_name = $1 AND service_desc = $2 AND metric = $3
+		  AND bucket >= $4 AND bucket <= $5
+		ORDER BY bucket ASC
+	`, hostName, serviceDesc, metric, from, to)
+	if err != nil {
+		return mapPGError(err)
+	}
+	defer rows.Close()
+
+	const batchSize = 500
+	batch := make([]store.HourlyPerfdataBucket, 0, batchSize)
+	for rows.Next() {
+		var b store.HourlyPerfdataBucket
+		if err := rows.Scan(&b.Bucket, &b.AvgVal, &b.MinVal, &b.MaxVal, &b.Samples, &b.UOM, &b.Warn, &b.Crit); err != nil {
+			return mapPGError(err)
+		}
+		b.HostName = hostName
+		b.ServiceDesc = serviceDesc
+		b.Metric = metric
+		batch = append(batch, b)
+		if len(batch) >= batchSize {
+			if err := fn(batch); err != nil {
+				return err
+			}
+			batch = batch[:0]
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return mapPGError(err)
+	}
+	if len(batch) > 0 {
+		return fn(batch)
+	}
+	return nil
+}
+
+// UpsertHourlyPerfdata implements store.HourlyPerfdataCopier.
+func (s *Store) UpsertHourlyPerfdata(ctx context.Context, buckets []store.HourlyPerfdataBucket) error {
+	if len(buckets) == 0 {
+		return nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return mapPGError(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	pg := textenc.SanitizeUTF8
+	const batchChunk = 500
+	ptsForCatalog := make([]domain.PerfdataPoint, len(buckets))
+	for i, b := range buckets {
+		ptsForCatalog[i] = domain.PerfdataPoint{
+			Time:        b.Bucket.UTC(),
+			HostName:    b.HostName,
+			ServiceDesc: b.ServiceDesc,
+			Metric:      b.Metric,
+		}
+	}
+	for start := 0; start < len(buckets); start += batchChunk {
+		end := min(start+batchChunk, len(buckets))
+		batch := &pgx.Batch{}
+		for i := start; i < end; i++ {
+			b := buckets[i]
+			batch.Queue(`
+				INSERT INTO perfdata_hourly (bucket, host_name, service_desc, metric, avg_val, min_val, max_val, samples, uom, warn, crit)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+				ON CONFLICT (bucket, host_name, service_desc, metric) DO UPDATE SET
+					avg_val = EXCLUDED.avg_val,
+					min_val = EXCLUDED.min_val,
+					max_val = EXCLUDED.max_val,
+					samples = EXCLUDED.samples,
+					uom = EXCLUDED.uom,
+					warn = EXCLUDED.warn,
+					crit = EXCLUDED.crit
+				WHERE EXCLUDED.samples >= perfdata_hourly.samples
+			`, b.Bucket.UTC().Truncate(time.Hour), pg(b.HostName), pg(b.ServiceDesc), pg(b.Metric), b.AvgVal, b.MinVal, b.MaxVal, max(b.Samples, 1), pg(b.UOM), b.Warn, b.Crit)
+		}
+		br := tx.SendBatch(ctx, batch)
+		for range end - start {
+			if _, execErr := br.Exec(); execErr != nil {
+				_ = br.Close()
+				return mapPGError(execErr)
+			}
+		}
+		if err := br.Close(); err != nil {
+			return mapPGError(err)
+		}
+	}
+	if err := upsertMetricCatalogTx(ctx, tx, ptsForCatalog, time.Now().UTC()); err != nil {
+		return mapPGError(err)
+	}
+	return mapPGError(tx.Commit(ctx))
+}

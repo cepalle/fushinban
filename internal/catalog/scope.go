@@ -17,13 +17,15 @@ import (
 // The zero and nil Scopes allow nothing, so that forgetting to resolve one hides data instead of
 // leaking it.
 type Scope struct {
-	everything bool
-	contact    string
-	readOnly   bool // the contact has can_submit_commands 0
-	hosts      map[string]bool
-	services   map[domain.ServiceKey]bool // those on hosts out of reach
-	hostList   []string
-	svcList    []domain.ServiceKey
+	everything  bool
+	allHosts    bool // sees/allows all hosts (without widening services on unauthorized hosts)
+	allServices bool // sees/allows all services
+	contact     string
+	readOnly    bool // the contact has can_submit_commands 0
+	hosts       map[string]bool
+	services    map[domain.ServiceKey]bool // those on hosts out of reach
+	hostList    []string
+	svcList     []domain.ServiceKey
 }
 
 var everything = &Scope{everything: true}
@@ -102,7 +104,7 @@ func (s *Scope) Contact() string {
 // Hosts returns the hosts within reach, as store filters take them: nil means every host.
 func (s *Scope) Hosts() []string {
 	switch {
-	case s != nil && s.everything:
+	case s != nil && (s.everything || s.allHosts):
 		return nil
 	case s == nil || s.hostList == nil: // never nil, which would lift the restriction
 		return []string{}
@@ -124,12 +126,12 @@ func (s *Scope) Services() []domain.ServiceKey {
 
 // AllowsHost reports whether the host is within reach.
 func (s *Scope) AllowsHost(host string) bool {
-	return s != nil && (s.everything || s.hosts[host])
+	return s != nil && (s.everything || s.allHosts || s.hosts[host])
 }
 
 // AllowsService reports whether the service is within reach.
 func (s *Scope) AllowsService(host, description string) bool {
-	return s != nil && (s.everything || s.hosts[host] ||
+	return s != nil && (s.everything || s.allServices || s.hosts[host] ||
 		s.services[domain.ServiceKey{HostName: host, Description: description}])
 }
 
@@ -142,9 +144,95 @@ func (s *Scope) Allows(objType domain.ObjectType, host, description string) bool
 	return s.AllowsHost(host)
 }
 
+// WidenScope returns a copy of base widened by CGI all-hosts and/or all-services rights without
+// over-widening services when only allHosts is granted (or hosts when only allServices is granted).
+func (c *Catalog) WidenScope(base *Scope, allHosts, allServices bool) *Scope {
+	if base.Unrestricted() || (allHosts && allServices) {
+		return Everything()
+	}
+	if !allHosts && !allServices {
+		if base == nil {
+			return &Scope{}
+		}
+		return base
+	}
+	w := &Scope{
+		allHosts:    allHosts,
+		allServices: allServices,
+		hosts:       make(map[string]bool),
+		services:    make(map[domain.ServiceKey]bool),
+	}
+	if base != nil {
+		w.contact = base.contact
+		w.readOnly = base.readOnly
+		for h, ok := range base.hosts {
+			if ok {
+				w.hosts[h] = true
+			}
+		}
+		for k, ok := range base.services {
+			if ok {
+				w.services[k] = true
+			}
+		}
+		w.hostList = slices.Clone(base.hostList)
+		w.svcList = slices.Clone(base.svcList)
+	}
+	if allHosts {
+		// Hosts() returns nil (every host is visible). Store service/history filters treat
+		// AllowedHosts=nil + AllowedServices!=nil as exact ServiceKey allowlist, so explicitly
+		// enumerate services on contact-owned hosts AND host-level history markers (Description=="").
+		seen := make(map[domain.ServiceKey]struct{}, len(w.svcList))
+		for _, k := range w.svcList {
+			seen[k] = struct{}{}
+		}
+		addKey := func(k domain.ServiceKey) {
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				w.svcList = append(w.svcList, k)
+			}
+		}
+		if c != nil {
+			for name := range c.hosts {
+				addKey(domain.ServiceKey{HostName: name, Description: ""})
+			}
+			for key := range c.services {
+				if w.hosts[key.HostName] {
+					addKey(key)
+				}
+			}
+		}
+		for name := range w.hosts {
+			addKey(domain.ServiceKey{HostName: name, Description: ""})
+		}
+		slices.SortFunc(w.svcList, func(a, b domain.ServiceKey) int {
+			return cmp.Or(cmp.Compare(a.HostName, b.HostName), cmp.Compare(a.Description, b.Description))
+		})
+	} else if allServices && c != nil {
+		// Hosts() stays restricted to base.hostList; enumerate all configured services in svcList.
+		seen := make(map[domain.ServiceKey]struct{}, len(w.svcList))
+		for _, k := range w.svcList {
+			seen[k] = struct{}{}
+		}
+		for key := range c.services {
+			if !w.hosts[key.HostName] {
+				if _, ok := seen[key]; !ok {
+					seen[key] = struct{}{}
+					w.svcList = append(w.svcList, key)
+				}
+			}
+		}
+		slices.SortFunc(w.svcList, func(a, b domain.ServiceKey) int {
+			return cmp.Or(cmp.Compare(a.HostName, b.HostName), cmp.Compare(a.Description, b.Description))
+		})
+	}
+	return w
+}
+
 // AllowsCommand reports whether the caller may send a command. Beyond the hosts and services
 // within reach, a contact may only plan its own downtime: commands on groups, on the hosts
-// behind another one or on the whole installation reach objects it may not see.
+// behind another one, on the whole installation, or modifying runtime attributes/commands reach
+// objects or privileges it must not control.
 func (s *Scope) AllowsCommand(cmd domain.ExternalCommand) bool {
 	if s == nil || s.everything {
 		return s != nil
@@ -157,14 +245,18 @@ func (s *Scope) AllowsCommand(cmd domain.ExternalCommand) bool {
 	case domain.CmdScheduleContactDowntime:
 		return cmd.ContactName != "" && cmd.ContactName == s.contact
 	case domain.CmdCancelContactDowntime, domain.CmdSaveStateInformation, domain.CmdReadStateInformation,
-		domain.CmdRestartProgram, domain.CmdShutdownProgram, domain.CmdProcessFile:
-		return false // they ignore the host they may name
+		domain.CmdRestartProgram, domain.CmdShutdownProgram, domain.CmdProcessFile,
+		domain.CmdChangeAttribute, domain.CmdChangeModifiedAttributes:
+		return false // they ignore the host they may name, or alter runtime attributes/commands
 	default:
 	}
 	switch cmd.Scope {
 	case domain.ScopeObject:
 		return s.Allows(cmd.ObjectType, cmd.HostName, cmd.ServiceDesc)
 	case domain.ScopeHost:
+		if s.allHosts && !s.allServices {
+			return s.hosts[cmd.HostName]
+		}
 		return s.AllowsHost(cmd.HostName)
 	case domain.ScopeHostTree, domain.ScopeHostChildren, domain.ScopeHostgroup, domain.ScopeServicegroup,
 		domain.ScopeContact, domain.ScopeContactgroup, domain.ScopeProgram:

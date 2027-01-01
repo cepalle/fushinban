@@ -400,18 +400,20 @@ func (s *Server) runNagiosForm(r *http.Request, site *nagcgi.Site, o nagcgi.Opti
 		return err
 	}
 	orders := make([]bool, len(lines)) // whether each is about the whole installation
+	cmds := make([]domain.ExternalCommand, len(lines))
 	for i, line := range lines {
 		cmd, err := extcmd.ParseExternalCommand(line, actor)
 		if err != nil {
 			return errors.Join(errInvalidCommand, err)
 		}
-		if orders[i] = cmd.AboutProgram(); orders[i] && !access.rights.SystemCommands {
+		cmds[i] = cmd.Normalize()
+		if orders[i] = cmds[i].AboutProgram(); orders[i] && !access.rights.SystemCommands {
 			return errCGIProgram
 		}
 	}
 	for i, line := range lines {
 		ctx, scope := r.Context(), access.commands
-		if orders[i] && access.program { // cgi.cfg lets them do what otherwise takes an administrator
+		if orders[i] && access.program && cmds[i].Kind != domain.CmdChangeAttribute && cmds[i].Kind != domain.CmdChangeModifiedAttributes { // cgi.cfg lets them do program control without granting CHANGE_* attribute overrides
 			claims := *currentClaims(r)
 			claims.Role = "admin"
 			ctx, scope = context.WithValue(ctx, claimsKey, &claims), catalog.Everything()

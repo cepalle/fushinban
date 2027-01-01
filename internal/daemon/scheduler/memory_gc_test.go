@@ -333,10 +333,10 @@ func TestAlertRegister_CompactOpsClearsTailPointers(t *testing.T) {
 		{kind: opDispatched, id: "c", entry: e},
 	}, 2, false)
 
-	// Pass 3: drop terminal ops when journalSafe=true.
+	// Pass 3: drop journaled terminal ops when journalSafe=true.
 	checkTailCleared(t, "pass3", []registerOp{
-		{kind: opDelivered, id: "a", attempt: 1, entry: e},
-		{kind: opUnconfirmed, id: "b", attempt: 1, entry: e},
+		{kind: opDelivered, id: "a", attempt: 1, entry: e, onJournal: true},
+		{kind: opUnconfirmed, id: "b", attempt: 1, entry: e, onJournal: true},
 		{kind: opDispatched, id: "c", entry: e},
 	}, 2, true)
 }

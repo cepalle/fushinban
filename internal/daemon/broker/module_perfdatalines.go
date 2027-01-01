@@ -43,7 +43,8 @@ type perfdataLinesModule struct {
 	stopped chan struct{}
 }
 
-func (m *perfdataLinesModule) Name() string { return m.name }
+func (m *perfdataLinesModule) Name() string          { return m.name }
+func (m *perfdataLinesModule) NeedsLongOutput() bool { return false }
 
 func (m *perfdataLinesModule) setBroker(d *Daemon) { m.broker = d }
 

@@ -2176,6 +2176,8 @@ export interface components {
             display_name?: string;
             /** @description Optional contact name restricting visibility and actions for non-admin users. */
             contact_name?: string;
+            /** @description Grants delegated configuration editing within the user's contact scope. */
+            can_manage_config?: boolean;
         };
         UpdateUserRequest: {
             /** @enum {string} */
@@ -2183,6 +2185,8 @@ export interface components {
             display_name?: string;
             /** @description Optional contact name restricting visibility and actions for non-admin users (empty string clears restriction). */
             contact_name?: string;
+            /** @description Enables or disables delegated configuration editing within the user's contact scope. */
+            can_manage_config?: boolean;
             /** Format: password */
             password?: string;
         };
@@ -2663,6 +2667,497 @@ export interface components {
             hosts_found: number;
             results: components["schemas"]["DiscoveryHostResult"][];
             generated_cfg: string;
+        };
+        PerfdataBatchTarget: {
+            host: string;
+            service?: string;
+            metric?: string;
+            label?: string;
+        };
+        PerfdataBatchRequest: {
+            from?: string;
+            to?: string;
+            points?: number;
+            targets: components["schemas"]["PerfdataBatchTarget"][];
+        };
+        PerfdataBatchSeries: {
+            host: string;
+            service?: string;
+            metric: string;
+            label: string;
+            points: components["schemas"]["PerfdataPoint"][];
+        };
+        PerfdataBatchResponse: {
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            series: components["schemas"]["PerfdataBatchSeries"][];
+        };
+        FormFieldSchema: {
+            key: string;
+            label: string;
+            /** @enum {string} */
+            kind: "text" | "number" | "select" | "csv" | "template";
+            required?: boolean;
+            placeholder?: string;
+            help?: string;
+            options?: string[];
+        };
+        ConfigObjectSchemaResponse: {
+            schemas: {
+                [key: string]: components["schemas"]["FormFieldSchema"][];
+            };
+            templates: {
+                host?: string[];
+                service?: string[];
+                contact?: string[];
+            };
+            time_periods: string[];
+            contacts: string[];
+            contact_groups: string[];
+            realms: string[];
+        };
+        FieldProvenance: {
+            key: string;
+            value: string;
+            /** @enum {string} */
+            source_type: "local" | "template";
+            source_name: string;
+            file?: string;
+            line?: number;
+        };
+        ObjectProvenance: {
+            type: string;
+            name: string;
+            host_name?: string;
+            file: string;
+            line: number;
+            templates: string[];
+            fields: components["schemas"]["FieldProvenance"][];
+        };
+        BlockKey: {
+            type: string;
+            name?: string;
+            host_name?: string;
+            service_desc?: string;
+        };
+        RenderConfigBlockRequest: {
+            path: string;
+            /** @enum {string} */
+            action?: "upsert" | "delete";
+            object_type: string;
+            name?: string;
+            host_name?: string;
+            service_description?: string;
+            directives?: {
+                [key: string]: string;
+            };
+            remove_keys?: string[];
+        };
+        RenderConfigBlockResponse: {
+            path: string;
+            matched: boolean;
+            previous_content: string;
+            content: string;
+            expected_sha256: string;
+            diff: string;
+        };
+        ConfigDraftChange: {
+            path: string;
+            /** @enum {string} */
+            action: "upsert" | "delete";
+            content?: string;
+            previous_content?: string;
+            expected_sha256?: string;
+            summary?: string;
+        };
+        ConfigDraft: {
+            id: string;
+            title: string;
+            description?: string;
+            author: string;
+            delegated_contact?: string;
+            /** @enum {string} */
+            status: "draft" | "pending_review" | "applied" | "discarded";
+            changes: components["schemas"]["ConfigDraftChange"][];
+            reviewer?: string;
+            review_note?: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: date-time */
+            applied_at?: string | null;
+        };
+        CreateConfigDraftRequest: {
+            title: string;
+            description?: string;
+            changes?: components["schemas"]["ConfigDraftChange"][];
+        };
+        UpdateConfigDraftRequest: {
+            title?: string;
+            description?: string;
+            /** @enum {string} */
+            status?: "draft" | "discarded";
+            changes?: components["schemas"]["ConfigDraftChange"][];
+            review_note?: string;
+        };
+        BulkConfigDraftRequest: {
+            title?: string;
+            object_type: string;
+            targets: components["schemas"]["BlockKey"][];
+            set_directives?: {
+                [key: string]: string;
+            };
+            remove_keys?: string[];
+            fallback_path?: string;
+        };
+        ConfigDraftDiffEntry: {
+            path: string;
+            action: string;
+            diff: string;
+        };
+        ValidateConfigDraftResponse: {
+            draft_id: string;
+            valid: boolean;
+            errors: components["schemas"]["ValidationIssue"][];
+            warnings: components["schemas"]["ValidationIssue"][];
+            counts: {
+                [key: string]: number;
+            };
+            diffs: components["schemas"]["ConfigDraftDiffEntry"][];
+        };
+        ApplyConfigDraftRequest: {
+            review_note?: string;
+        };
+        ApplyConfigDraftResponse: {
+            ok: boolean;
+            draft: components["schemas"]["ConfigDraft"];
+            applied_paths: string[];
+        };
+        SLAComplianceSummary: {
+            total: number;
+            met: number;
+            warning: number;
+            breached: number;
+        };
+        SLAComplianceItem: {
+            object_type: string;
+            host_name: string;
+            service_desc?: string;
+            /** @enum {string} */
+            status: "met" | "warning" | "breached";
+            target_pct: number;
+            warning_threshold_pct: number;
+            actual_pct: number;
+            margin_pct: number;
+            total_seconds: number;
+            known_seconds: number;
+            unplanned_downtime_seconds: number;
+            error_budget_seconds: number;
+            downtime_budget_remaining_seconds: number;
+            scheduled_downtime_seconds: number;
+            indeterminate_seconds: number;
+            transitions: number;
+            window?: string;
+            period?: string;
+            configured: boolean;
+        };
+        SLAComplianceAlert: {
+            /** @enum {string} */
+            severity: "critical" | "warning";
+            object_type: string;
+            host_name: string;
+            service_desc?: string;
+            target_pct: number;
+            actual_pct: number;
+            margin_pct: number;
+            message: string;
+        };
+        ComplianceResult: {
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            summary: components["schemas"]["SLAComplianceSummary"];
+            items: components["schemas"]["SLAComplianceItem"][];
+            alerts: components["schemas"]["SLAComplianceAlert"][];
+        };
+        SLADailyRollup: {
+            /** Format: date-time */
+            day: string;
+            object_type: string;
+            host_name: string;
+            service_desc?: string;
+            time_period?: string;
+            total_seconds: number;
+            available_seconds: number;
+            unplanned_downtime_seconds: number;
+            scheduled_downtime_seconds: number;
+            indeterminate_seconds: number;
+            transitions: number;
+        };
+        SLATrendResponse: {
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            window: string;
+            points: components["schemas"]["SLADailyRollup"][];
+        };
+        SavedView: {
+            id: string;
+            name: string;
+            description?: string;
+            /** @enum {string} */
+            kind: "portal" | "list" | "events" | "weather";
+            owner: string;
+            team?: string;
+            shared: boolean;
+            /** @enum {string} */
+            share_scope?: "private" | "groups" | "all";
+            share_groups?: string[];
+            /** @enum {string} */
+            share_access?: "view" | "edit";
+            default_for_team?: boolean;
+            filters: {
+                [key: string]: unknown;
+            };
+            layout: {
+                [key: string]: unknown;
+            };
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        CreateSavedViewRequest: {
+            name: string;
+            description?: string;
+            /** @enum {string} */
+            kind?: "portal" | "list" | "events" | "weather";
+            team?: string;
+            shared?: boolean;
+            /** @enum {string} */
+            share_scope?: "private" | "groups" | "all";
+            share_groups?: string[];
+            /** @enum {string} */
+            share_access?: "view" | "edit";
+            default_for_team?: boolean;
+            filters?: {
+                [key: string]: unknown;
+            };
+            layout?: {
+                [key: string]: unknown;
+            };
+        };
+        UpdateSavedViewRequest: {
+            name?: string;
+            description?: string;
+            /** @enum {string} */
+            kind?: "portal" | "list" | "events" | "weather";
+            team?: string;
+            shared?: boolean;
+            /** @enum {string} */
+            share_scope?: "private" | "groups" | "all";
+            share_groups?: string[];
+            /** @enum {string} */
+            share_access?: "view" | "edit";
+            default_for_team?: boolean;
+            filters?: {
+                [key: string]: unknown;
+            };
+            layout?: {
+                [key: string]: unknown;
+            };
+        };
+        DefaultSavedViewResponse: {
+            view: components["schemas"]["SavedView"] | null;
+        };
+        WeatherTile: {
+            key: string;
+            group_by: string;
+            /** @enum {string} */
+            weather: "sun" | "partly_cloudy" | "cloudy" | "storm" | "pending";
+            worst_state: string;
+            health_pct: number;
+            hosts_total: number;
+            hosts_up: number;
+            hosts_down: number;
+            hosts_pending: number;
+            services_total: number;
+            services_ok: number;
+            services_warning: number;
+            services_critical: number;
+            services_unknown: number;
+            services_pending: number;
+            root_problems: number;
+            unhandled_critical: number;
+            unhandled_warning: number;
+            handled_problems: number;
+            acknowledged: number;
+            in_downtime: number;
+            max_business_impact: number;
+        };
+        WeatherResponse: {
+            group_by: string;
+            /** Format: date-time */
+            generated_at: string;
+            tiles: components["schemas"]["WeatherTile"][];
+        };
+        ConsoleEvent: {
+            id: string;
+            /** @enum {string} */
+            kind: "problem" | "state_change" | "notification";
+            object_type: string;
+            host_name: string;
+            service_desc?: string;
+            state: string;
+            state_type?: string;
+            realm?: string;
+            message: string;
+            is_root_problem?: boolean;
+            acknowledged?: boolean;
+            in_downtime?: boolean;
+            business_impact?: number;
+            /** Format: date-time */
+            occurred_at: string;
+        };
+        EventConsoleResponse: {
+            total: number;
+            open_problems_count: number;
+            next_cursor: string;
+            events: components["schemas"]["ConsoleEvent"][];
+        };
+        BPRulePreviewRequest: {
+            host_name?: string;
+            service_description?: string;
+            expression: string;
+            business_impact?: number;
+            check_interval?: number;
+        };
+        BPRuleDependency: {
+            host_name: string;
+            service_desc?: string;
+            state: string;
+        };
+        BPRulePreview: {
+            normalized: string;
+            state: string;
+            explanation: string;
+            dependencies: components["schemas"]["BPRuleDependency"][];
+            generated_cfg: string;
+        };
+        DiscoveryRule: {
+            name: string;
+            matches_ports?: number[];
+            ports_pattern?: string;
+            matches_banner?: string;
+            matches_labels?: string[];
+            matches_folder?: string;
+            host_pattern?: string;
+            host_template?: string;
+            add_host_groups?: string[];
+            add_services?: string[];
+            realm?: string;
+            creation_type?: string;
+            os?: string;
+            not_os?: string;
+            isup?: boolean | null;
+            use_templates?: string[];
+        };
+        InventoryAsset: {
+            host_name: string;
+            address: string;
+            open_ports?: number[];
+            os?: string;
+            banner?: string;
+            http_title?: string;
+            realm?: string;
+            groups?: string[];
+            services?: string[];
+        };
+        DiscoveryAnalyzeRequest: {
+            assets: components["schemas"]["InventoryAsset"][];
+            omit_defaults?: boolean;
+            save?: boolean;
+        };
+        HostAnalyzeRequest: {
+            host_name?: string;
+            address: string;
+            /** @enum {string} */
+            protocol?: "snmp" | "winrm";
+            port?: number;
+            community?: string;
+            username?: string;
+            /** Format: password */
+            password?: string;
+            use_https?: boolean;
+            insecure?: boolean;
+        };
+        HostAnalysisResult: {
+            host_name: string;
+            address: string;
+            protocol: string;
+            detected_os: string;
+            system_description?: string;
+            discovered_disks: string[];
+            discovered_services: string[];
+            interfaces: string[];
+            suggested_templates: string[];
+            suggested_packs: string[];
+            generated_cfg: string;
+        };
+        CollectorSource: {
+            name: string;
+            source_type: string;
+            address: string;
+            credentials_env?: string;
+            credentials_file?: string;
+            /** Format: int64 */
+            interval: number;
+            rules?: string[];
+            output_file?: string;
+            realm?: string;
+            enabled: boolean;
+            options?: {
+                [key: string]: string;
+            };
+        };
+        CollectorRun: {
+            id: string;
+            source_name: string;
+            source_type: string;
+            /** @enum {string} */
+            status: "ok" | "error";
+            assets_seen: number;
+            added_count: number;
+            changed_count: number;
+            missing_count: number;
+            draft_id?: string;
+            error_message?: string;
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Format: date-time */
+            started_at: string;
+            /** Format: date-time */
+            completed_at: string;
+        };
+        CollectorSourceView: {
+            source: components["schemas"]["CollectorSource"];
+            last_run?: components["schemas"]["CollectorRun"];
+        };
+        SyncOutcome: {
+            run: components["schemas"]["CollectorRun"];
+            added_assets: string[];
+            changed_assets: string[];
+            missing_assets: string[];
+            proposed_path?: string;
+            proposed_cfg?: string;
+            diff?: string;
+            draft?: components["schemas"]["ConfigDraft"];
         };
     };
     responses: {
@@ -3542,7 +4037,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["PerfdataBatchRequest"];
             };
         };
         responses: {
@@ -3552,7 +4047,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["PerfdataBatchResponse"];
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -4524,7 +5019,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ConfigObjectSchemaResponse"];
                 };
             };
         };
@@ -4549,7 +5044,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ObjectProvenance"];
                 };
             };
         };
@@ -4563,7 +5058,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["RenderConfigBlockRequest"];
             };
         };
         responses: {
@@ -4573,7 +5068,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["RenderConfigBlockResponse"];
                 };
             };
         };
@@ -4593,7 +5088,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>[];
+                    "application/json": components["schemas"]["ConfigDraft"][];
                 };
             };
         };
@@ -4607,7 +5102,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["CreateConfigDraftRequest"];
             };
         };
         responses: {
@@ -4617,7 +5112,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ConfigDraft"];
                 };
             };
         };
@@ -4631,7 +5126,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["BulkConfigDraftRequest"];
             };
         };
         responses: {
@@ -4641,7 +5136,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ConfigDraft"];
                 };
             };
         };
@@ -4663,7 +5158,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ConfigDraft"];
                 };
             };
         };
@@ -4679,7 +5174,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["UpdateConfigDraftRequest"];
             };
         };
         responses: {
@@ -4689,7 +5184,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ConfigDraft"];
                 };
             };
         };
@@ -4731,7 +5226,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ValidateConfigDraftResponse"];
                 };
             };
         };
@@ -4753,7 +5248,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ConfigDraft"];
                 };
             };
         };
@@ -4767,7 +5262,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ApplyConfigDraftRequest"];
+            };
+        };
         responses: {
             /** @description Applied draft and written file paths */
             200: {
@@ -4775,7 +5274,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ApplyConfigDraftResponse"];
                 };
             };
         };
@@ -5281,7 +5780,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ComplianceResult"];
                 };
             };
             401: components["responses"]["Unauthorized"];
@@ -5302,7 +5801,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["SLATrendResponse"];
                 };
             };
             401: components["responses"]["Unauthorized"];
@@ -5323,7 +5822,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>[];
+                    "application/json": components["schemas"]["SavedView"][];
                 };
             };
         };
@@ -5337,7 +5836,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["CreateSavedViewRequest"];
             };
         };
         responses: {
@@ -5347,7 +5846,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["SavedView"];
                 };
             };
         };
@@ -5367,7 +5866,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["DefaultSavedViewResponse"];
                 };
             };
         };
@@ -5389,7 +5888,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["SavedView"];
                 };
             };
         };
@@ -5405,7 +5904,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["UpdateSavedViewRequest"];
             };
         };
         responses: {
@@ -5415,7 +5914,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["SavedView"];
                 };
             };
         };
@@ -5455,7 +5954,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["WeatherResponse"];
                 };
             };
         };
@@ -5475,7 +5974,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["EventConsoleResponse"];
                 };
             };
         };
@@ -5489,7 +5988,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["BPRulePreviewRequest"];
             };
         };
         responses: {
@@ -5499,7 +5998,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["BPRulePreview"];
                 };
             };
         };
@@ -5519,7 +6018,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>[];
+                    "application/json": components["schemas"]["DiscoveryRule"][];
                 };
             };
         };
@@ -5533,7 +6032,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["DiscoveryAnalyzeRequest"];
             };
         };
         responses: {
@@ -5557,7 +6056,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["HostAnalyzeRequest"];
             };
         };
         responses: {
@@ -5567,7 +6066,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["HostAnalysisResult"];
                 };
             };
         };
@@ -5587,7 +6086,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>[];
+                    "application/json": components["schemas"]["CollectorSourceView"][];
                 };
             };
         };
@@ -5610,7 +6109,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>[];
+                    "application/json": components["schemas"]["CollectorRun"][];
                 };
             };
         };
@@ -5632,7 +6131,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["SyncOutcome"];
                 };
             };
         };

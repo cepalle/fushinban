@@ -4,11 +4,14 @@ package broker
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 
 	"github.com/cepalle/fushinban/internal/catalog"
+	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/extcmd"
 	"github.com/cepalle/fushinban/internal/livestatus"
+	"github.com/cepalle/fushinban/internal/rpc"
 	"github.com/cepalle/fushinban/internal/store"
 )
 
@@ -35,10 +38,13 @@ func (ls *LivestatusStore) Catalog(ctx context.Context) (*catalog.Catalog, error
 }
 
 // LivestatusCommandExecutor returns a callback executing MK-Livestatus COMMAND lines
-// via this Broker (restricted to admin and operator roles).
+// via this Broker (restricted to admin and operator roles). Passive check results route
+// through SubmitPassive (preferring Receivers), and every executed command is recorded
+// in the audit log for parity with REST API commands.
 func (d *Daemon) LivestatusCommandExecutor() livestatus.CommandExecutor {
 	return func(ctx context.Context, rawCommandLine string, role string) error {
-		switch strings.ToLower(strings.TrimSpace(role)) {
+		normRole := strings.ToLower(strings.TrimSpace(role))
+		switch normRole {
 		case "admin", "operator":
 		default:
 			return &livestatus.QueryError{Code: 403, Message: "forbidden: livestatus COMMAND requires admin or operator role"}
@@ -47,9 +53,52 @@ func (d *Daemon) LivestatusCommandExecutor() livestatus.CommandExecutor {
 		if err != nil {
 			return err
 		}
-		if cmd.ForArbiter() && !strings.EqualFold(strings.TrimSpace(role), "admin") {
+		if cmd.ForArbiter() && normRole != "admin" {
 			return &livestatus.QueryError{Code: 403, Message: "forbidden: " + string(cmd.Kind) + " requires the admin role"}
 		}
-		return d.SendCommand(ctx, cmd)
+		if cmd.Kind == domain.CmdPassiveCheckResult {
+			err = d.SubmitPassive(ctx, rpc.PassiveCheckRequest{
+				HostName:    cmd.HostName,
+				ServiceDesc: cmd.ServiceDesc,
+				ExitCode:    cmd.ExitCode,
+				Output:      cmd.Output,
+				LongOutput:  cmd.LongOutput,
+				PerfdataRaw: cmd.PerfdataRaw,
+				Author:      cmd.Author,
+				TimedOut:    cmd.TimedOut,
+			})
+		} else {
+			err = d.SendCommand(ctx, cmd)
+		}
+		if err != nil {
+			return err
+		}
+		if d.store != nil {
+			target := cmd.HostName
+			if cmd.ServiceDesc != "" {
+				target = cmd.HostName + "/" + cmd.ServiceDesc
+			} else if target == "" {
+				target = cmd.TargetID
+			}
+			if target == "" {
+				target = cmd.ContactName
+			}
+			if target == "" {
+				target = "program"
+			}
+			details, _ := json.Marshal(map[string]any{
+				"source":       "livestatus",
+				"role":         normRole,
+				"kind":         cmd.Kind,
+				"object_type":  cmd.ObjectType,
+				"host_name":    cmd.HostName,
+				"service_desc": cmd.ServiceDesc,
+				"command":      cmd.LogLine(),
+			})
+			if auditErr := d.store.AppendAudit(ctx, "livestatus:"+normRole, "LIVESTATUS_"+strings.ToUpper(string(cmd.Kind)), target, details); auditErr != nil && ctx.Err() == nil {
+				d.logger.Warn("audit log append failed for livestatus command", "kind", cmd.Kind, "target", target, "err", auditErr)
+			}
+		}
+		return nil
 	}
 }

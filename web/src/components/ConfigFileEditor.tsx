@@ -19,6 +19,7 @@ import {
 import { ApiError, api } from '../api/client';
 import { invalidateAfterConfigChange, queryKeys } from '../api/queryKeys';
 import type { AuthUser, ConfigRevision, ValidationIssue } from '../api/types';
+import { useVirtualList } from '../hooks/useVirtualList';
 import { assertNever } from '../utils/assertNever';
 
 interface DiffLine {
@@ -166,9 +167,48 @@ const LineNumberGutter = memo(function LineNumberGutter({
   );
 });
 
+const VirtualizedDiffViewer: React.FC<{ lines: readonly DiffLine[] }> = ({ lines }) => {
+  const { scrollRef, virtualItems, paddingTop, paddingBottom } = useVirtualList({
+    count: lines.length,
+    estimateSize: 20,
+    overscan: 16,
+  });
+
+  if (lines.length === 0) {
+    return <div className="px-3 py-2 text-slate-500">No line changes detected.</div>;
+  }
+
+  return (
+    <div
+      ref={scrollRef}
+      data-testid="config-diff-virtual-scroll"
+      className="max-h-72 overflow-auto"
+    >
+      {paddingTop > 0 && <div aria-hidden="true" style={{ height: `${paddingTop}px` }} />}
+      {virtualItems.map((vItem) => {
+        const line = lines[vItem.index];
+        if (!line) return null;
+        const { className, prefix } = diffLinePresentation(line.kind);
+        return (
+          <div
+            key={vItem.index}
+            data-diff-index={vItem.index}
+            className={`whitespace-pre px-3 py-0.5 ${className}`}
+          >
+            {prefix}
+            {line.text}
+          </div>
+        );
+      })}
+      {paddingBottom > 0 && <div aria-hidden="true" style={{ height: `${paddingBottom}px` }} />}
+    </div>
+  );
+};
+
 export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const isAdmin = user.role === 'admin';
+  const canEditConfig = isAdmin || user.can_manage_config === true;
 
   const {
     data: filesResp,
@@ -177,7 +217,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   } = useQuery({
     queryKey: queryKeys.configFiles,
     queryFn: api.listConfigFiles,
-    enabled: isAdmin,
+    enabled: canEditConfig,
     retry: false,
   });
 
@@ -378,7 +418,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
       e.currentTarget.blur();
       return;
     }
-    if (e.key !== 'Tab' || e.shiftKey || !isAdmin) return;
+    if (e.key !== 'Tab' || e.shiftKey || !canEditConfig) return;
     e.preventDefault();
     const ta = e.currentTarget;
     const start = ta.selectionStart;
@@ -401,7 +441,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const handleSave = async (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!isAdmin) return;
+    if (!canEditConfig) return;
     const targetPath = (creatingNew ? newFilePath : selectedPath).trim();
     if (!targetPath) {
       setSaveError('File path is required (e.g. custom.cfg).');
@@ -460,7 +500,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   };
 
   const handleDelete = async () => {
-    if (!isAdmin || !selectedPath || creatingNew) return;
+    if (!canEditConfig || !selectedPath || creatingNew) return;
     const targetPath = selectedPath;
     const editorEpoch = ++loadReqIdRef.current;
     const activeDeleteId = ++deleteReqIdRef.current;
@@ -559,7 +599,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Refresh Files
           </button>
-          {isAdmin && (
+          {canEditConfig && (
             <button
               type="button"
               disabled={saving || deleting}
@@ -578,9 +618,9 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
             Managed Files ({files.length})
           </div>
-          {!isAdmin ? (
+          {!canEditConfig ? (
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
-              Administrator access required to inspect or edit config files.
+              Administrator or delegated config editor access required to inspect or edit config files.
             </div>
           ) : loadingFiles ? (
             <div className="py-6 text-center text-xs text-slate-400">Loading .cfg files…</div>
@@ -659,7 +699,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
             )}
 
-            {isAdmin && selectedPath && !creatingNew && (
+            {canEditConfig && selectedPath && !creatingNew && (
               <div className="flex items-center gap-2">
                 {confirmDelete ? (
                   <>
@@ -700,14 +740,14 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             <textarea
               ref={textareaRef}
               aria-label="Config file content"
-              aria-describedby={isAdmin ? 'cfg-editor-kbd-hint' : undefined}
+              aria-describedby={canEditConfig ? 'cfg-editor-kbd-hint' : undefined}
               wrap="off"
               rows={14}
               value={editorContent}
               onChange={(e) => setEditorContent(e.target.value)}
               onKeyDown={handleEditorKeyDown}
               onScroll={handleEditorScroll}
-              readOnly={!isAdmin}
+              readOnly={!canEditConfig}
               disabled={loadingFile || !hasLoadedSelected}
               placeholder={
                 loadingFile
@@ -717,7 +757,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
               className="w-full resize-y bg-transparent p-3 font-mono text-xs leading-5 text-slate-200 focus:outline-none disabled:opacity-60"
             />
           </div>
-          {isAdmin && (
+          {canEditConfig && (
             <p id="cfg-editor-kbd-hint" className="text-[11px] text-slate-500 dark:text-slate-400">
               Keyboard: press <kbd className="rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px]">Tab</kbd> to insert 2 spaces, or{' '}
               <kbd className="rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px]">Esc</kbd> to exit the editor.
@@ -736,13 +776,13 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                 id="cfg-commit-message"
                 value={commitMessage}
                 onChange={(e) => setCommitMessage(e.target.value)}
-                disabled={!isAdmin || loadingFile || !hasLoadedSelected}
+                disabled={!canEditConfig || loadingFile || !hasLoadedSelected}
                 placeholder="Describe this configuration change…"
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs focus:border-sky-500 focus:outline-none disabled:opacity-60"
               />
             </div>
 
-            {isAdmin ? (
+            {canEditConfig ? (
               <button
                 type="submit"
                 disabled={saving || loadingFile || !hasLoadedSelected || !activeTargetPath.trim()}
@@ -752,7 +792,9 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                 {saving ? 'Validating & Reloading…' : 'Save & Hot Reload'}
               </button>
             ) : (
-              <span className="text-xs text-slate-500">Admin role required to save changes.</span>
+              <span className="text-xs text-slate-500">
+                Admin or delegated config editor role required to save changes.
+              </span>
             )}
           </div>
 
@@ -897,7 +939,11 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           </div>
         )}
 
-        {loadingRevisions ? (
+        {!isAdmin ? (
+          <div className="py-4 text-center text-xs text-slate-500">
+            Administrator access is required to browse full configuration revision history.
+          </div>
+        ) : loadingRevisions ? (
           <div className="py-6 text-center text-xs text-slate-400">Loading revision history…</div>
         ) : revisionsIsError ? (
           <div
@@ -964,35 +1010,21 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                         )}
                         Diff
                       </button>
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          disabled={rollingBackId !== null || saving || deleting}
-                          onClick={() => handleRollback(rev)}
-                          className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
-                        >
-                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                          {rollingBackId === rev.id ? 'Rolling back…' : 'Rollback'}
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        disabled={rollingBackId !== null || saving || deleting}
+                        onClick={() => handleRollback(rev)}
+                        className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                        {rollingBackId === rev.id ? 'Rolling back…' : 'Rollback'}
+                      </button>
                     </div>
                   </div>
 
                   {isDiffOpen && (
-                    <div className="overflow-x-auto rounded-lg border border-slate-700 bg-slate-950 font-mono text-[11px]">
-                      {diffLines.length === 0 ? (
-                        <div className="px-3 py-2 text-slate-500">No line changes detected.</div>
-                      ) : (
-                        diffLines.map((line, idx) => {
-                          const { className, prefix } = diffLinePresentation(line.kind);
-                          return (
-                            <div key={idx} className={`whitespace-pre px-3 py-0.5 ${className}`}>
-                              {prefix}
-                              {line.text}
-                            </div>
-                          );
-                        })
-                      )}
+                    <div className="overflow-hidden rounded-lg border border-slate-700 bg-slate-950 font-mono text-[11px]">
+                      <VirtualizedDiffViewer lines={diffLines} />
                     </div>
                   )}
                 </div>

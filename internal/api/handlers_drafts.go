@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"uuid"
 
@@ -56,14 +57,21 @@ type formFieldSchema struct {
 
 func (s *Server) handleConfigObjectSchema(w http.ResponseWriter, r *http.Request) {
 	cf := s.configFileClient()
+	scope := scopeOf(r)
+	delegated := delegatedContact(r)
 	var hostTemplates, svcTemplates, contactTemplates, timePeriods, contacts, contactGroups, realms []string
 
 	if cf != nil {
 		if files, _, err := s.loadAllConfigFileContents(r.Context(), cf); err == nil {
 			if raw, pErr := config.ParseFiles(files); pErr == nil {
-				hostTemplates = config.ListTemplates(raw, "host")
-				svcTemplates = config.ListTemplates(raw, "service")
-				contactTemplates = config.ListTemplates(raw, "contact")
+				if delegated == "" {
+					hostTemplates = config.ListTemplates(raw, "host")
+					svcTemplates = config.ListTemplates(raw, "service")
+					contactTemplates = config.ListTemplates(raw, "contact")
+				} else {
+					hostTemplates = scopedTemplatesForDelegated(raw, files, "host", scope)
+					svcTemplates = scopedTemplatesForDelegated(raw, files, "service", scope)
+				}
 			}
 		}
 	}
@@ -72,9 +80,15 @@ func (s *Server) handleConfigObjectSchema(w http.ResponseWriter, r *http.Request
 			timePeriods = append(timePeriods, tp.Name)
 		}
 		for _, c := range snap.catalog.Contacts() {
+			if delegated != "" && !isSelf(scope, c.Name) {
+				continue
+			}
 			contacts = append(contacts, c.Name)
 		}
 		for _, cg := range snap.catalog.ContactGroups() {
+			if delegated != "" && !snap.catalog.InGroup(scope.Contact(), cg.Name) {
+				continue
+			}
 			contactGroups = append(contactGroups, cg.Name)
 		}
 	}
@@ -676,6 +690,10 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "you may only apply your own drafts")
 		return
 	}
+	if d.Status == "pending_review" && !isAdminRole(claims.Role) {
+		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "admin role is required to approve and apply a draft pending review")
+		return
+	}
 	if d.Status == "applied" || d.Status == "discarded" {
 		writeProblemReq(w, r, http.StatusConflict, "invalid_state", fmt.Sprintf("draft is already %s", d.Status))
 		return
@@ -702,18 +720,14 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !val.Valid {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-			"error":    "draft_validation_failed",
-			"valid":    false,
-			"errors":   val.Errors,
-			"warnings": val.Warnings,
-		})
+		writeProblemWithErrors(w, r, http.StatusUnprocessableEntity, "draft_validation_failed", "draft validation failed", val.Errors)
 		return
 	}
 
 	actor := currentActor(r)
 	req := rpc.SaveConfigFilesRequest{Author: actor, DelegatedContact: delegated}
-	messages := make([]string, 0, len(d.Changes))
+	changeByPath := make(map[string]rpc.ConfigFileChange, len(d.Changes))
+	msgByPath := make(map[string]string, len(d.Changes))
 	for _, ch := range d.Changes {
 		p := strings.TrimSpace(ch.Path)
 		if p == "" {
@@ -734,7 +748,8 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 			change.Content = ch.Content
 		}
 		req.Changes = append(req.Changes, change)
-		messages = append(messages, cmp.Or(strings.TrimSpace(ch.Summary), fmt.Sprintf("Draft %s: %s", d.ID, d.Title)))
+		changeByPath[p] = change
+		msgByPath[p] = cmp.Or(strings.TrimSpace(ch.Summary), fmt.Sprintf("Draft %s: %s", d.ID, d.Title))
 	}
 	if len(req.Changes) == 0 {
 		writeProblemReq(w, r, http.StatusBadRequest, "empty_draft", "draft has no staged changes")
@@ -747,14 +762,23 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	appliedPaths := make([]string, 0, len(resp.Files))
-	for i, f := range resp.Files {
+	defaultMsg := fmt.Sprintf("Draft %s: %s", d.ID, d.Title)
+	for _, f := range resp.Files {
 		appliedPaths = append(appliedPaths, f.Path)
+		content := ""
+		if ch, ok := changeByPath[f.Path]; ok {
+			content = ch.Content
+		}
+		msg := msgByPath[f.Path]
+		if msg == "" {
+			msg = defaultMsg
+		}
 		s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
 			Path:            f.Path,
-			Content:         req.Changes[i].Content,
+			Content:         content,
 			PreviousContent: f.PreviousContent,
 			Author:          actor,
-			Message:         messages[i],
+			Message:         msg,
 			SHA256:          f.SHA256,
 		}, "draft")
 	}
@@ -903,5 +927,86 @@ func normalizeDraftChanges(in []store.ConfigDraftChange) []store.ConfigDraftChan
 		}
 		out = append(out, ch)
 	}
+	return out
+}
+
+// scopedTemplatesForDelegated returns sorted template names of objType that are either
+// defined inside files readable by scope or transitively referenced via `use` by in-scope objects.
+func scopedTemplatesForDelegated(raw *config.RawConfig, files map[string]string, objType string, scope *catalog.Scope) []string {
+	if raw == nil {
+		return nil
+	}
+	objType = strings.ToLower(strings.TrimSpace(objType))
+	// Index template blocks of objType by name -> parent `use` templates.
+	tplParents := make(map[string][]string)
+	readableFile := make(map[string]bool)
+	allowed := make(map[string]bool)
+	var queue []string
+
+	splitCSV := func(v string) []string {
+		var out []string
+		for tok := range strings.SplitSeq(v, ",") {
+			if t := strings.TrimSpace(tok); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+
+	for _, b := range raw.Blocks {
+		if !strings.EqualFold(b.Type, objType) {
+			continue
+		}
+		if tname := strings.TrimSpace(b.Directives["name"].Value); tname != "" {
+			tplParents[tname] = append(tplParents[tname], splitCSV(b.Directives["use"].Value)...)
+			ok, checked := readableFile[b.File]
+			if !checked {
+				ok = canDelegatedReadFile(b.File, files[b.File], scope)
+				readableFile[b.File] = ok
+			}
+			if ok && !allowed[tname] {
+				allowed[tname] = true
+				queue = append(queue, tname)
+			}
+		}
+		inScope := false
+		switch objType {
+		case "host":
+			if hn := strings.TrimSpace(b.Directives["host_name"].Value); hn != "" {
+				inScope = scope.AllowsHost(hn)
+			}
+		case "service":
+			hn := strings.TrimSpace(b.Directives["host_name"].Value)
+			sd := strings.TrimSpace(b.Directives["service_description"].Value)
+			if hn != "" && sd != "" {
+				inScope = scope.AllowsService(hn, sd)
+			}
+		}
+		if inScope {
+			for _, u := range splitCSV(b.Directives["use"].Value) {
+				if !allowed[u] {
+					allowed[u] = true
+					queue = append(queue, u)
+				}
+			}
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, parent := range tplParents[cur] {
+			if !allowed[parent] {
+				allowed[parent] = true
+				queue = append(queue, parent)
+			}
+		}
+	}
+	out := make([]string, 0, len(allowed))
+	for name := range allowed {
+		if _, exists := tplParents[name]; exists {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
 	return out
 }

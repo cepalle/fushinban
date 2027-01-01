@@ -78,10 +78,14 @@ func runDBCopy(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		enc.SetIndent("", "  ")
 		return enc.Encode(rep)
 	}
-	fmt.Fprintf(stdout, "Database copy complete: users=%d (skipped=%d) hosts=%d services=%d downtimes=%d contact_downtimes=%d acks=%d comments=%d overrides=%d config_files=%d revisions=%d history=%d notifications=%d audit=%d perfdata=%d discovery=%d dicts=%d\n",
+	fmt.Fprintf(stdout, "Database copy complete: users=%d (skipped=%d) hosts=%d services=%d downtimes=%d contact_downtimes=%d acks=%d comments=%d overrides=%d config_files=%d revisions=%d history=%d notifications=%d audit=%d perfdata=%d hourly_rollups=%d discovery=%d dicts=%d saved_views=%d sla_daily_rollups=%d config_drafts=%d collector_runs=%d\n",
 		rep.Users, rep.UsersSkipped, rep.Hosts, rep.Services, rep.Downtimes, rep.ContactDowntimes,
 		rep.Acknowledgements, rep.Comments, rep.Overrides, rep.ConfigFiles, rep.ConfigRevisions,
-		rep.StateHistory, rep.Notifications, rep.AuditEntries, rep.PerfdataPoints, rep.DiscoveryRuns,
-		rep.Dictionaries)
+		rep.StateHistory, rep.Notifications, rep.AuditEntries, rep.PerfdataPoints, rep.HourlyRollups,
+		rep.DiscoveryRuns, rep.Dictionaries, rep.SavedViews, rep.SLADailyRollups, rep.ConfigDrafts,
+		rep.CollectorRuns)
+	for _, w := range rep.Warnings {
+		fmt.Fprintf(stderr, "WARNING: %s\n", w)
+	}
 	return nil
 }

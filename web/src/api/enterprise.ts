@@ -1,79 +1,64 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { requestJson as apiFetch } from './client';
+import { requestJson, requestValidated } from './client';
+import type { components } from './openapi.generated';
+import {
+  ApplyConfigDraftResponseSchema,
+  BPRulePreviewResponseSchema,
+  CollectorRunListSchema,
+  ConfigDraftListSchema,
+  ConfigDraftSchema,
+  ConfigObjectSchemaResponseSchema,
+  DefaultSavedViewResponseSchema,
+  DiscoveryRuleListSchema,
+  DiscoveryRunSchema,
+  DraftValidationResponseSchema,
+  EventConsoleResponseSchema,
+  HostAnalysisResultSchema,
+  ObjectProvenanceSchema,
+  PerfdataBatchResponseSchema,
+  RenderBlockResponseSchema,
+  SLAComplianceResponseSchema,
+  SLATrendResponseSchema,
+  SavedViewListSchema,
+  SavedViewSchema,
+  SourceListSchema,
+  SourceSyncOutcomeSchema,
+  WeatherResponseSchema,
+} from './schemas';
+import type { DiscoveryRule, DiscoveryRun, ObjectType, ValidationIssue } from './types';
 
-export type SLAComplianceStatus = 'met' | 'warning' | 'breached';
+type Schemas = components['schemas'];
+type MakeOptional<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
 
-export interface SLAComplianceItem {
-  object_type: 'host' | 'service';
-  host_name: string;
-  service_desc?: string;
-  status: SLAComplianceStatus;
-  target_pct: number;
-  warning_threshold_pct: number;
-  actual_pct: number;
-  margin_pct: number;
-  total_seconds: number;
-  known_seconds: number;
-  unplanned_downtime_seconds: number;
-  error_budget_seconds: number;
-  downtime_budget_remaining_seconds: number;
-  scheduled_downtime_seconds: number;
-  indeterminate_seconds: number;
-  transitions: number;
-  window?: string;
-  period?: string;
-  configured: boolean;
-}
+export type { DiscoveryRule };
 
-export interface SLADailyRollupPoint {
-  day: string;
-  object_type: 'host' | 'service';
-  host_name: string;
-  service_desc?: string;
-  time_period?: string;
-  total_seconds: number;
-  available_seconds: number;
-  unplanned_downtime_seconds: number;
-  scheduled_downtime_seconds: number;
-  indeterminate_seconds: number;
-  transitions: number;
-}
+export type SLAComplianceStatus = Schemas['SLAComplianceItem']['status'];
 
-export interface SLATrendResponse {
-  from: string;
-  to: string;
-  window: string;
+export type SLAComplianceItem = Omit<Schemas['SLAComplianceItem'], 'object_type'> & {
+  object_type: ObjectType;
+};
+
+export type SLADailyRollupPoint = Omit<Schemas['SLADailyRollup'], 'object_type'> & {
+  object_type: ObjectType;
+};
+
+export type SLATrendResponse = Omit<Schemas['SLATrendResponse'], 'points'> & {
   points: SLADailyRollupPoint[];
-}
+};
 
-export interface SLAComplianceAlert {
-  severity: 'critical' | 'warning';
-  object_type: 'host' | 'service';
-  host_name: string;
-  service_desc?: string;
-  target_pct: number;
-  actual_pct: number;
-  margin_pct: number;
-  message: string;
-}
+export type SLAComplianceAlert = Omit<Schemas['SLAComplianceAlert'], 'object_type'> & {
+  object_type: ObjectType;
+};
 
-export interface SLAComplianceResponse {
-  from: string;
-  to: string;
-  summary: {
-    total: number;
-    met: number;
-    warning: number;
-    breached: number;
-  };
+export type SLAComplianceResponse = Omit<Schemas['ComplianceResult'], 'items' | 'alerts'> & {
   items: SLAComplianceItem[];
   alerts: SLAComplianceAlert[];
-}
+};
 
-export type SavedViewKind = 'portal' | 'list' | 'events' | 'weather';
-export type ShareScope = 'private' | 'groups' | 'all';
-export type ShareAccess = 'view' | 'edit';
+export type SavedViewKind = Schemas['SavedView']['kind'];
+export type ShareScope = NonNullable<Schemas['SavedView']['share_scope']>;
+export type ShareAccess = NonNullable<Schemas['SavedView']['share_access']>;
 
 export type PortalWidgetType =
   | 'counters'
@@ -92,284 +77,124 @@ export interface PortalWidgetConfig {
   config: Record<string, unknown>;
 }
 
-export interface SavedView {
-  id: string;
-  name: string;
-  description?: string;
-  kind: SavedViewKind;
-  owner: string;
-  team?: string;
-  shared: boolean;
-  share_scope?: ShareScope;
-  share_groups?: string[];
-  share_access?: ShareAccess;
-  default_for_team?: boolean;
-  filters: Record<string, unknown>;
-  layout: Record<string, unknown>;
-  created_at: string;
-  updated_at: string;
-}
+export type SavedView = Schemas['SavedView'];
+
+export type DefaultSavedViewResponse = Schemas['DefaultSavedViewResponse'];
 
 export type WeatherGroupBy = 'realm' | 'hostgroup' | 'servicegroup' | 'business_impact';
 
-export interface WeatherTile {
-  key: string;
+export type WeatherTile = Omit<
+  MakeOptional<
+    Schemas['WeatherTile'],
+    | 'hosts_pending'
+    | 'services_pending'
+    | 'unhandled_critical'
+    | 'unhandled_warning'
+    | 'handled_problems'
+  >,
+  'group_by'
+> & {
   group_by: WeatherGroupBy;
-  weather: 'sun' | 'partly_cloudy' | 'cloudy' | 'storm' | 'pending';
-  worst_state: string;
-  health_pct: number;
-  hosts_total: number;
-  hosts_up: number;
-  hosts_down: number;
-  hosts_pending?: number;
-  services_total: number;
-  services_ok: number;
-  services_warning: number;
-  services_critical: number;
-  services_unknown: number;
-  services_pending?: number;
-  root_problems: number;
-  unhandled_critical?: number;
-  unhandled_warning?: number;
-  handled_problems?: number;
-  acknowledged: number;
-  in_downtime: number;
-  max_business_impact: number;
-}
+};
 
-export interface WeatherResponse {
+export type WeatherResponse = Omit<Schemas['WeatherResponse'], 'group_by' | 'tiles'> & {
   group_by: WeatherGroupBy;
-  generated_at: string;
   tiles: WeatherTile[];
-}
+};
 
-export interface ConsoleEvent {
-  id: string;
-  kind: 'problem' | 'state_change' | 'notification';
-  object_type: 'host' | 'service';
-  host_name: string;
-  service_desc?: string;
-  state: string;
-  state_type?: string;
-  message: string;
-  is_root_problem?: boolean;
-  acknowledged?: boolean;
-  in_downtime?: boolean;
-  business_impact?: number;
-  occurred_at: string;
-}
+export type ConsoleEvent = Omit<Schemas['ConsoleEvent'], 'object_type'> & {
+  object_type: ObjectType;
+};
 
-export interface EventConsoleResponse {
-  total: number;
-  open_problems_count?: number;
-  next_cursor?: string;
+export type EventConsoleResponse = Omit<
+  MakeOptional<Schemas['EventConsoleResponse'], 'open_problems_count' | 'next_cursor'>,
+  'events'
+> & {
   has_more?: boolean;
   events: ConsoleEvent[];
-}
+};
 
-export interface PerfdataBatchTarget {
-  host: string;
-  service?: string;
-  metric?: string;
-  label?: string;
-}
+export type PerfdataBatchTarget = Schemas['PerfdataBatchTarget'];
 
-export interface PerfdataBatchSeries {
-  host: string;
-  service?: string;
-  metric: string;
-  label: string;
-  points: import('./types').PerfdataPoint[];
-}
+export type PerfdataBatchSeries = Schemas['PerfdataBatchSeries'];
 
-export interface PerfdataBatchResponse {
-  from: string;
-  to: string;
-  series: PerfdataBatchSeries[];
-}
+export type PerfdataBatchResponse = Schemas['PerfdataBatchResponse'];
 
-export interface BPRulePreviewResponse {
-  normalized: string;
-  state: string;
-  explanation: string;
-  dependencies: Array<{ host_name: string; service_desc?: string; state: string }>;
-  generated_cfg: string;
-}
+export type BPRulePreviewResponse = Schemas['BPRulePreview'];
 
-export interface DiscoveryRule {
-  name: string;
-  matches_ports?: number[];
-  matches_banner?: string;
-  host_template?: string;
-  add_host_groups?: string[];
-  add_services?: string[];
-  realm?: string;
-  creation_type?: string;
-  os?: string;
-  isup?: boolean;
-  use_templates?: string[];
-}
+export type InventoryAsset = Schemas['InventoryAsset'];
 
-export interface InventoryAsset {
-  host_name: string;
-  address: string;
-  open_ports?: number[];
-  os?: string;
-  banner?: string;
-  http_title?: string;
-  realm?: string;
-  groups?: string[];
-  services?: string[];
-}
+export type FormFieldSchema = Schemas['FormFieldSchema'];
 
-export interface FormFieldSchema {
-  key: string;
-  label: string;
-  kind: 'text' | 'number' | 'select' | 'csv' | 'template';
-  required?: boolean;
-  placeholder?: string;
-  help?: string;
-  options?: string[];
-}
+export type ConfigObjectSchemaResponse = Schemas['ConfigObjectSchemaResponse'];
 
-export interface ConfigObjectSchemaResponse {
-  schemas: Record<string, FormFieldSchema[]>;
-  templates: Record<string, string[]>;
-  time_periods: string[];
-  contacts: string[];
-  contact_groups: string[];
-  realms: string[];
-}
+export type FieldProvenance = Schemas['FieldProvenance'];
 
-export interface FieldProvenance {
-  key: string;
-  value: string;
-  source_type: 'local' | 'template';
-  source_name: string;
-  file?: string;
-  line?: number;
-}
+export type ObjectProvenance = Schemas['ObjectProvenance'];
 
-export interface ObjectProvenance {
-  type: string;
-  name: string;
-  host_name?: string;
-  file: string;
-  line: number;
-  templates: string[];
-  fields: FieldProvenance[];
-}
+export type RenderBlockResponse = Schemas['RenderConfigBlockResponse'];
 
-export interface RenderBlockResponse {
-  path: string;
-  matched: boolean;
-  previous_content: string;
-  content: string;
-  expected_sha256: string;
-  diff: string;
-}
+export type ConfigDraftChange = Schemas['ConfigDraftChange'];
 
-export interface ConfigDraftChange {
-  path: string;
-  action: 'upsert' | 'delete';
-  content?: string;
-  previous_content?: string;
-  expected_sha256?: string;
-  summary?: string;
-}
+export type ConfigDraft = Schemas['ConfigDraft'];
 
-export interface ConfigDraft {
-  id: string;
-  title: string;
-  description?: string;
-  author: string;
-  delegated_contact?: string;
-  status: 'draft' | 'pending_review' | 'applied' | 'discarded';
-  changes: ConfigDraftChange[];
-  reviewer?: string;
-  review_note?: string;
-  created_at: string;
-  updated_at: string;
-  applied_at?: string;
-}
+export type DraftValidationResponse = Omit<
+  Schemas['ValidateConfigDraftResponse'],
+  'errors' | 'warnings'
+> & {
+  errors: ValidationIssue[];
+  warnings: ValidationIssue[];
+};
 
-export interface DraftValidationResponse {
-  draft_id: string;
-  valid: boolean;
-  errors: Array<{ severity: string; object?: string; file?: string; line?: number; message: string }>;
-  warnings: Array<{ severity: string; object?: string; file?: string; line?: number; message: string }>;
-  counts: Record<string, number>;
-  diffs: Array<{ path: string; action: string; diff: string }>;
-}
+export type ApplyConfigDraftResponse = Schemas['ApplyConfigDraftResponse'];
 
-export interface CollectorSource {
-  name: string;
-  source_type: string;
-  address: string;
-  interval: number;
-  output_file?: string;
-  realm?: string;
-  enabled: boolean;
-  rules?: string[];
-  options?: Record<string, string>;
-}
+export type CollectorSource = Schemas['CollectorSource'];
 
-export interface CollectorRun {
-  id: string;
-  source_name: string;
-  source_type: string;
-  status: 'ok' | 'error';
-  assets_seen: number;
-  added_count: number;
-  changed_count: number;
-  missing_count: number;
-  draft_id?: string;
-  error_message?: string;
-  started_at: string;
-  completed_at: string;
-}
+export type CollectorRun = Schemas['CollectorRun'];
 
-export interface SourceListItem {
-  source: CollectorSource;
-  last_run?: CollectorRun;
-}
+export type SourceListItem = Schemas['CollectorSourceView'];
 
-export interface SourceSyncOutcome {
-  run: CollectorRun;
-  added_assets: string[];
-  changed_assets: string[];
-  missing_assets: string[];
-  proposed_path?: string;
-  proposed_cfg?: string;
-  diff?: string;
-  draft?: ConfigDraft;
-}
+export type SourceSyncOutcome = Schemas['SyncOutcome'];
 
-export interface HostAnalyzeRequest {
-  host_name?: string;
-  address: string;
-  protocol: 'snmp' | 'winrm';
-  port?: number;
-  community?: string;
-  username?: string;
-  password?: string;
-  use_https?: boolean;
-  insecure?: boolean;
-}
+export type HostAnalyzeRequest = Schemas['HostAnalyzeRequest'];
 
-export interface HostAnalysisResult {
-  host_name: string;
-  address: string;
-  protocol: string;
-  detected_os: string;
-  system_description?: string;
-  discovered_disks: string[];
-  discovered_services: string[];
-  interfaces: string[];
-  suggested_templates: string[];
-  suggested_packs: string[];
-  generated_cfg: string;
-}
+export type HostAnalysisResult = Schemas['HostAnalysisResult'];
+
+// Compile-time OpenAPI <-> enterprise TypeScript compatibility checks (zero runtime cost).
+type _AssertAssignable<From, To> = From extends To ? true : never;
+type _EnterpriseOpenAPIChecks = [
+  _AssertAssignable<SLAComplianceItem, Schemas['SLAComplianceItem']>,
+  _AssertAssignable<SLAComplianceAlert, Schemas['SLAComplianceAlert']>,
+  _AssertAssignable<SLAComplianceResponse, Schemas['ComplianceResult']>,
+  _AssertAssignable<SLADailyRollupPoint, Schemas['SLADailyRollup']>,
+  _AssertAssignable<SLATrendResponse, Schemas['SLATrendResponse']>,
+  _AssertAssignable<SavedView, Schemas['SavedView']>,
+  _AssertAssignable<DefaultSavedViewResponse, Schemas['DefaultSavedViewResponse']>,
+  _AssertAssignable<PerfdataBatchTarget, Schemas['PerfdataBatchTarget']>,
+  _AssertAssignable<PerfdataBatchSeries, Schemas['PerfdataBatchSeries']>,
+  _AssertAssignable<PerfdataBatchResponse, Schemas['PerfdataBatchResponse']>,
+  _AssertAssignable<WeatherResponse, Omit<Schemas['WeatherResponse'], 'tiles'> & { tiles: WeatherTile[] }>,
+  _AssertAssignable<ConsoleEvent, Schemas['ConsoleEvent']>,
+  _AssertAssignable<BPRulePreviewResponse, Schemas['BPRulePreview']>,
+  _AssertAssignable<DiscoveryRule, Schemas['DiscoveryRule']>,
+  _AssertAssignable<InventoryAsset, Schemas['InventoryAsset']>,
+  _AssertAssignable<FormFieldSchema, Schemas['FormFieldSchema']>,
+  _AssertAssignable<ConfigObjectSchemaResponse, Schemas['ConfigObjectSchemaResponse']>,
+  _AssertAssignable<FieldProvenance, Schemas['FieldProvenance']>,
+  _AssertAssignable<ObjectProvenance, Schemas['ObjectProvenance']>,
+  _AssertAssignable<RenderBlockResponse, Schemas['RenderConfigBlockResponse']>,
+  _AssertAssignable<ConfigDraftChange, Schemas['ConfigDraftChange']>,
+  _AssertAssignable<ConfigDraft, Schemas['ConfigDraft']>,
+  _AssertAssignable<Schemas['ValidateConfigDraftResponse'], DraftValidationResponse>,
+  _AssertAssignable<ApplyConfigDraftResponse, Schemas['ApplyConfigDraftResponse']>,
+  _AssertAssignable<CollectorSource, Schemas['CollectorSource']>,
+  _AssertAssignable<CollectorRun, Schemas['CollectorRun']>,
+  _AssertAssignable<SourceListItem, Schemas['CollectorSourceView']>,
+  _AssertAssignable<SourceSyncOutcome, Schemas['SyncOutcome']>,
+  _AssertAssignable<HostAnalyzeRequest, Schemas['HostAnalyzeRequest']>,
+  _AssertAssignable<HostAnalysisResult, Schemas['HostAnalysisResult']>,
+];
+export type EnterpriseOpenAPITypeCompatibilityVerified = _EnterpriseOpenAPIChecks;
 
 export const enterpriseApi = {
   slaCompliance: (params: {
@@ -388,7 +213,10 @@ export const enterpriseApi = {
     }
     if (params.include_soft) qs.set('include_soft', 'true');
     const s = qs.toString();
-    return apiFetch<SLAComplianceResponse>(`/api/v1/reports/sla-compliance${s ? `?${s}` : ''}`);
+    return requestValidated(
+      `/api/v1/reports/sla-compliance${s ? `?${s}` : ''}`,
+      SLAComplianceResponseSchema,
+    );
   },
   slaTrend: (params: {
     window?: string;
@@ -400,68 +228,39 @@ export const enterpriseApi = {
     if (params.host) qs.set('host', params.host);
     if (params.service) qs.set('service', params.service);
     const s = qs.toString();
-    return apiFetch<SLATrendResponse>(`/api/v1/reports/sla-trend${s ? `?${s}` : ''}`);
+    return requestValidated(
+      `/api/v1/reports/sla-trend${s ? `?${s}` : ''}`,
+      SLATrendResponseSchema,
+    );
   },
   listViews: (params?: { kind?: SavedViewKind; team?: string }): Promise<SavedView[]> => {
     const qs = new URLSearchParams();
     if (params?.kind) qs.set('kind', params.kind);
     if (params?.team) qs.set('team', params.team);
     const s = qs.toString();
-    return apiFetch<SavedView[]>(`/api/v1/views${s ? `?${s}` : ''}`);
+    return requestValidated(`/api/v1/views${s ? `?${s}` : ''}`, SavedViewListSchema);
   },
-  defaultView: (): Promise<{ view: SavedView | null }> =>
-    apiFetch<{ view: SavedView | null }>('/api/v1/views/default'),
-  createView: (payload: {
-    name: string;
-    description?: string;
-    kind: SavedViewKind;
-    team?: string;
-    shared?: boolean;
-    share_scope?: ShareScope;
-    share_groups?: string[];
-    share_access?: ShareAccess;
-    default_for_team?: boolean;
-    filters?: Record<string, unknown>;
-    layout?: Record<string, unknown>;
-  }): Promise<SavedView> =>
-    apiFetch<SavedView>('/api/v1/views', {
+  defaultView: (): Promise<DefaultSavedViewResponse> =>
+    requestValidated('/api/v1/views/default', DefaultSavedViewResponseSchema),
+  createView: (payload: Schemas['CreateSavedViewRequest']): Promise<SavedView> =>
+    requestValidated('/api/v1/views', SavedViewSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateView: (
-    id: string,
-    payload: Partial<{
-      name: string;
-      description: string;
-      kind: SavedViewKind;
-      team: string;
-      shared: boolean;
-      share_scope: ShareScope;
-      share_groups: string[];
-      share_access: ShareAccess;
-      default_for_team: boolean;
-      filters: Record<string, unknown>;
-      layout: Record<string, unknown>;
-    }>,
-  ): Promise<SavedView> =>
-    apiFetch<SavedView>(`/api/v1/views/${encodeURIComponent(id)}`, {
+  updateView: (id: string, payload: Schemas['UpdateSavedViewRequest']): Promise<SavedView> =>
+    requestValidated(`/api/v1/views/${encodeURIComponent(id)}`, SavedViewSchema, {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
   deleteView: (id: string): Promise<undefined> =>
-    apiFetch<undefined>(`/api/v1/views/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  perfdataBatch: (payload: {
-    from?: string;
-    to?: string;
-    points?: number;
-    targets: PerfdataBatchTarget[];
-  }): Promise<PerfdataBatchResponse> =>
-    apiFetch<PerfdataBatchResponse>('/api/v1/perfdata/batch', {
+    requestJson<undefined>(`/api/v1/views/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  perfdataBatch: (payload: Schemas['PerfdataBatchRequest']): Promise<PerfdataBatchResponse> =>
+    requestValidated('/api/v1/perfdata/batch', PerfdataBatchResponseSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   weather: (groupBy: WeatherGroupBy): Promise<WeatherResponse> =>
-    apiFetch<WeatherResponse>(`/api/v1/weather?group_by=${encodeURIComponent(groupBy)}`),
+    requestValidated(`/api/v1/weather?group_by=${encodeURIComponent(groupBy)}`, WeatherResponseSchema),
   events: (params: {
     kind?: string;
     state?: string;
@@ -478,32 +277,22 @@ export const enterpriseApi = {
     if (params.limit) qs.set('limit', String(params.limit));
     if (params.cursor) qs.set('cursor', params.cursor);
     const s = qs.toString();
-    return apiFetch<EventConsoleResponse>(`/api/v1/events${s ? `?${s}` : ''}`);
+    return requestValidated(`/api/v1/events${s ? `?${s}` : ''}`, EventConsoleResponseSchema);
   },
-  previewBPRule: (payload: {
-    host_name: string;
-    service_description: string;
-    expression: string;
-    business_impact: number;
-    check_interval: number;
-  }): Promise<BPRulePreviewResponse> =>
-    apiFetch<BPRulePreviewResponse>('/api/v1/bp-rules/preview', {
+  previewBPRule: (payload: Schemas['BPRulePreviewRequest']): Promise<BPRulePreviewResponse> =>
+    requestValidated('/api/v1/bp-rules/preview', BPRulePreviewResponseSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   listDiscoveryRules: (): Promise<DiscoveryRule[]> =>
-    apiFetch<DiscoveryRule[]>('/api/v1/discovery/rules'),
-  analyzeInventory: (payload: {
-    assets: InventoryAsset[];
-    omit_defaults?: boolean;
-    save?: boolean;
-  }): Promise<import('./types').DiscoveryRun> =>
-    apiFetch<import('./types').DiscoveryRun>('/api/v1/discovery/analyze', {
+    requestValidated('/api/v1/discovery/rules', DiscoveryRuleListSchema),
+  analyzeInventory: (payload: Schemas['DiscoveryAnalyzeRequest']): Promise<DiscoveryRun> =>
+    requestValidated('/api/v1/discovery/analyze', DiscoveryRunSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   configObjectSchema: (): Promise<ConfigObjectSchemaResponse> =>
-    apiFetch<ConfigObjectSchemaResponse>('/api/v1/config/object-schema'),
+    requestValidated('/api/v1/config/object-schema', ConfigObjectSchemaResponseSchema),
   configProvenance: (params: {
     type: string;
     name?: string;
@@ -514,80 +303,72 @@ export const enterpriseApi = {
     if (params.name) qs.set('name', params.name);
     if (params.host) qs.set('host', params.host);
     if (params.service) qs.set('service', params.service);
-    return apiFetch<ObjectProvenance>(`/api/v1/config/provenance?${qs.toString()}`);
+    return requestValidated(`/api/v1/config/provenance?${qs.toString()}`, ObjectProvenanceSchema);
   },
-  renderConfigBlock: (payload: {
-    path: string;
-    action?: 'upsert' | 'delete';
-    object_type: string;
-    name?: string;
-    host_name?: string;
-    service_description?: string;
-    directives?: Record<string, string>;
-    remove_keys?: string[];
-  }): Promise<RenderBlockResponse> =>
-    apiFetch<RenderBlockResponse>('/api/v1/config/render-block', {
+  renderConfigBlock: (payload: Schemas['RenderConfigBlockRequest']): Promise<RenderBlockResponse> =>
+    requestValidated('/api/v1/config/render-block', RenderBlockResponseSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   listConfigDrafts: (status?: string): Promise<ConfigDraft[]> =>
-    apiFetch<ConfigDraft[]>(
+    requestValidated(
       `/api/v1/config/drafts${status ? `?status=${encodeURIComponent(status)}` : ''}`,
+      ConfigDraftListSchema,
     ),
-  createConfigDraft: (payload: {
-    title: string;
-    description?: string;
-    changes: ConfigDraftChange[];
-  }): Promise<ConfigDraft> =>
-    apiFetch<ConfigDraft>('/api/v1/config/drafts', {
+  createConfigDraft: (
+    payload: Omit<Schemas['CreateConfigDraftRequest'], 'changes'> & {
+      changes: ConfigDraftChange[];
+    },
+  ): Promise<ConfigDraft> =>
+    requestValidated('/api/v1/config/drafts', ConfigDraftSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  createBulkConfigDraft: (payload: {
-    title?: string;
-    object_type: string;
-    targets: Array<{ name?: string; host_name?: string; service_desc?: string }>;
-    set_directives?: Record<string, string>;
-    remove_keys?: string[];
-    fallback_path?: string;
-  }): Promise<ConfigDraft> =>
-    apiFetch<ConfigDraft>('/api/v1/config/drafts/bulk', {
+  createBulkConfigDraft: (
+    payload: Omit<Schemas['BulkConfigDraftRequest'], 'targets'> & {
+      targets: Array<Omit<Schemas['BlockKey'], 'type'> & { type?: string }>;
+    },
+  ): Promise<ConfigDraft> =>
+    requestValidated('/api/v1/config/drafts/bulk', ConfigDraftSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   deleteConfigDraft: (id: string): Promise<undefined> =>
-    apiFetch<undefined>(`/api/v1/config/drafts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    requestJson<undefined>(`/api/v1/config/drafts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   validateConfigDraft: (id: string): Promise<DraftValidationResponse> =>
-    apiFetch<DraftValidationResponse>(`/api/v1/config/drafts/${encodeURIComponent(id)}/validate`, {
-      method: 'POST',
-    }),
+    requestValidated(
+      `/api/v1/config/drafts/${encodeURIComponent(id)}/validate`,
+      DraftValidationResponseSchema,
+      {
+        method: 'POST',
+      },
+    ),
   submitConfigDraft: (id: string): Promise<ConfigDraft> =>
-    apiFetch<ConfigDraft>(`/api/v1/config/drafts/${encodeURIComponent(id)}/submit`, {
+    requestValidated(`/api/v1/config/drafts/${encodeURIComponent(id)}/submit`, ConfigDraftSchema, {
       method: 'POST',
     }),
-  applyConfigDraft: (
-    id: string,
-    reviewNote?: string,
-  ): Promise<{ ok: boolean; draft: ConfigDraft; applied_paths: string[] }> =>
-    apiFetch<{ ok: boolean; draft: ConfigDraft; applied_paths: string[] }>(
+  applyConfigDraft: (id: string, reviewNote?: string): Promise<ApplyConfigDraftResponse> =>
+    requestValidated(
       `/api/v1/config/drafts/${encodeURIComponent(id)}/apply`,
+      ApplyConfigDraftResponseSchema,
       {
         method: 'POST',
         body: JSON.stringify(reviewNote ? { review_note: reviewNote } : {}),
       },
     ),
   listSources: (): Promise<SourceListItem[]> =>
-    apiFetch<SourceListItem[]>('/api/v1/sources'),
+    requestValidated('/api/v1/sources', SourceListSchema),
   listSourceRuns: (source?: string): Promise<CollectorRun[]> =>
-    apiFetch<CollectorRun[]>(
+    requestValidated(
       `/api/v1/sources/runs${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+      CollectorRunListSchema,
     ),
   runSource: (name: string): Promise<SourceSyncOutcome> =>
-    apiFetch<SourceSyncOutcome>(`/api/v1/sources/${encodeURIComponent(name)}/run`, {
+    requestValidated(`/api/v1/sources/${encodeURIComponent(name)}/run`, SourceSyncOutcomeSchema, {
       method: 'POST',
     }),
   analyzeSingleHost: (payload: HostAnalyzeRequest): Promise<HostAnalysisResult> =>
-    apiFetch<HostAnalysisResult>('/api/v1/discovery/host-analyze', {
+    requestValidated('/api/v1/discovery/host-analyze', HostAnalysisResultSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

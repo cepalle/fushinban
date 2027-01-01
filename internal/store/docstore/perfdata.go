@@ -241,6 +241,180 @@ func (s *Store) QueryPerfdata(ctx context.Context, q store.PerfdataQuery) ([]dom
 	return memory.QueryMetric(ctx, q, points, hours)
 }
 
+// EachRawPerfdata implements store.RawPerfdataReader, streaming raw perfdata samples directly
+// from perfdataTable without hourly rollup substitution or downsampling.
+func (s *Store) EachRawPerfdata(ctx context.Context, hostName, serviceDesc, metric string, from, to time.Time, fn func(batch []domain.PerfdataPoint) error) error {
+	series := seriesKey(hostName, serviceDesc, metric)
+	rng := Range{
+		From: series + timeKey(minKeyTime),
+		To:   series + timeKey(maxKeyTime),
+	}
+	if !from.IsZero() {
+		rng.From = series + timeKey(from.UTC())
+	}
+	if !to.IsZero() {
+		rng.To = series + timeKey(to.UTC().Add(1))
+	}
+	const batchSize = 1000
+	batch := make([]domain.PerfdataPoint, 0, batchSize)
+	err := each(ctx, s.eng, perfdataTable, rng, func(d Doc) (bool, error) {
+		p, err := decodePoint(d.Key, d.Body)
+		if err != nil {
+			return false, err
+		}
+		p.HostName = hostName
+		p.ServiceDesc = serviceDesc
+		p.Metric = metric
+		batch = append(batch, p)
+		if len(batch) >= batchSize {
+			if err := fn(batch); err != nil {
+				return false, err
+			}
+			batch = batch[:0]
+		}
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(batch) > 0 {
+		return fn(batch)
+	}
+	return nil
+}
+
+// EachHourlyPerfdata implements store.HourlyPerfdataCopier.
+func (s *Store) EachHourlyPerfdata(ctx context.Context, hostName, serviceDesc, metric string, from, to time.Time, fn func(batch []store.HourlyPerfdataBucket) error) error {
+	series := seriesKey(hostName, serviceDesc, metric)
+	rng := Range{
+		From: series + timeKey(minKeyTime),
+		To:   series + timeKey(maxKeyTime),
+	}
+	if !from.IsZero() {
+		rng.From = series + timeKey(from.UTC().Truncate(time.Hour))
+	}
+	if !to.IsZero() {
+		rng.To = series + timeKey(to.UTC().Add(1))
+	}
+	const batchSize = 500
+	batch := make([]store.HourlyPerfdataBucket, 0, batchSize)
+	err := each(ctx, s.eng, hourlyTable, rng, func(d Doc) (bool, error) {
+		h, err := decodeHour(d.Key, d.Body)
+		if err != nil {
+			return false, err
+		}
+		minVal, maxVal := h.Value, h.Value
+		if h.Min != nil {
+			minVal = *h.Min
+		}
+		if h.Max != nil {
+			maxVal = *h.Max
+		}
+		batch = append(batch, store.HourlyPerfdataBucket{
+			Bucket:      h.Time.UTC(),
+			HostName:    hostName,
+			ServiceDesc: serviceDesc,
+			Metric:      metric,
+			AvgVal:      h.Value,
+			MinVal:      minVal,
+			MaxVal:      maxVal,
+			Samples:     max(h.Samples, 1),
+			UOM:         h.UOM,
+			Warn:        h.Warn,
+			Crit:        h.Crit,
+		})
+		if len(batch) >= batchSize {
+			if err := fn(batch); err != nil {
+				return false, err
+			}
+			batch = batch[:0]
+		}
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(batch) > 0 {
+		return fn(batch)
+	}
+	return nil
+}
+
+// UpsertHourlyPerfdata implements store.HourlyPerfdataCopier.
+func (s *Store) UpsertHourlyPerfdata(ctx context.Context, buckets []store.HourlyPerfdataBucket) error {
+	if len(buckets) == 0 {
+		return ctx.Err()
+	}
+	// Group by hour bucket and update hourlyTable + metricTable cleanly.
+	byGroup := make(map[string]map[string]memory.HourlyPoint)
+	metrics := make(map[string]metricDoc)
+	for _, hb := range buckets {
+		bkt := hb.Bucket.UTC().Truncate(time.Hour)
+		group := hourKey(bkt)
+		key := seriesKey(hb.HostName, hb.ServiceDesc, hb.Metric) + timeKey(bkt)
+		minV, maxV := hb.MinVal, hb.MaxVal
+		hp := memory.HourlyPoint{
+			PerfdataPoint: domain.PerfdataPoint{
+				Time:        bkt,
+				HostName:    hb.HostName,
+				ServiceDesc: hb.ServiceDesc,
+				Metric:      hb.Metric,
+				Value:       hb.AvgVal,
+				UOM:         hb.UOM,
+				Warn:        hb.Warn,
+				Crit:        hb.Crit,
+				Min:         &minV,
+				Max:         &maxV,
+			},
+			Samples: max(hb.Samples, 1),
+		}
+		if byGroup[group] == nil {
+			byGroup[group] = make(map[string]memory.HourlyPoint)
+		}
+		byGroup[group][key] = hp
+		mKey := objectKey(hb.HostName, hb.ServiceDesc) + hashKey(hb.Metric)
+		if m, ok := metrics[mKey]; !ok || bkt.After(m.LastSeen) {
+			metrics[mKey] = metricDoc{hb.HostName, hb.ServiceDesc, hb.Metric, bkt}
+		}
+	}
+	for group, hours := range byGroup {
+		if _, err := s.writeHours(ctx, group, hours, false); err != nil {
+			return err
+		}
+	}
+	stale := s.perf.stale(metrics)
+	if len(stale) == 0 {
+		return nil
+	}
+	var seen map[string]string
+	err := s.update(ctx, "", func(u *unit) error {
+		if err := u.load(ctx, metricTable, stale...); err != nil {
+			return err
+		}
+		seen = make(map[string]string, len(stale))
+		for _, key := range stale {
+			m := metrics[key]
+			held, exists, err := getJSON[metricDoc](ctx, u, metricTable, key)
+			if err != nil {
+				return err
+			}
+			if exists && !m.LastSeen.After(held.LastSeen) {
+				seen[key] = hourKey(held.LastSeen)
+				continue
+			}
+			seen[key] = hourKey(m.LastSeen)
+			if err := putJSON(u, metricTable, key, seen[key], m); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		s.perf.remember(seen)
+	}
+	return err
+}
+
 // rollUp sums up hour by hour the measurements taken from a time until another. An hour before
 // settled may be missing measurements that were deleted: what it holds already is kept.
 func (s *Store) rollUp(ctx context.Context, from, until, settled time.Time) (written int64, err error) {

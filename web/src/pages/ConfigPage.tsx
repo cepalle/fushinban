@@ -165,7 +165,7 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             case 'editor':
               return <ConfigFileEditor user={user} />;
             case 'forms':
-              return <ObjectFormEditor onDraftCreated={() => setActiveSection('drafts')} />;
+              return <ObjectFormEditor user={user} onDraftCreated={() => setActiveSection('drafts')} />;
             case 'drafts':
               return <DraftWorkbench user={user} />;
             case 'validator':

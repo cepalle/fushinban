@@ -303,17 +303,17 @@ func (d *Daemon) handleFetchBroks(w http.ResponseWriter, r *http.Request) {
 	}
 	wait := rpc.ParseWaitParam(r, maxRPCLongPollWait)
 
-	var resp rpc.BrokBatchResponse
+	var res httpBrokFetchResult
 	if after == 0 && r.URL.Query().Get("cold_start") == "1" {
-		resp = d.FetchBroksColdStart(limit)
+		res = d.fetchBroksInternal(0, limit, true)
 	} else {
 		// Subscribe to wake channel before checking so no brok commit can race with wait.
 		var wakeCh <-chan struct{}
 		if wait > 0 && after > 0 {
 			wakeCh = d.brokWaitChan()
 		}
-		resp = d.FetchBroks(after, limit)
-		if wait > 0 && after > 0 && len(resp.Broks) == 0 && !resp.Reset && !resp.Draining && (d.activeAtomic.Load() || d.draining.Load()) {
+		res = d.fetchBroksInternal(after, limit, false)
+		if wait > 0 && after > 0 && !res.hasInitSync && len(res.batch.Broks) == 0 && !res.batch.Reset && !res.batch.Draining && (d.activeAtomic.Load() || d.draining.Load()) {
 			timer := time.NewTimer(wait)
 			select {
 			case <-wakeCh:
@@ -322,11 +322,23 @@ func (d *Daemon) handleFetchBroks(w http.ResponseWriter, r *http.Request) {
 			}
 			timer.Stop()
 			if r.Context().Err() == nil && (d.activeAtomic.Load() || d.draining.Load()) {
-				resp = d.FetchBroks(after, limit)
+				res = d.fetchBroksInternal(after, limit, false)
 			}
 		}
 	}
-	if !strings.Contains(r.Header.Get(rpc.CapabilitiesHeader), rpc.CapabilityOutputSidecar) {
+	legacyBroker := !strings.Contains(r.Header.Get(rpc.CapabilitiesHeader), rpc.CapabilityOutputSidecar)
+	if res.hasInitSync {
+		if legacyBroker {
+			d.materializeInitialSyncPayloadForLegacyBroker(r.Context(), res.initSync.payload)
+			if len(res.earlyBroks) > 0 {
+				res.earlyBroks = d.materializeBrokBatchForLegacyBroker(r.Context(), rpc.BrokBatchResponse{Broks: res.earlyBroks}).Broks
+			}
+		}
+		rpc.StreamJSON(w, r, d.buildStreamedInitialSyncResponse(res.earlyBroks, res.initSync))
+		return
+	}
+	resp := res.batch
+	if legacyBroker {
 		resp = d.materializeBrokBatchForLegacyBroker(r.Context(), resp)
 	}
 	rpc.WriteJSONForRequest(w, r, http.StatusOK, resp)

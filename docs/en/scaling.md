@@ -10,7 +10,7 @@ Fushinban targets **250,000 services in one cluster, checked every 5 minutes, or
 | 100,050 services and 10,000 hosts, every minute | All checked on time, every measurement stored once started | About 1 core | About 3 GB |
 | 250,125 services and 25,000 hosts, every minute | All checked on time, every measurement stored | About 3 cores | About 5 GB |
 
-The processor and the memory are the total of all the daemons and PostgreSQL. The [other databases](./storage.md#choose-the-database) have not been measured on a full cluster of this size: try yours with your own load first.
+The processor and the memory are the total of all the daemons and PostgreSQL. **PostgreSQL is recommended for high-scale HA clusters (up to 250,000 services).** The [other databases](./storage.md#choose-the-database) (MySQL, MariaDB, Oracle, MongoDB, and SQLite) run on the shared `docstore` mirror, which keeps live state in RAM per Broker and serializes writes through a single writer: they are suited for small-to-medium installations and have not been measured at 250,000-service scale. Try yours with your own load first, or migrate to PostgreSQL with `fushinban db-copy` as you grow.
 
 The very first round is slower, because the database creates every service. With 250,000 services, the Web Console was up to 6 minutes late, then caught up without losing anything.
 

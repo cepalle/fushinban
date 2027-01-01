@@ -61,16 +61,27 @@ func commandNameOf(spec string) string {
 	return strings.TrimSpace(name)
 }
 
+func issueWithLoc(cfg *CompiledConfig, severity, obj, msg string) ValidationIssue {
+	issue := ValidationIssue{Severity: severity, Object: obj, Message: msg}
+	if cfg != nil && cfg.locations != nil {
+		if loc, ok := cfg.locations[obj]; ok {
+			issue.File = loc.File
+			issue.Line = loc.Line
+		}
+	}
+	return issue
+}
+
 // Validate checks cross-object references, circular host parents, bp_rule syntax,
 // and emits structured errors and warnings.
 func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 	var errs, warns []ValidationIssue
 
 	addErr := func(obj, msg string) {
-		errs = append(errs, ValidationIssue{Severity: "error", Object: obj, Message: msg})
+		errs = append(errs, issueWithLoc(cfg, "error", obj, msg))
 	}
 	addWarn := func(obj, msg string) {
-		warns = append(warns, ValidationIssue{Severity: "warning", Object: obj, Message: msg})
+		warns = append(warns, issueWithLoc(cfg, "warning", obj, msg))
 	}
 
 	workers := runtime.GOMAXPROCS(0)
@@ -273,10 +284,10 @@ func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIs
 			go func(id, start, end int) {
 				defer wg.Done()
 				pErr := func(obj, msg string) {
-					wErrs[id] = append(wErrs[id], ValidationIssue{Severity: "error", Object: obj, Message: msg})
+					wErrs[id] = append(wErrs[id], issueWithLoc(cfg, "error", obj, msg))
 				}
 				pWarn := func(obj, msg string) {
-					wWarns[id] = append(wWarns[id], ValidationIssue{Severity: "warning", Object: obj, Message: msg})
+					wWarns[id] = append(wWarns[id], issueWithLoc(cfg, "warning", obj, msg))
 				}
 				for i := start; i < end; i++ {
 					name := hostNames[i]
@@ -475,10 +486,10 @@ func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]Validatio
 			go func(id, start, end int) {
 				defer wg.Done()
 				pErr := func(obj, msg string) {
-					wErrs[id] = append(wErrs[id], ValidationIssue{Severity: "error", Object: obj, Message: msg})
+					wErrs[id] = append(wErrs[id], issueWithLoc(cfg, "error", obj, msg))
 				}
 				pWarn := func(obj, msg string) {
-					wWarns[id] = append(wWarns[id], ValidationIssue{Severity: "warning", Object: obj, Message: msg})
+					wWarns[id] = append(wWarns[id], issueWithLoc(cfg, "warning", obj, msg))
 				}
 				for i := start; i < end; i++ {
 					k := svcKeys[i]
@@ -659,6 +670,7 @@ func validateCommandsAndRules(cfg *CompiledConfig, addErr, addWarn func(obj, msg
 		}
 	}
 
+	var svcDescsLower map[string]struct{}
 	for _, dr := range cfg.DiscoveryRules {
 		obj := "discoveryrule:" + dr.Name
 		if dr.HostTemplate != "" && !cfg.HostTemplates[dr.HostTemplate] {
@@ -676,18 +688,17 @@ func validateCommandsAndRules(cfg *CompiledConfig, addErr, addWarn func(obj, msg
 		}
 		for _, svcName := range dr.AddServices {
 			if strings.TrimSpace(svcName) == "" {
-				addErr(obj, "empty service name fushinban_in add_services")
+				addErr(obj, "empty service name in add_services")
 				continue
 			}
 			if len(cfg.Services) > 0 {
-				found := false
-				for k := range cfg.Services {
-					if strings.EqualFold(k.Description, svcName) {
-						found = true
-						break
+				if svcDescsLower == nil {
+					svcDescsLower = make(map[string]struct{}, 64)
+					for k := range cfg.Services {
+						svcDescsLower[strings.ToLower(k.Description)] = struct{}{}
 					}
 				}
-				if !found {
+				if _, found := svcDescsLower[strings.ToLower(svcName)]; !found {
 					addWarn(obj, fmt.Sprintf("fushinban_add_services entry %q does not match any existing service description", svcName))
 				}
 			}
@@ -945,42 +956,53 @@ func detectReferenceCycle[T any](objects map[string]T, refs func(T) []string) []
 }
 
 func detectStringGraphCycle(adj map[string][]string) []string {
-	state := make(map[string]int, len(adj))
-	var stack []string
-
-	var dfs func(name string) []string
-	dfs = func(name string) []string {
-		state[name] = 1
-		stack = append(stack, name)
-		for _, next := range adj[name] {
-			if state[next] == 1 {
-				for i, s := range stack {
-					if s == next {
-						return append(append([]string(nil), stack[i:]...), next)
-					}
-				}
-			}
-			if state[next] == 0 {
-				if cycle := dfs(next); len(cycle) > 0 {
-					return cycle
-				}
-			}
-		}
-		stack = stack[:len(stack)-1]
-		state[name] = 2
-		return nil
+	type dfsFrame struct {
+		node    string
+		edgeIdx int
 	}
+
+	state := make(map[string]uint8, len(adj))
+	posInPath := make(map[string]int, len(adj))
+	var path []string
+	var frames []dfsFrame
 
 	nodes := make([]string, 0, len(adj))
 	for name := range adj {
 		nodes = append(nodes, name)
 	}
 	sort.Strings(nodes)
-	for _, name := range nodes {
-		if state[name] == 0 {
-			if cycle := dfs(name); len(cycle) > 0 {
-				return cycle
+
+	for _, start := range nodes {
+		if state[start] != 0 {
+			continue
+		}
+		state[start] = 1
+		posInPath[start] = len(path)
+		path = append(path, start)
+		frames = append(frames[:0], dfsFrame{node: start})
+
+		for len(frames) > 0 {
+			top := &frames[len(frames)-1]
+			edges := adj[top.node]
+			if top.edgeIdx < len(edges) {
+				next := edges[top.edgeIdx]
+				top.edgeIdx++
+				switch state[next] {
+				case 1:
+					idx := posInPath[next]
+					return append(append([]string(nil), path[idx:]...), next)
+				case 0:
+					state[next] = 1
+					posInPath[next] = len(path)
+					path = append(path, next)
+					frames = append(frames, dfsFrame{node: next})
+				}
+				continue
 			}
+			state[top.node] = 2
+			delete(posInPath, top.node)
+			path = path[:len(path)-1]
+			frames = frames[:len(frames)-1]
 		}
 	}
 	return nil

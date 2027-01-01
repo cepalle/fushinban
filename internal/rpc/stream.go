@@ -13,9 +13,14 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/cepalle/fushinban/internal/memlimit"
 )
+
+// configReadDeadline bounds how long /rpc/config may stream a large 250k-service
+// configuration push over WAN/slow links, overriding tighter per-server ReadTimeouts.
+const configReadDeadline = 2 * time.Minute
 
 // The compiled configuration of a large site takes hundreds of megabytes as JSON, but it repeats
 // itself so much that gzip divides it by fifty. What travels is therefore compressed, and neither
@@ -41,6 +46,10 @@ func decodeConfig(w http.ResponseWriter, r *http.Request, dst *PushConfigRequest
 	if r == nil || r.Body == nil {
 		return errors.New("invalid json payload: empty request body")
 	}
+	if w != nil {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(configReadDeadline)) //nolint:errcheck // ResponseWriter may not support deadlines (e.g. httptest.ResponseRecorder)
+	}
 	defer r.Body.Close()
 	var reader io.Reader = http.MaxBytesReader(w, r.Body, maxBody)
 	if isGzip(r.Header) {
@@ -61,14 +70,32 @@ func isGzip(h http.Header) bool {
 	return strings.EqualFold(strings.TrimSpace(h.Get("Content-Encoding")), "gzip")
 }
 
+type byteCountWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *byteCountWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
 // encodeGzip writes v as compressed JSON.
 func encodeGzip(w io.Writer, v any) error {
+	_, err := encodeGzipCounted(w, v)
+	return err
+}
+
+// encodeGzipCounted writes v as compressed JSON and returns the uncompressed byte count.
+func encodeGzipCounted(w io.Writer, v any) (int64, error) {
 	gz := acquireGzipWriter(w)
 	defer releaseGzipWriter(gz)
-	if err := jsonv2.MarshalWrite(gz, v, streamEncodeOptions); err != nil {
-		return err
+	cw := &byteCountWriter{w: gz}
+	if err := jsonv2.MarshalWrite(cw, v, streamEncodeOptions); err != nil {
+		return cw.n, err
 	}
-	return gz.Close()
+	return cw.n, gz.Close()
 }
 
 // StreamJSON answers with v without ever holding its whole text, for answers as large as the

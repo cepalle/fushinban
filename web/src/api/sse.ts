@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useSyncExternalStore } from 'react';
-import { useQueryClient, type InfiniteData, type QueryClient } from '@tanstack/react-query';
+import {
+  notifyManager,
+  useQueryClient,
+  type InfiniteData,
+  type QueryClient,
+} from '@tanstack/react-query';
 import { z } from 'zod';
 import { assertNever } from '../utils/assertNever';
 import { ApiError, api, clearSession } from './client';
@@ -16,14 +21,12 @@ import {
   type SseTimerKind,
   type StreamStatus,
 } from './sseMachine';
-import {
-  hostStateName,
-  serviceStateName,
-  type HostStatus,
-  type PaginatedResponse,
-  type PerfMetric,
-  type ServiceStatus,
-  type StreamEvent,
+import type {
+  HostStatus,
+  PaginatedResponse,
+  PerfMetric,
+  ServiceStatus,
+  StreamEvent,
 } from './types';
 
 export { computeBackoffMs, type StreamStatus };
@@ -368,25 +371,15 @@ function patchCollectionCache<T>(
   };
 }
 
-function queryMatchesStatusFilter<T extends TransitionFields>(
-  params: unknown,
-  patch: Partial<T>,
-  stateNameFor: (code: number) => string,
-): boolean {
-  if (!isRecord(params)) return false;
-  if (typeof params.state === 'string' && params.state.length > 0 && patch.state !== undefined) {
-    if (stateNameFor(patch.state).toUpperCase() === params.state.toUpperCase()) return true;
-  }
-  if (params.problem === true && patch.is_problem === true) return true;
-  if (
-    params.unhandled === true &&
-    patch.is_problem === true &&
-    patch.acknowledged !== true &&
-    patch.in_downtime !== true
-  ) {
-    return true;
-  }
-  return false;
+function isTimestampTransition(data: Record<string, unknown>): boolean {
+  if (data.transitioned === false) return false;
+  const lastCheck = typeof data.last_check === 'string' ? data.last_check : '';
+  if (lastCheck.length === 0) return false;
+  return (
+    data.last_state_change === lastCheck ||
+    data.last_hard_state_change === lastCheck ||
+    data.problem_started_at === lastCheck
+  );
 }
 
 function patchStatusCache<T extends TransitionFields>(
@@ -397,14 +390,12 @@ function patchStatusCache<T extends TransitionFields>(
     detailField: 'host' | 'service';
     matches: (item: T) => boolean;
     patch: Partial<T>;
-    stateNameFor: (code: number) => string;
   },
-): boolean {
+): { transitioned: boolean; foundInCache: boolean } {
   let transitioned = false;
   let foundInAnyList = false;
-  let matchesFilteredMissing = false;
 
-  for (const [key, val] of queryClient.getQueriesData<
+  for (const [, val] of queryClient.getQueriesData<
     PaginatedResponse<T> | InfiniteData<PaginatedResponse<T>> | T[]
   >({ queryKey: [opts.listKey] })) {
     const items = extractItems(val);
@@ -414,8 +405,6 @@ function patchStatusCache<T extends TransitionFields>(
       if (hasTransition(existing, opts.patch)) {
         transitioned = true;
       }
-    } else if (queryMatchesStatusFilter(key[1], opts.patch, opts.stateNameFor)) {
-      matchesFilteredMissing = true;
     }
   }
 
@@ -424,9 +413,6 @@ function patchStatusCache<T extends TransitionFields>(
     ? readTransitionFields(detailCached[opts.detailField])
     : undefined;
   if (existingDetail !== undefined && hasTransition(existingDetail, opts.patch)) {
-    transitioned = true;
-  }
-  if (!foundInAnyList && matchesFilteredMissing) {
     transitioned = true;
   }
 
@@ -441,7 +427,10 @@ function patchStatusCache<T extends TransitionFields>(
     return { ...old, [opts.detailField]: { ...cur, ...opts.patch } };
   });
 
-  return transitioned;
+  return {
+    transitioned,
+    foundInCache: foundInAnyList || existingDetail !== undefined,
+  };
 }
 
 function getEventData(event: StreamEvent): Record<string, unknown> {
@@ -449,10 +438,20 @@ function getEventData(event: StreamEvent): Record<string, unknown> {
   return isRecord(raw) ? raw : {};
 }
 
+const ENTERPRISE_TRANSITION_KEYS: readonly string[][] = [
+  ['weather'],
+  ['event-console'],
+  ['portal-weather'],
+  ['portal-problems'],
+  ['portal-events'],
+  ['portal-sla'],
+];
+
 /**
  * Applies targeted in-place TanStack Query cache updates for host_status & service_status
  * frames and reports aggregate query keys that should be coalesced via trailing debounce.
- * State/ack/downtime transitions also coalesce-invalidate filtered list, history, and graph views.
+ * State/ack/downtime transitions also coalesce-invalidate filtered list, history, graph,
+ * enterprise weather/event-console, and portal views.
  */
 export function patchCacheFromStreamEvent(
   queryClient: QueryClient,
@@ -470,21 +469,26 @@ export function patchCacheFromStreamEvent(
 
       if (hostName.length > 0) {
         const patch = extractHostStatusPatch(data, omitEmptyLongOutput);
-        if (
-          patchStatusCache<HostStatus>(queryClient, {
-            listKey: 'hosts',
-            detailKey: ['host', hostName],
-            detailField: 'host',
-            matches: (h) => h.name === hostName,
-            patch,
-            stateNameFor: hostStateName,
-          })
-        ) {
+        const res = patchStatusCache<HostStatus>(queryClient, {
+          listKey: 'hosts',
+          detailKey: ['host', hostName],
+          detailField: 'host',
+          matches: (h) => h.name === hostName,
+          patch,
+        });
+        if (res.transitioned || (!res.foundInCache && isTimestampTransition(data))) {
           transitioned = true;
         }
       }
       const keys: string[][] = transitioned
-        ? [['overview'], ['problems'], ['hosts'], ['history'], ['impact-graph']]
+        ? [
+            ['overview'],
+            ['problems'],
+            ['hosts'],
+            ['history'],
+            ['impact-graph'],
+            ...ENTERPRISE_TRANSITION_KEYS.map((k) => [...k]),
+          ]
         : [];
       if (longChanged && hostName.length > 0) {
         keys.push(['host', hostName]);
@@ -503,18 +507,13 @@ export function patchCacheFromStreamEvent(
 
       if (hostName.length > 0 && desc.length > 0) {
         const patch = extractServiceStatusPatch(data, omitEmptyLongOutput);
-        if (
-          patchStatusCache<ServiceStatus>(queryClient, {
-            listKey: 'services',
-            detailKey: ['service', hostName, desc],
-            detailField: 'service',
-            matches: (s) => s.host_name === hostName && s.description === desc,
-            patch,
-            stateNameFor: serviceStateName,
-          })
-        ) {
-          transitioned = true;
-        }
+        const res = patchStatusCache<ServiceStatus>(queryClient, {
+          listKey: 'services',
+          detailKey: ['service', hostName, desc],
+          detailField: 'service',
+          matches: (s) => s.host_name === hostName && s.description === desc,
+          patch,
+        });
 
         const hostDetailCached = queryClient.getQueryData<
           { services?: ServiceStatus[] } & Record<string, unknown>
@@ -523,7 +522,13 @@ export function patchCacheFromStreamEvent(
           hostDetailCached !== undefined && Array.isArray(hostDetailCached.services)
             ? hostDetailCached.services.find((s) => s.description === desc)
             : undefined;
-        if (existingHostSvc !== undefined && hasTransition(existingHostSvc, patch)) {
+        const foundInCache = res.foundInCache || existingHostSvc !== undefined;
+
+        if (
+          res.transitioned ||
+          (existingHostSvc !== undefined && hasTransition(existingHostSvc, patch)) ||
+          (!foundInCache && isTimestampTransition(data))
+        ) {
           transitioned = true;
         }
 
@@ -542,7 +547,14 @@ export function patchCacheFromStreamEvent(
         );
       }
       const keys: string[][] = transitioned
-        ? [['overview'], ['problems'], ['services'], ['history'], ['impact-graph']]
+        ? [
+            ['overview'],
+            ['problems'],
+            ['services'],
+            ['history'],
+            ['impact-graph'],
+            ...ENTERPRISE_TRANSITION_KEYS.map((k) => [...k]),
+          ]
         : [];
       if (longChanged && hostName.length > 0 && desc.length > 0) {
         keys.push(['service', hostName, desc]);
@@ -550,8 +562,19 @@ export function patchCacheFromStreamEvent(
       return keys;
     }
 
+    case 'state_history':
+      return [
+        ['overview'],
+        ['problems'],
+        ['history'],
+        ...ENTERPRISE_TRANSITION_KEYS.map((k) => [...k]),
+      ];
+
+    case 'notification':
+      return [['history'], ['event-console'], ['portal-events']];
+
     case 'perfdata':
-      return [['perfdata']];
+      return [['perfdata'], ['portal-perfdata-batch']];
 
     case 'downtime':
     case 'acknowledgement': {
@@ -562,6 +585,7 @@ export function patchCacheFromStreamEvent(
         ['hosts'],
         ['services'],
         ['history'],
+        ...ENTERPRISE_TRANSITION_KEYS.map((k) => [...k]),
       ];
       const hostName = typeof data.host_name === 'string' ? data.host_name : '';
       const svcDesc = typeof data.service_desc === 'string' ? data.service_desc : '';
@@ -600,7 +624,7 @@ export function patchCacheFromStreamEvent(
       return [['overview'], ['topology']];
 
     case 'config_snapshot':
-      return [['config'], ['topology'], ['impact-graph']];
+      return [['config'], ['topology'], ['impact-graph'], ['weather'], ['portal-weather']];
 
     case 'initial_sync':
       // The whole state of a Scheduler, sent after a configuration change. It stands for the events
@@ -618,6 +642,13 @@ export function patchCacheFromStreamEvent(
         ['comments'],
         ['acknowledgements'],
         ['contact-downtimes'],
+        ['weather'],
+        ['event-console'],
+        ['portal-weather'],
+        ['portal-problems'],
+        ['portal-events'],
+        ['portal-perfdata-batch'],
+        ['portal-sla'],
       ];
 
     default:
@@ -839,7 +870,12 @@ class LiveStreamStore {
     source.addEventListener('update', (rawEv) => {
       if (this.source !== source) return;
       const frame = extractMessageFrame(rawEv);
-      const event = frame !== undefined ? parseStreamEventFrame(frame.data) : undefined;
+      // Skip Zod frame parsing during a pending resync circuit-breaker cooldown;
+      // RESYNC_QUERY_KEYS will refresh all active views once the jittered timer fires.
+      const event =
+        frame !== undefined && !this.model.resyncTimerActive
+          ? parseStreamEventFrame(frame.data)
+          : undefined;
       this.dispatch({
         type: 'source_update',
         epoch,
@@ -868,12 +904,14 @@ class LiveStreamStore {
     const qc = this.queryClient;
     if (qc === null) return;
     const keysToCoalesce: string[][] = [];
-    for (const ev of events) {
-      const ks = patchCacheFromStreamEvent(qc, ev);
-      if (ks.length > 0) {
-        keysToCoalesce.push(...ks);
+    notifyManager.batch(() => {
+      for (const ev of events) {
+        const ks = patchCacheFromStreamEvent(qc, ev);
+        if (ks.length > 0) {
+          keysToCoalesce.push(...ks);
+        }
       }
-    }
+    });
     if (keysToCoalesce.length > 0) {
       this.dispatch({ type: 'invalidation_keys_queued', keys: keysToCoalesce });
     }

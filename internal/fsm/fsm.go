@@ -22,6 +22,8 @@ type EvalContext struct {
 	SuppressImpactAlerts       bool
 	ResultModulations          []domain.ResultModulation
 	BIModulations              []domain.BusinessImpactModulation
+	ResultModulationsByName    map[string]domain.ResultModulation
+	BIModulationsByName        map[string]domain.BusinessImpactModulation
 	ContactGroups              map[string]*domain.ContactGroup
 	HostDependencies           []domain.HostDependency
 	ServiceDependencies        []domain.ServiceDependency
@@ -414,7 +416,6 @@ func ApplyHostCheck(
 	status.LatencyMs = res.LatencyMs
 	status.LastCheck = &now
 	status.UpdatedAt = now
-	status.StateTimes[stateTimeIndex(int(status.State), int(domain.HostPending))] = now.Unix()
 
 	wasProblem, wasType, wasAttempt := status.State.IsProblem(), status.StateType, status.Attempt
 	stateInt := int(status.State)
@@ -442,6 +443,16 @@ func ApplyHostCheck(
 	)
 	status.State = domain.HostState(stateInt)
 	status.LastHardState = domain.HostState(lastHardInt)
+	if status.State != domain.HostState(outcome.PrevState) {
+		status.LastState = domain.HostState(outcome.PrevState)
+	}
+	status.StateTimes[stateTimeIndex(int(status.State), int(domain.HostPending))] = now.Unix()
+	if outcome.ClearAck {
+		status.Acknowledged = false
+		status.AckAuthor = ""
+		status.AckComment = ""
+		status.AckType = 0
+	}
 	outcome.SoftRecovery = softRecovery(wasProblem, wasType, wasAttempt, status.State.IsProblem())
 
 	// Exclude non-recovery SOFT checks from flap history and honor FlapDetectionOptions.
@@ -557,7 +568,6 @@ func ApplyServiceCheck(
 	status.LatencyMs = res.LatencyMs
 	status.LastCheck = &now
 	status.UpdatedAt = now
-	status.StateTimes[stateTimeIndex(int(status.State), int(domain.ServicePending))] = now.Unix()
 
 	wasProblem, wasType, wasAttempt := status.State.IsProblem(), status.StateType, status.Attempt
 	stateInt := int(status.State)
@@ -585,6 +595,16 @@ func ApplyServiceCheck(
 	)
 	status.State = domain.ServiceState(stateInt)
 	status.LastHardState = domain.ServiceState(lastHardInt)
+	if status.State != domain.ServiceState(outcome.PrevState) {
+		status.LastState = domain.ServiceState(outcome.PrevState)
+	}
+	status.StateTimes[stateTimeIndex(int(status.State), int(domain.ServicePending))] = now.Unix()
+	if outcome.ClearAck {
+		status.Acknowledged = false
+		status.AckAuthor = ""
+		status.AckComment = ""
+		status.AckType = 0
+	}
 	outcome.SoftRecovery = softRecovery(wasProblem, wasType, wasAttempt, status.State.IsProblem())
 
 	// Exclude non-recovery SOFT checks from flap history and honor FlapDetectionOptions.

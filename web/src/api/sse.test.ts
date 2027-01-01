@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
 import { ApiError, api, clearSession } from './client';
 import { liveStreamStore, patchCacheFromStreamEvent } from './sse';
+import { MAX_PENDING_UPDATES, RESYNC_QUERY_KEYS } from './sseMachine';
 import type { HostStatus, ServiceStatus, StreamEvent } from './types';
 
 class MockEventSource {
@@ -48,13 +49,31 @@ class MockEventSource {
 
 describe('patchCacheFromStreamEvent refreshes the lists of the operators', () => {
   it.each([
-    ['downtime', ['downtimes']],
-    ['acknowledgement', ['acknowledgements']],
+    ['downtime', ['downtimes', 'weather', 'event-console', 'portal-weather', 'portal-problems', 'portal-events', 'portal-sla']],
+    ['acknowledgement', ['acknowledgements', 'weather', 'event-console', 'portal-weather', 'portal-problems', 'portal-events', 'portal-sla']],
     ['comment', ['comments']],
     ['comment_delete', ['comments']],
     ['contact_downtime', ['contact-downtimes']],
+    ['state_history', ['overview', 'problems', 'history', 'weather', 'event-console', 'portal-weather', 'portal-problems', 'portal-events', 'portal-sla']],
+    ['notification', ['history', 'event-console', 'portal-events']],
+    ['perfdata', ['perfdata', 'portal-perfdata-batch']],
     // After a configuration change, this event alone may stand for all the others.
-    ['initial_sync', ['downtimes', 'comments', 'acknowledgements', 'contact-downtimes']],
+    [
+      'initial_sync',
+      [
+        'downtimes',
+        'comments',
+        'acknowledgements',
+        'contact-downtimes',
+        'weather',
+        'event-console',
+        'portal-weather',
+        'portal-problems',
+        'portal-events',
+        'portal-perfdata-batch',
+        'portal-sla',
+      ],
+    ],
   ])('%s', (type, lists) => {
     const keys = patchCacheFromStreamEvent(new QueryClient(), {
       type,
@@ -63,6 +82,115 @@ describe('patchCacheFromStreamEvent refreshes the lists of the operators', () =>
       data: {},
     });
     expect(keys).toEqual(expect.arrayContaining(lists.map((list) => [list])));
+  });
+});
+
+describe('patchCacheFromStreamEvent filtered-view refetch storm guard & enterprise/portal invalidation', () => {
+  it('does NOT invalidate filtered host/service lists on steady-state heartbeats for uncached items', () => {
+    const qc = new QueryClient();
+    qc.setQueryData(['hosts', { state: 'DOWN' }], { items: [], total: 500, limit: 100 });
+    qc.setQueryData(['services', { unhandled: true }], { items: [], total: 500, limit: 100 });
+
+    // Steady-state heartbeat for host #101 (last_check != last_state_change)
+    expect(
+      patchCacheFromStreamEvent(qc, {
+        type: 'host_status',
+        source: 'sched-1',
+        timestamp: '2027-01-01T10:15:00Z',
+        data: {
+          name: 'host-0101',
+          state: 1,
+          is_problem: true,
+          last_check: '2027-01-01T10:15:00Z',
+          last_state_change: '2027-01-01T08:00:00Z',
+        },
+      }),
+    ).toEqual([]);
+
+    // Bare steady-state frame without transition marker
+    expect(
+      patchCacheFromStreamEvent(qc, {
+        type: 'service_status',
+        source: 'sched-1',
+        timestamp: '2027-01-01T10:15:05Z',
+        data: {
+          host_name: 'host-0101',
+          description: 'HTTP',
+          state: 2,
+          is_problem: true,
+          acknowledged: false,
+          in_downtime: false,
+        },
+      }),
+    ).toEqual([]);
+
+    // Explicit transitioned: false never triggers invalidation for uncached items
+    expect(
+      patchCacheFromStreamEvent(qc, {
+        type: 'host_status',
+        source: 'sched-1',
+        timestamp: '2027-01-01T10:15:10Z',
+        data: {
+          name: 'host-0102',
+          state: 1,
+          is_problem: true,
+          transitioned: false,
+          last_check: '2027-01-01T10:15:10Z',
+          last_state_change: '2027-01-01T10:15:10Z',
+        },
+      }),
+    ).toEqual([]);
+  });
+
+  it('invalidates filtered lists and enterprise/portal views on real transitions of uncached items', () => {
+    const qc = new QueryClient();
+    qc.setQueryData(['hosts', { state: 'DOWN' }], { items: [], total: 100, limit: 100 });
+
+    const byFlag = patchCacheFromStreamEvent(qc, {
+      type: 'host_status',
+      source: 'sched-1',
+      timestamp: '2027-01-01T10:16:00Z',
+      data: { name: 'host-0201', state: 1, is_problem: true, transitioned: true },
+    });
+    expect(byFlag).toEqual(
+      expect.arrayContaining([
+        ['overview'],
+        ['problems'],
+        ['hosts'],
+        ['weather'],
+        ['event-console'],
+        ['portal-weather'],
+        ['portal-problems'],
+        ['portal-events'],
+        ['portal-sla'],
+      ]),
+    );
+
+    // Same-tick last_check === last_state_change also detects real state change on uncached service
+    const byTimestamp = patchCacheFromStreamEvent(qc, {
+      type: 'service_status',
+      source: 'sched-1',
+      timestamp: '2027-01-01T10:16:05Z',
+      data: {
+        host_name: 'host-0201',
+        description: 'PostgreSQL',
+        state: 2,
+        is_problem: true,
+        last_check: '2027-01-01T10:16:05Z',
+        last_state_change: '2027-01-01T10:16:05Z',
+      },
+    });
+    expect(byTimestamp).toEqual(
+      expect.arrayContaining([
+        ['services'],
+        ['weather'],
+        ['event-console'],
+        ['portal-weather'],
+        ['portal-problems'],
+        ['portal-events'],
+        ['portal-sla'],
+      ]),
+    );
   });
 });
 
@@ -322,5 +450,66 @@ describe('LiveStreamStore effect interpreter', () => {
     liveStreamStore.stop();
     expect(es?.closed).toBe(true);
     expect(liveStreamStore.getStatus()).toBe('disconnected');
+  });
+
+  it('trips jittered resync circuit breaker on burst overflow and invalidates enterprise/portal views', async () => {
+    vi.useFakeTimers();
+    const qc = new QueryClient();
+    const invalidateSpy = vi.spyOn(qc, 'invalidateQueries').mockResolvedValue(undefined);
+    vi.spyOn(api, 'createStreamTicket').mockResolvedValue({ ticket: 'tkt-overflow' });
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+
+    liveStreamStore.start(qc);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const es = MockEventSource.instances[0];
+    expect(es).toBeDefined();
+
+    // Leading-edge event opens the 150ms coalescing window
+    es?.emit(
+      'update',
+      JSON.stringify({
+        type: 'host_status',
+        source: 'sched-1',
+        timestamp: '2027-01-01T10:00:00Z',
+        data: { name: 'host-0', state: 0, output: 'OK' },
+      }),
+      '0',
+    );
+    expect(liveStreamStore.getEvents()).toHaveLength(1);
+
+    // Emit MAX_PENDING_UPDATES + 5 burst events inside the 150ms window to trip circuit breaker
+    for (let i = 1; i <= MAX_PENDING_UPDATES + 5; i += 1) {
+      es?.emit(
+        'update',
+        JSON.stringify({
+          type: 'host_status',
+          source: 'sched-1',
+          timestamp: '2027-01-01T10:00:01Z',
+          data: { name: `host-${i}`, state: 0, output: 'OK' },
+        }),
+        String(i),
+      );
+    }
+
+    // Burst dropped -> ring still has only the leading-edge event, lastEventId stayed current
+    expect(liveStreamStore.getEvents()).toHaveLength(1);
+    expect(liveStreamStore.getLastEventId()).toBe(String(MAX_PENDING_UPDATES + 5));
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    // Jittered resync timer (300ms with rng=0.5) invalidates full RESYNC_QUERY_KEYS including enterprise/portal keys
+    await vi.advanceTimersByTimeAsync(300);
+    for (const key of [
+      ['weather'],
+      ['event-console'],
+      ['portal-weather'],
+      ['portal-problems'],
+      ['portal-events'],
+      ['portal-perfdata-batch'],
+      ['portal-sla'],
+    ]) {
+      expect(RESYNC_QUERY_KEYS).toContainEqual(key);
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: key, refetchType: 'active' });
+    }
   });
 });

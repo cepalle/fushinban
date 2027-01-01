@@ -46,7 +46,7 @@ func AnalyzeInventory(req AnalyzeRequest) (domain.DiscoveryRun, error) {
 	}
 
 	now := time.Now().UTC()
-	compiledRules := compileDiscoveryRules(req.Rules)
+	compiledRules := CompileRules(req.Rules)
 	discovered := make([]discoveredHost, 0, len(req.Assets))
 	portSet := make(map[int]bool)
 

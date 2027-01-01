@@ -36,7 +36,8 @@ type auditLogModule struct {
 	logger *slog.Logger
 }
 
-func (m *auditLogModule) Name() string { return "audit-log" }
+func (m *auditLogModule) Name() string          { return "audit-log" }
+func (m *auditLogModule) NeedsLongOutput() bool { return false }
 
 func (m *auditLogModule) Init(_ context.Context, _ map[string]any) error {
 	m.logger = slog.Default().With("broker_module", m.Name())
@@ -63,6 +64,8 @@ type jsonFileModule struct {
 }
 
 func (m *jsonFileModule) Name() string { return "json-file" }
+
+func (m *jsonFileModule) NeedsLongOutput() bool { return true }
 
 func (m *jsonFileModule) Init(_ context.Context, cfg map[string]any) error {
 	rawPath, _ := cfg["path"].(string)

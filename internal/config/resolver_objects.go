@@ -106,6 +106,7 @@ func (b *objectBuilder) buildRealm(blk *RawBlock) {
 		Default:      getBool(blk, "default", false, func(msg string) { b.addErr("realm:"+name, blk, msg) }),
 		RealmMembers: getList(blk, "realm_members"),
 	}
+	b.recordLoc("realm:"+name, blk)
 }
 
 func (b *objectBuilder) buildCommand(blk *RawBlock) {
@@ -120,6 +121,7 @@ func (b *objectBuilder) buildCommand(blk *RawBlock) {
 		return
 	}
 	b.cfg.Commands[name] = domain.Command{Name: name, CommandLine: cmdLine}
+	b.recordLoc("command:"+name, blk)
 	defaults := commandDefaults{
 		pollerTag: getStr(blk, "poller_tag"),
 		timeout:   parseDurationSecDir(blk, "timeout", 0, func(msg string) { b.addErr("command:"+name, blk, msg) }),
@@ -143,6 +145,7 @@ func (b *objectBuilder) buildTimePeriod(blk *RawBlock) {
 		b.addWarn("timeperiod:"+tp.Name, blk, w)
 	}
 	b.cfg.TimePeriod[tp.Name] = tp
+	b.recordLoc("timeperiod:"+tp.Name, blk)
 }
 
 func (b *objectBuilder) buildContact(blk *RawBlock) {
@@ -185,6 +188,7 @@ func (b *objectBuilder) buildContact(blk *RawBlock) {
 		CustomVars:                  getCustomVars(blk),
 		MinBusinessImpact:           domain.BusinessImpact(parseIntDirAny(blk, []string{"min_business_impact", "min_criticity"}, 0, contactErr)).Clamp(),
 	}
+	b.recordLoc("contact:"+name, blk)
 }
 
 func (b *objectBuilder) buildNotificationWay(blk *RawBlock) {
@@ -226,6 +230,7 @@ func (b *objectBuilder) buildNotificationWay(blk *RawBlock) {
 		way.ServiceNotificationOptions = []string{"n"}
 	}
 	b.cfg.NotificationWays[name] = way
+	b.recordLoc("notificationway:"+name, blk)
 }
 
 func (b *objectBuilder) buildTrigger(blk *RawBlock) {
@@ -246,6 +251,7 @@ func (b *objectBuilder) buildTrigger(blk *RawBlock) {
 		Value:     getStr(blk, "value"),
 		Enabled:   getBool(blk, "enabled", true, func(msg string) { b.addErr(typeTrigger+":"+name, blk, msg) }),
 	}
+	b.recordLoc("trigger:"+name, blk)
 }
 
 func (b *objectBuilder) buildContactGroup(blk *RawBlock) {
@@ -264,6 +270,7 @@ func (b *objectBuilder) buildContactGroup(blk *RawBlock) {
 		Members:             getList(blk, "members"),
 		ContactGroupMembers: getList(blk, "contactgroup_members"),
 	}
+	b.recordLoc("contactgroup:"+name, blk)
 }
 
 func (b *objectBuilder) buildHostGroup(blk *RawBlock) {
@@ -291,6 +298,7 @@ func (b *objectBuilder) buildHostGroup(blk *RawBlock) {
 	if realm := getStr(blk, "realm"); realm != "" {
 		b.hostGroupRealms[name] = realm
 	}
+	b.recordLoc("hostgroup:"+name, blk)
 }
 
 func (b *objectBuilder) buildServiceGroup(blk *RawBlock) {
@@ -324,6 +332,7 @@ func (b *objectBuilder) buildServiceGroup(blk *RawBlock) {
 		Contacts:            who.contacts,
 		ContactGroups:       who.groups,
 	}
+	b.recordLoc("servicegroup:"+name, blk)
 }
 
 func (b *objectBuilder) buildSatellite(blk *RawBlock) {
@@ -339,6 +348,7 @@ func (b *objectBuilder) buildSatellite(blk *RawBlock) {
 	}
 	b.seenSatellites[satKey] = true
 	b.cfg.Satellites = append(b.cfg.Satellites, sat)
+	b.recordLoc(string(sat.Role)+":"+sat.Name, blk)
 	for _, d := range satelliteDirectivesWithoutEffect {
 		if v := getStr(blk, d.key); v != "" && v != "0" {
 			b.addWarn(blk.Type+":"+sat.Name, blk, fmt.Sprintf("%s has no effect: %s", d.key, d.why))
@@ -384,6 +394,7 @@ func (b *objectBuilder) buildCheckModulation(blk *RawBlock) {
 		RetryInterval:    parseDurationDirAny(blk, []string{"fushinban_retry_interval"}, 0, b.intervalUnit, cmErr),
 		MaxCheckAttempts: parseIntDir(blk, "fushinban_max_check_attempts", 0, cmErr),
 	}
+	b.recordLoc("checkmodulation:"+name, blk)
 }
 
 func parseExitCodeMap(raw string) (map[int]int, error) {
@@ -469,6 +480,7 @@ func (b *objectBuilder) buildResultModulation(blk *RawBlock) {
 		CriticalIsWarning:  critIsWarn,
 		ModulationPeriod:   getStr(blk, "modulation_period"),
 	}
+	b.recordLoc("resultmodulation:"+name, blk)
 }
 
 func (b *objectBuilder) buildBusinessImpactModulation(blk *RawBlock) {
@@ -496,6 +508,7 @@ func (b *objectBuilder) buildBusinessImpactModulation(blk *RawBlock) {
 		BusinessImpact:   domain.BusinessImpact(biVal),
 		ModulationPeriod: getStr(blk, "modulation_period"),
 	}
+	b.recordLoc("businessimpactmodulation:"+name, blk)
 }
 
 func (b *objectBuilder) buildMacroModulation(blk *RawBlock) {
@@ -517,6 +530,7 @@ func (b *objectBuilder) buildMacroModulation(blk *RawBlock) {
 		ModulationPeriod: getStr(blk, "modulation_period"),
 		Macros:           macros,
 	}
+	b.recordLoc("macromodulation:"+name, blk)
 }
 
 func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
@@ -576,6 +590,7 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 		IsUp:          getBoolPtr(blk, "isup", drErr),
 		UseTemplates:  useTemplates,
 	})
+	b.recordLoc("discoveryrule:"+name, blk)
 }
 
 var validCollectorSourceTypes = map[string]bool{
@@ -651,6 +666,7 @@ func (b *objectBuilder) buildCollectorSource(blk *RawBlock) {
 		Enabled:         enabled,
 		Options:         opts,
 	})
+	b.recordLoc(typeSource+":"+name, blk)
 }
 
 // selectDefaultRealm deterministically chooses the default realm, creating "All"
@@ -827,6 +843,7 @@ func (b *objectBuilder) buildHost(
 	h.CheckCommand, h.BPRule = splitRuleCommand(h.CheckCommand)
 	b.applyCommandDefaults(h.CheckCommand, &h.PollerTag, getStr(blk, "fushinban_check_timeout") == "", &h.CheckTimeout)
 	b.cfg.Hosts[name] = h
+	b.recordLoc(hostObj, blk)
 	if rules := b.readServiceRules(name, blk); rules != nil {
 		b.serviceRules[name] = rules
 	}

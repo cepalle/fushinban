@@ -6,6 +6,15 @@ fullnameOverride: ""
 
 imagePullSecrets: []
 
+# Optional Kubernetes ServiceAccount for cloud Workload Identity (AWS IRSA, GCP/Azure Workload Identity)
+# used by Poller cloud checks or external secret injectors.
+# Defaults preserve zero-RBAC and automountServiceAccountToken: false.
+serviceAccount:
+  create: false
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: false
+
 images:
   backend:
     repository: ghcr.io/cepalle/fushinban

@@ -487,3 +487,58 @@ func TestTriggerCache_LazyInit(t *testing.T) {
 		t.Fatalf("expected lazy init to compile and cache trigger, ct=%v len=%d", ct != nil, c.len())
 	}
 }
+
+func TestTokenize_LengthCapsAndScientificNotation(t *testing.T) {
+	// 1. Source exceeding maxSourceBytes is rejected.
+	huge := strings.Repeat(" ", maxSourceBytes+1)
+	if _, err := ParseCondition(huge); err == nil || !strings.Contains(err.Error(), "maximum length") {
+		t.Fatalf("expected maximum length error for >64KiB source, got %v", err)
+	}
+
+	// 2. Single string literal exceeding maxStringLiteralBytes is rejected.
+	longStr := `output == "` + strings.Repeat("a", maxStringLiteralBytes+1) + `"`
+	if _, err := ParseCondition(longStr); err == nil || !strings.Contains(err.Error(), "string literal") {
+		t.Fatalf("expected string literal length error, got %v", err)
+	}
+
+	// 3. Scientific notation literals parse and evaluate accurately.
+	in := EvalInput{
+		ObjectType: domain.ObjectService,
+		HostName:   "web-01",
+		State:      "OK",
+		Perfdata: []domain.PerfMetric{
+			{Label: "reqs", Value: 150000},
+			{Label: "err_rate", Value: 0.0012},
+			{Label: "delta", Value: -250},
+		},
+	}
+	for _, tc := range []struct {
+		expr string
+		want bool
+	}{
+		{`metric("reqs") > 1e5`, true},
+		{`metric("reqs") == 1.5E+5`, true},
+		{`metric("err_rate") <= 1.5e-3`, true},
+		{`metric("err_rate") < 1e-3`, false},
+		{`metric("delta") == -2.5E+2`, true},
+	} {
+		cond, err := ParseCondition(tc.expr)
+		if err != nil {
+			t.Fatalf("ParseCondition(%q) unexpected error: %v", tc.expr, err)
+		}
+		if got := cond.Eval(in); got != tc.want {
+			t.Fatalf("Eval(%q) = %v, want %v", tc.expr, got, tc.want)
+		}
+	}
+
+	// 4. Malformed scientific notation is rejected.
+	for _, bad := range []string{
+		`metric("reqs") > 1e`,
+		`metric("reqs") > 1e+`,
+		`metric("reqs") > 1.5E-`,
+	} {
+		if _, err := ParseCondition(bad); err == nil {
+			t.Errorf("expected error for malformed scientific notation %q", bad)
+		}
+	}
+}

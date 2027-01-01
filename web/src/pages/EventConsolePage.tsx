@@ -12,6 +12,8 @@ import type { AuthUser } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { StateBadge } from '../components/StateBadge';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useVirtualList } from '../hooks/useVirtualList';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
@@ -22,6 +24,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [kind, setKind] = useState(() => searchParams.get('kind') ?? '');
   const [stateFilter, setStateFilter] = useState(() => searchParams.get('state') ?? '');
   const [q, setQ] = useState(() => searchParams.get('q') ?? searchParams.get('realm') ?? '');
+  const debouncedQ = useDebouncedValue(q, 250);
   const [unhandledOnly, setUnhandledOnly] = useState(() => searchParams.get('unhandled') === 'true');
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [ackComment, setAckComment] = useState('Acknowledged from Event Console');
@@ -31,22 +34,22 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
     const next = new URLSearchParams();
     if (kind) next.set('kind', kind);
     if (stateFilter) next.set('state', stateFilter);
-    if (q.trim()) next.set('q', q.trim());
+    if (debouncedQ.trim()) next.set('q', debouncedQ.trim());
     if (unhandledOnly) next.set('unhandled', 'true');
     if (next.toString() !== searchParams.toString()) {
       setSearchParams(next, { replace: true });
     }
-  }, [kind, stateFilter, q, unhandledOnly, searchParams, setSearchParams]);
+  }, [kind, stateFilter, debouncedQ, unhandledOnly, searchParams, setSearchParams]);
 
   const refetchInterval = useFallbackRefetchInterval(10_000);
   const query = useInfiniteQuery({
-    queryKey: ['event-console', kind, stateFilter, q, unhandledOnly],
+    queryKey: ['event-console', kind, stateFilter, debouncedQ, unhandledOnly],
     initialPageParam: '',
     queryFn: ({ pageParam }) =>
       enterpriseApi.events({
         kind: kind || undefined,
         state: stateFilter || undefined,
-        q: q.trim() || undefined,
+        q: debouncedQ.trim() || undefined,
         unhandled: unhandledOnly || undefined,
         limit: 100,
         cursor: pageParam || undefined,
@@ -67,6 +70,12 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
   }
   const pinnedProblems = pages[0]?.open_problems_count ?? 0;
   const selectedProblems = events.filter((ev) => ev.kind === 'problem' && selected[ev.id]);
+
+  const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
+    count: events.length,
+    estimateSize: 44,
+    overscan: 8,
+  });
 
   const bulkAckMutation = useMutation({
     mutationFn: async (items: ConsoleEvent[]) => {
@@ -204,9 +213,13 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
         title="Unable to load event console"
         onRetry={() => void query.refetch()}
       >
-        <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
+        <div
+          ref={scrollRef}
+          data-testid="event-console-virtual-scroll"
+          className="max-h-[640px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
+        >
           <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wide text-slate-500">
+            <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wide text-slate-500">
               <tr>
                 <th className="px-3 py-2.5 w-8" />
                 <th className="px-3 py-2.5">Time</th>
@@ -224,54 +237,72 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   </td>
                 </tr>
               ) : (
-                events.map((ev) => (
-                  <tr
-                    key={ev.id}
-                    className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
-                      ev.kind === 'problem' ? 'bg-rose-500/[0.03]' : ''
-                    }`}
-                  >
-                    <td className="px-3 py-2.5">
-                      {canOperate && ev.kind === 'problem' && !ev.acknowledged && (
-                        <input
-                          type="checkbox"
-                          checked={Boolean(selected[ev.id])}
-                          onChange={() => toggle(ev.id)}
-                          aria-label={`Select ${ev.host_name}`}
-                        />
-                      )}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-slate-500 tabular-nums">
-                      {formatNagiosDate(ev.occurred_at, dateFormat)}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5 font-mono uppercase text-[10px]">
-                      <span className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-1.5 py-0.5">
-                        {ev.kind === 'problem' && <Pin className="h-2.5 w-2.5 text-rose-500" aria-hidden="true" />}
-                        {ev.kind.replace('_', ' ')}
-                      </span>
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5">
-                      <StateBadge state={ev.state} />
-                    </td>
-                    <td className="px-3 py-2.5 font-mono">
-                      <span className="font-semibold">{ev.host_name}</span>
-                      {ev.service_desc ? <span className="text-slate-500"> / {ev.service_desc}</span> : null}
-                      {ev.acknowledged ? (
-                        <span className="ml-2 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
-                          ACK
-                        </span>
-                      ) : null}
-                      {ev.in_downtime ? (
-                        <span className="ml-2 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-600 dark:text-sky-400">
-                          DT
-                        </span>
-                      ) : null}
-                    </td>
-                    <td className="max-w-md truncate px-3 py-2.5 text-slate-600 dark:text-slate-300">
-                      {ev.message || '—'}
-                    </td>
-                  </tr>
-                ))
+                <>
+                  {paddingTop > 0 && (
+                    <tr aria-hidden="true">
+                      <td colSpan={6} style={{ height: `${paddingTop}px`, padding: 0 }} />
+                    </tr>
+                  )}
+                  {virtualItems.map((vItem) => {
+                    const ev = events[vItem.index];
+                    if (!ev) return null;
+                    return (
+                      <tr
+                        key={ev.id}
+                        ref={virtualizer.measureElement}
+                        data-index={vItem.index}
+                        className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
+                          ev.kind === 'problem' ? 'bg-rose-500/[0.03]' : ''
+                        }`}
+                      >
+                        <td className="px-3 py-2.5">
+                          {canOperate && ev.kind === 'problem' && !ev.acknowledged && (
+                            <input
+                              type="checkbox"
+                              checked={Boolean(selected[ev.id])}
+                              onChange={() => toggle(ev.id)}
+                              aria-label={`Select ${ev.host_name}`}
+                            />
+                          )}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-slate-500 tabular-nums">
+                          {formatNagiosDate(ev.occurred_at, dateFormat)}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5 font-mono uppercase text-[10px]">
+                          <span className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-1.5 py-0.5">
+                            {ev.kind === 'problem' && <Pin className="h-2.5 w-2.5 text-rose-500" aria-hidden="true" />}
+                            {ev.kind.replace('_', ' ')}
+                          </span>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5">
+                          <StateBadge state={ev.state} />
+                        </td>
+                        <td className="px-3 py-2.5 font-mono">
+                          <span className="font-semibold">{ev.host_name}</span>
+                          {ev.service_desc ? <span className="text-slate-500"> / {ev.service_desc}</span> : null}
+                          {ev.acknowledged ? (
+                            <span className="ml-2 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
+                              ACK
+                            </span>
+                          ) : null}
+                          {ev.in_downtime ? (
+                            <span className="ml-2 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-600 dark:text-sky-400">
+                              DT
+                            </span>
+                          ) : null}
+                        </td>
+                        <td className="max-w-md truncate px-3 py-2.5 text-slate-600 dark:text-slate-300">
+                          {ev.message || '—'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {paddingBottom > 0 && (
+                    <tr aria-hidden="true">
+                      <td colSpan={6} style={{ height: `${paddingBottom}px`, padding: 0 }} />
+                    </tr>
+                  )}
+                </>
               )}
             </tbody>
           </table>

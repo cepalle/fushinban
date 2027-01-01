@@ -81,3 +81,36 @@ func TestBadRulesAreRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceBeatsSpoofedAgent(t *testing.T) {
+	rules, err := New(&domain.SNMPTrapConfig{
+		Senders: map[string][]string{
+			"192.0.2.10": {"sw-1"},
+			"192.0.2.20": {"db-prod"},
+		},
+		Rules: []domain.SNMPTrapRule{
+			{Name: "link-down", OID: "1.3.6.1.6.3.1.1.5.3", ServiceDesc: "Link", ExitCode: 2, Output: "Link down on $A"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Monitored host sw-1 (192.0.2.10) attempts to spoof trap.Agent as db-prod (192.0.2.20).
+	// Authenticated UDP trap.Source MUST win over untrusted payload trap.Agent.
+	spoofed := &plugins.Trap{
+		OID:    "1.3.6.1.6.3.1.1.5.3",
+		Source: netip.MustParseAddr("192.0.2.10"),
+		Agent:  netip.MustParseAddr("192.0.2.20"),
+	}
+	got, ok := rules.Match(spoofed)
+	if !ok {
+		t.Fatal("expected trap to match rule")
+	}
+	if !slices.Equal(got.Hosts, []string{"sw-1"}) {
+		t.Fatalf("spoofed trap attributed to %v, want [sw-1]", got.Hosts)
+	}
+	if got.Output != "Link down on 192.0.2.10" {
+		t.Fatalf("expected $A to expand to authenticated Source 192.0.2.10, got %q", got.Output)
+	}
+}

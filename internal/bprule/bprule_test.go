@@ -704,3 +704,92 @@ func (s sortedServiceFakeLookup) Services(hostName string) []string {
 	sort.Strings(svcs)
 	return svcs
 }
+
+type countingLookup struct {
+	fakeLookup
+	hostsCalls int
+}
+
+func (c *countingLookup) Hosts() []string {
+	c.hostsCalls++
+	return c.fakeLookup.Hosts()
+}
+
+func TestThresholdNode_CapsExpandedChildren(t *testing.T) {
+	const totalHosts = maxThresholdChildren + 500
+	hosts := make(map[string]domain.HostState, totalHosts)
+	for i := range totalHosts {
+		hosts[fmt.Sprintf("h-%05d", i)] = domain.HostUp
+	}
+	lookup := sortedFakeLookup{fakeLookup: fakeLookup{hosts: hosts}}
+
+	ast, err := Parse("1 of: h-*")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	direct := Evaluate(ast, lookup)
+	if direct.State != domain.ServiceOK {
+		t.Fatalf("direct Evaluate state = %s, want OK", direct.State)
+	}
+	if len(direct.Dependencies) != maxThresholdChildren {
+		t.Fatalf("direct Evaluate Dependencies = %d, want capped at %d", len(direct.Dependencies), maxThresholdChildren)
+	}
+
+	compiled := Compile(ast, lookup)
+	if len(compiled.Dependencies) != maxThresholdChildren {
+		t.Fatalf("compiled Dependencies = %d, want capped at %d", len(compiled.Dependencies), maxThresholdChildren)
+	}
+	if got := compiled.Evaluate(lookup); got.State != domain.ServiceOK {
+		t.Fatalf("compiled Evaluate state = %s, want OK", got.State)
+	}
+	if got := compiled.EvalState(lookup); got != domain.ServiceOK {
+		t.Fatalf("compiled EvalState = %s, want OK", got)
+	}
+}
+
+func TestCompiler_ExistsCallsHostsOnce(t *testing.T) {
+	lookup := &countingLookup{
+		fakeLookup: fakeLookup{
+			hosts: map[string]domain.HostState{
+				"web-01": domain.HostUp,
+				"web-02": domain.HostUp,
+			},
+			services: map[string]map[string]domain.ServiceState{
+				"web-01": {"HTTP": domain.ServiceOK},
+				"web-02": {"HTTP": domain.ServiceOK},
+			},
+		},
+	}
+	// References an absent host and wildcard alongside present ones; compiler should cache Hosts() once.
+	ast, err := Parse("web-01 & web-* & missing-host & web-02,HTTP & missing-host,HTTP")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	_ = Compile(ast, lookup)
+	if lookup.hostsCalls != 1 {
+		t.Fatalf("expected Compile to call lookup.Hosts() exactly once, got %d", lookup.hostsCalls)
+	}
+}
+
+func TestParse_MalformedThresholdHeadersRejected(t *testing.T) {
+	for _, bad := range []string{
+		"1,,,2 of: a & b",
+		"1,2 of: a & b",
+		"1,2,3,4 of: a & b",
+		"1,,3 of: a & b",
+	} {
+		if _, err := Parse(bad); err == nil {
+			t.Errorf("expected error for malformed threshold header %q, got nil", bad)
+		}
+	}
+	for _, good := range []string{
+		"1 of: a & b",
+		"1,2,3 of: a & b & c",
+		"50%,25%,10% of: a & b & c",
+	} {
+		if _, err := Parse(good); err != nil {
+			t.Errorf("expected valid threshold header %q to parse, got %v", good, err)
+		}
+	}
+}

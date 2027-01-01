@@ -220,3 +220,64 @@ func TestAContactThatMayNotSendCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestChangeAttributeDeniedForScopedContacts(t *testing.T) {
+	alice := sample(t).ScopeFor("alice")
+	for name, cmd := range map[string]domain.ExternalCommand{
+		"change host check command":   {Kind: domain.CmdChangeAttribute, HostName: "web-1", Attribute: domain.AttrCheckCommand, Value: "evil"},
+		"change svc check command":    {Kind: domain.CmdChangeAttribute, ObjectType: domain.ObjectService, HostName: "web-1", ServiceDesc: "HTTP", Attribute: domain.AttrCheckCommand, Value: "evil"},
+		"change host event handler":   {Kind: domain.CmdChangeAttribute, HostName: "web-1", Attribute: domain.AttrEventHandler, Value: "evil"},
+		"change global event handler": {Kind: domain.CmdChangeAttribute, Scope: domain.ScopeProgram, Attribute: domain.AttrGlobalHostEventHandler, Value: "evil"},
+		"change check interval":       {Kind: domain.CmdChangeCheckInterval, HostName: "web-1", IntervalUnits: 5},
+		"change custom host var":      {Kind: domain.CmdChangeAttribute, HostName: "web-1", Attribute: "_SECRET", Value: "x"},
+		"change modattr":              {Kind: domain.CmdChangeModifiedAttributes, HostName: "web-1", ModAttr: 1},
+	} {
+		if alice.AllowsCommand(cmd) {
+			t.Errorf("%s must be denied for contact-scoped caller", name)
+		}
+	}
+}
+
+func TestWidenScopeSeparatesAllHostsAndAllServices(t *testing.T) {
+	c := sample(t)
+	alice := c.ScopeFor("alice")
+
+	// AllHosts-only widens host visibility (db-1, db-2) without exposing unauthorized services (db-1/other, db-2/any).
+	hostsOnly := c.WidenScope(alice, true, false)
+	if hostsOnly.Unrestricted() {
+		t.Fatal("AllHosts-only scope must not be Unrestricted")
+	}
+	if hostsOnly.Hosts() != nil {
+		t.Fatalf("AllHosts-only scope.Hosts() should be nil (all hosts), got %v", hostsOnly.Hosts())
+	}
+	if !hostsOnly.AllowsHost("db-1") || !hostsOnly.AllowsHost("db-2") {
+		t.Fatal("AllHosts-only must allow all hosts")
+	}
+	if !hostsOnly.AllowsService("web-1", "HTTP") || !hostsOnly.AllowsService("web-1", "SSH") || !hostsOnly.AllowsService("db-1", "SQL") {
+		t.Fatal("AllHosts-only must retain alice's own services")
+	}
+	if hostsOnly.AllowsService("db-1", "OTHER") {
+		t.Fatal("AllHosts-only must not expose services on unauthorized hosts")
+	}
+	// ScopeHost command on an unauthorized host must not be allowed under AllHosts-only.
+	if hostsOnly.AllowsCommand(domain.ExternalCommand{Kind: domain.CmdScheduleHostSvcChecks, HostName: "db-1"}) {
+		t.Fatal("AllHosts-only must not allow ScopeHost commands on unauthorized host services")
+	}
+
+	// AllServices-only widens service visibility without widening host visibility.
+	svcsOnly := c.WidenScope(alice, false, true)
+	if svcsOnly.Unrestricted() {
+		t.Fatal("AllServices-only scope must not be Unrestricted")
+	}
+	if svcsOnly.AllowsHost("db-1") {
+		t.Fatal("AllServices-only must not expose unauthorized host db-1")
+	}
+	if !svcsOnly.AllowsService("db-1", "OTHER") {
+		t.Fatal("AllServices-only must allow all services")
+	}
+
+	// Both AllHosts and AllServices yields Everything().
+	if !c.WidenScope(alice, true, true).Unrestricted() {
+		t.Fatal("AllHosts+AllServices must be Unrestricted")
+	}
+}

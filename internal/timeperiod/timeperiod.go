@@ -534,6 +534,25 @@ func NewEvaluator(periods []domain.TimePeriod) *Evaluator {
 	return &Evaluator{periods: m, compiled: cm}
 }
 
+// shouldStoreMinuteCache decides whether a cache miss at (unixMin, loc) should
+// overwrite the single-entry live minute cache. Historical range queries (such as
+// SLA Parts()) evaluate timestamps strictly older than the cached live minute and
+// must not thrash or evict the live minute cache.
+func shouldStoreMinuteCache(unixMin int64, loc *time.Location, prevMin int64, prevLoc *time.Location, hasPrev bool) bool {
+	if !hasPrev {
+		return true
+	}
+	if unixMin > prevMin {
+		return true
+	}
+	if unixMin == prevMin {
+		return prevLoc != loc
+	}
+	// If a speculative far-future query populated prevMin, allow a current live query to reclaim it.
+	nowMin := floorDiv60(time.Now().Unix())
+	return prevMin > nowMin+2 && unixMin >= nowMin-2 && unixMin <= nowMin+2
+}
+
 // IsActive reports whether periodName covers timestamp t using a lock-free minute cache,
 // zero-alloc stack cycle guard for shallow lookups, and lazy per-call memoization for
 // nested/diamond exclusion DAGs.
@@ -556,15 +575,23 @@ func (e *Evaluator) IsActive(periodName string, t time.Time) bool {
 	}
 	unixMin := floorDiv60(t.Unix())
 	loc := t.Location()
-	if c := cp.lastActive.Load(); c != nil && c.unixMin == unixMin && c.loc == loc {
-		return c.active
+	prev := cp.lastActive.Load()
+	if prev != nil && prev.unixMin == unixMin && prev.loc == loc {
+		return prev.active
 	}
 	var stackBuf [8]string
 	var memo map[string]bool
 	var hitCycle bool
 	res := e.isActiveCompiled(cp, t, stackBuf[:0], &memo, &hitCycle)
 	if !hitCycle {
-		cp.lastActive.Store(&activeMinuteCache{unixMin: unixMin, loc: loc, active: res})
+		var prevMin int64
+		var prevLoc *time.Location
+		if prev != nil {
+			prevMin, prevLoc = prev.unixMin, prev.loc
+		}
+		if shouldStoreMinuteCache(unixMin, loc, prevMin, prevLoc, prev != nil) {
+			cp.lastActive.Store(&activeMinuteCache{unixMin: unixMin, loc: loc, active: res})
+		}
 	}
 	return res
 }
@@ -715,14 +742,29 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 	}
 	unixMin := floorDiv60(t.Unix())
 	loc := t.Location()
-	if c := cp.lastNext.Load(); c != nil && c.unixMin == unixMin && c.loc == loc {
-		return c.next, c.ok
+	prev := cp.lastNext.Load()
+	if prev != nil && prev.unixMin == unixMin && prev.loc == loc {
+		return prev.next, prev.ok
 	}
-	if e.IsActive(periodName, t) {
-		cp.lastNext.Store(&nextValidCache{unixMin: unixMin, loc: loc, next: t, ok: true})
-		return t, true
+	storeNext := func(next time.Time, found bool) {
+		var prevMin int64
+		var prevLoc *time.Location
+		if prev != nil {
+			prevMin, prevLoc = prev.unixMin, prev.loc
+		}
+		if shouldStoreMinuteCache(unixMin, loc, prevMin, prevLoc, prev != nil) {
+			cp.lastNext.Store(&nextValidCache{unixMin: unixMin, loc: loc, next: next, ok: found})
+		}
 	}
-	tp := cp.tp
+	{
+		var stackBuf [8]string
+		var memo map[string]bool
+		var hitCycle bool
+		if e.isActiveCompiled(cp, t, stackBuf[:0], &memo, &hitCycle) {
+			storeNext(t, true)
+			return t, true
+		}
+	}
 	limit := t.Add(366 * 24 * time.Hour)
 	cur := t.Add(time.Minute)
 	for cur.Before(limit) {
@@ -760,19 +802,21 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 			}
 		}
 
-		if e.IsActive(periodName, cur) {
-			cp.lastNext.Store(&nextValidCache{unixMin: unixMin, loc: loc, next: cur, ok: true})
+		var stackBuf [8]string
+		var activeMemo map[string]bool
+		var hitCycle bool
+		if e.isActiveCompiled(cp, cur, stackBuf[:0], &activeMemo, &hitCycle) {
+			storeNext(cur, true)
 			return cur, true
 		}
 
 		// cur is within a range of tp but blocked by an excluded period; jump past the exclusion directly.
-		var stackBuf [8]string
-		var activeMemo map[string]bool
 		var endMemo map[string]time.Time
-		var hitCycle bool
-		next, permanent := e.nextAfterExclusion(tp, cur, stackBuf[:0], &activeMemo, &endMemo, &hitCycle)
+		activeMemo = nil
+		hitCycle = false
+		next, permanent := e.nextAfterExclusion(cp, cur, stackBuf[:0], &activeMemo, &endMemo, &hitCycle)
 		if permanent {
-			cp.lastNext.Store(&nextValidCache{unixMin: unixMin, loc: loc, ok: false})
+			storeNext(time.Time{}, false)
 			return time.Time{}, false
 		}
 		if !next.After(cur) {
@@ -780,7 +824,7 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 		}
 		cur = next
 	}
-	cp.lastNext.Store(&nextValidCache{unixMin: unixMin, loc: loc, ok: false})
+	storeNext(time.Time{}, false)
 	return time.Time{}, false
 }
 
@@ -817,27 +861,26 @@ func (e *Evaluator) NextValidTimeInLocation(periodName string, after time.Time, 
 }
 
 // nextAfterExclusion computes the earliest time > cur when an active exclusion
-// blocking tp could end, avoiding 1-minute stepping over long excluded intervals.
-// Returns permanent=true when a missing excluded period permanently blocks tp.
+// blocking cp could end, avoiding 1-minute stepping over long excluded intervals.
+// Returns permanent=true when a missing excluded period permanently blocks cp.
 func (e *Evaluator) nextAfterExclusion(
-	tp domain.TimePeriod,
+	cp *compiledPeriod,
 	cur time.Time,
 	visited []string,
 	activeMemo *map[string]bool,
 	endMemo *map[string]time.Time,
 	hitCycle *bool,
 ) (time.Time, bool) {
-	visited = append(visited, tp.Name)
+	if cp.missingExclude {
+		return time.Time{}, true
+	}
+	visited = append(visited, cp.tp.Name)
 	var jump time.Time
-	for _, exName := range tp.Exclude {
-		exTP, ok := e.periods[exName]
-		if !ok {
-			return time.Time{}, true
-		}
-		if !e.isActive(exName, cur, visited, activeMemo, hitCycle) {
+	for _, exCP := range cp.exclude {
+		if !e.isActiveCompiled(exCP, cur, visited, activeMemo, hitCycle) {
 			continue
 		}
-		end := e.activeBlockEndMemo(exTP, cur, visited, activeMemo, endMemo, hitCycle)
+		end := e.activeBlockEndMemo(exCP, cur, visited, activeMemo, endMemo, hitCycle)
 		if end.After(cur) && (jump.IsZero() || end.After(jump)) {
 			jump = end
 		}
@@ -851,7 +894,14 @@ func (e *Evaluator) nextAfterExclusion(
 // ActiveUntil returns when a period that is active at t ends, t+limit if it is not before.
 func (e *Evaluator) ActiveUntil(periodName string, t time.Time, limit time.Duration) time.Time {
 	last := t.Add(limit)
-	if !e.Has(periodName) {
+	if e == nil {
+		return last
+	}
+	cp, ok := e.compiled[periodName]
+	if !ok {
+		return last
+	}
+	if cp.alwaysActive {
 		return last
 	}
 	cur := t
@@ -859,8 +909,14 @@ func (e *Evaluator) ActiveUntil(periodName string, t time.Time, limit time.Durat
 		cur = cur.In(e.loc)
 	}
 	cur = cur.Truncate(time.Minute)
-	for cur.Before(last) && e.IsActive(periodName, cur) {
-		cur = e.activeBlockEnd(e.periods[periodName], cur, nil)
+	var stackBuf [8]string
+	for cur.Before(last) {
+		var memo map[string]bool
+		var hitCycle bool
+		if !e.isActiveCompiled(cp, cur, stackBuf[:0], &memo, &hitCycle) {
+			break
+		}
+		cur = e.activeBlockEnd(cp, cur, nil)
 	}
 	if cur.After(last) {
 		return last
@@ -868,30 +924,31 @@ func (e *Evaluator) ActiveUntil(periodName string, t time.Time, limit time.Durat
 	return cur.In(t.Location())
 }
 
-// activeBlockEnd returns the earliest time > cur where tp (known active at cur)
+// activeBlockEnd returns the earliest time > cur where cp (known active at cur)
 // might become inactive due to its own range ending or a sub-exclusion starting.
-func (e *Evaluator) activeBlockEnd(tp domain.TimePeriod, cur time.Time, visited []string) time.Time {
+func (e *Evaluator) activeBlockEnd(cp *compiledPeriod, cur time.Time, visited []string) time.Time {
 	var activeMemo map[string]bool
 	var endMemo map[string]time.Time
 	var hitCycle bool
-	return e.activeBlockEndMemo(tp, cur, visited, &activeMemo, &endMemo, &hitCycle)
+	return e.activeBlockEndMemo(cp, cur, visited, &activeMemo, &endMemo, &hitCycle)
 }
 
 func (e *Evaluator) activeBlockEndMemo(
-	tp domain.TimePeriod,
+	cp *compiledPeriod,
 	cur time.Time,
 	visited []string,
 	activeMemo *map[string]bool,
 	endMemo *map[string]time.Time,
 	hitCycle *bool,
 ) time.Time {
+	periodName := cp.tp.Name
 	if endMemo != nil && *endMemo != nil {
-		if cached, ok := (*endMemo)[tp.Name]; ok {
+		if cached, ok := (*endMemo)[periodName]; ok {
 			return cached
 		}
 	}
 	minOfDay := cur.Hour()*60 + cur.Minute()
-	ranges := dayRangesFor(tp, cur)
+	ranges := dayRangesForCompiled(cp, cur)
 	endMin := -1
 	for _, r := range ranges {
 		if minOfDay >= r.StartMin && minOfDay < r.EndMin {
@@ -917,27 +974,19 @@ func (e *Evaluator) activeBlockEndMemo(
 	// either the next start of an out-of-range sub-exclusion, or (for an
 	// in-range sub-exclusion currently suppressed by deeper exclusions) the
 	// earliest time its own active blocker ends.
-	visited = append(visited, tp.Name)
-	if endMemo != nil && *endMemo == nil && len(tp.Exclude) > 0 {
-		*endMemo = make(map[string]time.Time, len(e.periods))
+	visited = append(visited, periodName)
+	if endMemo != nil && *endMemo == nil && len(cp.exclude) > 0 {
+		*endMemo = make(map[string]time.Time, len(e.compiled))
 	}
 	subCycle := false
-	for _, subName := range tp.Exclude {
-		seen := false
-		if slices.Contains(visited, subName) {
-			seen = true
+	for _, subCP := range cp.exclude {
+		if slices.Contains(visited, subCP.tp.Name) {
 			subCycle = true
-		}
-		if seen {
 			continue
 		}
-		subTP, ok := e.periods[subName]
-		if !ok {
-			continue
-		}
-		subRanges := dayRangesFor(subTP, cur)
+		subRanges := dayRangesForCompiled(subCP, cur)
 		if inRanges(minOfDay, subRanges) {
-			cand, permanent := e.nextAfterExclusion(subTP, cur, visited, activeMemo, endMemo, &subCycle)
+			cand, permanent := e.nextAfterExclusion(subCP, cur, visited, activeMemo, endMemo, &subCycle)
 			if !permanent && cand.After(cur) && cand.Before(end) {
 				end = cand
 			}
@@ -953,7 +1002,7 @@ func (e *Evaluator) activeBlockEndMemo(
 		}
 	}
 	if !subCycle && endMemo != nil && *endMemo != nil {
-		(*endMemo)[tp.Name] = end
+		(*endMemo)[periodName] = end
 	}
 	if subCycle {
 		*hitCycle = true
@@ -1113,26 +1162,43 @@ func inYearlyRange(t time.Time, skip int, start, end func(year int) (int, bool),
 }
 
 // inMonthlyRange reports whether t is in a range that comes back every month. A range that ends
-// before it starts continues into the next month.
+// before it starts continues into the next month. Checks both the current month and the previous
+// month as candidate start months so short months (e.g. Feb with "day 31 - day 5") wrap accurately.
 func inMonthlyRange(t time.Time, skip int, start, end func(year int, month time.Month) (int, bool)) bool {
 	year, month, day := t.Date()
-	first, okS := start(year, month)
-	last, okE := end(year, month)
-	switch {
-	case !okS || !okE:
-		return false
-	case day >= first && (day <= last || last < first):
-		return skip <= 1 || (day-first)%skip == 0
-	case day <= last && last < first:
-		if skip <= 1 {
-			return true
-		}
-		before := dateUTC(year, month, 0)
-		first, ok := start(before.Year(), before.Month())
-		return ok && daysBetweenUTC(dateUTC(before.Year(), before.Month(), first), dateUTC(year, month, day))%skip == 0
-	default:
-		return false
+	today := dateUTC(year, month, day)
+	prev := dateUTC(year, month, 0) // last day of previous month
+	candidates := [2]struct {
+		y int
+		m time.Month
+	}{
+		{year, month},
+		{prev.Year(), prev.Month()},
 	}
+	for _, c := range candidates {
+		sDay, ok := start(c.y, c.m)
+		if !ok {
+			continue
+		}
+		first := dateUTC(c.y, c.m, sDay)
+		eDay, okE := end(c.y, c.m)
+		if !okE {
+			continue
+		}
+		last := dateUTC(c.y, c.m, eDay)
+		if last.Before(first) {
+			next := dateUTC(c.y, c.m+1, 1)
+			eDay, okE = end(next.Year(), next.Month())
+			if !okE {
+				continue
+			}
+			last = dateUTC(next.Year(), next.Month(), eDay)
+		}
+		if !today.Before(first) && !today.After(last) {
+			return skip <= 1 || daysBetweenUTC(first, today)%skip == 0
+		}
+	}
+	return false
 }
 
 func dateUTC(year int, month time.Month, day int) time.Time {

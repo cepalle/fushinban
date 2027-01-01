@@ -903,7 +903,7 @@ func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest)
 		d.received.Add(1)
 		return nil
 	}
-	if !isRetryableRouteErr(err) {
+	if !isRetryableRouteErr(err) || ctx.Err() != nil {
 		d.errors.Add(1)
 		return err
 	}
@@ -917,6 +917,9 @@ func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest)
 		transientErr = err
 	}
 	for _, alt := range d.activeSchedulerURLs() {
+		if ctx.Err() != nil {
+			break
+		}
 		if alt == "" || alt == url {
 			continue
 		}
@@ -975,7 +978,10 @@ func (d *Daemon) sendToArbiter(ctx context.Context, cmd domain.ExternalCommand) 
 	d.mu.RUnlock()
 	err := errors.New("no arbiter is known")
 	for _, url := range urls {
-		if err = d.client.SendCommand(ctx, url, cmd); err == nil || !isRetryableRouteErr(err) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err = d.client.SendCommand(ctx, url, cmd); err == nil || !isRetryableRouteErr(err) || ctx.Err() != nil {
 			return err
 		}
 	}
@@ -1028,7 +1034,7 @@ func (d *Daemon) forwardCommand(ctx context.Context, cmd domain.ExternalCommand,
 		}
 		return nil
 	}
-	if !isRetryableRouteErr(err) {
+	if !isRetryableRouteErr(err) || ctx.Err() != nil {
 		d.errors.Add(1)
 		return err
 	}
@@ -1042,6 +1048,9 @@ func (d *Daemon) forwardCommand(ctx context.Context, cmd domain.ExternalCommand,
 		transientErr = err
 	}
 	for _, alt := range d.activeSchedulerURLs() {
+		if ctx.Err() != nil {
+			break
+		}
 		if alt == "" || alt == url {
 			continue
 		}

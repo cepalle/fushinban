@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/cepalle/fushinban/internal/cryptobox"
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/outputcodec"
 	"github.com/cepalle/fushinban/internal/store"
@@ -174,6 +175,10 @@ func hostHotArgs(ctx context.Context, codecStore *Store, h domain.HostStatus, ep
 		return nil, err
 	}
 	pg := textenc.SanitizeUTF8
+	encAckComment, err := codecStore.crypto.EncryptWithAAD(pg(h.AckComment), "host_states|"+pg(h.Name)+"|ack_comment")
+	if err != nil {
+		return nil, err
+	}
 	return []any{
 		pg(h.Name), pg(h.Realm),
 		int(h.State), int(h.StateType), h.Attempt, h.MaxAttempts,
@@ -189,7 +194,7 @@ func hostHotArgs(ctx context.Context, codecStore *Store, h domain.HostStatus, ep
 		mustJSON(h.ActiveModulations, "[]"), pg(h.SchedulerName), updated,
 		epoch, brokSeq, isUnchanged,
 		int(h.LastState), int64(h.EventID), int64(h.LastEventID), int64(h.ProblemID), int64(h.LastProblemID),
-		h.CheckType, h.AckType, pg(h.AckAuthor), pg(h.AckComment), int64(h.ModifiedAttributes),
+		h.CheckType, h.AckType, pg(h.AckAuthor), encAckComment, int64(h.ModifiedAttributes),
 		h.StateTimes[:], pg(h.CheckSource), int64(h.NotificationID),
 	}, nil
 }
@@ -372,8 +377,19 @@ func hydrateHostsLongOutputs(ctx context.Context, q rowQuerier, codec *outputcod
 	return out, nil
 }
 
-func scanHostsFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, rows pgx.Rows) ([]domain.HostStatus, error) {
-	raw, err := scanRows(rows, scanHostRaw)
+func scanHostRawWithBox(box *cryptobox.Box) func(pgx.Row) (rawHostRow, error) {
+	return func(row pgx.Row) (rawHostRow, error) {
+		rh, err := scanHostRaw(row)
+		if err != nil {
+			return rh, err
+		}
+		rh.host.AckComment = box.DecryptOrPlaceholder(rh.host.AckComment, "host_states|"+rh.host.Name+"|ack_comment")
+		return rh, nil
+	}
+}
+
+func scanHostsFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, box *cryptobox.Box, rows pgx.Rows) ([]domain.HostStatus, error) {
+	raw, err := scanRows(rows, scanHostRawWithBox(box))
 	if err != nil {
 		return nil, err
 	}
@@ -504,7 +520,7 @@ func hostOrderSQL(sortBy string) string {
 func (s *Store) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
 	where, args, _ := buildHostFilterWhere(f)
 	sql, args := appendLimit("SELECT "+hostCols(f.OmitLongOutput)+hostFromSQL+where+hostOrderSQL(f.Sort), args, f.Limit, f.Offset)
-	out, _, err := readPage(ctx, s, pageQuery{sql: sql, args: args, codec: s.outputCodec}, scanHostRaw, hydrateHostsLongOutputs)
+	out, _, err := readPage(ctx, s, pageQuery{sql: sql, args: args, codec: s.outputCodec}, scanHostRawWithBox(s.crypto), hydrateHostsLongOutputs)
 	return out, err
 }
 
@@ -520,7 +536,7 @@ func (s *Store) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain
 	where, whereArgs, needsMeta := buildHostFilterWhere(f)
 	q := pageQuery{countSQL: hostCountSQL(where, needsMeta), countArgs: whereArgs, offset: max(f.Offset, 0), codec: s.outputCodec}
 	q.sql, q.args = appendLimit("SELECT "+hostCols(f.OmitLongOutput)+hostFromSQL+where+hostOrderSQL(f.Sort), whereArgs, f.Limit, f.Offset)
-	return readPage(ctx, s, q, scanHostRaw, hydrateHostsLongOutputs)
+	return readPage(ctx, s, q, scanHostRawWithBox(s.crypto), hydrateHostsLongOutputs)
 }
 
 func appendWhereCond(baseWhere, extra string) string {
@@ -607,7 +623,7 @@ func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]doma
 	if !f.OmitLongOutput {
 		q.codec = s.outputCodec
 	}
-	out, total, err := readPage(ctx, s, q, scanHostRaw, hydrateHostsLongOutputs)
+	out, total, err := readPage(ctx, s, q, scanHostRawWithBox(s.crypto), hydrateHostsLongOutputs)
 	if err != nil {
 		return nil, "", 0, err
 	}
@@ -616,7 +632,7 @@ func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]doma
 }
 
 func (s *Store) GetHost(ctx context.Context, name string) (*domain.HostStatus, error) {
-	rh, err := scanHostRaw(s.pool.QueryRow(ctx, "SELECT "+hostSelectCols+hostFromSQL+" WHERE hs.name = $1", textenc.SanitizeUTF8(name)))
+	rh, err := scanHostRawWithBox(s.crypto)(s.pool.QueryRow(ctx, "SELECT "+hostSelectCols+hostFromSQL+" WHERE hs.name = $1", textenc.SanitizeUTF8(name)))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
@@ -648,7 +664,7 @@ func (s *Store) GetHostsByNames(ctx context.Context, names []string, omitLongOut
 	if !omitLongOutput {
 		codec = s.outputCodec
 	}
-	out, err := scanHostsFromQuery(ctx, s.pool, codec, rows)
+	out, err := scanHostsFromQuery(ctx, s.pool, codec, s.crypto, rows)
 	return out, mapPGError(err)
 }
 
@@ -673,12 +689,12 @@ func (s *Store) ListImpactSubgraph(ctx context.Context, root string, maxNodes in
 
 	trimmedRoot := textenc.SanitizeUTF8(strings.TrimSpace(root))
 	if trimmedRoot == "" {
-		return listTopImpactSubgraphTx(ctx, tx, s.outputCodec, maxNodes)
+		return listTopImpactSubgraphTx(ctx, tx, s.outputCodec, s.crypto, maxNodes)
 	}
-	return listRootedImpactSubgraphTx(ctx, tx, s.outputCodec, trimmedRoot, maxNodes)
+	return listRootedImpactSubgraphTx(ctx, tx, s.outputCodec, s.crypto, trimmedRoot, maxNodes)
 }
 
-func listTopImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcodec.Codec, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
+func listTopImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcodec.Codec, box *cryptobox.Box, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
 	var hosts []domain.HostStatus
 	var svcs []domain.ServiceStatus
 
@@ -693,7 +709,7 @@ func listTopImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcodec.
 		if err != nil {
 			return err
 		}
-		batch, err := scanHostsFromQuery(ctx, tx, nil, rows)
+		batch, err := scanHostsFromQuery(ctx, tx, nil, box, rows)
 		if err != nil {
 			return err
 		}
@@ -712,7 +728,7 @@ func listTopImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcodec.
 		if err != nil {
 			return err
 		}
-		batch, err := scanServicesFromQuery(ctx, tx, nil, rows)
+		batch, err := scanServicesFromQuery(ctx, tx, nil, box, rows)
 		if err != nil {
 			return err
 		}
@@ -755,7 +771,7 @@ func parseSubgraphRef(ref string) (hostName, svcDesc string, isSvc bool) {
 	return trimmed, "", false
 }
 
-func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcodec.Codec, root string, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
+func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcodec.Codec, box *cryptobox.Box, root string, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
 	visitedHosts := make(map[string]bool)
 	visitedSvcs := make(map[domain.ServiceKey]bool)
 	var hostFrontier []string
@@ -799,7 +815,7 @@ func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcod
 			if err != nil {
 				return nil, nil, err
 			}
-			batch, err := scanHostsFromQuery(ctx, tx, nil, rows)
+			batch, err := scanHostsFromQuery(ctx, tx, nil, box, rows)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -869,7 +885,7 @@ func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcod
 			if err != nil {
 				return nil, nil, err
 			}
-			batch, err := scanServicesFromQuery(ctx, tx, nil, rows)
+			batch, err := scanServicesFromQuery(ctx, tx, nil, box, rows)
 			if err != nil {
 				return nil, nil, err
 			}

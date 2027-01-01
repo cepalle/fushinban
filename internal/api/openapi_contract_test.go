@@ -16,7 +16,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cepalle/fushinban/internal/collectors"
 	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/discovery"
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/livestatus"
 	"github.com/cepalle/fushinban/internal/migration"
@@ -364,14 +366,45 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 	assertSchemaMatchesStruct("Realm", domain.Realm{})
 	assertSchemaMatchesStruct("DaemonInfo", domain.DaemonInfo{})
 	assertSchemaMatchesStruct("DaemonStats", domain.DaemonStats{})
+	assertSchemaMatchesStruct("SavedView", store.SavedView{})
+	assertSchemaMatchesStruct("ConfigDraft", store.ConfigDraft{})
+	assertSchemaMatchesStruct("ConfigDraftChange", store.ConfigDraftChange{})
+	assertSchemaMatchesStruct("WeatherTile", WeatherTile{})
+	assertSchemaMatchesStruct("ConsoleEvent", ConsoleEvent{})
+	assertSchemaMatchesStruct("CollectorSource", domain.CollectorSource{})
+	assertSchemaMatchesStruct("CollectorRun", store.CollectorRun{})
+	assertSchemaMatchesStruct("SLADailyRollup", store.SLADailyRollup{})
+	assertSchemaMatchesStruct("ComplianceResult", sla.ComplianceResult{})
+	assertSchemaMatchesStruct("SLAComplianceItem", sla.Compliance{})
+	assertSchemaMatchesStruct("SLAComplianceSummary", sla.ComplianceSummary{})
+	assertSchemaMatchesStruct("SLAComplianceAlert", sla.ComplianceAlert{})
+	assertSchemaMatchesStruct("ObjectProvenance", config.ObjectProvenance{})
+	assertSchemaMatchesStruct("FieldProvenance", config.FieldProvenance{})
+	assertSchemaMatchesStruct("BlockKey", config.BlockKey{})
+	assertSchemaMatchesStruct("FormFieldSchema", formFieldSchema{})
+	assertSchemaMatchesStruct("DiscoveryRule", domain.DiscoveryRule{})
+	assertSchemaMatchesStruct("InventoryAsset", discovery.InventoryAsset{})
+	assertSchemaMatchesStruct("HostAnalyzeRequest", collectors.HostAnalyzeRequest{})
+	assertSchemaMatchesStruct("HostAnalysisResult", collectors.HostAnalysisResult{})
+	assertSchemaMatchesStruct("SyncOutcome", collectors.SyncOutcome{})
+	assertSchemaMatchesStruct("PerfdataBatchTarget", perfdataBatchTarget{})
+	assertSchemaMatchesStruct("PerfdataBatchSeries", perfdataBatchSeries{})
 
-	// Verify PaginatedResponse & SaveConfigFileRequest critical contract fields.
+	// Verify PaginatedResponse, SaveConfigFileRequest, User requests & enterprise envelope contract fields.
 	for schemaName, wantFields := range map[string][]string{
-		"PaginatedResponse":     {"items", "total", "limit", "next_cursor"},
-		"SaveConfigFileRequest": {"path", "content", "message", "expected_sha256"},
-		"PerfdataPoint":         {"time", "host_name", "metric", "value", "min", "max"},
-		"OverviewStats":         {"storage_backend", "top_impacts", "hosts_by_state", "services_by_state"},
-		"ProblemDetails":        {"type", "title", "status", "detail", "code", "request_id", "errors"},
+		"PaginatedResponse":        {"items", "total", "limit", "next_cursor"},
+		"SaveConfigFileRequest":    {"path", "content", "message", "expected_sha256"},
+		"PerfdataPoint":            {"time", "host_name", "metric", "value", "min", "max"},
+		"OverviewStats":            {"storage_backend", "top_impacts", "hosts_by_state", "services_by_state"},
+		"ProblemDetails":           {"type", "title", "status", "detail", "code", "request_id", "errors"},
+		"CreateUserRequest":        {"username", "password", "role", "display_name", "contact_name", "can_manage_config"},
+		"UpdateUserRequest":        {"role", "display_name", "contact_name", "can_manage_config", "password"},
+		"PerfdataBatchResponse":    {"from", "to", "series"},
+		"BPRulePreview":            {"normalized", "state", "explanation", "dependencies", "generated_cfg"},
+		"EventConsoleResponse":     {"total", "open_problems_count", "next_cursor", "events"},
+		"WeatherResponse":          {"group_by", "generated_at", "tiles"},
+		"SLATrendResponse":         {"from", "to", "window", "points"},
+		"ApplyConfigDraftResponse": {"ok", "draft", "applied_paths"},
 	} {
 		schemaObj, _ := schemas[schemaName].(map[string]any)
 		props, _ := schemaObj["properties"].(map[string]any)
@@ -381,6 +414,30 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 			}
 		}
 	}
+
+	// Ensure no endpoint under paths still uses an untyped bare `type: object` stub.
+	pathsObj, _ := doc["paths"].(map[string]any)
+	var checkNoBareObject func(loc string, node any)
+	checkNoBareObject = func(loc string, node any) {
+		switch m := node.(type) {
+		case map[string]any:
+			if tVal, _ := m["type"].(string); tVal == "object" {
+				_, hasProps := m["properties"]
+				_, hasAdd := m["additionalProperties"]
+				if !hasProps && !hasAdd {
+					t.Errorf("bare untyped `type: object` stub found at %s", loc)
+				}
+			}
+			for k, v := range m {
+				checkNoBareObject(loc+"."+k, v)
+			}
+		case []any:
+			for i, v := range m {
+				checkNoBareObject(fmt.Sprintf("%s[%d]", loc, i), v)
+			}
+		}
+	}
+	checkNoBareObject("paths", pathsObj)
 }
 
 func TestOpenAPI_LivePayloadsNonNullableAndSecurityContracts(t *testing.T) {

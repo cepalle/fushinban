@@ -178,6 +178,17 @@ func (p *placement) resolvePools(c *CompiledConfig) func(realm string) *schedule
 	for _, s := range p.schedulers {
 		byRealm[cmp.Or(s.Realm, c.DefaultRealm)] = append(byRealm[cmp.Or(s.Realm, c.DefaultRealm)], s)
 	}
+	allRealmKey := ""
+	if len(byRealm["All"]) > 0 {
+		allRealmKey = "All"
+	} else {
+		for _, rk := range slices.Sorted(maps.Keys(byRealm)) {
+			if strings.EqualFold(rk, "All") && len(byRealm[rk]) > 0 {
+				allRealmKey = rk
+				break
+			}
+		}
+	}
 	parents := make(map[string][]string, len(c.Realms))
 	for _, parent := range slices.Sorted(maps.Keys(c.Realms)) {
 		for _, child := range c.Realms[parent].RealmMembers {
@@ -210,8 +221,8 @@ func (p *placement) resolvePools(c *CompiledConfig) func(realm string) *schedule
 			// default realms only catch realms that descend from them via realm_members.
 			if strings.EqualFold(c.DefaultRealm, "All") && len(byRealm[c.DefaultRealm]) > 0 {
 				ans = c.DefaultRealm
-			} else if len(byRealm["All"]) > 0 {
-				ans = "All"
+			} else if allRealmKey != "" {
+				ans = allRealmKey
 			}
 		}
 		servingCache[target] = ans

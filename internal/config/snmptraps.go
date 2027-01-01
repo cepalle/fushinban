@@ -50,6 +50,7 @@ func (b *objectBuilder) buildSNMPTrap(blk *RawBlock) {
 		ExitCode:    code,
 		Output:      getStr(blk, "output"),
 	}
+	b.recordLoc(obj, blk)
 }
 
 func validateSNMPTraps(cfg *CompiledConfig, addErr, addWarn func(obj, msg string)) {

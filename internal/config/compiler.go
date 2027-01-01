@@ -15,6 +15,11 @@ import (
 	"github.com/cepalle/fushinban/internal/domain"
 )
 
+type sourceLoc struct {
+	File string
+	Line int
+}
+
 // CompiledConfig is the immutable, validated object graph produced by the compiler.
 type CompiledConfig struct {
 	Source                 string
@@ -49,6 +54,7 @@ type CompiledConfig struct {
 	HostTemplates          map[string]bool
 	HostInheritedTemplates map[string]map[string]bool
 	businessRules          map[domain.ServiceKey]BusinessRule // see BusinessRules
+	locations              map[string]sourceLoc               // object label -> File:Line provenance for semantic validation
 }
 
 // Counts returns object counts for UI/CLI summaries.
@@ -128,6 +134,9 @@ func compileRaw(raw *RawConfig, releaseRaw bool) (*CompiledConfig, ValidationRes
 		cfg, objIssues, objWarns = buildObjectsWithTemplates(raw, resolvedBlocks, hostTemplates)
 	}
 	valErrs, valWarns := Validate(cfg)
+	if releaseRaw {
+		cfg.locations = nil
+	}
 
 	errs := make([]ValidationIssue, 0, len(inhIssues)+len(objIssues)+len(valErrs))
 	warns := make([]ValidationIssue, 0, len(objWarns)+len(valWarns))

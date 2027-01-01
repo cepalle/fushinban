@@ -79,7 +79,9 @@ func queryServicesByGroupTable(ctx context.Context, st QueryStore, q parsedQuery
 
 func queryServicesByHostGroupTable(ctx context.Context, st QueryStore, q parsedQuery, redactViewer bool, col *recordCollector) ([]string, error) {
 	defaultCols := []string{"host_name", "description", "state", "output", "hostgroup_name", "hostgroup_alias"}
-	hosts, err := st.ListHosts(ctx, store.HostFilter{Limit: col.maxRows + 1, OmitLongOutput: true})
+	hosts, err := st.ListHosts(ctx, store.HostFilter{
+		AllowedHosts: col.scope.Hosts(), Limit: col.maxRows + 1, OmitLongOutput: true,
+	})
 	if err != nil {
 		return nil, err
 	}

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
 )
@@ -20,6 +21,11 @@ type downtimeBook struct {
 	downtimeDepth map[checkKey]int
 	// waitingFlexible are the objects whose next problem may start a downtime.
 	waitingFlexible map[checkKey]bool
+	// downtimesDirty marks structural changes (add/cancel/prune/adopt) requiring depth refresh
+	// even when advanceDowntimes returns zero state transitions.
+	downtimesDirty bool
+	// nextDowntimePurge is the earliest time at which an inactive downtime reaches endedDowntimeMemory.
+	nextDowntimePurge time.Time
 	// maintenance is the downtime that the maintenance_period of an object last made.
 	maintenance           map[checkKey]maintenanceRun
 	lastMaintenanceMinute int64
@@ -41,6 +47,7 @@ func newDowntimeBook() downtimeBook {
 func (b *downtimeBook) putDowntimeLocked(dt domain.Downtime) {
 	b.downtimes[dt.ID] = dt
 	b.downtimesPeak = max(b.downtimesPeak, len(b.downtimes))
+	b.downtimesDirty = true
 }
 
 func (b *downtimeBook) putContactDowntimeLocked(cd domain.ContactDowntime) {
@@ -216,6 +223,7 @@ func (d *Daemon) cancelDowntimesLocked(ids []string, fx *effects) {
 		wasActive := dt.Active
 		dt.Cancelled, dt.Active = true, false
 		d.downtimes[id] = dt
+		d.downtimesDirty = true
 		fx.publish(domain.BrokDowntime, dt)
 		if wasActive {
 			interrupted = append(interrupted, dt)
@@ -274,10 +282,13 @@ func (d *Daemon) refreshDowntimesLocked(fx *effects, announce bool) {
 			d.downtimes[changed[i].ID] = changed[i]
 			fx.publish(domain.BrokDowntime, changed[i])
 		}
-		before := d.downtimeDepth
-		d.updateDowntimeDepthLocked(fx)
-		if announce {
-			d.announceDowntimeChangesLocked(changed, before, fx)
+		purgeDue := !d.nextDowntimePurge.IsZero() && fx.now.After(d.nextDowntimePurge)
+		if len(changed) > 0 || d.downtimesDirty || purgeDue {
+			before := d.downtimeDepth
+			d.updateDowntimeDepthLocked(fx)
+			if announce && len(changed) > 0 {
+				d.announceDowntimeChangesLocked(changed, before, fx)
+			}
 		}
 	}
 	for id, cd := range d.contactDowntimes {
@@ -297,14 +308,20 @@ func (d *Daemon) refreshDowntimesLocked(fx *effects, announce bool) {
 func (d *Daemon) updateDowntimeDepthLocked(fx *effects) {
 	depth := make(map[checkKey]int)
 	waiting := make(map[checkKey]bool)
+	var nextPurge time.Time
 	for id, dt := range d.downtimes {
 		switch {
 		case dt.Active:
 			depth[downtimeKey(&dt)]++
 		case dt.Cancelled || fx.now.After(dt.ExpiresAt().Add(endedDowntimeMemory)):
 			delete(d.downtimes, id)
-		case waitsForProblem(&dt):
-			waiting[downtimeKey(&dt)] = true
+		default:
+			if waitsForProblem(&dt) {
+				waiting[downtimeKey(&dt)] = true
+			}
+			if purgeAt := dt.ExpiresAt().Add(endedDowntimeMemory); nextPurge.IsZero() || purgeAt.Before(nextPurge) {
+				nextPurge = purgeAt
+			}
 		}
 	}
 	for key := range d.downtimeDepth {
@@ -316,6 +333,8 @@ func (d *Daemon) updateDowntimeDepthLocked(fx *effects) {
 		d.setDowntimeDepthLocked(key, n, fx)
 	}
 	d.downtimeDepth, d.waitingFlexible = depth, waiting
+	d.downtimesDirty = false
+	d.nextDowntimePurge = nextPurge
 }
 
 func (d *Daemon) setDowntimeDepthLocked(key checkKey, depth int, fx *effects) {
@@ -336,6 +355,7 @@ func (d *Daemon) adoptDowntimesLocked(fx *effects) {
 			d.downtimeDepth[key] = *st.downtimeDepth
 		}
 	}
+	d.downtimesDirty = true
 	d.refreshDowntimesLocked(fx, false)
 }
 

@@ -575,11 +575,14 @@ func (d *Daemon) logRoleChangeEvents(events []roleChangeEvent) {
 
 func (d *Daemon) assignEpochsLocked(failover failoverTransition) {
 	curEpoch := d.schedulerEpoch.Load()
-	res := assignSchedulerEpochs(snapshotSatStates(d.satellites), curEpoch, failover)
+	res := assignSchedulerEpochsAt(snapshotSatStates(d.satellites), curEpoch, failover, d.clk.Now(), d.opts.HeartbeatInterval)
 	for name, ep := range res.updated {
 		if sat, ok := d.satellites[name]; ok {
+			nextSat := res.satellites[name]
 			sat.epoch = ep
 			sat.needsConfig = false
+			sat.needsConfigStreak = nextSat.needsConfigStreak
+			sat.needsConfigRetryAt = nextSat.needsConfigRetryAt
 		}
 	}
 	if res.schedulerEpoch != curEpoch {

@@ -170,6 +170,58 @@ describe('ConfigFileEditor hardening', () => {
       });
     }
   });
+
+  it('allows delegated config editors (can_manage_config) to list, view, and edit files while virtualizing large diffs', async () => {
+    const delegatedUser: AuthUser = {
+      id: 2,
+      username: 'weblead',
+      role: 'operator',
+      display_name: 'Web Lead',
+      can_manage_config: true,
+    };
+    const revSpy = vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([]);
+    vi.spyOn(api, 'listConfigFiles').mockResolvedValue({
+      files: [{ path: 'web.cfg', sha256: '12345678', size: 20, updated_at: '2026-01-01T00:00:00Z' }],
+    });
+    vi.spyOn(api, 'getConfigFile').mockResolvedValue({
+      path: 'web.cfg',
+      content: 'define host {\n  host_name web-01\n}',
+      sha256: '12345678',
+      size: 35,
+      updated_at: '2026-01-01T00:00:00Z',
+    });
+
+    const { unmount } = renderWithProviders(<ConfigFileEditor user={delegatedUser} />);
+    const editor = await screen.findByLabelText('Config file content');
+    await waitFor(() => expect(editor).toHaveValue('define host {\n  host_name web-01\n}'));
+    expect(editor).not.toHaveAttribute('readonly');
+    expect(screen.getByRole('button', { name: /Save & Hot Reload/i })).toBeEnabled();
+    expect(revSpy).not.toHaveBeenCalled();
+    unmount();
+
+    // Large diff virtualization for admin
+    const beforeLines = Array.from({ length: 400 }, (_, i) => `line-old-${i}`).join('\n');
+    const afterLines = Array.from({ length: 400 }, (_, i) => `line-new-${i}`).join('\n');
+    vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([
+      {
+        id: 99,
+        path: 'big.cfg',
+        previous_content: beforeLines,
+        content: afterLines,
+        author: 'admin',
+        message: 'Big rewrite',
+        sha256: 'abcdef123456',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+    ]);
+    renderWithProviders(<ConfigFileEditor user={adminUser} />);
+    const diffBtn = await screen.findByRole('button', { name: 'Diff' });
+    fireEvent.click(diffBtn);
+    const virtualDiff = screen.getByTestId('config-diff-virtual-scroll');
+    const renderedDiffLines = virtualDiff.querySelectorAll('[data-diff-index]');
+    expect(renderedDiffLines.length).toBeGreaterThan(10);
+    expect(renderedDiffLines.length).toBeLessThan(120);
+  });
 });
 
 describe('Layout API unreachable indicator', () => {
@@ -279,8 +331,8 @@ describe('AppRoutes session error resilience & OIDC returnTo restoration', () =>
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: /Livestatus/i })).toBeInTheDocument();
+      expect(window.sessionStorage.getItem('fushinban_oidc_return_to')).toBeNull();
     });
-    expect(window.sessionStorage.getItem('fushinban_oidc_return_to')).toBeNull();
   });
 
   it('clears saved OIDC returnTo when server-side callback redirects straight to the deep link', async () => {
@@ -298,7 +350,7 @@ describe('AppRoutes session error resilience & OIDC returnTo restoration', () =>
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: /Livestatus/i })).toBeInTheDocument();
+      expect(window.sessionStorage.getItem('fushinban_oidc_return_to')).toBeNull();
     });
-    expect(window.sessionStorage.getItem('fushinban_oidc_return_to')).toBeNull();
   });
 });

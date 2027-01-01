@@ -114,11 +114,11 @@ func matchingGlob(names []string, pattern string) []string {
 }
 
 // selectHosts returns the hosts that the host part of a reference picks.
-func selectHosts(pattern string, lookup StateLookup) []string {
+func selectHosts(pattern string, lookup StateLookup, hostsFn func() []string) []string {
 	flag, value, ok := splitSelector(pattern, hostFlags)
 	if !ok {
 		if hasGlobWildcard(pattern) {
-			return matchingGlob(lookup.Hosts(), pattern)
+			return matchingGlob(hostsFn(), pattern)
 		}
 		return []string{pattern}
 	}
@@ -128,7 +128,7 @@ func selectHosts(pattern string, lookup StateLookup) []string {
 	case (flag == 'g' || flag == 'h') && groups != nil:
 		return groups.HostGroupMembers(value)
 	case flag == 'r':
-		return matchingNames(lookup.Hosts(), value)
+		return matchingNames(hostsFn(), value)
 	case flag == 'l' && labels != nil:
 		return labels.HostsWithLabel(value)
 	case flag == 't' && labels != nil:
@@ -214,7 +214,7 @@ func selectServices(hosts []string, pattern string, lookup StateLookup, services
 
 // expandRef returns the objects a reference picks. bound is the host that carries the rule: it
 // stands for a host left empty, as in ",service".
-func expandRef(ref RefNode, lookup StateLookup, bound string) []NodeID {
+func expandRef(ref RefNode, lookup StateLookup, bound string, hostsFn func() []string) []NodeID {
 	if ref.HostPattern == "" {
 		ref.HostPattern = bound
 	}
@@ -224,7 +224,7 @@ func expandRef(ref RefNode, lookup StateLookup, bound string) []NodeID {
 		}
 		return []NodeID{{HostName: ref.HostPattern, ServiceDesc: ref.ServicePattern}}
 	}
-	hosts := selectHosts(ref.HostPattern, lookup)
+	hosts := selectHosts(ref.HostPattern, lookup, hostsFn)
 	if ref.ServicePattern != "" {
 		if len(hosts) == 0 {
 			if members := serviceGroupInHostPosition(ref.HostPattern, lookup); len(members) > 0 {

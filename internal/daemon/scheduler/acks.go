@@ -159,12 +159,24 @@ func (d *Daemon) dropNonStickyAcksLocked(key checkKey, st liveStatus, fx *effect
 
 // expireAcksLocked ends the acknowledgements that were given for a limited time.
 func (d *Daemon) expireAcksLocked(fx *effects) {
+	if len(d.acks) == 0 {
+		return
+	}
 	expired := func(a *domain.Acknowledgement) bool {
 		return a.ExpiresAt != nil && !fx.now.Before(*a.ExpiresAt)
 	}
+	var seen map[checkKey]struct{}
 	var keys []checkKey
 	for _, a := range d.acks {
-		if key := ackKey(&a); expired(&a) && !slices.Contains(keys, key) {
+		if !expired(&a) {
+			continue
+		}
+		key := ackKey(&a)
+		if seen == nil {
+			seen = make(map[checkKey]struct{}, 4)
+		}
+		if _, dup := seen[key]; !dup {
+			seen[key] = struct{}{}
 			keys = append(keys, key)
 		}
 	}

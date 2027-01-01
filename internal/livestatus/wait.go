@@ -4,13 +4,29 @@ package livestatus
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"time"
 )
 
+const (
+	waitInitialInterval = 250 * time.Millisecond
+	waitMaxInterval     = 500 * time.Millisecond
+	maxWaitPolls        = 60
+	maxConcurrentWaits  = 64
+)
+
+var waitSem = make(chan struct{}, maxConcurrentWaits)
+
 func waitForLivestatusCondition(ctx context.Context, st QueryStore, q parsedQuery, col *recordCollector, redactViewer bool) error {
 	if !q.hasWait || len(q.waitConditions) == 0 {
 		return nil
+	}
+	select {
+	case waitSem <- struct{}{}:
+		defer func() { <-waitSem }()
+	default:
+		return &QueryError{Code: http.StatusTooManyRequests, Message: "too many concurrent Livestatus Wait queries"}
 	}
 	cond := compoundFilter{op: "and", nodes: q.waitConditions}
 	hostName, svcDesc, hasSvc := strings.Cut(q.waitObject, ";")
@@ -66,18 +82,27 @@ func waitForLivestatusCondition(ctx context.Context, st QueryStore, q parsedQuer
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	for {
+
+	// Backoff 250ms -> 250ms -> 500ms (aligned on 500ms boundaries, capped at maxWaitPolls)
+	// to prevent 100ms DB polling DoS while preserving sub-second responsiveness.
+	pollDelay := waitInitialInterval
+	pollTimer := time.NewTimer(pollDelay)
+	defer pollTimer.Stop()
+	for polls := 0; polls < maxWaitPolls; polls++ {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-timer.C:
 			return nil
-		case <-ticker.C:
+		case <-pollTimer.C:
 			if matched, err := check(); err != nil || matched {
 				return err
 			}
+			if polls >= 1 {
+				pollDelay = waitMaxInterval
+			}
+			pollTimer.Reset(pollDelay)
 		}
 	}
+	return nil
 }

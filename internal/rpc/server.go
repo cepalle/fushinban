@@ -972,27 +972,25 @@ func (tw *gzipThresholdWriter) finish() {
 		return
 	}
 	if tw.gz != nil {
-		_ = tw.gz.Close()
+		err := tw.gz.Close()
 		releaseGzipWriter(tw.gz)
 		tw.gz = nil
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
 	}
 }
 
 // WriteJSONForRequest streams v as JSON without HTML escaping, compressing responses larger than
 // 4 KiB on the fly with gzip when the client advertises Accept-Encoding: gzip.
+// On encode failure before headers are flushed, HTTP 500 is written; on encode failure after
+// streaming has started, the handler aborts via http.ErrAbortHandler without closing gzip over
+// truncated JSON.
 func WriteJSONForRequest(w http.ResponseWriter, r *http.Request, status int, v any) {
-	if !acceptsGzip(r) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		enc := json.NewEncoder(w)
-		enc.SetEscapeHTML(false)
-		_ = enc.Encode(v) //nolint:errcheck // best-effort HTTP JSON response write after status sent
-		return
-	}
 	tw := &gzipThresholdWriter{
 		w:        w,
 		status:   status,
-		useGzip:  true,
+		useGzip:  acceptsGzip(r),
 		minBytes: gzipResponseMinBytes,
 		buf:      make([]byte, 0, min(512, gzipResponseMinBytes)),
 	}
@@ -1000,14 +998,16 @@ func WriteJSONForRequest(w http.ResponseWriter, r *http.Request, status int, v a
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
 		if tw.gz != nil {
-			_ = tw.gz.Close()
+			// Do NOT call tw.gz.Close() here: closing gzip over truncated JSON would
+			// write a valid gzip trailer and mislead clients into accepting partial output.
 			releaseGzipWriter(tw.gz)
 			tw.gz = nil
 		}
 		if !tw.started {
 			WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to encode json response"})
+			return
 		}
-		return
+		panic(http.ErrAbortHandler)
 	}
 	tw.finish()
 }

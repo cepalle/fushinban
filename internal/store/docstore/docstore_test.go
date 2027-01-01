@@ -262,3 +262,153 @@ func TestOpenRefusals(t *testing.T) {
 		t.Fatal("a database written by a newer version was accepted")
 	}
 }
+
+// A fenced or cursor-updating batch that exceeds MaxWrite() must fail cleanly inside the
+// first transaction rather than leaking partial uncommitted-cursor state across split chunks.
+func TestFencedBatchRefusesSplit(t *testing.T) {
+	ctx := t.Context()
+	open := openSQLite(t)
+	eng := &faulty{Engine: open(), limit: 1}
+	st, witness := enginetest.Open(t, eng), enginetest.Open(t, open())
+	now := time.Now().UTC()
+
+	lease, held, err := st.AcquireOrRenewLease(ctx, "broker:ingest:sched-split", "broker-1:inst1", time.Minute)
+	if err != nil || !held {
+		t.Fatalf("AcquireOrRenewLease: held=%v err=%v", held, err)
+	}
+
+	batch := []domain.Brok{
+		brok(t, domain.BrokHostStatus, 1, domain.HostStatus{Name: "split-h1", Output: "one", UpdatedAt: now}),
+		brok(t, domain.BrokHostStatus, 2, domain.HostStatus{Name: "split-h2", Output: "two", UpdatedAt: now}),
+	}
+	err = st.ApplyBroksBatchFenced(ctx, "sched-split", 1, "broker:ingest:sched-split", lease.Epoch, batch, 2)
+	if !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("expected ErrValidation when fenced batch exceeds MaxWrite(), got %v", err)
+	}
+
+	// Witness reading directly from the underlying SQLite DB must see ZERO leaked hosts and no cursor.
+	for _, name := range []string{"split-h1", "split-h2"} {
+		if h, gerr := witness.GetHost(ctx, name); !errors.Is(gerr, store.ErrNotFound) {
+			t.Fatalf("fenced split leaked partial host %s: %+v err=%v", name, h, gerr)
+		}
+	}
+	if cur, cerr := witness.GetBrokCursor(ctx, "sched-split"); !errors.Is(cerr, store.ErrNotFound) {
+		t.Fatalf("fenced split leaked cursor: %+v err=%v", cur, cerr)
+	}
+}
+
+// RunRetentionMaintenance acquires a distributed lease so concurrent HA Brokers cannot
+// stomp rollups, deletes, or metaMaintenance.
+func TestRetentionMaintenanceLeaseGuard(t *testing.T) {
+	ctx := t.Context()
+	open := openSQLite(t)
+	st := enginetest.Open(t, open())
+	now := time.Now().UTC()
+
+	oldStart := now.Add(-120 * 24 * time.Hour)
+	if err := st.UpsertDowntime(ctx, domain.Downtime{
+		ID: "dt-ret-guard", ObjectType: domain.ObjectHost, HostName: "ret-h", Author: "ops",
+		StartTime: oldStart, EndTime: oldStart.Add(time.Hour), Active: false, CreatedAt: oldStart,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-hold the retention lease from another Broker instance -> RunRetentionMaintenance skips.
+	if _, held, err := st.AcquireOrRenewLease(ctx, "docstore:retention", "other-broker", time.Minute); err != nil || !held {
+		t.Fatalf("AcquireOrRenewLease docstore:retention: held=%v err=%v", held, err)
+	}
+	stats, err := st.RunRetentionMaintenance(ctx, store.DefaultRetentionPolicy())
+	if err != nil {
+		t.Fatalf("RunRetentionMaintenance while leased: %v", err)
+	}
+	if stats.LastRunAt != nil {
+		t.Fatalf("expected skipped maintenance while lease held, got LastRunAt=%v", stats.LastRunAt)
+	}
+	if dts, err := st.ListDowntimes(ctx, "ret-h", "", false); err != nil || len(dts) != 1 {
+		t.Fatalf("maintenance modified rows while lease held by peer: dts=%+v err=%v", dts, err)
+	}
+
+	// Release peer lease -> RunRetentionMaintenance now runs, prunes, and releases the lease cleanly.
+	if err := st.ReleaseLease(ctx, "docstore:retention", "other-broker"); err != nil {
+		t.Fatal(err)
+	}
+	stats, err = st.RunRetentionMaintenance(ctx, store.DefaultRetentionPolicy())
+	if err != nil || stats.LastRunAt == nil {
+		t.Fatalf("RunRetentionMaintenance after release: stats=%+v err=%v", stats, err)
+	}
+	if dts, err := st.ListDowntimes(ctx, "ret-h", "", false); err != nil || len(dts) != 0 {
+		t.Fatalf("expected expired downtime pruned after acquiring lease, got %+v err=%v", dts, err)
+	}
+	if _, err := st.GetLease(ctx, "docstore:retention"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected retention lease released on completion, got err=%v", err)
+	}
+}
+
+// GetOverview computes daemon counts directly from ListDaemons without mutating the shared
+// mirror, so removed daemons do not linger and concurrent calls never race.
+func TestGetOverviewMatchesListDaemonsAndNoRace(t *testing.T) {
+	ctx := t.Context()
+	open := openSQLite(t)
+	eng := open()
+	st := enginetest.Open(t, eng)
+	now := time.Now().UTC()
+
+	for _, dm := range []domain.DaemonInfo{
+		{Name: "broker-1", Role: domain.RoleBroker, Active: true, Healthy: true, LastHeartbeat: now},
+		{Name: "poller-1", Role: domain.RolePoller, Active: true, Healthy: false, LastHeartbeat: now},
+	} {
+		if err := st.UpsertDaemon(ctx, dm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ov, err := st.GetOverview(ctx)
+	if err != nil || ov.DaemonsTotal != 2 || ov.DaemonsHealthy != 1 {
+		t.Fatalf("initial GetOverview daemon counts mismatch: total=%d healthy=%d err=%v", ov.DaemonsTotal, ov.DaemonsHealthy, err)
+	}
+
+	// Remove poller-1 directly from the daemons table (simulating cleanup/removal) and verify
+	// GetOverview reflects the removal instead of showing stale mirrored counts.
+	var daemonTbl docstore.Table
+	for _, tbl := range docstore.Tables() {
+		if tbl.Name == "daemons" {
+			daemonTbl = tbl
+			break
+		}
+	}
+	docs, err := eng.Scan(ctx, daemonTbl, docstore.Range{Limit: 10})
+	if err != nil || len(docs) != 2 {
+		t.Fatalf("scan daemons: len=%d err=%v", len(docs), err)
+	}
+	if err := eng.Update(ctx, func(tx docstore.Tx) error {
+		return tx.Delete(ctx, daemonTbl, []string{"poller-1"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dms, err := st.ListDaemons(ctx)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			ov2, err := st.GetOverview(ctx)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if ov2.DaemonsTotal != len(dms) || ov2.DaemonsTotal != 1 || ov2.DaemonsHealthy != 1 {
+				errCh <- fmt.Errorf("overview total=%d healthy=%d vs ListDaemons=%d", ov2.DaemonsTotal, ov2.DaemonsHealthy, len(dms))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+}

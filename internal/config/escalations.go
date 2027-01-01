@@ -119,27 +119,58 @@ func (b *objectBuilder) buildNamedEscalations() {
 		}
 		byName[name] = t
 	}
+	addObjErr := func(object, msg string) {
+		issue := ValidationIssue{Severity: "error", Object: object, Message: msg}
+		if b.cfg.locations != nil {
+			if loc, ok := b.cfg.locations[object]; ok {
+				issue.File = loc.File
+				issue.Line = loc.Line
+			}
+		}
+		b.issues = append(b.issues, issue)
+	}
 	lookup := func(object, name string) (escalationTerms, bool) {
 		t, ok := byName[name]
 		if !ok {
-			b.issues = append(b.issues, ValidationIssue{Severity: "error", Object: object, Message: fmt.Sprintf("unknown escalation %q", name)})
+			addObjErr(object, fmt.Sprintf("unknown escalation %q", name))
 		}
 		return t, ok
 	}
+	limit := maxRelationEdges()
+hostEscLoop:
 	for _, host := range slices.Sorted(maps.Keys(b.hostEscalations)) {
 		for _, name := range b.hostEscalations[host] {
 			if t, ok := lookup("host:"+host, name); ok {
 				if t, ok = t.restrictTo(validHostEscOpts); ok {
+					if len(b.cfg.HostEscs) >= limit {
+						addObjErr("host:"+host, fmt.Sprintf("hostescalation expansion exceeds limit of %d entries", limit))
+						break hostEscLoop
+					}
 					b.cfg.HostEscs = append(b.cfg.HostEscs, b.hostEscalation(&t, host))
+					if b.cfg.locations != nil {
+						if loc, okLoc := b.cfg.locations["host:"+host]; okLoc {
+							b.cfg.locations["hostescalation:"+host] = loc
+						}
+					}
 				}
 			}
 		}
 	}
+svcEscLoop:
 	for _, key := range slices.SortedFunc(maps.Keys(b.serviceEscalations), compareServiceKeys) {
 		for _, name := range b.serviceEscalations[key] {
 			if t, ok := lookup("service:"+key.String(), name); ok {
 				if t, ok = t.restrictTo(validServiceEscOpts); ok {
+					if len(b.cfg.ServiceEscs) >= limit {
+						addObjErr("service:"+key.String(), fmt.Sprintf("serviceescalation expansion exceeds limit of %d entries", limit))
+						break svcEscLoop
+					}
 					b.cfg.ServiceEscs = append(b.cfg.ServiceEscs, b.serviceEscalation(&t, key))
+					if b.cfg.locations != nil {
+						if loc, okLoc := b.cfg.locations["service:"+key.String()]; okLoc {
+							b.cfg.locations[fmt.Sprintf("serviceescalation:%s/%s", key.HostName, key.Description)] = loc
+						}
+					}
 				}
 			}
 		}
@@ -149,27 +180,54 @@ func (b *objectBuilder) buildNamedEscalations() {
 // buildServiceMasters turns the service_dependencies directives, "host,service,host,service", into
 // dependencies. An empty host is that of the service.
 func (b *objectBuilder) buildServiceMasters() {
+	limit := maxRelationEdges()
 	for _, key := range slices.SortedFunc(maps.Keys(b.serviceMasters), compareServiceKeys) {
+		obj := "service:" + key.String()
 		items := b.serviceMasters[key]
 		if len(items) == 1 {
 			items = []string{"", items[0]}
 		}
 		if len(items)%2 != 0 {
-			b.issues = append(b.issues, ValidationIssue{
-				Severity: "error", Object: "service:" + key.String(),
+			issue := ValidationIssue{
+				Severity: "error", Object: obj,
 				Message: fmt.Sprintf("invalid service_dependencies %q (expected \"host,service,host,service\")", strings.Join(items, ",")),
-			})
+			}
+			if b.cfg.locations != nil {
+				if loc, ok := b.cfg.locations[obj]; ok {
+					issue.File, issue.Line = loc.File, loc.Line
+				}
+			}
+			b.issues = append(b.issues, issue)
 			continue
 		}
 		for pair := range slices.Chunk(items, 2) {
+			if len(b.cfg.ServiceDeps) >= limit {
+				issue := ValidationIssue{
+					Severity: "error", Object: obj,
+					Message: fmt.Sprintf("servicedependency expansion exceeds limit of %d edges", limit),
+				}
+				if b.cfg.locations != nil {
+					if loc, ok := b.cfg.locations[obj]; ok {
+						issue.File, issue.Line = loc.File, loc.Line
+					}
+				}
+				b.issues = append(b.issues, issue)
+				return
+			}
+			masterHost := defaultStr(pair[0], key.HostName)
 			b.cfg.ServiceDeps = append(b.cfg.ServiceDeps, domain.ServiceDependency{
-				HostName:                    defaultStr(pair[0], key.HostName),
+				HostName:                    masterHost,
 				ServiceDescription:          pair[1],
 				DependentHostName:           key.HostName,
 				DependentServiceDescription: key.Description,
 				NotificationFailureCriteria: []string{"u", "c", "w"},
 				InheritsParent:              true,
 			})
+			if b.cfg.locations != nil {
+				if loc, ok := b.cfg.locations[obj]; ok {
+					b.cfg.locations[fmt.Sprintf("servicedependency:%s/%s->%s/%s", masterHost, pair[1], key.HostName, key.Description)] = loc
+				}
+			}
 		}
 	}
 }

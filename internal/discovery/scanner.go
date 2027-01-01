@@ -45,8 +45,6 @@ const (
 	maxConcurrency = 32
 	// maxHTTPBodyBytes bounds HTTP body reads when extracting <title>.
 	maxHTTPBodyBytes = 64 * 1024
-	// maxBannerPatternLen caps regex compilation length for rule MatchesBanner patterns.
-	maxBannerPatternLen = 256
 )
 
 // ErrScanConcurrencyLimit is returned when the bounded concurrent-scan semaphore is saturated.
@@ -433,7 +431,7 @@ enqueue:
 	}
 
 	// Post-process discovered hosts: HTTP title/Server banner probe + rule matching.
-	compiledRules := compileDiscoveryRules(req.Rules)
+	ruleMatcher := CompileRules(req.Rules)
 	discovered := make([]discoveredHost, 0)
 	var discMu sync.Mutex
 	sem := make(chan struct{}, maxConcurrency)
@@ -460,7 +458,7 @@ enqueue:
 				OpenPorts: open,
 				HTTPTitle: title,
 			}
-			realm := applyCompiledRules(&res, banner, compiledRules)
+			realm := applyCompiledRules(&res, banner, ruleMatcher)
 
 			discMu.Lock()
 			discovered = append(discovered, discoveredHost{result: res, realm: realm, httpPort: httpPort})
@@ -636,45 +634,6 @@ func resolveHostname(ctx context.Context, target string) string {
 	return "host-" + hostAddrReplacer.Replace(target)
 }
 
-type compiledDiscoveryRule struct {
-	rule        domain.DiscoveryRule
-	bannerLower string
-	bannerRe    *regexp.Regexp
-	portsRe     *regexp.Regexp
-}
-
-func compileDiscoveryRules(rules []domain.DiscoveryRule) []compiledDiscoveryRule {
-	if len(rules) == 0 {
-		return nil
-	}
-	compiled := make([]compiledDiscoveryRule, 0, len(rules))
-	for _, rule := range rules {
-		wantBanner := strings.TrimSpace(rule.MatchesBanner)
-		wantOS := strings.TrimSpace(rule.OS)
-		if len(rule.MatchesPorts) == 0 && rule.PortsPattern == "" && rule.NotOS == "" && wantBanner == "" && wantOS == "" && rule.IsUp == nil && strings.TrimSpace(rule.CreationType) == "" {
-			continue
-		}
-		cr := compiledDiscoveryRule{
-			rule:        rule,
-			bannerLower: strings.ToLower(wantBanner),
-		}
-		if wantBanner != "" && len(wantBanner) <= maxBannerPatternLen {
-			if re, err := regexp.Compile("(?i)" + wantBanner); err == nil {
-				cr.bannerRe = re
-			}
-		}
-		if rule.PortsPattern != "" {
-			re, err := regexp.Compile(rule.PortsPattern)
-			if err != nil {
-				continue // refused by the configuration
-			}
-			cr.portsRe = re
-		}
-		compiled = append(compiled, cr)
-	}
-	return compiled
-}
-
 func detectOSHeuristic(openPorts []int, banner string) string {
 	lb := strings.ToLower(banner)
 	switch {
@@ -703,112 +662,53 @@ func detectOSHeuristic(openPorts []int, banner string) string {
 }
 
 func applyRules(res *domain.DiscoveryHostResult, banner string, rules []domain.DiscoveryRule) string {
-	return applyCompiledRules(res, banner, compileDiscoveryRules(rules))
+	return applyCompiledRules(res, banner, CompileRules(rules))
 }
 
-func applyCompiledRules(res *domain.DiscoveryHostResult, banner string, rules []compiledDiscoveryRule) string {
-	openSet := make(map[int]bool, len(res.OpenPorts))
-	for _, p := range res.OpenPorts {
-		openSet[p] = true
-	}
-
-	var bannerLower string
-	if banner != "" {
-		bannerLower = strings.ToLower(banner)
-	}
-	detectedOS := detectOSHeuristic(res.OpenPorts, banner)
+func applyCompiledRules(res *domain.DiscoveryHostResult, banner string, matcher *RuleMatcher) string {
 	isUp := len(res.OpenPorts) > 0
+	matched := matcher.Match(RuleTarget{
+		HostName:  res.Hostname,
+		Banner:    banner,
+		OpenPorts: res.OpenPorts,
+		IsUp:      &isUp,
+	})
 
-	seenRules := make(map[string]bool)
-	seenGroups := make(map[string]bool)
-	seenSvcs := make(map[string]bool)
-	var realm string
-
-	for _, cr := range rules {
-		rule := cr.rule
-		if rule.IsUp != nil && *rule.IsUp != isUp {
-			continue
-		}
-		if rule.OS != "" {
-			wantOS := strings.ToLower(strings.TrimSpace(rule.OS))
-			if detectedOS == "" || !strings.Contains(detectedOS, wantOS) {
-				continue
-			}
-		}
-		if not := strings.ToLower(strings.TrimSpace(rule.NotOS)); not != "" && strings.Contains(detectedOS, not) {
-			continue
-		}
-		if cr.portsRe != nil && !slices.ContainsFunc(res.OpenPorts, func(p int) bool { return cr.portsRe.MatchString(strconv.Itoa(p)) }) {
-			continue
-		}
-		if len(rule.MatchesPorts) > 0 {
-			portMatched := false
-			for _, p := range rule.MatchesPorts {
-				if openSet[p] {
-					portMatched = true
-					break
-				}
-			}
-			if !portMatched {
-				continue
-			}
-		}
-		if cr.bannerLower != "" {
-			if !strings.Contains(bannerLower, cr.bannerLower) && (cr.bannerRe == nil || !cr.bannerRe.MatchString(banner)) {
-				continue
-			}
-		}
-
-		if rule.Name != "" && !seenRules[rule.Name] {
-			seenRules[rule.Name] = true
-			res.MatchedRules = append(res.MatchedRules, rule.Name)
-		}
-		if strings.EqualFold(rule.CreationType, "service") {
-			for _, svc := range rule.AddServices {
-				svc = cleanDisplayText(svc, 80)
-				if svc != "" && !seenSvcs[svc] {
-					seenSvcs[svc] = true
-					res.SuggestedService = append(res.SuggestedService, svc)
-				}
-			}
-			continue
-		}
-		if rule.HostTemplate != "" && res.HostTemplate == "" {
-			res.HostTemplate = rule.HostTemplate
-		}
-		if len(rule.UseTemplates) > 0 && res.HostTemplate == "" {
-			var tpls []string
-			for _, tpl := range rule.UseTemplates {
-				ct := cleanDisplayText(tpl, 80)
-				if ct != "" {
-					tpls = append(tpls, ct)
-				}
-			}
-			if len(tpls) > 0 {
-				res.HostTemplate = strings.Join(tpls, ",")
-			}
-		}
-		for _, g := range rule.AddHostGroups {
-			g = cleanDisplayText(g, 80)
-			if g != "" && !seenGroups[g] {
-				seenGroups[g] = true
-				res.SuggestedGroups = append(res.SuggestedGroups, g)
-			}
-		}
-		for _, svc := range rule.AddServices {
-			svc = cleanDisplayText(svc, 80)
-			if svc != "" && !seenSvcs[svc] {
-				seenSvcs[svc] = true
-				res.SuggestedService = append(res.SuggestedService, svc)
-			}
-		}
-		if rule.Realm != "" && realm == "" {
-			realm = cleanDisplayText(rule.Realm, 80)
+	seenRules := make(map[string]bool, len(res.MatchedRules)+len(matched.MatchedRules))
+	for _, r := range res.MatchedRules {
+		seenRules[r] = true
+	}
+	for _, r := range matched.MatchedRules {
+		if !seenRules[r] {
+			seenRules[r] = true
+			res.MatchedRules = append(res.MatchedRules, r)
 		}
 	}
-
+	if res.HostTemplate == "" && matched.HostTemplate != "" {
+		res.HostTemplate = matched.HostTemplate
+	}
 	if res.HostTemplate == "" {
 		res.HostTemplate = "generic-host"
+	}
+	seenGroups := make(map[string]bool, len(res.SuggestedGroups)+len(matched.HostGroups))
+	for _, g := range res.SuggestedGroups {
+		seenGroups[g] = true
+	}
+	for _, g := range matched.HostGroups {
+		if !seenGroups[g] {
+			seenGroups[g] = true
+			res.SuggestedGroups = append(res.SuggestedGroups, g)
+		}
+	}
+	seenSvcs := make(map[string]bool, len(res.SuggestedService)+len(matched.Services))
+	for _, s := range res.SuggestedService {
+		seenSvcs[s] = true
+	}
+	for _, s := range matched.Services {
+		if !seenSvcs[s] {
+			seenSvcs[s] = true
+			res.SuggestedService = append(res.SuggestedService, s)
+		}
 	}
 	if len(res.SuggestedService) == 0 {
 		for _, p := range res.OpenPorts {
@@ -819,7 +719,7 @@ func applyCompiledRules(res *domain.DiscoveryHostResult, banner string, rules []
 			}
 		}
 	}
-	return realm
+	return matched.Realm
 }
 
 func defaultServiceName(port int) string {

@@ -77,12 +77,9 @@ func (d *Daemon) fetchRetentionFromBrokers(ctx context.Context, req rpc.PushConf
 		SchedulerEpoch: req.SchedulerEpoch,
 	}
 
-	// Fast single-broker path avoids extra goroutine/timer overhead.
+	// Fast single-broker path avoids extra goroutine/timer overhead and uses the full totalTimeout.
 	if len(brokerURLs) == 1 {
-		attemptTimeout := min(perBrokerHydrationTimeout, totalTimeout)
-		fetchCtx, cancel := context.WithTimeout(raceCtx, attemptTimeout)
-		snap, err := d.client.FetchRetention(fetchCtx, brokerURLs[0], retReq)
-		cancel()
+		snap, err := d.client.FetchRetention(raceCtx, brokerURLs[0], retReq)
 		if err != nil {
 			d.logger.Warn("retention hydration failed for broker", "broker_url", brokerURLs[0], "hosts", len(hostsToHydrate), "err", err)
 			d.statErrors.Add(1)
@@ -101,10 +98,7 @@ func (d *Daemon) fetchRetentionFromBrokers(ctx context.Context, req rpc.PushConf
 	resCh := make(chan brokerFetchResult, len(brokerURLs))
 	launch := func(bURL string) {
 		go func(u string) {
-			attemptTimeout := min(perBrokerHydrationTimeout, totalTimeout)
-			fetchCtx, cancel := context.WithTimeout(raceCtx, attemptTimeout)
-			defer cancel()
-			snap, err := d.client.FetchRetention(fetchCtx, u, retReq)
+			snap, err := d.client.FetchRetention(raceCtx, u, retReq)
 			resCh <- brokerFetchResult{url: u, snap: snap, err: err}
 		}(bURL)
 	}

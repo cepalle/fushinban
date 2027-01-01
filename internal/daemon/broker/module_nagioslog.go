@@ -66,7 +66,8 @@ func newNagiosLogModule(name string) BrokerModule {
 	return &nagiosLogModule{name: name, now: time.Now}
 }
 
-func (m *nagiosLogModule) Name() string { return m.name }
+func (m *nagiosLogModule) Name() string          { return m.name }
+func (m *nagiosLogModule) NeedsLongOutput() bool { return false }
 
 func (m *nagiosLogModule) setBroker(d *Daemon) { m.broker = d }
 

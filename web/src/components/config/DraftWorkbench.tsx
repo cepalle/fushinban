@@ -16,12 +16,15 @@ import { ToastBanner, type ToastNotice } from '../ToastBanner';
 
 export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
+  const isAdmin = user.role === 'admin';
+  const canEditConfig = isAdmin || user.can_manage_config === true;
   const [validations, setValidations] = useState<Record<string, DraftValidationResponse>>({});
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
   const draftsQuery = useQuery({
     queryKey: ['config-drafts'],
     queryFn: () => enterpriseApi.listConfigDrafts(),
+    enabled: canEditConfig,
   });
 
   const validateMutation = useMutation({
@@ -89,6 +92,14 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
     }
   };
 
+  if (!canEditConfig) {
+    return (
+      <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-6 text-xs text-amber-700 dark:text-amber-300">
+        Administrator or delegated config editor access is required to manage configuration drafts.
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-4">
       {notice && <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />}
@@ -111,6 +122,8 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
             {drafts.map((d) => {
               const val = validations[d.id];
               const isActionable = d.status === 'draft' || d.status === 'pending_review';
+              const canApplyDraft = isAdmin || d.status === 'draft';
+              const canDeleteDraft = isAdmin || d.author === user.username;
               return (
                 <div
                   key={d.id}
@@ -141,7 +154,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                             <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />
                             Validate
                           </button>
-                          {d.status === 'draft' && user.role !== 'admin' && (
+                          {d.status === 'draft' && !isAdmin && (
                             <button
                               type="button"
                               disabled={submitMutation.isPending}
@@ -152,25 +165,33 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                               Submit for Review
                             </button>
                           )}
-                          <button
-                            type="button"
-                            disabled={applyMutation.isPending}
-                            onClick={() => applyMutation.mutate(d.id)}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-                          >
-                            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            {d.status === 'pending_review' ? 'Approve & Apply' : 'Apply & Reload'}
-                          </button>
+                          {canApplyDraft ? (
+                            <button
+                              type="button"
+                              disabled={applyMutation.isPending}
+                              onClick={() => applyMutation.mutate(d.id)}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              {d.status === 'pending_review' ? 'Approve & Apply' : 'Apply & Reload'}
+                            </button>
+                          ) : (
+                            <span className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                              Awaiting admin approval
+                            </span>
+                          )}
                         </>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => deleteMutation.mutate(d.id)}
-                        aria-label={`Delete draft ${d.title}`}
-                        className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
+                      {canDeleteDraft && (
+                        <button
+                          type="button"
+                          onClick={() => deleteMutation.mutate(d.id)}
+                          aria-label={`Delete draft ${d.title}`}
+                          className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
                     </div>
                   </div>
 

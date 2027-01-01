@@ -37,6 +37,15 @@ type BrokerModule interface {
 	Close() error
 }
 
+// LongOutputNeeder is optionally implemented by BrokerModules to declare whether
+// they inspect HostStatus.LongOutput or ServiceStatus.LongOutput in received broks.
+// Built-in modules that do not read LongOutput return false to skip Zstd sidecar
+// decoding and database lookups completely; custom modules default to true for
+// backward compatibility (receiving plain materialized LongOutput asynchronously).
+type LongOutputNeeder interface {
+	NeedsLongOutput() bool
+}
+
 // brokerAwareModule is implemented by the built-in modules that need the state or the
 // configuration known to the Broker. setBroker is called before Init.
 type brokerAwareModule interface {
@@ -86,14 +95,16 @@ func moduleBatchApproxBytes(broks []domain.Brok) int64 {
 }
 
 type moduleRunner struct {
-	name           string
-	mod            BrokerModule
-	queue          chan queuedModuleBatch
-	queuedBytes    atomic.Int64
-	maxQueuedBytes int64
-	dropped        atomic.Int64
-	stop           context.CancelFunc
-	done           chan struct{}
+	name            string
+	mod             BrokerModule
+	needsLongOutput bool
+	materialize     func(context.Context, []domain.Brok) []domain.Brok
+	queue           chan queuedModuleBatch
+	queuedBytes     atomic.Int64
+	maxQueuedBytes  int64
+	dropped         atomic.Int64
+	stop            context.CancelFunc
+	done            chan struct{}
 }
 
 func (r *moduleRunner) byteLimit() int64 {
@@ -121,7 +132,11 @@ func (r *moduleRunner) run(ctx context.Context, logger *slog.Logger, errCounter 
 			if len(item.broks) == 0 {
 				continue
 			}
-			r.safeHandle(ctx, item.broks, logger, errCounter)
+			batch := item.broks
+			if r.needsLongOutput && r.materialize != nil {
+				batch = r.materialize(ctx, batch)
+			}
+			r.safeHandle(ctx, batch, logger, errCounter)
 		}
 	}
 }
@@ -135,7 +150,11 @@ func (r *moduleRunner) finish(logger *slog.Logger, errCounter *atomic.Int64) {
 		case item := <-r.queue:
 			r.queuedBytes.Add(-item.bytes)
 			if len(item.broks) > 0 {
-				r.safeHandle(ctx, item.broks, logger, errCounter)
+				batch := item.broks
+				if r.needsLongOutput && r.materialize != nil {
+					batch = r.materialize(ctx, batch)
+				}
+				r.safeHandle(ctx, batch, logger, errCounter)
 			}
 		default:
 			return
@@ -265,14 +284,21 @@ func (d *Daemon) registerModule(mod BrokerModule, cfg map[string]any) error {
 		return fmt.Errorf("broker module %q already registered", name)
 	}
 
+	needsLong := true
+	if ln, ok := mod.(LongOutputNeeder); ok {
+		needsLong = ln.NeedsLongOutput()
+	}
+
 	runCtx, stop := context.WithCancel(d.modCtx)
 	runner := &moduleRunner{
-		name:           name,
-		mod:            mod,
-		stop:           stop,
-		queue:          make(chan queuedModuleBatch, memlimit.Scale(moduleQueueCap)),
-		maxQueuedBytes: memlimit.Scale(moduleMaxQueuedBytes),
-		done:           make(chan struct{}),
+		name:            name,
+		mod:             mod,
+		needsLongOutput: needsLong,
+		materialize:     d.materializeBroksForModules,
+		stop:            stop,
+		queue:           make(chan queuedModuleBatch, memlimit.Scale(moduleQueueCap)),
+		maxQueuedBytes:  memlimit.Scale(moduleMaxQueuedBytes),
+		done:            make(chan struct{}),
 	}
 	d.modules[name] = runner
 	go runner.run(runCtx, d.logger, &d.errors)
@@ -368,9 +394,10 @@ func (d *Daemon) Modules() []string {
 	return out
 }
 
-// dispatchModules fans out a deep-cloned (and sidecar-materialized) brok batch non-blockingly
-// to every registered BrokerModule's bounded queue so slow/failing/mutating modules never block
-// brok ingestion, corrupt sibling modules, or emit opaque compressed blobs.
+// dispatchModules fans out a deep-cloned brok batch non-blockingly to every registered
+// BrokerModule's bounded queue so slow/failing/mutating modules never block brok ingestion
+// or corrupt sibling modules. Modules implementing LongOutputNeeder materialize LongOutput
+// asynchronously inside their own worker goroutine (never blocking schedLock).
 func (d *Daemon) dispatchModules(broks []domain.Brok) {
 	if len(broks) == 0 {
 		return
@@ -386,34 +413,21 @@ func (d *Daemon) dispatchModules(broks []domain.Brok) {
 	}
 	d.modMu.RUnlock()
 
-	materialized := d.materializeBroksForModules(broks)
-	batchBytes := moduleBatchApproxBytes(materialized)
+	batchBytes := moduleBatchApproxBytes(broks)
 
-	d.modMu.RLock()
-	closed := d.modClosed
-	d.modMu.RUnlock()
-	if closed {
-		return
-	}
-	for ri, r := range runners {
+	for _, r := range runners {
 		limit := r.byteLimit()
 		if newQueued := r.queuedBytes.Add(batchBytes); newQueued > limit {
 			r.queuedBytes.Add(-batchBytes)
 			r.dropped.Add(1)
 			d.dispatchDropped.Add(1)
 			d.logger.Warn("broker module byte budget exceeded, dropping brok batch",
-				"module", r.name, "count", len(materialized), "batch_bytes", batchBytes, "queued_bytes", newQueued-batchBytes)
+				"module", r.name, "count", len(broks), "batch_bytes", batchBytes, "queued_bytes", newQueued-batchBytes)
 			continue
 		}
-		var batch []domain.Brok
-		if ri == len(runners)-1 && len(materialized) > 0 && &materialized[0] != &broks[0] {
-			// Last module can take ownership of the freshly materialized slice without re-cloning.
-			batch = materialized
-		} else {
-			batch = make([]domain.Brok, len(materialized))
-			for i, b := range materialized {
-				batch[i] = b.Clone()
-			}
+		batch := make([]domain.Brok, len(broks))
+		for i, b := range broks {
+			batch[i] = b.Clone()
 		}
 		select {
 		case r.queue <- queuedModuleBatch{broks: batch, bytes: batchBytes}:
@@ -426,7 +440,10 @@ func (d *Daemon) dispatchModules(broks []domain.Brok) {
 	}
 }
 
-func (d *Daemon) materializeBroksForModules(broks []domain.Brok) []domain.Brok {
+func (d *Daemon) materializeBroksForModules(ctx context.Context, broks []domain.Brok) []domain.Brok {
+	if ctx == nil {
+		ctx = d.modCtx
+	}
 	needs := false
 	for i := range broks {
 		if broks[i].LongOutputMode != "" || broks[i].Type == domain.BrokInitialSync {
@@ -441,6 +458,67 @@ func (d *Daemon) materializeBroksForModules(broks []domain.Brok) []domain.Brok {
 	if cp, ok := d.store.(store.OutputCodecProvider); ok {
 		codecProvider = cp
 	}
+
+	// Pass 1: collect all unique host names and service keys requiring batched DB lookup
+	// for BrokLongOutputUnchanged, caching decoded payloads to avoid double unmarshaling.
+	decodedHosts := make(map[int]*domain.HostStatus)
+	decodedSvcs := make(map[int]*domain.ServiceStatus)
+	var (
+		hostNames []string
+		svcKeys   []domain.ServiceKey
+	)
+	if d.store != nil {
+		seenHost := make(map[string]struct{})
+		seenSvc := make(map[domain.ServiceKey]struct{})
+		for i := range broks {
+			if broks[i].LongOutputMode != domain.BrokLongOutputUnchanged {
+				continue
+			}
+			switch broks[i].Type {
+			case domain.BrokHostStatus:
+				var h domain.HostStatus
+				if json.Unmarshal(broks[i].Payload, &h) == nil {
+					decodedHosts[i] = &h
+					if _, dup := seenHost[h.Name]; !dup {
+						seenHost[h.Name] = struct{}{}
+						hostNames = append(hostNames, h.Name)
+					}
+				}
+			case domain.BrokServiceStatus:
+				var s domain.ServiceStatus
+				if json.Unmarshal(broks[i].Payload, &s) == nil {
+					decodedSvcs[i] = &s
+					k := s.Key()
+					if _, dup := seenSvc[k]; !dup {
+						seenSvc[k] = struct{}{}
+						svcKeys = append(svcKeys, k)
+					}
+				}
+			default:
+			}
+		}
+	}
+
+	var hostLong map[string]string
+	if len(hostNames) > 0 && d.store != nil {
+		if fetched, err := d.store.GetHostsByNames(ctx, hostNames, false); err == nil {
+			hostLong = make(map[string]string, len(fetched))
+			for i := range fetched {
+				hostLong[fetched[i].Name] = fetched[i].LongOutput
+			}
+		}
+	}
+	var svcLong map[domain.ServiceKey]string
+	if len(svcKeys) > 0 && d.store != nil {
+		if fetched, err := d.store.GetServicesByKeys(ctx, svcKeys, false); err == nil {
+			svcLong = make(map[domain.ServiceKey]string, len(fetched))
+			for i := range fetched {
+				svcLong[fetched[i].Key()] = fetched[i].LongOutput
+			}
+		}
+	}
+
+	// Pass 2: hydrate each brok using decoded Zstd sidecars or the batched lookup maps.
 	out := make([]domain.Brok, len(broks))
 	for i, b := range broks {
 		cp := b.Clone()
@@ -451,14 +529,14 @@ func (d *Daemon) materializeBroksForModules(broks []domain.Brok) []domain.Brok {
 					codec := codecProvider.OutputCodec()
 					for idx, sc := range p.HostLongSidecars {
 						if idx < len(p.Hosts) && sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 {
-							if plain, derr := codec.Decode(d.modCtx, sc.DictID, sc.Blob); derr == nil {
+							if plain, derr := codec.Decode(ctx, sc.DictID, sc.Blob); derr == nil {
 								p.Hosts[idx].LongOutput = plain
 							}
 						}
 					}
 					for idx, sc := range p.ServiceLongSidecars {
 						if idx < len(p.Services) && sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 {
-							if plain, derr := codec.Decode(d.modCtx, sc.DictID, sc.Blob); derr == nil {
+							if plain, derr := codec.Decode(ctx, sc.DictID, sc.Blob); derr == nil {
 								p.Services[idx].LongOutput = plain
 							}
 						}
@@ -479,30 +557,26 @@ func (d *Daemon) materializeBroksForModules(broks []domain.Brok) []domain.Brok {
 		}
 		var plain string
 		var ok bool
-		var decodedHost *domain.HostStatus
-		var decodedSvc *domain.ServiceStatus
+		decodedHost := decodedHosts[i]
+		decodedSvc := decodedSvcs[i]
 		if cp.LongOutputMode == domain.BrokLongOutputZstd && len(cp.LongOutputBlob) > 0 && codecProvider != nil && codecProvider.OutputCodec() != nil {
-			if dec, derr := codecProvider.OutputCodec().Decode(d.modCtx, cp.LongOutputDictID, cp.LongOutputBlob); derr == nil {
+			if dec, derr := codecProvider.OutputCodec().Decode(ctx, cp.LongOutputDictID, cp.LongOutputBlob); derr == nil {
 				plain = dec
 				ok = true
 			}
-		} else if cp.LongOutputMode == domain.BrokLongOutputUnchanged && d.store != nil {
+		} else if cp.LongOutputMode == domain.BrokLongOutputUnchanged {
 			switch cp.Type {
 			case domain.BrokHostStatus:
-				var h domain.HostStatus
-				if err := json.Unmarshal(cp.Payload, &h); err == nil {
-					decodedHost = &h
-					if stored, gerr := d.store.GetHost(d.modCtx, h.Name); gerr == nil && stored != nil {
-						plain = stored.LongOutput
+				if decodedHost != nil {
+					if v, found := hostLong[decodedHost.Name]; found {
+						plain = v
 						ok = true
 					}
 				}
 			case domain.BrokServiceStatus:
-				var s domain.ServiceStatus
-				if err := json.Unmarshal(cp.Payload, &s); err == nil {
-					decodedSvc = &s
-					if stored, gerr := d.store.GetService(d.modCtx, s.HostName, s.Description); gerr == nil && stored != nil {
-						plain = stored.LongOutput
+				if decodedSvc != nil {
+					if v, found := svcLong[decodedSvc.Key()]; found {
+						plain = v
 						ok = true
 					}
 				}

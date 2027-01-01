@@ -182,4 +182,45 @@ describe('Lot 4 — Structured Object Forms, Provenance & Draft Workbench', () =
       expect(applySpy).toHaveBeenCalledWith('draft-42');
     });
   });
+
+  it('gates Approve & Apply on pending_review drafts to admin and restricts ObjectFormEditor by role', async () => {
+    vi.spyOn(enterpriseApi, 'listConfigDrafts').mockResolvedValue([
+      {
+        id: 'draft-pending',
+        title: 'Delegated change',
+        author: 'weblead',
+        status: 'pending_review',
+        changes: [{ path: 'web.cfg', action: 'upsert', summary: 'Update web-01' }],
+        created_at: '2027-01-01T00:00:00Z',
+        updated_at: '2027-01-01T00:00:00Z',
+      },
+    ]);
+
+    const delegatedUser = {
+      id: 2,
+      username: 'weblead',
+      role: 'operator' as const,
+      display_name: 'Web Lead',
+      can_manage_config: true,
+    };
+    const { unmount } = renderWithClient(<DraftWorkbench user={delegatedUser} />);
+    await waitFor(() => {
+      expect(screen.getByText('Delegated change')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Awaiting admin approval')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Approve & Apply|Apply & Reload/i })).not.toBeInTheDocument();
+    unmount();
+
+    // Viewer without can_manage_config cannot access ObjectFormEditor
+    const schemaSpy = vi.spyOn(enterpriseApi, 'configObjectSchema');
+    renderWithClient(
+      <ObjectFormEditor
+        user={{ id: 3, username: 'viewer', role: 'viewer', display_name: 'Viewer' }}
+      />,
+    );
+    expect(
+      screen.getByText(/Administrator or delegated config editor access is required/i),
+    ).toBeInTheDocument();
+    expect(schemaSpy).not.toHaveBeenCalled();
+  });
 });

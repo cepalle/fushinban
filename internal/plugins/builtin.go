@@ -3,7 +3,6 @@
 package plugins
 
 import (
-	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -348,32 +347,61 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		tr := netguard.NewTransport(env.Policy, *insecure)
 		if tr.TLSClientConfig != nil {
 			tr.TLSClientConfig.ClientSessionCache = env.TLSSessionCache
-			if sniOverride != "" {
-				tr.TLSClientConfig.ServerName = sniOverride
-			} else if connectIP != "" {
-				tr.TLSClientConfig.ServerName = parsedURL.Hostname()
-			}
 		}
+		initialHost := strings.ToLower(strings.TrimSuffix(parsedURL.Hostname(), "."))
+		overrideHost := ""
 		if connectIP != "" {
-			overrideHost := ipLiteral.WithZone("").Unmap().String()
-			tr.DialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
-				_, p, spErr := net.SplitHostPort(addr)
+			overrideHost = ipLiteral.WithZone("").Unmap().String()
+		}
+		tr.DialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			dialNet := network
+			if tcpNet != "tcp" && strings.HasPrefix(network, "tcp") {
+				dialNet = tcpNet
+			}
+			if overrideHost != "" {
+				h, p, spErr := net.SplitHostPort(addr)
 				if spErr != nil {
 					return nil, spErr
 				}
-				dialNet := network
-				if tcpNet != "tcp" && strings.HasPrefix(network, "tcp") {
-					dialNet = tcpNet
+				if strings.EqualFold(strings.TrimSuffix(h, "."), initialHost) {
+					return dialer.DialContext(dCtx, dialNet, net.JoinHostPort(overrideHost, p))
 				}
-				return dialer.DialContext(dCtx, dialNet, net.JoinHostPort(overrideHost, p))
 			}
-		} else {
-			tr.DialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
-				dialNet := network
-				if tcpNet != "tcp" && strings.HasPrefix(network, "tcp") {
-					dialNet = tcpNet
+			return dialer.DialContext(dCtx, dialNet, addr)
+		}
+		if overrideHost != "" || sniOverride != "" {
+			baseTLSCfg := tr.TLSClientConfig
+			tr.DialTLSContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
+				h, _, spErr := net.SplitHostPort(addr)
+				if spErr != nil {
+					return nil, spErr
 				}
-				return dialer.DialContext(dCtx, dialNet, addr)
+				rawConn, dErr := tr.DialContext(dCtx, network, addr)
+				if dErr != nil {
+					return nil, dErr
+				}
+				var tlsCfg *tls.Config
+				if baseTLSCfg != nil {
+					tlsCfg = baseTLSCfg.Clone()
+				} else {
+					tlsCfg = &tls.Config{
+						MinVersion:         tls.VersionTLS12,
+						InsecureSkipVerify: *insecure, // #nosec G402 -- explicit caller opt-in for probe -k flag
+					}
+				}
+				// Apply --sni override only to the initial target host; reset SNI to the
+				// redirected host on cross-host redirects.
+				if sniOverride != "" && strings.EqualFold(strings.TrimSuffix(h, "."), initialHost) {
+					tlsCfg.ServerName = sniOverride
+				} else {
+					tlsCfg.ServerName = h
+				}
+				tlsConn := tls.Client(rawConn, tlsCfg)
+				if hsErr := tlsConn.HandshakeContext(dCtx); hsErr != nil {
+					_ = rawConn.Close()
+					return nil, hsErr
+				}
+				return tlsConn, nil
 			}
 		}
 		client = netguard.NewHTTPClientWithTransport(env.Policy, tr, 0)
@@ -677,13 +705,25 @@ func checkTCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 
 	var respText string
 	if *expectStr != "" {
-		br := bufio.NewReaderSize(io.LimitReader(conn, int64(readLimit)), min(readLimit, 4096))
-		buf := make([]byte, readLimit)
-		n, readErr := br.Read(buf)
-		if readErr != nil && n == 0 {
-			return 2, fmt.Sprintf("TCP CRITICAL - %s read failed: %v", addr, readErr)
+		acc := make([]byte, 0, min(readLimit, 4096))
+		tmp := make([]byte, min(readLimit, 4096))
+		for len(acc) < readLimit {
+			want := min(len(tmp), readLimit-len(acc))
+			n, readErr := conn.Read(tmp[:want])
+			if n > 0 {
+				acc = append(acc, tmp[:n]...)
+				respText = textenc.DecodeBytes(acc)
+				if strings.Contains(respText, *expectStr) {
+					break
+				}
+			}
+			if readErr != nil {
+				if len(acc) == 0 {
+					return 2, fmt.Sprintf("TCP CRITICAL - %s read failed: %v", addr, readErr)
+				}
+				break
+			}
 		}
-		respText = textenc.DecodeBytes(buf[:n])
 	}
 
 	if *quitStr != "" {
@@ -909,9 +949,6 @@ func checkTLS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	perf := fmt.Sprintf("cert_days_left=%.1f;%.0f;%.0f;0", daysLeft, *warnDays, *critDays)
 	if daysLeft <= *critDays {
 		return 2, fmt.Sprintf("TLS CRITICAL - %s expires in %.1f days (%s) | %s", addr, daysLeft, leaf.NotAfter.Format("2006-01-02"), perf)
-	}
-	if state.Version < tls.VersionTLS12 {
-		return 1, fmt.Sprintf("TLS WARNING - %s negotiated deprecated TLS version 0x%04x (valid %.1f days) | %s", addr, state.Version, daysLeft, perf)
 	}
 	if daysLeft <= *warnDays {
 		return 1, fmt.Sprintf("TLS WARNING - %s expires in %.1f days (%s) | %s", addr, daysLeft, leaf.NotAfter.Format("2006-01-02"), perf)

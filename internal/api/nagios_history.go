@@ -62,7 +62,11 @@ func (h cgiHistory) Notifications(ctx context.Context, t nagcgi.Target, p sla.Pe
 }
 
 // Commands finds the commands in the audit log, where the interface writes those it takes.
+// Audit log entries are restricted to admin users, matching GET /api/v1/history?type=audit.
 func (h cgiHistory) Commands(ctx context.Context, p sla.Period, limit int) ([]domain.ExternalCommandLog, bool, error) {
+	if !isAdminRole(h.role) {
+		return nil, false, nil
+	}
 	filter := store.HistoryFilter{From: &p.From, To: &p.To}
 	rows, more, err := store.Latest(ctx, filter, limit, h.server.store.ListAuditKeyset)
 	if err != nil {

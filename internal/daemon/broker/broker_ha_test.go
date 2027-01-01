@@ -406,10 +406,10 @@ func TestBroker_SingleIngestorLeaseElectionAndTakeover(t *testing.T) {
 	// Pre-acquire lease with broker-1 before starting Run so broker-1 deterministically owns it first.
 	brk1.pollBroks(ctx1)
 
-	// Verify lease key & holder.
+	// Verify lease key & holder (must include per-instance suffix so duplicate --name pods never collide).
 	lease, err := st.GetLease(context.Background(), "broker:ingest:sched-1")
-	if err != nil || lease.Holder != "broker-1" {
-		t.Fatalf("expected broker-1 to hold broker:ingest:sched-1, got %+v err=%v", lease, err)
+	if err != nil || lease.Holder != brk1.ingestHolder() || !strings.HasPrefix(lease.Holder, "broker-1:") {
+		t.Fatalf("expected broker-1 (%q) to hold broker:ingest:sched-1, got %+v err=%v", brk1.ingestHolder(), lease, err)
 	}
 
 	// broker-2 must skip polling while broker-1 holds the lease!
@@ -485,8 +485,8 @@ func TestBroker_SingleIngestorLeaseElectionAndTakeover(t *testing.T) {
 	}
 
 	lease, err = st.GetLease(context.Background(), "broker:ingest:sched-1")
-	if err != nil || lease.Holder != "broker-2" {
-		t.Fatalf("expected broker-2 to hold ingest lease after takeover, got %+v err=%v", lease, err)
+	if err != nil || lease.Holder != brk2.ingestHolder() || !strings.HasPrefix(lease.Holder, "broker-2:") {
+		t.Fatalf("expected broker-2 (%q) to hold ingest lease after takeover, got %+v err=%v", brk2.ingestHolder(), lease, err)
 	}
 
 	// Confirm broker-2 resumed from durable cursor 3 (never re-polled from 0 after takeover).
@@ -2256,5 +2256,64 @@ func TestBroker_ColdStartFetchesEarlyNotificationsOnlyWithoutCursor(t *testing.T
 	notifs2, err := st2.ListNotifications(context.Background(), store.HistoryFilter{Limit: 10})
 	if err != nil || len(notifs2) != 0 {
 		t.Fatalf("expected 0 notifications replayed for resumed broker, got %+v err=%v", notifs2, err)
+	}
+}
+
+func TestBroker_SameNameInstancesNeverShareIngestLease(t *testing.T) {
+	const tok = "dup-name-tok"
+	now := time.Now().UTC().Truncate(time.Second)
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	var pollCount atomic.Int64
+	p, _ := json.Marshal(domain.HostStatus{Name: "dup-h1", State: domain.HostUp, Output: "OK", UpdatedAt: now})
+	schedSrv := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pollCount.Add(1)
+		rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
+			Broks:          []domain.Brok{{Seq: 1, Type: domain.BrokHostStatus, Timestamp: now, Source: "sched-1", Payload: p}},
+			LastSeq:        1,
+			SchedulerEpoch: 1,
+		})
+	})))
+	defer schedSrv.Close()
+
+	st := newHAStore()
+	// Two rolling-update pods sharing the exact same --name ("broker-ha").
+	brkA := mustNew(t, Options{Name: "broker-ha", Token: tok, Store: st, IngestLeaseTTL: 10 * time.Second, RetentionInterval: -1, Logger: discard})
+	brkB := mustNew(t, Options{Name: "broker-ha", Token: tok, Store: st, IngestLeaseTTL: 10 * time.Second, RetentionInterval: -1, Logger: discard})
+
+	if brkA.ingestHolder() == brkB.ingestHolder() {
+		t.Fatalf("two Broker instances with the same Name must have distinct ingestHolder values, both got %q", brkA.ingestHolder())
+	}
+	if !strings.HasPrefix(brkA.ingestHolder(), "broker-ha:") || !strings.HasPrefix(brkB.ingestHolder(), "broker-ha:") {
+		t.Fatalf("expected Name:instanceID format, got %q and %q", brkA.ingestHolder(), brkB.ingestHolder())
+	}
+
+	sh, sp := hostPortOf(t, schedSrv)
+	for _, b := range []*Daemon{brkA, brkB} {
+		srv := httptest.NewServer(b.Handler())
+		cli := newRoleClient(tok, domain.RoleArbiter)
+		if err := cli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{
+			ConfigHash: "cfg-dup",
+			Active:     true,
+			Peers: rpc.PeerDirectory{
+				Schedulers: []rpc.PeerEndpoint{{Name: "sched-1", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true}},
+			},
+		}); err != nil {
+			srv.Close()
+			t.Fatalf("PushConfig: %v", err)
+		}
+		srv.Close()
+	}
+
+	// Pod A acquires lease and polls sched-1 once.
+	brkA.pollBroks(context.Background())
+	if pollCount.Load() != 1 {
+		t.Fatalf("expected pod A to poll once, got %d", pollCount.Load())
+	}
+
+	// Pod B (with the SAME --name!) must NOT share pod A's lease epoch and MUST skip polling!
+	brkB.pollBroks(context.Background())
+	if pollCount.Load() != 1 {
+		t.Fatalf("pod B with duplicate --name double-ingested from sched-1! pollCount=%d", pollCount.Load())
 	}
 }

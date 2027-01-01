@@ -50,11 +50,16 @@ metadata:
     {{- $labels | nindent 4 }}
     {{- include "fushinban.selectorLabels" (dict "root" . "component" "arbiter") | nindent 4 }}
 spec:
+  {{- if $usePVC }}
+  strategy:
+    type: Recreate
+  {{- else }}
   strategy:
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: 1
+  {{- end }}
   replicas: {{ .Values.arbiter.primary.replicas }}
   selector:
     matchLabels:
@@ -71,7 +76,7 @@ spec:
         {{- include "fushinban.selectorLabels" (dict "root" . "component" "arbiter") | nindent 8 }}
         app.kubernetes.io/role: arbiter
     spec:
-      automountServiceAccountToken: false
+      {{- include "fushinban.podServiceAccount" . | nindent 6 }}
       terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -233,11 +238,16 @@ metadata:
     {{- $labels | nindent 4 }}
     {{- include "fushinban.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 4 }}
 spec:
+  {{- if $usePVC }}
+  strategy:
+    type: Recreate
+  {{- else }}
   strategy:
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: 1
+  {{- end }}
   replicas: {{ .Values.arbiter.spare.replicas }}
   selector:
     matchLabels:
@@ -254,7 +264,7 @@ spec:
         {{- include "fushinban.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 8 }}
         app.kubernetes.io/role: arbiter
     spec:
-      automountServiceAccountToken: false
+      {{- include "fushinban.podServiceAccount" . | nindent 6 }}
       terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:

@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/cepalle/fushinban/internal/cryptobox"
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/outputcodec"
 	"github.com/cepalle/fushinban/internal/store"
@@ -172,6 +173,10 @@ func serviceHotArgs(ctx context.Context, codecStore *Store, svc domain.ServiceSt
 		return nil, err
 	}
 	pg := textenc.SanitizeUTF8
+	encAckComment, err := codecStore.crypto.EncryptWithAAD(pg(svc.AckComment), "service_states|"+pg(svc.HostName)+"|"+pg(svc.Description)+"|ack_comment")
+	if err != nil {
+		return nil, err
+	}
 	return []any{
 		pg(svc.HostName), pg(svc.Description), pg(svc.Realm),
 		int(svc.State), int(svc.StateType), svc.Attempt, svc.MaxAttempts,
@@ -187,7 +192,7 @@ func serviceHotArgs(ctx context.Context, codecStore *Store, svc domain.ServiceSt
 		svc.BPRule != "", pg(svc.BPExplanation), mustJSON(svc.ActiveModulations, "[]"), pg(svc.SchedulerName), updated,
 		epoch, brokSeq, isUnchanged,
 		int(svc.LastState), int64(svc.EventID), int64(svc.LastEventID), int64(svc.ProblemID), int64(svc.LastProblemID),
-		svc.CheckType, svc.AckType, pg(svc.AckAuthor), pg(svc.AckComment), int64(svc.ModifiedAttributes),
+		svc.CheckType, svc.AckType, pg(svc.AckAuthor), encAckComment, int64(svc.ModifiedAttributes),
 		svc.StateTimes[:], pg(svc.CheckSource), int64(svc.NotificationID),
 	}, nil
 }
@@ -366,8 +371,19 @@ func hydrateServicesLongOutputs(ctx context.Context, q rowQuerier, codec *output
 	return out, nil
 }
 
-func scanServicesFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, rows pgx.Rows) ([]domain.ServiceStatus, error) {
-	raw, err := scanRows(rows, scanServiceRaw)
+func scanServiceRawWithBox(box *cryptobox.Box) func(pgx.Row) (rawServiceRow, error) {
+	return func(row pgx.Row) (rawServiceRow, error) {
+		rs, err := scanServiceRaw(row)
+		if err != nil {
+			return rs, err
+		}
+		rs.svc.AckComment = box.DecryptOrPlaceholder(rs.svc.AckComment, "service_states|"+rs.svc.HostName+"|"+rs.svc.Description+"|ack_comment")
+		return rs, nil
+	}
+}
+
+func scanServicesFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, box *cryptobox.Box, rows pgx.Rows) ([]domain.ServiceStatus, error) {
+	raw, err := scanRows(rows, scanServiceRawWithBox(box))
 	if err != nil {
 		return nil, err
 	}
@@ -840,7 +856,7 @@ func serviceOrderSQL(sortBy string) string {
 func (s *Store) ListServices(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
 	where, args, _ := buildServiceFilterWhere(f)
 	sql, args := appendLimit("SELECT "+serviceCols(f.OmitLongOutput)+serviceFromSQL+where+serviceOrderSQL(f.Sort), args, f.Limit, f.Offset)
-	out, _, err := readPage(ctx, s, pageQuery{sql: sql, args: args, codec: s.outputCodec}, scanServiceRaw, hydrateServicesLongOutputs)
+	out, _, err := readPage(ctx, s, pageQuery{sql: sql, args: args, codec: s.outputCodec}, scanServiceRawWithBox(s.crypto), hydrateServicesLongOutputs)
 	return out, err
 }
 
@@ -856,7 +872,7 @@ func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]
 	where, whereArgs, needsMeta := buildServiceFilterWhere(f)
 	q := pageQuery{countSQL: serviceCountSQL(where, needsMeta), countArgs: whereArgs, offset: max(f.Offset, 0), codec: s.outputCodec}
 	q.sql, q.args = appendLimit("SELECT "+serviceCols(f.OmitLongOutput)+serviceFromSQL+where+serviceOrderSQL(f.Sort), whereArgs, f.Limit, f.Offset)
-	return readPage(ctx, s, q, scanServiceRaw, hydrateServicesLongOutputs)
+	return readPage(ctx, s, q, scanServiceRawWithBox(s.crypto), hydrateServicesLongOutputs)
 }
 
 func buildServiceKeysetSQL(f store.ServiceFilter, sortKey, baseWhere string, baseArgs []any, hasCursor bool, cur store.ServiceCursor) (string, []any) {
@@ -939,7 +955,7 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 	if !f.OmitLongOutput {
 		q.codec = s.outputCodec
 	}
-	out, total, err := readPage(ctx, s, q, scanServiceRaw, hydrateServicesLongOutputs)
+	out, total, err := readPage(ctx, s, q, scanServiceRawWithBox(s.crypto), hydrateServicesLongOutputs)
 	if err != nil {
 		return nil, "", 0, err
 	}
@@ -949,7 +965,7 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 
 func (s *Store) GetService(ctx context.Context, hostName, desc string) (*domain.ServiceStatus, error) {
 	pg := textenc.SanitizeUTF8
-	rs, err := scanServiceRaw(s.pool.QueryRow(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = $1 AND ss.description = $2", pg(hostName), pg(desc)))
+	rs, err := scanServiceRawWithBox(s.crypto)(s.pool.QueryRow(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = $1 AND ss.description = $2", pg(hostName), pg(desc)))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
@@ -995,7 +1011,7 @@ func (s *Store) GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey,
 	if !omitLongOutput {
 		codec = s.outputCodec
 	}
-	out, err := scanServicesFromQuery(ctx, s.pool, codec, rows)
+	out, err := scanServicesFromQuery(ctx, s.pool, codec, s.crypto, rows)
 	return out, mapPGError(err)
 }
 
@@ -1165,4 +1181,42 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 		stats.TopImpacts = problems
 	}
 	return stats, nil
+}
+
+// GetScheduleQueueStats implements store.ScheduleQueueStatsStore via a single lightweight
+// COUNT(*) FILTER batch on hot tables without touching metadata JOINs or long_output blobs.
+func (s *Store) GetScheduleQueueStats(ctx context.Context) (store.ScheduleQueueStats, error) {
+	var out store.ScheduleQueueStats
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return out, mapPGError(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	batch := &pgx.Batch{}
+	batch.Queue(`SELECT COUNT(*) FILTER (WHERE active_checks_enabled AND next_check IS NOT NULL)::INT FROM host_states`)
+	batch.Queue(`SELECT COUNT(*) FILTER (WHERE active_checks_enabled AND next_check IS NOT NULL)::INT FROM service_states`)
+	batch.Queue(`
+		SELECT
+			COUNT(*) FILTER (WHERE start_time > NOW())::INT,
+			COUNT(*) FILTER (WHERE start_time <= NOW() AND end_time > NOW())::INT
+		FROM downtimes
+		WHERE ` + downtimePendingSQL)
+	br := tx.SendBatch(ctx, batch)
+	if err := br.QueryRow().Scan(&out.HostChecks); err != nil {
+		_ = br.Close()
+		return out, mapPGError(err)
+	}
+	if err := br.QueryRow().Scan(&out.ServiceChecks); err != nil {
+		_ = br.Close()
+		return out, mapPGError(err)
+	}
+	if err := br.QueryRow().Scan(&out.ScheduledDowntimeStart, &out.ScheduledDowntimeEnd); err != nil {
+		_ = br.Close()
+		return out, mapPGError(err)
+	}
+	return out, mapPGError(br.Close())
 }

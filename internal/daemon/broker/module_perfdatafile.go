@@ -19,6 +19,8 @@ type perfdataFileModule struct {
 	out  *rotatingAppendFile
 }
 
+func (m *perfdataFileModule) NeedsLongOutput() bool { return false }
+
 func (m *perfdataFileModule) Name() string {
 	if m.name != "" {
 		return m.name

@@ -7,6 +7,7 @@ import (
 	"embed"
 	"fmt"
 	"html/template"
+	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -172,17 +173,43 @@ func (s *Site) output(text string) any {
 	return template.HTML(text) // #nosec G203 -- asked for by escape_html_tags=0
 }
 
-// External returns the address of a page that the configuration names. It comes from an
-// administrator, who may use any scheme but those that run code.
+// External returns the address of a page that the configuration names, restricted to safe
+// allowlisted schemes (http, https, mailto) or safe relative URLs. Any control characters or
+// disallowed/ambiguous schemes are rejected and replaced with "#".
 func External(address string) template.URL {
-	scheme, _, found := strings.Cut(strings.ToLower(strings.TrimSpace(address)), ":")
-	if found {
-		switch strings.TrimSpace(scheme) {
-		case "javascript", "data", "vbscript":
+	for i := 0; i < len(address); i++ {
+		if address[i] < 0x20 || address[i] == 0x7f {
 			return "#"
 		}
 	}
-	return template.URL(address) // #nosec G203 -- checked above, and escaped as an attribute
+	trimmed := strings.TrimSpace(address)
+	if trimmed == "" {
+		return "#"
+	}
+	// Reject protocol-relative URLs (//host/...) and backslash-prefixed paths.
+	if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, `/\`) || strings.HasPrefix(trimmed, `\`) {
+		return "#"
+	}
+	// Determine whether a scheme is present (':' before the first '/', '?', or '#').
+	colonIdx := strings.IndexByte(trimmed, ':')
+	delimIdx := strings.IndexAny(trimmed, "/?#")
+	if colonIdx >= 0 && (delimIdx < 0 || colonIdx < delimIdx) {
+		scheme := strings.ToLower(trimmed[:colonIdx])
+		switch scheme {
+		case "http", "https", "mailto":
+			u, err := url.Parse(trimmed)
+			if err != nil || !strings.EqualFold(u.Scheme, scheme) {
+				return "#"
+			}
+			if (scheme == "http" || scheme == "https") && u.Host == "" {
+				return "#"
+			}
+			return template.URL(trimmed) // #nosec G203 -- allowlisted http/https/mailto scheme without control chars
+		default:
+			return "#"
+		}
+	}
+	return template.URL(trimmed) // #nosec G203 -- safe relative URL without control chars or scheme
 }
 
 // message renders a page that only says something.

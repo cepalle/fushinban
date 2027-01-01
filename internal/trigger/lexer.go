@@ -38,9 +38,16 @@ type token struct {
 	pos  int
 }
 
-const maxTokens = 512
+const (
+	maxTokens             = 512
+	maxSourceBytes        = 64 * 1024
+	maxStringLiteralBytes = 4096
+)
 
 func tokenize(src string) ([]token, error) {
+	if len(src) > maxSourceBytes {
+		return nil, fmt.Errorf("trigger condition exceeds maximum length of %d bytes", maxSourceBytes)
+	}
 	var tokens []token
 	i := 0
 	n := len(src)
@@ -148,6 +155,9 @@ func tokenize(src string) ([]token, error) {
 						sb.WriteByte(next)
 					}
 					i += 2
+					if sb.Len() > maxStringLiteralBytes {
+						return nil, fmt.Errorf("string literal starting at position %d exceeds maximum length of %d bytes", start, maxStringLiteralBytes)
+					}
 					continue
 				}
 				if c == quote {
@@ -156,6 +166,9 @@ func tokenize(src string) ([]token, error) {
 					break
 				}
 				sb.WriteByte(c)
+				if sb.Len() > maxStringLiteralBytes {
+					return nil, fmt.Errorf("string literal starting at position %d exceeds maximum length of %d bytes", start, maxStringLiteralBytes)
+				}
 				i++
 			}
 			if !closed {
@@ -173,6 +186,20 @@ func tokenize(src string) ([]token, error) {
 						hasDot = true
 					}
 					i++
+				}
+				if i < n && (src[i] == 'e' || src[i] == 'E') {
+					expStart := i
+					j := i + 1
+					if j < n && (src[j] == '+' || src[j] == '-') {
+						j++
+					}
+					if j >= n || !isDigit(src[j]) {
+						return nil, fmt.Errorf("malformed scientific notation exponent at position %d", expStart)
+					}
+					for j < n && isDigit(src[j]) {
+						j++
+					}
+					i = j
 				}
 				tokens = append(tokens, token{kind: tokNumber, text: src[start:i], pos: start})
 			} else if isIdentStart(ch) {

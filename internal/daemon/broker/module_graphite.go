@@ -33,7 +33,8 @@ type graphiteModule struct {
 	out        *metricsExporter
 }
 
-func (m *graphiteModule) Name() string { return "graphite" }
+func (m *graphiteModule) Name() string          { return "graphite" }
+func (m *graphiteModule) NeedsLongOutput() bool { return false }
 
 func (m *graphiteModule) Init(_ context.Context, cfg map[string]any) error {
 	addr := cfgString(cfg, "addr", "address", "host")

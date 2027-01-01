@@ -881,14 +881,14 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              $ref: "#/components/schemas/PerfdataBatchRequest"
       responses:
         "200":
           description: Time range and array of named performance data series
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/PerfdataBatchResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -2125,7 +2125,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/ConfigObjectSchemaResponse"
 
   /api/v1/config/provenance:
     get:
@@ -2157,7 +2157,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/ObjectProvenance"
 
   /api/v1/config/render-block:
     post:
@@ -2170,14 +2170,14 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              $ref: "#/components/schemas/RenderConfigBlockRequest"
       responses:
         "200":
           description: Rendered .cfg content and unified diff preview
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/RenderConfigBlockResponse"
 
   /api/v1/config/drafts:
     get:
@@ -2193,7 +2193,7 @@ paths:
               schema:
                 type: array
                 items:
-                  type: object
+                  $ref: "#/components/schemas/ConfigDraft"
     post:
       tags:
         - Config
@@ -2204,14 +2204,14 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              $ref: "#/components/schemas/CreateConfigDraftRequest"
       responses:
         "201":
           description: Created configuration draft
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/ConfigDraft"
 
   /api/v1/config/drafts/bulk:
     post:
@@ -2224,14 +2224,14 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              $ref: "#/components/schemas/BulkConfigDraftRequest"
       responses:
         "201":
           description: Created bulk configuration draft
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/ConfigDraft"
 
   /api/v1/config/drafts/{id}:
     get:
@@ -2251,7 +2251,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/ConfigDraft"
     put:
       tags:
         - Config
@@ -2268,14 +2268,14 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              $ref: "#/components/schemas/UpdateConfigDraftRequest"
       responses:
         "200":
           description: Updated configuration draft
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/ConfigDraft"
     delete:
       tags:
         - Config
@@ -2309,7 +2309,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/ValidateConfigDraftResponse"
 
   /api/v1/config/drafts/{id}/submit:
     post:
@@ -2329,7 +2329,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/ConfigDraft"
 
   /api/v1/config/drafts/{id}/apply:
     post:
@@ -2343,13 +2343,19 @@ paths:
           required: true
           schema:
             type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApplyConfigDraftRequest"
       responses:
         "200":
           description: Applied draft and written file paths
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/ApplyConfigDraftResponse"
 
   /api/v1/packs:
     get:
@@ -2970,7 +2976,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/ComplianceResult"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -2986,7 +2992,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/SLATrendResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -3004,7 +3010,7 @@ paths:
               schema:
                 type: array
                 items:
-                  type: object
+                  $ref: "#/components/schemas/SavedView"
     post:
       tags:
         - Monitoring
@@ -3015,14 +3021,14 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              $ref: "#/components/schemas/CreateSavedViewRequest"
       responses:
         "201":
           description: Created saved view
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/SavedView"
 
   /api/v1/views/default:
     get:
@@ -3036,7 +3042,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/DefaultSavedViewResponse"
 
   /api/v1/views/{id}:
     get:
@@ -3056,7 +3062,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/SavedView"
     put:
       tags:
         - Monitoring
@@ -3073,14 +3079,14 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              $ref: "#/components/schemas/UpdateSavedViewRequest"
       responses:
         "200":
           description: Updated saved view
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/SavedView"
     delete:
       tags:
         - Monitoring
@@ -3108,7 +3114,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/WeatherResponse"
 
   /api/v1/events:
     get:
@@ -3122,7 +3128,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/EventConsoleResponse"
 
   /api/v1/bp-rules/preview:
     post:
@@ -3135,14 +3141,14 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              $ref: "#/components/schemas/BPRulePreviewRequest"
       responses:
         "200":
           description: Live bp_rule evaluation and generated configuration block
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/BPRulePreview"
 
   /api/v1/discovery/rules:
     get:
@@ -3158,7 +3164,7 @@ paths:
               schema:
                 type: array
                 items:
-                  type: object
+                  $ref: "#/components/schemas/DiscoveryRule"
 
   /api/v1/discovery/analyze:
     post:
@@ -3171,7 +3177,7 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              $ref: "#/components/schemas/DiscoveryAnalyzeRequest"
       responses:
         "200":
           description: Discovery run generated from inventory assets
@@ -3191,14 +3197,14 @@ paths:
         content:
           application/json:
             schema:
-              type: object
+              $ref: "#/components/schemas/HostAnalyzeRequest"
       responses:
         "200":
           description: Discovered host resources, recommended packs, and generated .cfg
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/HostAnalysisResult"
 
   /api/v1/sources:
     get:
@@ -3214,7 +3220,7 @@ paths:
               schema:
                 type: array
                 items:
-                  type: object
+                  $ref: "#/components/schemas/CollectorSourceView"
 
   /api/v1/sources/runs:
     get:
@@ -3239,7 +3245,7 @@ paths:
               schema:
                 type: array
                 items:
-                  type: object
+                  $ref: "#/components/schemas/CollectorRun"
 
   /api/v1/sources/{name}/run:
     post:
@@ -3259,7 +3265,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/SyncOutcome"
 
 components:
   securitySchemes:
@@ -4896,6 +4902,9 @@ components:
         contact_name:
           type: string
           description: Optional contact name restricting visibility and actions for non-admin users.
+        can_manage_config:
+          type: boolean
+          description: Grants delegated configuration editing within the user's contact scope.
 
     UpdateUserRequest:
       type: object
@@ -4911,6 +4920,9 @@ components:
         contact_name:
           type: string
           description: Optional contact name restricting visibility and actions for non-admin users (empty string clears restriction).
+        can_manage_config:
+          type: boolean
+          description: Enables or disables delegated configuration editing within the user's contact scope.
         password:
           type: string
           format: password
@@ -6053,3 +6065,1328 @@ components:
             $ref: "#/components/schemas/DiscoveryHostResult"
         generated_cfg:
           type: string
+
+    PerfdataBatchTarget:
+      type: object
+      required:
+        - host
+      properties:
+        host:
+          type: string
+        service:
+          type: string
+        metric:
+          type: string
+        label:
+          type: string
+
+    PerfdataBatchRequest:
+      type: object
+      required:
+        - targets
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+        points:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/PerfdataBatchTarget"
+
+    PerfdataBatchSeries:
+      type: object
+      required:
+        - host
+        - metric
+        - label
+        - points
+      properties:
+        host:
+          type: string
+        service:
+          type: string
+        metric:
+          type: string
+        label:
+          type: string
+        points:
+          type: array
+          items:
+            $ref: "#/components/schemas/PerfdataPoint"
+
+    PerfdataBatchResponse:
+      type: object
+      required:
+        - from
+        - to
+        - series
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        series:
+          type: array
+          items:
+            $ref: "#/components/schemas/PerfdataBatchSeries"
+
+    FormFieldSchema:
+      type: object
+      required:
+        - key
+        - label
+        - kind
+      properties:
+        key:
+          type: string
+        label:
+          type: string
+        kind:
+          type: string
+          enum:
+            - text
+            - number
+            - select
+            - csv
+            - template
+        required:
+          type: boolean
+        placeholder:
+          type: string
+        help:
+          type: string
+        options:
+          type: array
+          items:
+            type: string
+
+    ConfigObjectSchemaResponse:
+      type: object
+      required:
+        - schemas
+        - templates
+        - time_periods
+        - contacts
+        - contact_groups
+        - realms
+      properties:
+        schemas:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              $ref: "#/components/schemas/FormFieldSchema"
+        templates:
+          type: object
+          properties:
+            host:
+              type: array
+              items:
+                type: string
+            service:
+              type: array
+              items:
+                type: string
+            contact:
+              type: array
+              items:
+                type: string
+        time_periods:
+          type: array
+          items:
+            type: string
+        contacts:
+          type: array
+          items:
+            type: string
+        contact_groups:
+          type: array
+          items:
+            type: string
+        realms:
+          type: array
+          items:
+            type: string
+
+    FieldProvenance:
+      type: object
+      required:
+        - key
+        - value
+        - source_type
+        - source_name
+      properties:
+        key:
+          type: string
+        value:
+          type: string
+        source_type:
+          type: string
+          enum:
+            - local
+            - template
+        source_name:
+          type: string
+        file:
+          type: string
+        line:
+          type: integer
+
+    ObjectProvenance:
+      type: object
+      required:
+        - type
+        - name
+        - file
+        - line
+        - templates
+        - fields
+      properties:
+        type:
+          type: string
+        name:
+          type: string
+        host_name:
+          type: string
+        file:
+          type: string
+        line:
+          type: integer
+        templates:
+          type: array
+          items:
+            type: string
+        fields:
+          type: array
+          items:
+            $ref: "#/components/schemas/FieldProvenance"
+
+    BlockKey:
+      type: object
+      required:
+        - type
+      properties:
+        type:
+          type: string
+        name:
+          type: string
+        host_name:
+          type: string
+        service_desc:
+          type: string
+
+    RenderConfigBlockRequest:
+      type: object
+      required:
+        - path
+        - object_type
+      properties:
+        path:
+          type: string
+        action:
+          type: string
+          enum:
+            - upsert
+            - delete
+        object_type:
+          type: string
+        name:
+          type: string
+        host_name:
+          type: string
+        service_description:
+          type: string
+        directives:
+          type: object
+          additionalProperties:
+            type: string
+        remove_keys:
+          type: array
+          items:
+            type: string
+
+    RenderConfigBlockResponse:
+      type: object
+      required:
+        - path
+        - matched
+        - previous_content
+        - content
+        - expected_sha256
+        - diff
+      properties:
+        path:
+          type: string
+        matched:
+          type: boolean
+        previous_content:
+          type: string
+        content:
+          type: string
+        expected_sha256:
+          type: string
+        diff:
+          type: string
+
+    ConfigDraftChange:
+      type: object
+      required:
+        - path
+        - action
+      properties:
+        path:
+          type: string
+        action:
+          type: string
+          enum:
+            - upsert
+            - delete
+        content:
+          type: string
+        previous_content:
+          type: string
+        expected_sha256:
+          type: string
+        summary:
+          type: string
+
+    ConfigDraft:
+      type: object
+      required:
+        - id
+        - title
+        - author
+        - status
+        - changes
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        author:
+          type: string
+        delegated_contact:
+          type: string
+        status:
+          type: string
+          enum:
+            - draft
+            - pending_review
+            - applied
+            - discarded
+        changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConfigDraftChange"
+        reviewer:
+          type: string
+        review_note:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        applied_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+
+    CreateConfigDraftRequest:
+      type: object
+      required:
+        - title
+      properties:
+        title:
+          type: string
+        description:
+          type: string
+        changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConfigDraftChange"
+
+    UpdateConfigDraftRequest:
+      type: object
+      properties:
+        title:
+          type: string
+        description:
+          type: string
+        status:
+          type: string
+          enum:
+            - draft
+            - discarded
+        changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConfigDraftChange"
+        review_note:
+          type: string
+
+    BulkConfigDraftRequest:
+      type: object
+      required:
+        - object_type
+        - targets
+      properties:
+        title:
+          type: string
+        object_type:
+          type: string
+        targets:
+          type: array
+          items:
+            $ref: "#/components/schemas/BlockKey"
+        set_directives:
+          type: object
+          additionalProperties:
+            type: string
+        remove_keys:
+          type: array
+          items:
+            type: string
+        fallback_path:
+          type: string
+
+    ConfigDraftDiffEntry:
+      type: object
+      required:
+        - path
+        - action
+        - diff
+      properties:
+        path:
+          type: string
+        action:
+          type: string
+        diff:
+          type: string
+
+    ValidateConfigDraftResponse:
+      type: object
+      required:
+        - draft_id
+        - valid
+        - errors
+        - warnings
+        - counts
+        - diffs
+      properties:
+        draft_id:
+          type: string
+        valid:
+          type: boolean
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ValidationIssue"
+        warnings:
+          type: array
+          items:
+            $ref: "#/components/schemas/ValidationIssue"
+        counts:
+          type: object
+          additionalProperties:
+            type: integer
+        diffs:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConfigDraftDiffEntry"
+
+    ApplyConfigDraftRequest:
+      type: object
+      properties:
+        review_note:
+          type: string
+
+    ApplyConfigDraftResponse:
+      type: object
+      required:
+        - ok
+        - draft
+        - applied_paths
+      properties:
+        ok:
+          type: boolean
+        draft:
+          $ref: "#/components/schemas/ConfigDraft"
+        applied_paths:
+          type: array
+          items:
+            type: string
+
+    SLAComplianceSummary:
+      type: object
+      required:
+        - total
+        - met
+        - warning
+        - breached
+      properties:
+        total:
+          type: integer
+        met:
+          type: integer
+        warning:
+          type: integer
+        breached:
+          type: integer
+
+    SLAComplianceItem:
+      type: object
+      required:
+        - object_type
+        - host_name
+        - status
+        - target_pct
+        - warning_threshold_pct
+        - actual_pct
+        - margin_pct
+        - total_seconds
+        - known_seconds
+        - unplanned_downtime_seconds
+        - error_budget_seconds
+        - downtime_budget_remaining_seconds
+        - scheduled_downtime_seconds
+        - indeterminate_seconds
+        - transitions
+        - configured
+      properties:
+        object_type:
+          type: string
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        status:
+          type: string
+          enum:
+            - met
+            - warning
+            - breached
+        target_pct:
+          type: number
+        warning_threshold_pct:
+          type: number
+        actual_pct:
+          type: number
+        margin_pct:
+          type: number
+        total_seconds:
+          type: number
+        known_seconds:
+          type: number
+        unplanned_downtime_seconds:
+          type: number
+        error_budget_seconds:
+          type: number
+        downtime_budget_remaining_seconds:
+          type: number
+        scheduled_downtime_seconds:
+          type: number
+        indeterminate_seconds:
+          type: number
+        transitions:
+          type: integer
+        window:
+          type: string
+        period:
+          type: string
+        configured:
+          type: boolean
+
+    SLAComplianceAlert:
+      type: object
+      required:
+        - severity
+        - object_type
+        - host_name
+        - target_pct
+        - actual_pct
+        - margin_pct
+        - message
+      properties:
+        severity:
+          type: string
+          enum:
+            - critical
+            - warning
+        object_type:
+          type: string
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        target_pct:
+          type: number
+        actual_pct:
+          type: number
+        margin_pct:
+          type: number
+        message:
+          type: string
+
+    ComplianceResult:
+      type: object
+      required:
+        - from
+        - to
+        - summary
+        - items
+        - alerts
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        summary:
+          $ref: "#/components/schemas/SLAComplianceSummary"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SLAComplianceItem"
+        alerts:
+          type: array
+          items:
+            $ref: "#/components/schemas/SLAComplianceAlert"
+
+    SLADailyRollup:
+      type: object
+      required:
+        - day
+        - object_type
+        - host_name
+        - total_seconds
+        - available_seconds
+        - unplanned_downtime_seconds
+        - scheduled_downtime_seconds
+        - indeterminate_seconds
+        - transitions
+      properties:
+        day:
+          type: string
+          format: date-time
+        object_type:
+          type: string
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        time_period:
+          type: string
+        total_seconds:
+          type: number
+        available_seconds:
+          type: number
+        unplanned_downtime_seconds:
+          type: number
+        scheduled_downtime_seconds:
+          type: number
+        indeterminate_seconds:
+          type: number
+        transitions:
+          type: integer
+
+    SLATrendResponse:
+      type: object
+      required:
+        - from
+        - to
+        - window
+        - points
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        window:
+          type: string
+        points:
+          type: array
+          items:
+            $ref: "#/components/schemas/SLADailyRollup"
+
+    SavedView:
+      type: object
+      required:
+        - id
+        - name
+        - kind
+        - owner
+        - shared
+        - filters
+        - layout
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        kind:
+          type: string
+          enum:
+            - portal
+            - list
+            - events
+            - weather
+        owner:
+          type: string
+        team:
+          type: string
+        shared:
+          type: boolean
+        share_scope:
+          type: string
+          enum:
+            - private
+            - groups
+            - all
+        share_groups:
+          type: array
+          items:
+            type: string
+        share_access:
+          type: string
+          enum:
+            - view
+            - edit
+        default_for_team:
+          type: boolean
+        filters:
+          type: object
+          additionalProperties: true
+        layout:
+          type: object
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreateSavedViewRequest:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        kind:
+          type: string
+          enum:
+            - portal
+            - list
+            - events
+            - weather
+        team:
+          type: string
+        shared:
+          type: boolean
+        share_scope:
+          type: string
+          enum:
+            - private
+            - groups
+            - all
+        share_groups:
+          type: array
+          items:
+            type: string
+        share_access:
+          type: string
+          enum:
+            - view
+            - edit
+        default_for_team:
+          type: boolean
+        filters:
+          type: object
+          additionalProperties: true
+        layout:
+          type: object
+          additionalProperties: true
+
+    UpdateSavedViewRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        kind:
+          type: string
+          enum:
+            - portal
+            - list
+            - events
+            - weather
+        team:
+          type: string
+        shared:
+          type: boolean
+        share_scope:
+          type: string
+          enum:
+            - private
+            - groups
+            - all
+        share_groups:
+          type: array
+          items:
+            type: string
+        share_access:
+          type: string
+          enum:
+            - view
+            - edit
+        default_for_team:
+          type: boolean
+        filters:
+          type: object
+          additionalProperties: true
+        layout:
+          type: object
+          additionalProperties: true
+
+    DefaultSavedViewResponse:
+      type: object
+      required:
+        - view
+      properties:
+        view:
+          oneOf:
+            - $ref: "#/components/schemas/SavedView"
+            - type: "null"
+
+    WeatherTile:
+      type: object
+      required:
+        - key
+        - group_by
+        - weather
+        - worst_state
+        - health_pct
+        - hosts_total
+        - hosts_up
+        - hosts_down
+        - hosts_pending
+        - services_total
+        - services_ok
+        - services_warning
+        - services_critical
+        - services_unknown
+        - services_pending
+        - root_problems
+        - unhandled_critical
+        - unhandled_warning
+        - handled_problems
+        - acknowledged
+        - in_downtime
+        - max_business_impact
+      properties:
+        key:
+          type: string
+        group_by:
+          type: string
+        weather:
+          type: string
+          enum:
+            - sun
+            - partly_cloudy
+            - cloudy
+            - storm
+            - pending
+        worst_state:
+          type: string
+        health_pct:
+          type: number
+        hosts_total:
+          type: integer
+        hosts_up:
+          type: integer
+        hosts_down:
+          type: integer
+        hosts_pending:
+          type: integer
+        services_total:
+          type: integer
+        services_ok:
+          type: integer
+        services_warning:
+          type: integer
+        services_critical:
+          type: integer
+        services_unknown:
+          type: integer
+        services_pending:
+          type: integer
+        root_problems:
+          type: integer
+        unhandled_critical:
+          type: integer
+        unhandled_warning:
+          type: integer
+        handled_problems:
+          type: integer
+        acknowledged:
+          type: integer
+        in_downtime:
+          type: integer
+        max_business_impact:
+          type: integer
+
+    WeatherResponse:
+      type: object
+      required:
+        - group_by
+        - generated_at
+        - tiles
+      properties:
+        group_by:
+          type: string
+        generated_at:
+          type: string
+          format: date-time
+        tiles:
+          type: array
+          items:
+            $ref: "#/components/schemas/WeatherTile"
+
+    ConsoleEvent:
+      type: object
+      required:
+        - id
+        - kind
+        - object_type
+        - host_name
+        - state
+        - message
+        - occurred_at
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum:
+            - problem
+            - state_change
+            - notification
+        object_type:
+          type: string
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        state:
+          type: string
+        state_type:
+          type: string
+        realm:
+          type: string
+        message:
+          type: string
+        is_root_problem:
+          type: boolean
+        acknowledged:
+          type: boolean
+        in_downtime:
+          type: boolean
+        business_impact:
+          type: integer
+        occurred_at:
+          type: string
+          format: date-time
+
+    EventConsoleResponse:
+      type: object
+      required:
+        - total
+        - open_problems_count
+        - next_cursor
+        - events
+      properties:
+        total:
+          type: integer
+        open_problems_count:
+          type: integer
+        next_cursor:
+          type: string
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConsoleEvent"
+
+    BPRulePreviewRequest:
+      type: object
+      required:
+        - expression
+      properties:
+        host_name:
+          type: string
+        service_description:
+          type: string
+        expression:
+          type: string
+        business_impact:
+          type: integer
+          minimum: 0
+          maximum: 5
+        check_interval:
+          type: integer
+
+    BPRuleDependency:
+      type: object
+      required:
+        - host_name
+        - state
+      properties:
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        state:
+          type: string
+
+    BPRulePreview:
+      type: object
+      required:
+        - normalized
+        - state
+        - explanation
+        - dependencies
+        - generated_cfg
+      properties:
+        normalized:
+          type: string
+        state:
+          type: string
+        explanation:
+          type: string
+        dependencies:
+          type: array
+          items:
+            $ref: "#/components/schemas/BPRuleDependency"
+        generated_cfg:
+          type: string
+
+    DiscoveryRule:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+        matches_ports:
+          type: array
+          items:
+            type: integer
+        ports_pattern:
+          type: string
+        matches_banner:
+          type: string
+        matches_labels:
+          type: array
+          items:
+            type: string
+        matches_folder:
+          type: string
+        host_pattern:
+          type: string
+        host_template:
+          type: string
+        add_host_groups:
+          type: array
+          items:
+            type: string
+        add_services:
+          type: array
+          items:
+            type: string
+        realm:
+          type: string
+        creation_type:
+          type: string
+        os:
+          type: string
+        not_os:
+          type: string
+        isup:
+          type:
+            - boolean
+            - "null"
+        use_templates:
+          type: array
+          items:
+            type: string
+
+    InventoryAsset:
+      type: object
+      required:
+        - host_name
+        - address
+      properties:
+        host_name:
+          type: string
+        address:
+          type: string
+        open_ports:
+          type: array
+          items:
+            type: integer
+        os:
+          type: string
+        banner:
+          type: string
+        http_title:
+          type: string
+        realm:
+          type: string
+        groups:
+          type: array
+          items:
+            type: string
+        services:
+          type: array
+          items:
+            type: string
+
+    DiscoveryAnalyzeRequest:
+      type: object
+      required:
+        - assets
+      properties:
+        assets:
+          type: array
+          items:
+            $ref: "#/components/schemas/InventoryAsset"
+        omit_defaults:
+          type: boolean
+        save:
+          type: boolean
+
+    HostAnalyzeRequest:
+      type: object
+      required:
+        - address
+      properties:
+        host_name:
+          type: string
+        address:
+          type: string
+        protocol:
+          type: string
+          enum:
+            - snmp
+            - winrm
+        port:
+          type: integer
+        community:
+          type: string
+        username:
+          type: string
+        password:
+          type: string
+          format: password
+        use_https:
+          type: boolean
+        insecure:
+          type: boolean
+
+    HostAnalysisResult:
+      type: object
+      required:
+        - host_name
+        - address
+        - protocol
+        - detected_os
+        - discovered_disks
+        - discovered_services
+        - interfaces
+        - suggested_templates
+        - suggested_packs
+        - generated_cfg
+      properties:
+        host_name:
+          type: string
+        address:
+          type: string
+        protocol:
+          type: string
+        detected_os:
+          type: string
+        system_description:
+          type: string
+        discovered_disks:
+          type: array
+          items:
+            type: string
+        discovered_services:
+          type: array
+          items:
+            type: string
+        interfaces:
+          type: array
+          items:
+            type: string
+        suggested_templates:
+          type: array
+          items:
+            type: string
+        suggested_packs:
+          type: array
+          items:
+            type: string
+        generated_cfg:
+          type: string
+
+    CollectorSource:
+      type: object
+      required:
+        - name
+        - source_type
+        - address
+        - interval
+        - enabled
+      properties:
+        name:
+          type: string
+        source_type:
+          type: string
+        address:
+          type: string
+        credentials_env:
+          type: string
+        credentials_file:
+          type: string
+        interval:
+          type: integer
+          format: int64
+        rules:
+          type: array
+          items:
+            type: string
+        output_file:
+          type: string
+        realm:
+          type: string
+        enabled:
+          type: boolean
+        options:
+          type: object
+          additionalProperties:
+            type: string
+
+    CollectorRun:
+      type: object
+      required:
+        - id
+        - source_name
+        - source_type
+        - status
+        - assets_seen
+        - added_count
+        - changed_count
+        - missing_count
+        - started_at
+        - completed_at
+      properties:
+        id:
+          type: string
+        source_name:
+          type: string
+        source_type:
+          type: string
+        status:
+          type: string
+          enum:
+            - ok
+            - error
+        assets_seen:
+          type: integer
+        added_count:
+          type: integer
+        changed_count:
+          type: integer
+        missing_count:
+          type: integer
+        draft_id:
+          type: string
+        error_message:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+        started_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+
+    CollectorSourceView:
+      type: object
+      required:
+        - source
+      properties:
+        source:
+          $ref: "#/components/schemas/CollectorSource"
+        last_run:
+          $ref: "#/components/schemas/CollectorRun"
+
+    SyncOutcome:
+      type: object
+      required:
+        - run
+        - added_assets
+        - changed_assets
+        - missing_assets
+      properties:
+        run:
+          $ref: "#/components/schemas/CollectorRun"
+        added_assets:
+          type: array
+          items:
+            type: string
+        changed_assets:
+          type: array
+          items:
+            type: string
+        missing_assets:
+          type: array
+          items:
+            type: string
+        proposed_path:
+          type: string
+        proposed_cfg:
+          type: string
+        diff:
+          type: string
+        draft:
+          $ref: "#/components/schemas/ConfigDraft"

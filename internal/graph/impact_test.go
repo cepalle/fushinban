@@ -437,19 +437,33 @@ func TestUpdateHostReachability_SoftVsHardInvariants(t *testing.T) {
 		t.Fatal("expected changed hosts on reachability update")
 	}
 
-	// HARD host transitions DOWN -> UNREACHABLE with LastHardState and timestamps aligned.
+	// HARD host transitions DOWN -> UNREACHABLE with LastHardState, LastState, StateTimes,
+	// and LastStateChange aligned, while preserving LastHardStateChange=t0 so
+	// first_notification_delay and time-based escalations are never reset by flapping parents.
 	chHard := hosts["child-hard"]
 	if chHard.State != domain.HostUnreachable || chHard.StateType != domain.StateHard || chHard.LastHardState != domain.HostUnreachable {
 		t.Fatalf("HARD child invariants broken: state=%s type=%s lastHard=%s", chHard.State, chHard.StateType, chHard.LastHardState)
 	}
-	if chHard.LastStateChange == nil || !chHard.LastStateChange.Equal(t1) || chHard.LastHardStateChange == nil || !chHard.LastHardStateChange.Equal(t1) {
-		t.Fatalf("HARD child timestamps not updated: lastChange=%v lastHardChange=%v", chHard.LastStateChange, chHard.LastHardStateChange)
+	if chHard.LastState != domain.HostDown {
+		t.Fatalf("HARD child LastState = %s, want DOWN", chHard.LastState)
+	}
+	if chHard.StateTimes[domain.HostUnreachable] != t1.Unix() {
+		t.Fatalf("HARD child StateTimes[UNREACHABLE] = %d, want %d", chHard.StateTimes[domain.HostUnreachable], t1.Unix())
+	}
+	if chHard.LastStateChange == nil || !chHard.LastStateChange.Equal(t1) {
+		t.Fatalf("HARD child LastStateChange = %v, want %v", chHard.LastStateChange, t1)
+	}
+	if chHard.LastHardStateChange == nil || !chHard.LastHardStateChange.Equal(t0) {
+		t.Fatalf("HARD child LastHardStateChange must remain %v on DOWN->UNREACHABLE, got %v", t0, chHard.LastHardStateChange)
 	}
 
 	// SOFT host transitions SOFT DOWN -> SOFT UNREACHABLE while preserving StateSoft, LastHardState=HostUp, and LastHardStateChange=t0.
 	chSoft := hosts["child-soft"]
 	if chSoft.State != domain.HostUnreachable || chSoft.StateType != domain.StateSoft || chSoft.LastHardState != domain.HostUp {
 		t.Fatalf("SOFT child invariants broken: state=%s type=%s lastHard=%s", chSoft.State, chSoft.StateType, chSoft.LastHardState)
+	}
+	if chSoft.LastState != domain.HostDown {
+		t.Fatalf("SOFT child LastState = %s, want DOWN", chSoft.LastState)
 	}
 	if chSoft.LastStateChange == nil || !chSoft.LastStateChange.Equal(t1) {
 		t.Fatalf("SOFT child LastStateChange = %v, want %v", chSoft.LastStateChange, t1)
@@ -458,15 +472,22 @@ func TestUpdateHostReachability_SoftVsHardInvariants(t *testing.T) {
 		t.Fatalf("SOFT child LastHardStateChange must remain %v, got %v", t0, chSoft.LastHardStateChange)
 	}
 
-	// Step 2: Parent recovers at t2 -> HARD child flips back UNREACHABLE -> DOWN and promotes to root problem.
+	// Step 2: Parent recovers at t2 -> HARD child flips back UNREACHABLE -> DOWN and promotes to root problem,
+	// still preserving original LastHardStateChange=t0.
 	hosts["gw"].State = domain.HostUp
 	hosts["gw"].LastHardState = domain.HostUp
 	res2 := AnalyzeAt(g, hosts, nil, nil, t2)
 	if chHard.State != domain.HostDown || chHard.LastHardState != domain.HostDown || !chHard.IsProblem || chHard.IsImpact {
 		t.Fatalf("HARD child failed to promote back to DOWN root problem: %+v", chHard)
 	}
-	if chHard.LastHardStateChange == nil || !chHard.LastHardStateChange.Equal(t2) {
-		t.Fatalf("HARD child LastHardStateChange = %v, want %v", chHard.LastHardStateChange, t2)
+	if chHard.LastState != domain.HostUnreachable || chHard.StateTimes[domain.HostDown] != t2.Unix() {
+		t.Fatalf("HARD child LastState/StateTimes on UNREACHABLE->DOWN: last=%s times=%v", chHard.LastState, chHard.StateTimes)
+	}
+	if chHard.LastStateChange == nil || !chHard.LastStateChange.Equal(t2) {
+		t.Fatalf("HARD child LastStateChange = %v, want %v", chHard.LastStateChange, t2)
+	}
+	if chHard.LastHardStateChange == nil || !chHard.LastHardStateChange.Equal(t0) {
+		t.Fatalf("HARD child LastHardStateChange must remain %v on UNREACHABLE->DOWN, got %v", t0, chHard.LastHardStateChange)
 	}
 	if chSoft.State != domain.HostDown || chSoft.StateType != domain.StateSoft || chSoft.LastHardState != domain.HostUp {
 		t.Fatalf("SOFT child invariants broken after parent recovery: state=%s type=%s lastHard=%s", chSoft.State, chSoft.StateType, chSoft.LastHardState)
@@ -696,4 +717,224 @@ func TestDependencyGraph_ScratchBuffersShrinkAfterPeak(t *testing.T) {
 	if !hostsSt["h-00000"].IsProblem || !hostsSt["h-00001"].IsImpact || hostsSt["h-00001"].State != domain.HostUnreachable {
 		t.Fatalf("post-shrink analysis incorrect: h0=%+v h1=%+v", hostsSt["h-00000"], hostsSt["h-00001"])
 	}
+}
+
+func TestUpdateHostReachability_RespectsSoftStateDeps(t *testing.T) {
+	t0 := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	g := New(
+		[]domain.Host{
+			{Name: "gw"},
+			{Name: "child", Parents: []string{"gw"}},
+		},
+		nil, nil, nil, nil,
+	)
+	softFalse := false
+	g.SetSoftStateDependencies(&softFalse)
+
+	hosts := map[string]*domain.HostStatus{
+		"gw":    {Name: "gw", State: domain.HostDown, StateType: domain.StateSoft, LastHardState: domain.HostUp},
+		"child": {Name: "child", State: domain.HostDown, StateType: domain.StateHard, LastHardState: domain.HostDown},
+	}
+
+	// gw is only SOFT DOWN while softStateDeps=false: child MUST stay DOWN (not UNREACHABLE).
+	AnalyzeAt(g, hosts, nil, nil, t0)
+	if hosts["child"].State != domain.HostDown {
+		t.Fatalf("expected child to stay DOWN when parent is SOFT DOWN and softStateDeps=false, got %s", hosts["child"].State)
+	}
+
+	// Once gw reaches HARD DOWN, child transitions to UNREACHABLE.
+	hosts["gw"].StateType = domain.StateHard
+	hosts["gw"].LastHardState = domain.HostDown
+	AnalyzeAt(g, hosts, nil, nil, t0.Add(time.Minute))
+	if hosts["child"].State != domain.HostUnreachable {
+		t.Fatalf("expected child UNREACHABLE once parent reaches HARD DOWN, got %s", hosts["child"].State)
+	}
+}
+
+func TestAnalyze_CapsImpactsAndPreservesExactBI(t *testing.T) {
+	// 1 core router + 1200 child hosts; the highest-named leaf carries ImpactCritical.
+	const numChildren = 1200
+	hostsCfg := make([]domain.Host, 0, numChildren+1)
+	hostsSt := make(map[string]*domain.HostStatus, numChildren+1)
+	hostsCfg = append(hostsCfg, domain.Host{Name: "core-router", BusinessImpact: domain.ImpactLow})
+	hostsSt["core-router"] = &domain.HostStatus{Name: "core-router", State: domain.HostDown, BusinessImpact: domain.ImpactLow}
+	for i := range numChildren {
+		name := fmt.Sprintf("leaf-%04d", i)
+		bi := domain.ImpactMedium
+		if i == numChildren-1 {
+			bi = domain.ImpactCritical // lexicographically last, NOT in the top-512 smallest names!
+		}
+		hostsCfg = append(hostsCfg, domain.Host{Name: name, Parents: []string{"core-router"}, BusinessImpact: bi})
+		hostsSt[name] = &domain.HostStatus{Name: name, State: domain.HostDown, BusinessImpact: bi}
+	}
+
+	g := New(hostsCfg, nil, nil, nil, nil)
+	Analyze(g, hostsSt, nil)
+
+	core := hostsSt["core-router"]
+	if !core.IsProblem || core.IsImpact {
+		t.Fatalf("expected core-router IsProblem=true, got %+v", core)
+	}
+	if len(core.Impacts) != MaxStoredImpacts {
+		t.Fatalf("len(core.Impacts) = %d, want capped at %d", len(core.Impacts), MaxStoredImpacts)
+	}
+	if core.Impacts[0] != "leaf-0000" || core.Impacts[MaxStoredImpacts-1] != fmt.Sprintf("leaf-%04d", MaxStoredImpacts-1) {
+		t.Fatalf("expected deterministic lexicographically smallest %d impacts, got [%s .. %s]",
+			MaxStoredImpacts, core.Impacts[0], core.Impacts[MaxStoredImpacts-1])
+	}
+	if core.EffectiveBusinessImpact != domain.ImpactCritical {
+		t.Fatalf("expected exact EffectiveBusinessImpact=Critical even from leaf beyond cap, got %d", core.EffectiveBusinessImpact)
+	}
+	// Every single child (even beyond the cap) must have IsImpact=true and State=UNREACHABLE.
+	for i := range numChildren {
+		c := hostsSt[fmt.Sprintf("leaf-%04d", i)]
+		if !c.IsImpact || c.IsProblem || c.State != domain.HostUnreachable {
+			t.Fatalf("child leaf-%04d impact/reachability wrong: %+v", i, c)
+		}
+	}
+}
+
+func TestAnalyzeAffected_EquivalentToFullAnalyzeAndLeafFastPath(t *testing.T) {
+	// Rooted tree + cross-branch host/service deps + period-gated dep + cycle.
+	periods := timeperiod.NewEvaluator([]domain.TimePeriod{
+		{
+			Name: "day",
+			Weekdays: map[time.Weekday][]domain.TimeRange{
+				time.Wednesday: {{StartMin: 9 * 60, EndMin: 17 * 60}},
+			},
+		},
+	})
+	workTime := time.Date(2026, 7, 1, 11, 0, 0, 0, time.UTC)
+	nightTime := time.Date(2026, 7, 1, 22, 0, 0, 0, time.UTC)
+
+	hostsCfg := []domain.Host{
+		{Name: "core", BusinessImpact: domain.ImpactLow},
+		{Name: "sw-a", Parents: []string{"core"}, BusinessImpact: domain.ImpactMedium},
+		{Name: "sw-b", Parents: []string{"core"}, BusinessImpact: domain.ImpactMedium},
+		{Name: "web-1", Parents: []string{"sw-a"}, BusinessImpact: domain.ImpactHigh},
+		{Name: "web-2", Parents: []string{"sw-a", "sw-b"}, BusinessImpact: domain.ImpactCritical},
+		{Name: "db-1", Parents: []string{"sw-b"}, BusinessImpact: domain.ImpactHigh},
+	}
+	svcsCfg := []domain.Service{
+		{HostName: "web-1", Description: "HTTP", BusinessImpact: domain.ImpactHigh},
+		{HostName: "web-1", Description: "SSH", BusinessImpact: domain.ImpactLow},
+		{HostName: "web-2", Description: "HTTP", BusinessImpact: domain.ImpactCritical},
+		{HostName: "db-1", Description: "PG", BusinessImpact: domain.ImpactCritical},
+	}
+	svcDeps := []domain.ServiceDependency{
+		{
+			HostName:                    "db-1",
+			ServiceDescription:          "PG",
+			DependentHostName:           "web-1",
+			DependentServiceDescription: "HTTP",
+			DependencyPeriod:            "day",
+			NotificationFailureCriteria: []string{"c"},
+		},
+	}
+
+	gInc := New(hostsCfg, svcsCfg, nil, svcDeps, nil)
+	gFull := New(hostsCfg, svcsCfg, nil, svcDeps, nil)
+
+	makeStates := func() (map[string]*domain.HostStatus, map[domain.ServiceKey]*domain.ServiceStatus) {
+		hs := make(map[string]*domain.HostStatus, len(hostsCfg))
+		for _, h := range hostsCfg {
+			hs[h.Name] = &domain.HostStatus{
+				Name: h.Name, State: domain.HostUp, StateType: domain.StateHard,
+				LastHardState: domain.HostUp, BusinessImpact: h.BusinessImpact, EffectiveBusinessImpact: h.BusinessImpact,
+			}
+		}
+		ss := make(map[domain.ServiceKey]*domain.ServiceStatus, len(svcsCfg))
+		for _, s := range svcsCfg {
+			k := s.Key()
+			ss[k] = &domain.ServiceStatus{
+				HostName: s.HostName, Description: s.Description, State: domain.ServiceOK, StateType: domain.StateHard,
+				LastHardState: domain.ServiceOK, BusinessImpact: s.BusinessImpact, EffectiveBusinessImpact: s.BusinessImpact,
+			}
+		}
+		return hs, ss
+	}
+
+	hInc, sInc := makeStates()
+	hFull, sFull := makeStates()
+	dirtyH := make(map[string]struct{})
+	dirtyS := make(map[domain.ServiceKey]struct{})
+
+	syncDirty := func() {
+		clear(dirtyH)
+		clear(dirtyS)
+		for name, h := range hInc {
+			if h.State.IsProblem() || h.IsProblem || h.IsImpact || len(h.SourceProblems) > 0 || len(h.Impacts) > 0 || h.EffectiveBusinessImpact != h.BusinessImpact {
+				dirtyH[name] = struct{}{}
+			}
+		}
+		for k, s := range sInc {
+			if s.State.IsProblem() || s.IsProblem || s.IsImpact || len(s.SourceProblems) > 0 || len(s.Impacts) > 0 || s.EffectiveBusinessImpact != s.BusinessImpact {
+				dirtyS[k] = struct{}{}
+			}
+		}
+	}
+
+	step := func(label string, now time.Time, chH []string, chS []domain.ServiceKey, mutate func(map[string]*domain.HostStatus, map[domain.ServiceKey]*domain.ServiceStatus)) {
+		t.Helper()
+		mutate(hInc, sInc)
+		mutate(hFull, sFull)
+		syncDirty()
+		resInc := AnalyzeAffected(gInc, hInc, sInc, periods, now, chH, chS, dirtyH, dirtyS)
+		resFull := AnalyzeAt(gFull, hFull, sFull, periods, now)
+		syncDirty()
+		if fmt.Sprint(resInc) != fmt.Sprint(resFull) {
+			t.Fatalf("%s: AnalysisResult mismatch:\n inc:  %+v\n full: %+v", label, resInc, resFull)
+		}
+		for name, hi := range hInc {
+			hf := hFull[name]
+			if hi.State != hf.State || hi.LastHardState != hf.LastHardState || hi.IsProblem != hf.IsProblem ||
+				hi.IsImpact != hf.IsImpact || hi.EffectiveBusinessImpact != hf.EffectiveBusinessImpact ||
+				fmt.Sprint(hi.SourceProblems) != fmt.Sprint(hf.SourceProblems) || fmt.Sprint(hi.Impacts) != fmt.Sprint(hf.Impacts) {
+				t.Fatalf("%s: host %s drift:\n inc:  %+v\n full: %+v", label, name, hi, hf)
+			}
+		}
+		for k, si := range sInc {
+			sf := sFull[k]
+			if si.IsProblem != sf.IsProblem || si.IsImpact != sf.IsImpact ||
+				si.EffectiveBusinessImpact != sf.EffectiveBusinessImpact ||
+				fmt.Sprint(si.SourceProblems) != fmt.Sprint(sf.SourceProblems) || fmt.Sprint(si.Impacts) != fmt.Sprint(sf.Impacts) {
+				t.Fatalf("%s: svc %s drift:\n inc:  %+v\n full: %+v", label, k, si, sf)
+			}
+		}
+	}
+
+	// Sequence of transitions covering leaf services, cascades, redundant parents, period boundary flips, and recoveries.
+	step("leaf ssh critical", workTime, nil, []domain.ServiceKey{{HostName: "web-1", Description: "SSH"}}, func(_ map[string]*domain.HostStatus, ss map[domain.ServiceKey]*domain.ServiceStatus) {
+		ss[domain.ServiceKey{HostName: "web-1", Description: "SSH"}].State = domain.ServiceCritical
+	})
+	step("db PG + web-1 HTTP critical during day", workTime, nil, []domain.ServiceKey{{HostName: "db-1", Description: "PG"}, {HostName: "web-1", Description: "HTTP"}}, func(_ map[string]*domain.HostStatus, ss map[domain.ServiceKey]*domain.ServiceStatus) {
+		ss[domain.ServiceKey{HostName: "db-1", Description: "PG"}].State = domain.ServiceCritical
+		ss[domain.ServiceKey{HostName: "web-1", Description: "HTTP"}].State = domain.ServiceCritical
+	})
+	step("minute flip to night deactivates PG->HTTP dep", nightTime, nil, nil, func(_ map[string]*domain.HostStatus, _ map[domain.ServiceKey]*domain.ServiceStatus) {})
+	step("sw-a down + web-1/web-2 down", nightTime, []string{"sw-a", "web-1", "web-2"}, nil, func(hs map[string]*domain.HostStatus, _ map[domain.ServiceKey]*domain.ServiceStatus) {
+		hs["sw-a"].State, hs["sw-a"].LastHardState = domain.HostDown, domain.HostDown
+		hs["web-1"].State, hs["web-1"].LastHardState = domain.HostDown, domain.HostDown
+		hs["web-2"].State, hs["web-2"].LastHardState = domain.HostDown, domain.HostDown
+	})
+	step("sw-b down makes web-2 UNREACHABLE", nightTime, []string{"sw-b"}, nil, func(hs map[string]*domain.HostStatus, _ map[domain.ServiceKey]*domain.ServiceStatus) {
+		hs["sw-b"].State, hs["sw-b"].LastHardState = domain.HostDown, domain.HostDown
+	})
+	step("core down subsumes whole tree", nightTime, []string{"core"}, nil, func(hs map[string]*domain.HostStatus, _ map[domain.ServiceKey]*domain.ServiceStatus) {
+		hs["core"].State, hs["core"].LastHardState = domain.HostDown, domain.HostDown
+	})
+	step("core recovers -> sw-a and sw-b promote", nightTime, []string{"core"}, nil, func(hs map[string]*domain.HostStatus, _ map[domain.ServiceKey]*domain.ServiceStatus) {
+		hs["core"].State, hs["core"].LastHardState = domain.HostUp, domain.HostUp
+	})
+	step("sw-a recovers -> web-1 promotes and web-2 flips UNREACHABLE->DOWN", nightTime, []string{"sw-a"}, nil, func(hs map[string]*domain.HostStatus, _ map[domain.ServiceKey]*domain.ServiceStatus) {
+		hs["sw-a"].State, hs["sw-a"].LastHardState = domain.HostUp, domain.HostUp
+	})
+	step("full recovery", nightTime, []string{"sw-b", "web-1", "web-2"}, []domain.ServiceKey{{HostName: "web-1", Description: "SSH"}, {HostName: "web-1", Description: "HTTP"}, {HostName: "db-1", Description: "PG"}}, func(hs map[string]*domain.HostStatus, ss map[domain.ServiceKey]*domain.ServiceStatus) {
+		for _, h := range hs {
+			h.State, h.LastHardState = domain.HostUp, domain.HostUp
+		}
+		for _, s := range ss {
+			s.State, s.LastHardState = domain.ServiceOK, domain.ServiceOK
+		}
+	})
 }

@@ -162,6 +162,15 @@ func (a *AuthManager) SetPreviousSecret(secret string) {
 	a.mu.Unlock()
 }
 
+func (a *AuthManager) previousSecretCopy() []byte {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if len(a.previousSecret) == 0 {
+		return nil
+	}
+	return append([]byte(nil), a.previousSecret...)
+}
+
 func (a *AuthManager) SeedDefaultAdmin(ctx context.Context, st store.AuthStore, username, password string) error {
 	count, err := st.CountUsers(ctx)
 	if err != nil {
@@ -482,6 +491,9 @@ func (s *Server) verifyTokenVersion(ctx context.Context, claims *Claims) error {
 	}
 	if claims.AuthSource == htpasswdAuthSource && claims.Sub == 0 {
 		if s.htpasswd == nil {
+			return errTokenRevoked
+		}
+		if _, ok := s.htpasswd.lookup(claims.Username); !ok {
 			return errTokenRevoked
 		}
 		return nil
@@ -1148,6 +1160,7 @@ type sseTicketPayload struct {
 	Sub          int64  `json:"sub"`
 	Username     string `json:"u"`
 	Role         string `json:"r"`
+	ContactName  string `json:"cn,omitempty"`
 	AuthSource   string `json:"as,omitempty"`
 	TokenVersion int64  `json:"tv,omitempty"`
 	SessionExp   int64  `json:"se,omitempty"`
@@ -1155,9 +1168,11 @@ type sseTicketPayload struct {
 }
 
 type sseTicketStore struct {
-	secStore   sseTicketPersistence
-	hmacSecret []byte
-	now        func() time.Time
+	secStore         sseTicketPersistence
+	hmacSecret       []byte
+	previousSecret   []byte
+	previousSecretFn func() []byte
+	now              func() time.Time
 
 	mu       sync.Mutex
 	consumed map[string]time.Time
@@ -1188,15 +1203,48 @@ func newSSETicketStore(authSt store.AuthStore, hmacSecret []byte, clock func() t
 	}
 }
 
+func (t *sseTicketStore) SetPreviousSecret(secret []byte) {
+	t.mu.Lock()
+	if len(secret) == 0 {
+		t.previousSecret = nil
+	} else {
+		t.previousSecret = append([]byte(nil), secret...)
+	}
+	t.mu.Unlock()
+}
+
 func hashSSETicket(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
 }
 
-func (t *sseTicketStore) sign(payload string) string {
-	mac := hmac.New(sha256.New, t.hmacSecret)
+func signSSETicket(secret []byte, payload string) string {
+	mac := hmac.New(sha256.New, secret)
 	mac.Write([]byte("sse-ticket-v1:" + payload))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (t *sseTicketStore) sign(payload string) string {
+	return signSSETicket(t.hmacSecret, payload)
+}
+
+func (t *sseTicketStore) verifySignature(payload, sig string) bool {
+	if hmac.Equal([]byte(sig), []byte(t.sign(payload))) {
+		return true
+	}
+	t.mu.Lock()
+	prev := append([]byte(nil), t.previousSecret...)
+	prevFn := t.previousSecretFn
+	t.mu.Unlock()
+	if len(prev) > 0 && hmac.Equal([]byte(sig), []byte(signSSETicket(prev, payload))) {
+		return true
+	}
+	if prevFn != nil {
+		if dynPrev := prevFn(); len(dynPrev) > 0 && hmac.Equal([]byte(sig), []byte(signSSETicket(dynPrev, payload))) {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *sseTicketStore) Issue(ctx context.Context, c *Claims) (string, time.Time, error) {
@@ -1215,6 +1263,8 @@ func (t *sseTicketStore) Issue(ctx context.Context, c *Claims) (string, time.Tim
 			UserID:       c.Sub,
 			Username:     c.Username,
 			Role:         c.Role,
+			AuthSource:   c.AuthSource,
+			ContactName:  c.ContactName,
 			TokenVersion: c.TokenVersion,
 			ExpiresAt:    exp,
 			SessionExp:   sessionExp,
@@ -1234,6 +1284,7 @@ func (t *sseTicketStore) Issue(ctx context.Context, c *Claims) (string, time.Tim
 		Sub:          c.Sub,
 		Username:     c.Username,
 		Role:         c.Role,
+		ContactName:  c.ContactName,
 		AuthSource:   c.AuthSource,
 		TokenVersion: c.TokenVersion,
 		SessionExp:   c.Exp,
@@ -1265,6 +1316,8 @@ func (t *sseTicketStore) Consume(ctx context.Context, tok string) (*Claims, bool
 			Sub:          entry.UserID,
 			Username:     entry.Username,
 			Role:         entry.Role,
+			AuthSource:   entry.AuthSource,
+			ContactName:  entry.ContactName,
 			TokenVersion: entry.TokenVersion,
 			Exp:          sessionExpUnix,
 		}, true
@@ -1274,8 +1327,7 @@ func (t *sseTicketStore) Consume(ctx context.Context, tok string) (*Claims, bool
 	if len(parts) != 3 || parts[0] != "v1" {
 		return nil, false
 	}
-	expected := t.sign(parts[1])
-	if !hmac.Equal([]byte(parts[2]), []byte(expected)) {
+	if !t.verifySignature(parts[1], parts[2]) {
 		return nil, false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
@@ -1319,6 +1371,7 @@ func (t *sseTicketStore) Consume(ctx context.Context, tok string) (*Claims, bool
 		Sub:          p.Sub,
 		Username:     p.Username,
 		Role:         p.Role,
+		ContactName:  p.ContactName,
 		AuthSource:   p.AuthSource,
 		TokenVersion: p.TokenVersion,
 		Exp:          p.SessionExp,

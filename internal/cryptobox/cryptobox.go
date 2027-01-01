@@ -323,6 +323,29 @@ func (b *Box) DecryptBytes(raw []byte, aad string) ([]byte, error) {
 	return nil, ErrDecryptFailed
 }
 
+// IsCurrentBytes reports whether raw is binary-encrypted with the primary key
+// and bound to aad: encrypting it again would change nothing.
+func (b *Box) IsCurrentBytes(raw []byte, aad string) bool {
+	if !b.Enabled() || !bytes.HasPrefix(raw, binaryMagicV2) {
+		return false
+	}
+	_, err := (&Box{primary: b.primary, readers: b.readers[:1]}).DecryptBytes(raw, aad)
+	return err == nil
+}
+
+// DecryptWithAADOrLegacy unseals value bound to aad, falling back to legacy
+// unbound ("") AAD when value was encrypted before AAD binding was introduced.
+// A ciphertext bound to a different non-empty AAD still fails closed.
+func (b *Box) DecryptWithAADOrLegacy(value, aad string) (string, error) {
+	plain, err := b.DecryptWithAAD(value, aad)
+	if err != nil && aad != "" && errors.Is(err, ErrDecryptFailed) && strings.HasPrefix(value, prefixV2) {
+		if legacy, lerr := b.DecryptWithAAD(value, ""); lerr == nil {
+			return legacy, nil
+		}
+	}
+	return plain, err
+}
+
 // IsEncryptedBytes reports whether raw starts with the binary encryption header.
 func IsEncryptedBytes(raw []byte) bool {
 	return bytes.HasPrefix(raw, binaryMagicV2)
@@ -332,14 +355,53 @@ type encryptedJSONEnvelope struct {
 	Enc string `json:"_enc"`
 }
 
+type literalJSONEnvelope struct {
+	Lit json.RawMessage `json:"_lit"`
+}
+
+// parseSingleKeyJSONObject checks whether raw is a JSON object with exactly one top-level
+// key, returning that key and raw value. Non-objects and objects with sibling keys return ok=false.
+func parseSingleKeyJSONObject(raw json.RawMessage) (string, json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return "", nil, false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil || len(obj) != 1 {
+		return "", nil, false
+	}
+	for k, v := range obj {
+		return k, v, true
+	}
+	return "", nil, false
+}
+
 // EncryptJSON wraps a JSONB payload inside {"_enc":"enc:v2:..."} when enabled.
 func (b *Box) EncryptJSON(raw json.RawMessage) (json.RawMessage, error) {
 	return b.EncryptJSONWithAAD(raw, "")
 }
 
 // EncryptJSONWithAAD wraps a JSONB payload inside {"_enc":"enc:v2:..."} bound to aad.
+// When encryption is disabled (b == nil), plaintext JSON objects whose exact shape matches
+// a reserved sentinel envelope ({"_enc": "enc:v1:..."}, {"_enc": "enc:v2:..."}, {"_enc": "lit:v1:..."},
+// or {"_lit": ...}) are escaped inside {"_lit": <raw>} so user input can never spoof ciphertext
+// or poison reads (D1).
 func (b *Box) EncryptJSONWithAAD(raw json.RawMessage, aad string) (json.RawMessage, error) {
-	if b == nil || b.primary == nil || len(raw) == 0 {
+	if len(raw) == 0 {
+		return raw, nil
+	}
+	if b == nil || b.primary == nil {
+		if key, val, ok := parseSingleKeyJSONObject(raw); ok {
+			if key == "_lit" {
+				return json.Marshal(literalJSONEnvelope{Lit: raw})
+			}
+			if key == "_enc" {
+				var s string
+				if json.Unmarshal(val, &s) == nil && needsLiteralEscape(s) {
+					return json.Marshal(literalJSONEnvelope{Lit: raw})
+				}
+			}
+		}
 		return raw, nil
 	}
 	enc, err := b.EncryptWithAAD(string(raw), aad)
@@ -354,20 +416,44 @@ func (b *Box) DecryptJSON(raw json.RawMessage) (json.RawMessage, error) {
 	return b.DecryptJSONWithAAD(raw, "")
 }
 
-// DecryptJSONWithAAD unwraps an AAD-bound encrypted JSONB payload.
+// DecryptJSONWithAAD unwraps an AAD-bound encrypted JSONB payload or an escaped literal
+// {"_lit": ...} payload. Only exact single-key {"_enc": "enc:v..."} objects are treated
+// as encrypted envelopes; objects with extra sibling keys pass through unchanged as plaintext.
 func (b *Box) DecryptJSONWithAAD(raw json.RawMessage, aad string) (json.RawMessage, error) {
 	if len(raw) == 0 {
 		return raw, nil
 	}
-	var env encryptedJSONEnvelope
-	if json.Unmarshal(raw, &env) != nil || !IsEncrypted(env.Enc) {
+	key, val, ok := parseSingleKeyJSONObject(raw)
+	if !ok {
+		return raw, nil
+	}
+	if key == "_lit" {
+		return val, nil
+	}
+	if key != "_enc" {
+		return raw, nil
+	}
+	var encStr string
+	if err := json.Unmarshal(val, &encStr); err != nil || !IsEncrypted(encStr) {
 		return raw, nil //nolint:nilerr // Plaintext JSON that is not an encrypted envelope passes through unchanged.
 	}
-	plain, err := b.DecryptWithAAD(env.Enc, aad)
+	plain, err := b.DecryptWithAAD(encStr, aad)
 	if err != nil {
 		return nil, err
 	}
 	return json.RawMessage(plain), nil
+}
+
+// DecryptJSONWithAADOrLegacy unwraps an AAD-bound JSONB payload, falling back to legacy
+// unbound ("") AAD when encrypted before AAD binding was introduced.
+func (b *Box) DecryptJSONWithAADOrLegacy(raw json.RawMessage, aad string) (json.RawMessage, error) {
+	plain, err := b.DecryptJSONWithAAD(raw, aad)
+	if err != nil && aad != "" && errors.Is(err, ErrDecryptFailed) {
+		if legacy, lerr := b.DecryptJSONWithAAD(raw, ""); lerr == nil {
+			return legacy, nil
+		}
+	}
+	return plain, err
 }
 
 // IsCurrent reports whether value is encrypted with the primary key, and bound to aad: encrypting it
@@ -382,6 +468,10 @@ func (b *Box) IsCurrent(value, aad string) bool {
 
 // IsCurrentJSON is IsCurrent for the payloads that EncryptJSONWithAAD returns.
 func (b *Box) IsCurrentJSON(raw json.RawMessage, aad string) bool {
-	var env encryptedJSONEnvelope
-	return json.Unmarshal(raw, &env) == nil && b.IsCurrent(env.Enc, aad)
+	key, val, ok := parseSingleKeyJSONObject(raw)
+	if !ok || key != "_enc" {
+		return false
+	}
+	var encStr string
+	return json.Unmarshal(val, &encStr) == nil && b.IsCurrent(encStr, aad)
 }

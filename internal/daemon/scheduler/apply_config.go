@@ -503,6 +503,7 @@ func (d *Daemon) swapCompiledCatalogLocked(c *precompiledSlice) {
 func (d *Daemon) syncDirtyGraphSetsLocked() {
 	d.dirtyGraphHosts = make(map[string]struct{})
 	d.dirtyGraphSvcs = make(map[domain.ServiceKey]struct{})
+	d.suppressedNodes = make(map[checkKey]struct{})
 	for name, h := range d.hosts {
 		d.updateDirtyGraphHostLocked(name, h)
 	}

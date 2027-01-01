@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,7 +26,7 @@ func (s *Store) AppendStateHistory(ctx context.Context, entry domain.StateHistor
 	return appendStateHistoryExec(ctx, s.pool.Exec, box, entry, nil, 0, 0, 0)
 }
 
-func appendStateHistoryExec(ctx context.Context, execFn execFunc, box *cryptobox.Box, entry domain.StateHistoryEntry, brokSource *string, epoch, brokSeq int64, itemIdx int) error {
+func stateHistoryInsertSQLAndArgs(box *cryptobox.Box, entry domain.StateHistoryEntry, brokSource *string, epoch, brokSeq int64, itemIdx int) (string, []any, error) {
 	occ := entry.OccurredAt
 	if occ.IsZero() {
 		occ = time.Now().UTC()
@@ -36,21 +37,31 @@ func appendStateHistoryExec(ctx context.Context, execFn execFunc, box *cryptobox
 		var err error
 		outText, err = box.EncryptWithAAD(outText, "state_history|"+pg(entry.HostName)+"|"+pg(entry.ServiceDesc)+"|output")
 		if err != nil {
-			return err
+			return "", nil, err
 		}
 	}
 	if brokSource != nil {
-		_, err := execFn(ctx, `
+		return `
 			INSERT INTO state_history (object_type, host_name, service_desc, state, state_type, attempt, output, occurred_at, brok_source, scheduler_epoch, brok_seq, brok_item_idx)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 			ON CONFLICT (brok_source, scheduler_epoch, brok_seq, brok_item_idx) WHERE brok_source IS NOT NULL DO NOTHING
-		`, string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.State), int(entry.StateType), entry.Attempt, outText, occ, pg(*brokSource), epoch, brokSeq, itemIdx)
-		return err
+		`, []any{string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.State), int(entry.StateType), entry.Attempt, outText, occ, pg(*brokSource), epoch, brokSeq, itemIdx}, nil
 	}
-	_, err := execFn(ctx, `
+	return `
 		INSERT INTO state_history (object_type, host_name, service_desc, state, state_type, attempt, output, occurred_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-	`, string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.State), int(entry.StateType), entry.Attempt, outText, occ)
+	`, []any{string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.State), int(entry.StateType), entry.Attempt, outText, occ}, nil
+}
+
+func appendStateHistoryExec(ctx context.Context, execFn execFunc, box *cryptobox.Box, entry domain.StateHistoryEntry, brokSource *string, epoch, brokSeq int64, itemIdx int) error {
+	sql, args, err := stateHistoryInsertSQLAndArgs(box, entry, brokSource, epoch, brokSeq, itemIdx)
+	if err != nil {
+		return err
+	}
+	_, err = execFn(ctx, sql, args...)
+	if brokSource != nil {
+		return err
+	}
 	return mapPGError(err)
 }
 
@@ -228,7 +239,7 @@ func (s *Store) AppendNotification(ctx context.Context, entry store.Notification
 	return appendNotificationExec(ctx, s.pool.Exec, entry, nil, 0, 0, 0)
 }
 
-func appendNotificationExec(ctx context.Context, execFn execFunc, entry store.NotificationLogEntry, brokSource *string, epoch, brokSeq int64, itemIdx int) error {
+func notificationInsertSQLAndArgs(entry store.NotificationLogEntry, brokSource *string, epoch, brokSeq int64, itemIdx int) (string, []any) {
 	occ := entry.OccurredAt
 	if occ.IsZero() {
 		occ = time.Now().UTC()
@@ -240,17 +251,24 @@ func appendNotificationExec(ctx context.Context, execFn execFunc, entry store.No
 		pg(entry.Command), pg(entry.PluginOutput), pg(entry.Author), pg(entry.Comment), int(entry.StateType), entry.Attempt, entry.Global,
 	}
 	if brokSource != nil {
-		_, err := execFn(ctx, `
+		return `
 			INSERT INTO notifications (object_type, host_name, service_desc, notification_type, state, contact_name, command_name, output, success, occurred_at, command, plugin_output, author, comment, state_type, attempt, global, brok_source, scheduler_epoch, brok_seq, brok_item_idx)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
 			ON CONFLICT (brok_source, scheduler_epoch, brok_seq, brok_item_idx) WHERE brok_source IS NOT NULL DO NOTHING
-		`, append(values, pg(*brokSource), epoch, brokSeq, itemIdx)...)
-		return err
+		`, append(values, pg(*brokSource), epoch, brokSeq, itemIdx)
 	}
-	_, err := execFn(ctx, `
+	return `
 		INSERT INTO notifications (object_type, host_name, service_desc, notification_type, state, contact_name, command_name, output, success, occurred_at, command, plugin_output, author, comment, state_type, attempt, global)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-	`, values...)
+	`, values
+}
+
+func appendNotificationExec(ctx context.Context, execFn execFunc, entry store.NotificationLogEntry, brokSource *string, epoch, brokSeq int64, itemIdx int) error {
+	sql, args := notificationInsertSQLAndArgs(entry, brokSource, epoch, brokSeq, itemIdx)
+	_, err := execFn(ctx, sql, args...)
+	if brokSource != nil {
+		return err
+	}
 	return mapPGError(err)
 }
 
@@ -309,18 +327,54 @@ func (s *Store) ListNotificationsKeyset(ctx context.Context, f store.HistoryFilt
 }
 
 func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, details json.RawMessage) error {
+	return s.PutAuditEntry(ctx, domain.AuditEntry{
+		Actor:   actor,
+		Action:  action,
+		Target:  target,
+		Details: details,
+	})
+}
+
+// PutAuditEntry implements store.AuditEntryWriter, preserving entry.OccurredAt when non-zero
+// and binding AAD ("audit_log|<id>|details") when encryption is enabled.
+func (s *Store) PutAuditEntry(ctx context.Context, entry domain.AuditEntry) error {
+	details := entry.Details
 	if len(details) == 0 {
 		details = json.RawMessage(`{}`)
 	}
+	occ := entry.OccurredAt
+	if occ.IsZero() {
+		occ = time.Now().UTC()
+	} else {
+		occ = occ.UTC()
+	}
 	pg := textenc.SanitizeUTF8
 	cleanDetails := json.RawMessage(stripJSONNullEscapes(pg(string(details))))
-	cleanDetails, err := s.encryptJSON(cleanDetails)
+
+	if s.crypto.Enabled() {
+		var id int64
+		if err := s.pool.QueryRow(ctx, "SELECT nextval(pg_get_serial_sequence('audit_log', 'id'))").Scan(&id); err != nil {
+			return mapPGError(err)
+		}
+		encDetails, err := s.crypto.EncryptJSONWithAAD(cleanDetails, "audit_log|"+strconv.FormatInt(id, 10)+"|details")
+		if err != nil {
+			return err
+		}
+		_, err = s.pool.Exec(ctx, `
+			INSERT INTO audit_log (id, actor, action, target, details, occurred_at)
+			VALUES ($1,$2,$3,$4,$5,$6)
+		`, id, pg(entry.Actor), pg(entry.Action), pg(entry.Target), encDetails, occ)
+		return mapPGError(err)
+	}
+
+	escDetails, err := s.crypto.EncryptJSONWithAAD(cleanDetails, "")
 	if err != nil {
 		return err
 	}
 	_, err = s.pool.Exec(ctx, `
-		INSERT INTO audit_log (actor, action, target, details) VALUES ($1,$2,$3,$4)
-	`, pg(actor), pg(action), pg(target), cleanDetails)
+		INSERT INTO audit_log (actor, action, target, details, occurred_at)
+		VALUES ($1,$2,$3,$4,$5)
+	`, pg(entry.Actor), pg(entry.Action), pg(entry.Target), escDetails, occ)
 	return mapPGError(err)
 }
 
@@ -356,7 +410,7 @@ var auditTable = historyTable[domain.AuditEntry]{
 
 func (s *Store) decryptAuditEntries(items []domain.AuditEntry) ([]domain.AuditEntry, error) {
 	for i := range items {
-		dec, err := s.decryptJSON(items[i].Details)
+		dec, err := s.crypto.DecryptJSONWithAADOrLegacy(items[i].Details, "audit_log|"+strconv.FormatInt(items[i].ID, 10)+"|details")
 		if err != nil {
 			return nil, fmt.Errorf("decrypt audit entry %d: %w", items[i].ID, err)
 		}

@@ -34,7 +34,8 @@ type influxModule struct {
 	out         *metricsExporter
 }
 
-func (m *influxModule) Name() string { return "influxdb" }
+func (m *influxModule) Name() string          { return "influxdb" }
+func (m *influxModule) NeedsLongOutput() bool { return false }
 
 func (m *influxModule) Init(_ context.Context, cfg map[string]any) error {
 	raw := cfgString(cfg, "url")

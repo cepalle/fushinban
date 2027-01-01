@@ -439,6 +439,79 @@ type CanonicalConfigStore interface {
 	SeedCanonicalConfigFiles(ctx context.Context, files []CanonicalConfigFile) (bool, error)
 }
 
+// CanonicalConfigBatchStore is optionally implemented by stores that can apply a batch
+// of canonical config file upserts and deletes atomically inside a single fenced transaction.
+type CanonicalConfigBatchStore interface {
+	ApplyCanonicalConfigBatchFenced(ctx context.Context, leaseKey string, leaseEpoch int64, puts []domain.ConfigFileEntry, deletes []string) error
+}
+
+// ScheduleQueueStats holds lightweight counts of scheduled checks and active downtimes
+// for the Nagios Query Handler (`@core squeuestats`) without hydrating full status rows.
+type ScheduleQueueStats struct {
+	HostChecks             int
+	ServiceChecks          int
+	ScheduledDowntimeStart int
+	ScheduledDowntimeEnd   int
+}
+
+// ScheduleQueueStatsStore is optionally implemented by stores that can compute scheduling
+// queue counts directly without loading full host/service/long_output payloads.
+type ScheduleQueueStatsStore interface {
+	GetScheduleQueueStats(ctx context.Context) (ScheduleQueueStats, error)
+}
+
+// AuditEntryWriter is optionally implemented by stores that can persist an audit log entry
+// preserving its original OccurredAt timestamp (used by store.Copy).
+type AuditEntryWriter interface {
+	PutAuditEntry(ctx context.Context, entry domain.AuditEntry) error
+}
+
+// UserTokenVersionSetter is optionally implemented by stores that can set a user's
+// TokenVersion directly (used by store.Copy so revoked tokens cannot resurrect).
+type UserTokenVersionSetter interface {
+	SetUserTokenVersion(ctx context.Context, userID, version int64) error
+}
+
+// LeaseLister is optionally implemented by stores that can enumerate currently active
+// leases (used by store.Copy to detect running daemons before migrating).
+type LeaseLister interface {
+	ListActiveLeases(ctx context.Context) ([]Lease, error)
+}
+
+// FencingEpochAdvancer is optionally implemented by stores that can advance their minimum
+// persisted leader and scheduler fencing epochs (used by store.Copy).
+type FencingEpochAdvancer interface {
+	EnsureMinFencingEpochs(ctx context.Context, minLeaderEpoch, minSchedulerEpoch int64) error
+}
+
+// RawPerfdataReader is optionally implemented by stores that can stream raw perfdata samples
+// directly without >24h hourly rollup substitution or chart downsampling (used by store.Copy).
+type RawPerfdataReader interface {
+	EachRawPerfdata(ctx context.Context, hostName, serviceDesc, metric string, from, to time.Time, fn func(batch []domain.PerfdataPoint) error) error
+}
+
+// HourlyPerfdataBucket represents a pre-aggregated 1-hour perfdata rollup bucket.
+type HourlyPerfdataBucket struct {
+	Bucket      time.Time `json:"bucket"`
+	HostName    string    `json:"host_name"`
+	ServiceDesc string    `json:"service_desc,omitempty"`
+	Metric      string    `json:"metric"`
+	AvgVal      float64   `json:"avg_val"`
+	MinVal      float64   `json:"min_val"`
+	MaxVal      float64   `json:"max_val"`
+	Samples     int       `json:"samples"`
+	UOM         string    `json:"uom,omitempty"`
+	Warn        *float64  `json:"warn,omitempty"`
+	Crit        *float64  `json:"crit,omitempty"`
+}
+
+// HourlyPerfdataCopier is optionally implemented by stores that can stream and upsert
+// pre-aggregated hourly perfdata rollups directly (used by store.Copy).
+type HourlyPerfdataCopier interface {
+	EachHourlyPerfdata(ctx context.Context, hostName, serviceDesc, metric string, from, to time.Time, fn func(batch []HourlyPerfdataBucket) error) error
+	UpsertHourlyPerfdata(ctx context.Context, buckets []HourlyPerfdataBucket) error
+}
+
 // OIDCState holds serializable OIDC authorization flow state for HA multi-Broker SSO.
 type OIDCState struct {
 	CodeVerifier  string
@@ -452,6 +525,8 @@ type SSETicket struct {
 	UserID       int64
 	Username     string
 	Role         string
+	AuthSource   string
+	ContactName  string
 	TokenVersion int64
 	ExpiresAt    time.Time
 	SessionExp   time.Time
@@ -650,7 +725,8 @@ type SchedulerStore interface {
 }
 
 // BrokerStore defines the persistence contract required by the Broker daemon
-// for fenced brok ingestion, HA ingest leasing, retention serving, maintenance, and event bus.
+// for fenced brok ingestion, HA ingest leasing, retention serving, SLA/collector scheduling,
+// maintenance, and event bus.
 type BrokerStore interface {
 	StateStore
 	HistoryStore
@@ -658,6 +734,9 @@ type BrokerStore interface {
 	OperationStore
 	DaemonStore
 	ConfigStore
+	SLARollupStore
+	ConfigDraftStore
+	CollectorRunStore
 	DiscoveryStore
 	RetentionStore
 	CompactRetentionStore
@@ -671,8 +750,6 @@ type BrokerStore interface {
 	BrokBatchStore
 	FencedStateStore
 	OutputDictionaryStore
-	OutputDictionaryMetaStore
-	OutputCodecProvider
 	ApplyBrok(ctx context.Context, b domain.Brok) error
 	Ping(ctx context.Context) error
 	Close()
@@ -748,5 +825,6 @@ type Store interface {
 var (
 	_ ArbiterStore   = (Store)(nil)
 	_ SchedulerStore = (Store)(nil)
+	_ BrokerStore    = (Store)(nil)
 	_ APIStore       = (Store)(nil)
 )

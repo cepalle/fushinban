@@ -3,20 +3,37 @@
 package macro
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cepalle/fushinban/internal/domain"
 )
 
 type groupLookup struct {
-	hosts map[string]*domain.Host
-	hst   map[string]*domain.HostStatus
-	svcs  map[domain.ServiceKey]*domain.Service
-	sst   map[domain.ServiceKey]*domain.ServiceStatus
-	hgs   map[string]*domain.HostGroup
-	sgs   map[string]*domain.ServiceGroup
-	sum   *SummaryStats
+	hosts    map[string]*domain.Host
+	hst      map[string]*domain.HostStatus
+	svcs     map[domain.ServiceKey]*domain.Service
+	sst      map[domain.ServiceKey]*domain.ServiceStatus
+	hgs      map[string]*domain.HostGroup
+	sgs      map[string]*domain.ServiceGroup
+	contacts map[string]*domain.Contact
+	cgs      map[string]*domain.ContactGroup
+	sum      *SummaryStats
+}
+
+func (l *groupLookup) LookupContact(name string) *domain.Contact {
+	return l.contacts[name]
+}
+
+func (l *groupLookup) LookupContactGroup(name string) *domain.ContactGroup {
+	return l.cgs[name]
+}
+
+func (l *groupLookup) ContactGroupsOf(contact string) []string {
+	return nil
 }
 
 func (l *groupLookup) LookupHost(name string) (*domain.Host, *domain.HostStatus) {
@@ -186,5 +203,70 @@ func TestSummaryGroupAckTimingAndOnDemandMacros(t *testing.T) {
 	envFushinban := BuildEnvMacros(ctx, "FUSHINBAN")
 	if envFushinban["FUSHINBAN_HOSTNAME"] != "web-1" {
 		t.Errorf("BuildEnvMacros FUSHINBAN prefix mismatch: %q", envFushinban["FUSHINBAN_HOSTNAME"])
+	}
+}
+
+func TestOnDemandGroupExpansion_CappedAt64KiB(t *testing.T) {
+	const memberCount = 1500
+	payload := strings.Repeat("x", 100) // 1500 * 101 > 150 KiB > 64 KiB cap
+
+	od := &groupLookup{
+		hosts: make(map[string]*domain.Host, memberCount),
+		hst:   make(map[string]*domain.HostStatus, memberCount),
+		svcs:  make(map[domain.ServiceKey]*domain.Service, memberCount),
+		sst:   make(map[domain.ServiceKey]*domain.ServiceStatus, memberCount),
+		hgs:   map[string]*domain.HostGroup{},
+		sgs:   map[string]*domain.ServiceGroup{},
+	}
+	hgMembers := make([]string, 0, memberCount)
+	sgMembers := make([]domain.ServiceKey, 0, memberCount)
+	cgMembers := make([]string, 0, memberCount)
+	contacts := make(map[string]*domain.Contact, memberCount)
+	for i := range memberCount {
+		h := fmt.Sprintf("h-%04d", i)
+		hgMembers = append(hgMembers, h)
+		od.hosts[h] = &domain.Host{Name: h, Address: payload}
+		od.hst[h] = &domain.HostStatus{Name: h, State: domain.HostUp}
+
+		sk := domain.ServiceKey{HostName: h, Description: "S"}
+		sgMembers = append(sgMembers, sk)
+		od.svcs[sk] = &domain.Service{HostName: h, Description: "S"}
+		od.sst[sk] = &domain.ServiceStatus{HostName: h, Description: "S", Output: payload}
+
+		c := fmt.Sprintf("c-%04d", i)
+		cgMembers = append(cgMembers, c)
+		contacts[c] = &domain.Contact{Name: c, Email: payload}
+	}
+	od.hgs["big-hosts"] = &domain.HostGroup{Name: "big-hosts", Members: hgMembers}
+	od.sgs["big-svcs"] = &domain.ServiceGroup{Name: "big-svcs", Members: sgMembers}
+	od.contacts = contacts
+	od.cgs = map[string]*domain.ContactGroup{"big-contacts": {Name: "big-contacts", Members: cgMembers}}
+
+	// Oversized single UTF-8 member must truncate on a valid rune boundary.
+	od.hosts["utf8-host"] = &domain.Host{Name: "utf8-host", Address: strings.Repeat("é", maxOnDemandGroupBytes)}
+	od.hst["utf8-host"] = &domain.HostStatus{Name: "utf8-host", State: domain.HostUp}
+	od.hgs["utf8-group"] = &domain.HostGroup{Name: "utf8-group", Members: []string{"utf8-host"}}
+
+	ctx := Context{
+		OnDemand: od,
+	}
+
+	for _, tpl := range []string{
+		"$HOSTADDRESS:big-hosts:,$",
+		"$SERVICEOUTPUT:big-svcs:,$",
+		"$CONTACTEMAIL:big-contacts:,$",
+	} {
+		got := Resolve(tpl, ctx)
+		if len(got) == 0 || len(got) > maxOnDemandGroupBytes {
+			t.Fatalf("Resolve(%q) len = %d, want in (0, %d]", tpl, len(got), maxOnDemandGroupBytes)
+		}
+		if len(got) < maxOnDemandGroupBytes-200 {
+			t.Fatalf("Resolve(%q) truncated unexpectedly early: len=%d", tpl, len(got))
+		}
+	}
+
+	gotUTF8 := Resolve("$HOSTADDRESS:utf8-group:,$", ctx)
+	if len(gotUTF8) == 0 || len(gotUTF8) > maxOnDemandGroupBytes || !utf8.ValidString(gotUTF8) {
+		t.Fatalf("single oversized UTF-8 member not safely capped: len=%d valid=%v", len(gotUTF8), utf8.ValidString(gotUTF8))
 	}
 }

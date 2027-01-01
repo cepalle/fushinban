@@ -74,21 +74,29 @@ func (s *Server) checkDelegatedWrite(w http.ResponseWriter, r *http.Request, rel
 	if contact == "" {
 		return true
 	}
-	scope := scopeOf(r)
-	// Existing file being overwritten must already be readable/owned by this contact!
-	if existingContent != "" && !canDelegatedReadFile(relPath, existingContent, scope) {
-		writeProblemReq(w, r, http.StatusForbidden, "delegation_scope_violation", "cannot overwrite a file containing objects outside your contact scope")
+	status, code, detail := s.validateDelegatedWrite(r.Context(), relPath, existingContent, newContent, contact, scopeOf(r))
+	if status != 0 {
+		writeProblemReq(w, r, status, code, detail)
 		return false
 	}
+	return true
+}
+
+func (s *Server) validateDelegatedWrite(ctx context.Context, relPath, existingContent, newContent, contact string, scope *catalog.Scope) (status int, code, detail string) {
+	if contact == "" {
+		return 0, "", ""
+	}
+	// Existing file being overwritten must already be readable/owned by this contact!
+	if existingContent != "" && !canDelegatedReadFile(relPath, existingContent, scope) {
+		return http.StatusForbidden, "delegation_scope_violation", "cannot overwrite a file containing objects outside your contact scope"
+	}
 	if err := config.CheckDelegatedRawContent(newContent, existingContent, contact, nil); err != nil {
-		writeProblemReq(w, r, http.StatusForbidden, "delegation_scope_violation", err.Error())
-		return false
+		return http.StatusForbidden, "delegation_scope_violation", err.Error()
 	}
 	// Also verify in-scope contact ownership on every declared block before sending to Arbiter.
 	rc, err := config.ParseText(relPath, newContent)
 	if err != nil {
-		writeProblemReq(w, r, http.StatusUnprocessableEntity, "invalid_config", err.Error())
-		return false
+		return http.StatusUnprocessableEntity, "invalid_config", err.Error()
 	}
 	if rc != nil {
 		for _, blk := range rc.Blocks {
@@ -98,31 +106,26 @@ func (s *Server) checkDelegatedWrite(w http.ResponseWriter, r *http.Request, rel
 			switch objType {
 			case "host":
 				if hName == "" {
-					writeProblemReq(w, r, http.StatusForbidden, "delegation_scope_violation", "delegated host must specify host_name")
-					return false
+					return http.StatusForbidden, "delegation_scope_violation", "delegated host must specify host_name"
 				}
 				if !hasSelf && !scope.AllowsHost(hName) {
-					writeProblemReq(w, r, http.StatusForbidden, "delegation_scope_violation", "host is outside your contact scope")
-					return false
+					return http.StatusForbidden, "delegation_scope_violation", "host is outside your contact scope"
 				}
 				// Prevent hijacking an existing host that belongs to another team.
-				if s.hostExistsOutsideScope(r.Context(), hName, scope) {
-					writeProblemReq(w, r, http.StatusForbidden, "delegation_scope_violation", "cannot redefine a host outside your contact scope")
-					return false
+				if s.hostExistsOutsideScope(ctx, hName, scope) {
+					return http.StatusForbidden, "delegation_scope_violation", "cannot redefine a host outside your contact scope"
 				}
 			case "service":
-				if !scope.AllowsHost(hName) && s.hostExistsOutsideScope(r.Context(), hName, scope) {
-					writeProblemReq(w, r, http.StatusForbidden, "delegation_scope_violation", "cannot add or edit a service on a host outside your contact scope")
-					return false
+				if !scope.AllowsHost(hName) && s.hostExistsOutsideScope(ctx, hName, scope) {
+					return http.StatusForbidden, "delegation_scope_violation", "cannot add or edit a service on a host outside your contact scope"
 				}
 				if !hasSelf && !scope.AllowsHost(hName) {
-					writeProblemReq(w, r, http.StatusForbidden, "delegation_scope_violation", "service is outside your contact scope")
-					return false
+					return http.StatusForbidden, "delegation_scope_violation", "service is outside your contact scope"
 				}
 			}
 		}
 	}
-	return true
+	return 0, "", ""
 }
 
 func (s *Server) hostExistsOutsideScope(ctx context.Context, hostName string, scope *catalog.Scope) bool {

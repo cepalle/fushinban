@@ -12,6 +12,7 @@ import (
 
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/nagfmt"
+	"github.com/cepalle/fushinban/internal/redact"
 	"github.com/cepalle/fushinban/internal/store"
 )
 
@@ -22,7 +23,7 @@ const (
 )
 
 // queryLogTable merges state changes, notifications and downtimes, latest first.
-func queryLogTable(ctx context.Context, st QueryStore, q parsedQuery, redactViewer bool, col *recordCollector) ([]string, error) {
+func queryLogTable(ctx context.Context, st QueryStore, q parsedQuery, role string, redactViewer bool, col *recordCollector) ([]string, error) {
 	defaultCols := []string{
 		"time", "type", "host_name", "service_description", "state", "state_type", "attempt", "plugin_output",
 	}
@@ -55,6 +56,11 @@ func queryLogTable(ctx context.Context, st QueryStore, q parsedQuery, redactView
 	for i := range notifications {
 		if redactViewer {
 			notifications[i].Command = "" // its arguments may hold passwords
+			notifications[i].CommandName = redact.SecretString(notifications[i].CommandName)
+		} else if role != "admin" {
+			// Redact secret !args and credential flags in event-handler commands for non-admin operators.
+			notifications[i].Command = redact.SecretString(notifications[i].Command)
+			notifications[i].CommandName = redact.SecretString(notifications[i].CommandName)
 		}
 		records = append(records, notificationLogRecord(&notifications[i]))
 	}

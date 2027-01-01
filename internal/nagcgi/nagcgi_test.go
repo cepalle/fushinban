@@ -234,3 +234,38 @@ func TestMacrosOfNotes(t *testing.T) {
 		}
 	}
 }
+
+func TestExternalURLAllowlist(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"tab in javascript scheme", "java\tscript:alert(1)", "#"},
+		{"newline in javascript scheme", "java\nscript:alert(1)", "#"},
+		{"leading C0 control char", "\x01javascript:alert(1)", "#"},
+		{"null byte", "https://example.com/\x00foo", "#"},
+		{"DEL char", "https://example.com/\x7ffoo", "#"},
+		{"plain javascript", "javascript:alert(1)", "#"},
+		{"uppercase javascript", "JAVASCRIPT:alert(1)", "#"},
+		{"data html", "data:text/html,<script>alert(1)</script>", "#"},
+		{"vbscript", "vbscript:msgbox(1)", "#"},
+		{"file scheme", "file:///etc/passwd", "#"},
+		{"protocol-relative", "//evil.example/phish", "#"},
+		{"backslash-prefixed", `/\evil.example/phish`, "#"},
+		{"empty", "   ", "#"},
+		{"https without host", "https:///path", "#"},
+		{"valid https", "https://wiki.example.com/runbook?host=db:5432", "https://wiki.example.com/runbook?host=db:5432"},
+		{"valid http", "http://wiki/db?s=UP", "http://wiki/db?s=UP"},
+		{"valid mailto", "mailto:ops@example.com", "mailto:ops@example.com"},
+		{"relative root", "/docs", "/docs"},
+		{"relative with colon after slash", "/docs/host:8080/status", "/docs/host:8080/status"},
+		{"relative path", "docs/runbook.html?a=1:2", "docs/runbook.html?a=1:2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := string(External(tc.in)); got != tc.want {
+				t.Errorf("External(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
