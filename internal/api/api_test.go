@@ -729,6 +729,33 @@ func (m *mockConfigFileBroker) GetConfigFile(_ context.Context, relPath string) 
 	return &cp, nil
 }
 
+// saveEach stands for an Arbiter that applies several changes together.
+func saveEach(ctx context.Context, b interface {
+	SaveConfigFile(context.Context, rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error)
+	DeleteConfigFile(context.Context, string) error
+}, req rpc.SaveConfigFilesRequest) (rpc.SaveConfigFilesResponse, error) {
+	var out rpc.SaveConfigFilesResponse
+	for _, ch := range req.Changes {
+		if ch.Delete {
+			if err := b.DeleteConfigFile(ctx, ch.Path); err != nil {
+				return out, err
+			}
+			out.Files = append(out.Files, rpc.SavedConfigFile{Path: ch.Path, Deleted: true})
+			continue
+		}
+		resp, err := b.SaveConfigFile(ctx, rpc.SaveConfigFileRequest{Path: ch.Path, Content: ch.Content, Author: req.Author, ExpectedSHA256: ch.ExpectedSHA256, DelegatedContact: req.DelegatedContact})
+		if err != nil {
+			return out, err
+		}
+		out.Files = append(out.Files, rpc.SavedConfigFile{Path: resp.Path, SHA256: resp.SHA256, PreviousContent: resp.PreviousContent})
+	}
+	return out, nil
+}
+
+func (m *mockConfigFileBroker) SaveConfigFiles(ctx context.Context, req rpc.SaveConfigFilesRequest) (rpc.SaveConfigFilesResponse, error) {
+	return saveEach(ctx, m, req)
+}
+
 func (m *mockConfigFileBroker) SaveConfigFile(_ context.Context, req rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

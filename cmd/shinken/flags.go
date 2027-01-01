@@ -624,22 +624,29 @@ func (c *apiFlags) findCGIConfig(dir string) {
 	}
 }
 
-func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedProxies []netip.Prefix, packReg *packs.Registry, retPolicy store.RetentionPolicy, logger *slog.Logger) *api.Server {
-	var discoveryPolicy *netguard.Policy
+// discoveryPolicy tells which addresses discovery scans and sources may reach, empty for the default
+// that refuses private ones.
+func (c *apiFlags) discoveryPolicy() netguard.Policy {
 	discoveryCIDRs := c.discoveryCIDRs
 	if !c.cidrsValidated && strings.TrimSpace(c.DiscoveryAllowedCIDRs) != "" {
 		if parsed, err := parseCIDRList(c.DiscoveryAllowedCIDRs); err == nil {
 			discoveryCIDRs = parsed
 		}
 	}
-	if len(discoveryCIDRs) > 0 {
-		p := netguard.DefaultStrictPolicy()
+	p := netguard.DefaultStrictPolicy()
+	switch {
+	case len(discoveryCIDRs) > 0:
 		p.AllowedCIDRs = append([]netip.Prefix(nil), discoveryCIDRs...)
-		discoveryPolicy = &p
-	} else if c.isDevMode() {
-		p := netguard.DefaultStrictPolicy()
+	case c.isDevMode():
 		p.AllowLoopback = true
 		p.AllowPrivate = true
+	}
+	return p
+}
+
+func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedProxies []netip.Prefix, packReg *packs.Registry, retPolicy store.RetentionPolicy, logger *slog.Logger) *api.Server {
+	var discoveryPolicy *netguard.Policy
+	if p := c.discoveryPolicy(); p.AllowPrivate || len(p.AllowedCIDRs) > 0 {
 		discoveryPolicy = &p
 	}
 

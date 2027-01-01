@@ -139,7 +139,15 @@ define source {
 }
 ```
 
-Les collecteurs associent les actifs par identité stable, appliquent les règles de découverte, créent des brouillons de configuration dans la Console web et signalent les hôtes disparus sans jamais les supprimer automatiquement. Utilisez l'*Analyseur d'hôte* (`POST /api/v1/discovery/host-analyze`) pour inspecter un serveur via SNMPv2c ou WinRM et proposer disques, services et packs.
+Les collecteurs associent les actifs par identité stable, appliquent les règles de découverte, créent des brouillons de configuration dans la Console web et signalent les hôtes disparus sans jamais les supprimer automatiquement.
+
+- Une source ne modifie que ses propres objets : ceux qui portent sa variable `_SOURCE`, ou qui sont dans son fichier `output_file` sans autre `_SOURCE`. Un hôte déjà écrit ailleurs reste tel quel.
+- Une source a un seul brouillon ouvert à la fois. Une nouvelle proposition remplace la précédente, sauf si quelqu'un l'a modifiée ou soumise. Un brouillon dont le fichier a changé entre-temps est refusé au moment de l'appliquer.
+- Les services de `add_services` sont proposés avec le nouvel hôte, pas pour un hôte déjà connu.
+- Une réponse incomplète ou illisible est une erreur, jamais un inventaire vide : aucun hôte n'est alors signalé comme disparu.
+- Les adresses privées sont refusées tant qu'elles ne sont pas dans `SHINKEN_DISCOVERY_ALLOWED_CIDRS`. Donnez cette variable au `broker`, ou à `all-in-one`.
+
+Utilisez l'*Analyseur d'hôte* (`POST /api/v1/discovery/host-analyze`) pour inspecter un serveur via SNMPv2c ou WinRM et proposer disques, services et packs.
 
 Une règle s'applique quand un des ports est ouvert et que le texte correspond au titre de la page ou à l'en-tête `Server`.
 

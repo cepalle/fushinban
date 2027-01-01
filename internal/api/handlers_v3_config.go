@@ -370,6 +370,9 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 		if current.Content == rev.Content && rev.PreviousContent != "" {
 			targetContent = rev.PreviousContent
 		}
+	} else if rev.Content == "" && rev.PreviousContent != "" {
+		// The revision deleted the file: bring it back.
+		targetContent = rev.PreviousContent
 	}
 	if delegatedContact(r) != "" {
 		curContent := ""
@@ -379,8 +382,6 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 		if !s.checkDelegatedWrite(w, r, rev.Path, curContent, targetContent) {
 			return
 		}
-	} else if rev.Content == "" && rev.PreviousContent != "" {
-		targetContent = rev.PreviousContent
 	}
 
 	actor := currentActor(r)
