@@ -61,6 +61,8 @@ export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> 
       return refresh();
     },
   });
+  // Without the list, nobody knows whether the name is taken: saving would make a second one.
+  const canSave = query.data !== undefined && trimmedName !== '' && !saveMutation.isPending;
   const deleteMutation = useMutation({
     mutationFn: (id: string) => enterpriseApi.deleteView(id),
     onSuccess: refresh,
@@ -104,8 +106,8 @@ export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> 
           id={panelId}
           className="absolute left-0 z-30 mt-1 w-72 max-w-[calc(100vw-2rem)] space-y-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 text-xs shadow-xl sm:left-auto sm:right-0"
         >
-          {query.isLoading ? (
-            <p className="text-slate-600 dark:text-slate-400">Loading…</p>
+          {query.data === undefined ? (
+            query.isLoading && <p className="text-slate-600 dark:text-slate-400">Loading…</p>
           ) : views.length === 0 ? (
             <p className="text-slate-600 dark:text-slate-400">No saved filters for this list yet.</p>
           ) : (
@@ -149,7 +151,7 @@ export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> 
             className="space-y-2 border-t border-slate-200 dark:border-slate-800 pt-3"
             onSubmit={(e) => {
               e.preventDefault();
-              if (trimmedName && search) saveMutation.mutate();
+              if (canSave && search) saveMutation.mutate();
             }}
           >
             {search ? (
@@ -166,7 +168,7 @@ export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> 
                   />
                   <button
                     type="submit"
-                    disabled={!trimmedName || saveMutation.isPending}
+                    disabled={!canSave}
                     className="rounded-lg bg-sky-700 px-3 py-1.5 font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
                   >
                     {sameName ? 'Replace' : 'Save'}

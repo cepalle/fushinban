@@ -429,6 +429,7 @@ describe('SavedFiltersMenu', () => {
     fireEvent.change(await screen.findByLabelText('Name for the current filters'), {
       target: { value: ' Night shift ' },
     });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() =>
       expect(create).toHaveBeenCalledWith({
@@ -438,6 +439,19 @@ describe('SavedFiltersMenu', () => {
         share_scope: 'private',
       }),
     );
+  });
+
+  it('neither claims an empty list nor saves when the list cannot be read', async () => {
+    vi.spyOn(enterpriseApi, 'listViews').mockRejectedValue(new ApiError(500, 'database is down'));
+    const create = vi.spyOn(enterpriseApi, 'createView').mockResolvedValue(saved);
+    renderMenu('/hosts?state=UP');
+    expect(await screen.findByRole('alert')).toHaveTextContent('database is down');
+    expect(screen.queryByText(/No saved filters/)).not.toBeInTheDocument();
+    const field = screen.getByLabelText('Name for the current filters');
+    fireEvent.change(field, { target: { value: 'Down in Europe' } });
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    fireEvent.submit(field);
+    expect(create).not.toHaveBeenCalled();
   });
 
   it('applies a view, closes, and replaces a view of the same name', async () => {
