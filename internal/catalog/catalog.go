@@ -77,6 +77,7 @@ type Catalog struct {
 	members   map[string][]string        // group to its contacts, sorted
 	hosts     map[string]Audience
 	services  map[domain.ServiceKey]Audience
+	realms    map[string]string // host to its realm
 	escalated []target
 
 	mu     sync.Mutex
@@ -109,7 +110,8 @@ func Read(r io.Reader) (*Catalog, error) {
 		IntervalLength int                   `json:"interval_length"`
 		tables
 		Hosts []struct {
-			Name string `json:"name"`
+			Name  string `json:"name"`
+			Realm string `json:"realm"`
 			Audience
 		} `json:"hosts"`
 		Services []struct {
@@ -143,6 +145,7 @@ func Read(r io.Reader) (*Catalog, error) {
 		members:   make(map[string][]string, len(doc.ContactGroups)),
 		hosts:     make(map[string]Audience, len(doc.Hosts)),
 		services:  make(map[domain.ServiceKey]Audience, len(doc.Services)),
+		realms:    make(map[string]string, len(doc.Hosts)),
 		escalated: make([]target, 0, len(doc.HostEscalations)+len(doc.ServiceEscalations)),
 		scopes:    make(map[string]*Scope),
 	}
@@ -172,8 +175,14 @@ func Read(r io.Reader) (*Catalog, error) {
 	for _, contacts := range c.members {
 		slices.Sort(contacts)
 	}
+	shared := make(map[string]string) // hosts of a realm share its name in memory
 	for i := range doc.Hosts {
-		c.hosts[doc.Hosts[i].Name] = doc.Hosts[i].Audience
+		h := &doc.Hosts[i]
+		c.hosts[h.Name] = h.Audience
+		if _, known := shared[h.Realm]; !known {
+			shared[h.Realm] = h.Realm
+		}
+		c.realms[h.Name] = shared[h.Realm]
 	}
 	for i := range doc.Services {
 		s := &doc.Services[i]

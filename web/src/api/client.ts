@@ -13,6 +13,7 @@ import {
   CommentListSchema,
   ConfigFileEntrySchema,
   ConfigFilesResponseSchema,
+  ConfigFilterValuesSchema,
   ConfigObjectsResponseSchema,
   ConfigRevisionListSchema,
   ContactDowntimeListSchema,
@@ -61,6 +62,7 @@ import type {
   Comment,
   ConfigFileEntry,
   ConfigFilesResponse,
+  ConfigFilterValues,
   ConfigObjectsResponse,
   ConfigRevision,
   ContactDowntime,
@@ -575,6 +577,8 @@ export const api = {
     requestValidated('/api/v1/config', ConfigObjectsResponseSchema),
   getConfigContacts: (): Promise<string[]> =>
     requestValidated('/api/v1/config/contacts', StringArraySchema),
+  getFilterValues: (): Promise<ConfigFilterValues> =>
+    requestValidated('/api/v1/config/filter-values', ConfigFilterValuesSchema),
   validateConfig: (content: string, filename = 'sandbox.cfg'): Promise<ValidationResult> =>
     requestValidated('/api/v1/config/validate', ValidationResultSchema, {
       method: 'POST',

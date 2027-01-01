@@ -135,6 +135,10 @@ func (s *Scope) AllowsService(host, description string) bool {
 		s.services[domain.ServiceKey{HostName: host, Description: description}])
 }
 
+func (s *Scope) allowsKey(key domain.ServiceKey) bool {
+	return s.AllowsService(key.HostName, key.Description)
+}
+
 // Allows reports whether an object is within reach: a service when it has a description, a host
 // otherwise.
 func (s *Scope) Allows(objType domain.ObjectType, host, description string) bool {

@@ -331,6 +331,20 @@ func (s *Server) handleListConfigContacts(w http.ResponseWriter, r *http.Request
 	_, _ = w.Write(snap.contactsBody) //nolint:errcheck // best-effort HTTP JSON response write after status sent
 }
 
+// handleConfigFilterValues returns the names of the realms and groups the caller can filter by.
+func (s *Server) handleConfigFilterValues(w http.ResponseWriter, r *http.Request) {
+	if s.config == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "broker is not configured")
+		return
+	}
+	snap, err := s.getConfigSnapshot(r.Context())
+	if err != nil {
+		s.writeBadGatewayError(w, r, "get config filter values failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap.catalog.FilterValues(scopeOf(r)))
+}
+
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	if s.config == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "broker is not configured")

@@ -23,11 +23,13 @@ import {
   StateBadge,
   StateTypePill,
 } from '../components/StateBadge';
+import { FilterCombobox } from '../components/FilterCombobox';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { useBulkSelection } from '../hooks/useBulkSelection';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
+import { useFilterValues } from '../hooks/useFilterValues';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
@@ -58,6 +60,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const canOperate = Boolean(user && (user.role === 'admin' || user.role === 'operator'));
 
   const { filters, setFilter } = useUrlSyncedFilters(SERVICES_FILTER_SCHEMA);
+  const filterValues = useFilterValues();
   const debouncedQ = useDebouncedValue(filters.q, 250);
   const debouncedRealm = useDebouncedValue(filters.realm.trim(), 250);
   const debouncedServicegroup = useDebouncedValue(filters.servicegroup.trim(), 250);
@@ -282,19 +285,21 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
           <option value="UNKNOWN">UNKNOWN</option>
           <option value="PENDING">PENDING</option>
         </select>
-        <input
-          aria-label="Filter services by realm"
-          value={filters.realm}
-          onChange={(e) => setFilter('realm', e.target.value)}
+        <FilterCombobox
+          label="Filter services by realm"
           placeholder="Realm…"
-          className="w-32 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none"
+          value={filters.realm}
+          options={filterValues.realms}
+          onChange={(value) => setFilter('realm', value)}
+          className="w-36"
         />
-        <input
-          aria-label="Filter services by servicegroup"
-          value={filters.servicegroup}
-          onChange={(e) => setFilter('servicegroup', e.target.value)}
+        <FilterCombobox
+          label="Filter services by servicegroup"
           placeholder="Servicegroup…"
-          className="w-40 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none"
+          value={filters.servicegroup}
+          options={filterValues.serviceGroups}
+          onChange={(value) => setFilter('servicegroup', value)}
+          className="w-44"
         />
         <label className="flex items-center gap-1.5 text-xs font-medium text-sky-700 dark:text-sky-400">
           <input

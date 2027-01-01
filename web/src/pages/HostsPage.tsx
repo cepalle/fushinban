@@ -23,11 +23,13 @@ import {
   StateBadge,
   StateTypePill,
 } from '../components/StateBadge';
+import { FilterCombobox } from '../components/FilterCombobox';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { useBulkSelection } from '../hooks/useBulkSelection';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
+import { useFilterValues } from '../hooks/useFilterValues';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
@@ -58,6 +60,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const canOperate = Boolean(user && (user.role === 'admin' || user.role === 'operator'));
 
   const { filters, setFilter } = useUrlSyncedFilters(HOSTS_FILTER_SCHEMA);
+  const filterValues = useFilterValues();
   const debouncedQ = useDebouncedValue(filters.q, 250);
   const debouncedRealm = useDebouncedValue(filters.realm.trim(), 250);
   const debouncedHostgroup = useDebouncedValue(filters.hostgroup.trim(), 250);
@@ -279,19 +282,21 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
           <option value="UNREACHABLE">UNREACHABLE</option>
           <option value="PENDING">PENDING</option>
         </select>
-        <input
-          aria-label="Filter hosts by realm"
-          value={filters.realm}
-          onChange={(e) => setFilter('realm', e.target.value)}
+        <FilterCombobox
+          label="Filter hosts by realm"
           placeholder="Realm…"
-          className="w-32 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none"
+          value={filters.realm}
+          options={filterValues.realms}
+          onChange={(value) => setFilter('realm', value)}
+          className="w-36"
         />
-        <input
-          aria-label="Filter hosts by hostgroup"
-          value={filters.hostgroup}
-          onChange={(e) => setFilter('hostgroup', e.target.value)}
+        <FilterCombobox
+          label="Filter hosts by hostgroup"
           placeholder="Hostgroup…"
-          className="w-36 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none"
+          value={filters.hostgroup}
+          options={filterValues.hostGroups}
+          onChange={(value) => setFilter('hostgroup', value)}
+          className="w-44"
         />
         <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400">
           <input

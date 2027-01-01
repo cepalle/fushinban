@@ -587,6 +587,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/impact-graph", s.impactLimiter.Middleware(s.scoped(s.handleImpactGraph)))
 	m.HandleFunc("GET /api/v1/config", s.configReadLimiter.Middleware(s.scoped(s.handleGetConfig)))
 	m.HandleFunc("GET /api/v1/config/contacts", s.configReadLimiter.Middleware(s.scoped(s.handleListConfigContacts)))
+	m.HandleFunc("GET /api/v1/config/filter-values", s.configReadLimiter.Middleware(s.scoped(s.handleConfigFilterValues)))
 	m.HandleFunc("POST /api/v1/config/validate", s.configLimiter.Middleware(s.unscoped(s.handleValidateConfig)))
 	m.HandleFunc("POST /api/v1/config/migrate", s.configLimiter.Middleware(s.unscoped(s.handleMigrateConfig)))
 	m.HandleFunc("POST /api/v1/config/reload", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleReloadConfig)))

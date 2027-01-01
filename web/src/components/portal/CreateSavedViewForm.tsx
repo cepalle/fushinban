@@ -4,6 +4,8 @@ import type React from 'react';
 import { useState } from 'react';
 import { Plus, Star } from 'lucide-react';
 import type { SavedViewKind, ShareAccess, ShareScope } from '../../api/enterprise';
+import { useFilterValues } from '../../hooks/useFilterValues';
+import { FilterCombobox } from '../FilterCombobox';
 import { isSavedViewKind, isShareAccess, isShareScope } from './savedViewHelpers';
 
 export interface CreateSavedViewInput {
@@ -30,6 +32,7 @@ export const CreateSavedViewForm: React.FC<Props> = ({ isPending, onCreate }) =>
   const [kind, setKind] = useState<SavedViewKind>('portal');
   const [team, setTeam] = useState('');
   const [realmFilter, setRealmFilter] = useState('');
+  const filterValues = useFilterValues();
   const [shareScope, setShareScope] = useState<ShareScope>('all');
   const [shareGroupsInput, setShareGroupsInput] = useState('');
   const [shareAccess, setShareAccess] = useState<ShareAccess>('view');
@@ -104,12 +107,13 @@ export const CreateSavedViewForm: React.FC<Props> = ({ isPending, onCreate }) =>
         placeholder="Team / subject"
         className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 text-xs"
       />
-      <input
-        type="text"
-        value={realmFilter}
-        onChange={(e) => setRealmFilter(e.target.value)}
+      <FilterCombobox
+        label="Realm filter (optional)"
         placeholder="Realm filter (optional)"
-        className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 text-xs"
+        value={realmFilter}
+        options={filterValues.realms}
+        onChange={setRealmFilter}
+        className="w-full"
       />
       <button
         type="submit"
