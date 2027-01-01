@@ -2,10 +2,11 @@
 
 import type React from 'react';
 import { CheckCircle2, X, XCircle } from 'lucide-react';
+import { type DisplayText, show, t } from '../i18n/i18n';
 
 export interface ToastNotice {
   kind: 'success' | 'error';
-  message: string;
+  message: DisplayText;
 }
 
 interface Props {
@@ -31,12 +32,12 @@ export const ToastBanner: React.FC<Props> = ({ notice, onDismiss }) => {
         ) : (
           <XCircle className="h-4 w-4 shrink-0" />
         )}
-        <span className="truncate font-medium">{notice.message}</span>
+        <span className="truncate font-medium">{show(notice.message)}</span>
       </div>
       <button
         type="button"
         onClick={onDismiss}
-        aria-label="Dismiss notification"
+        aria-label={t('Dismiss notification')}
         className="rounded p-0.5 hover:bg-black/10 dark:hover:bg-white/10"
       >
         <X className="h-3.5 w-3.5" />

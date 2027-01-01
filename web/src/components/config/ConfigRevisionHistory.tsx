@@ -8,6 +8,7 @@ import { useVirtualList } from '../../hooks/useVirtualList';
 import { computeLineDiff, diffLinePresentation, type DiffLine } from '../../utils/lineDiff';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { Timestamp } from '../Timestamp';
+import { type DisplayText, show, t } from '../../i18n/i18n';
 
 const VirtualizedDiffViewer: React.FC<{ lines: readonly DiffLine[] }> = ({ lines }) => {
   const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
@@ -28,7 +29,7 @@ const VirtualizedDiffViewer: React.FC<{ lines: readonly DiffLine[] }> = ({ lines
   }, [firstChangedIndex, scrollRef, virtualizer]);
 
   if (lines.length === 0) {
-    return <div className="px-3 py-2 text-slate-600 dark:text-slate-400">No line changes detected.</div>;
+    return <div className="px-3 py-2 text-slate-600 dark:text-slate-400">{t('No line changes detected.')}</div>;
   }
 
   return (
@@ -70,8 +71,8 @@ interface Props {
   expandedDiffId: number | null;
   rollingBackId: number | null;
   mutating: boolean;
-  rollbackBanner: string;
-  rollbackError: string;
+  rollbackBanner: DisplayText;
+  rollbackError: DisplayText;
   onSetFilterBySelected: (value: boolean) => void;
   onToggleDiff: (revisionId: number) => void;
   onRequestRollback: (revision: ConfigRevision) => void;
@@ -109,7 +110,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <History className="h-4 w-4 text-indigo-500" aria-hidden="true" />
-          <h3 className="text-sm font-semibold">Revision History ({revisions.length})</h3>
+          <h3 className="text-sm font-semibold">{t('Revision History ({count})', { count: revisions.length })}</h3>
         </div>
         {selectedPath && !creatingNew && (
           <div className="flex rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-[11px]">
@@ -120,7 +121,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
                 !filterRevsBySelected ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
               }`}
             >
-              All Files
+              {t('All Files')}
             </button>
             <button
               type="button"
@@ -141,7 +142,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
           className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-800 dark:text-emerald-300"
         >
           <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{rollbackBanner}</span>
+          <span>{show(rollbackBanner)}</span>
         </div>
       )}
 
@@ -150,13 +151,13 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
           role="alert"
           className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-800 dark:text-rose-300"
         >
-          {rollbackError}
+          {show(rollbackError)}
         </div>
       )}
 
       {!isAdmin ? (
         <div className="py-4 text-center text-xs text-slate-600 dark:text-slate-400">
-          Administrator access is required to browse full configuration revision history.
+          {t('Administrator access is required to browse full configuration revision history.')}
         </div>
       ) : (
         <QueryStateGuard
@@ -165,15 +166,14 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
           isError={isError}
           error={error}
           hasData={revisions.length > 0}
-          loadingLabel="Loading revision history…"
-          title="Failed to load revision history"
+          loadingLabel={t('Loading revision history…')}
+          title={t('Failed to load revision history')}
           errorTestId="revisions-error-banner"
           onRetry={onRetry}
         >
           {revisions.length === 0 ? (
             <div className="py-6 text-center text-xs text-slate-600 dark:text-slate-400">
-              No configuration revisions recorded yet. Save an edit above to create the first
-              revision.
+              {t('No configuration revisions recorded yet. Save an edit above to create the first revision.')}
             </div>
           ) : (
             <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
@@ -195,13 +195,13 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
                           {rev.path}
                         </span>
                         <span className="text-slate-700 dark:text-slate-200">
-                          {rev.message || 'Config edit'}
+                          {rev.message || t('Config edit')}
                         </span>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                          by {rev.author} · {rev.sha256.slice(0, 8)} ·{' '}
+                          {t('by {name}', { name: rev.author })} · {rev.sha256.slice(0, 8)} ·{' '}
                           <Timestamp value={rev.created_at} />
                         </span>
                         <button
@@ -215,7 +215,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
                           ) : (
                             <ChevronRight className="h-3 w-3" aria-hidden="true" />
                           )}
-                          Diff
+                          {t('Diff')}
                         </button>
                         <button
                           type="button"
@@ -224,7 +224,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
                           className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
                         >
                           <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                          {rollingBackId === rev.id ? 'Rolling back…' : 'Rollback'}
+                          {rollingBackId === rev.id ? t('Rolling back…') : t('Rollback')}
                         </button>
                       </div>
                     </div>

@@ -4,19 +4,20 @@ import type React from 'react';
 import { Link } from 'react-router-dom';
 import type { ConfigHostGroup, ConfigServiceGroup } from '../../../api/types';
 import { VirtualConfigTable } from '../VirtualConfigTable';
+import { t } from '../../../i18n/i18n';
 
 export const HostGroupsTab: React.FC<{ items: ConfigHostGroup[] }> = ({ items }) => (
   <VirtualConfigTable
     items={items}
     colWidths={['w-[20%]', 'w-[20%]', 'w-[40%]', 'w-[20%]']}
-    emptyText="No hostgroups match the current filter."
+    emptyText={t('No hostgroups match the current filter.')}
     estimateSize={48}
     headers={
       <tr>
-        <th className="px-4 py-2.5">Hostgroup</th>
-        <th className="px-4 py-2.5">Alias</th>
-        <th className="px-4 py-2.5">Members</th>
-        <th className="px-4 py-2.5">Sub-Groups</th>
+        <th className="px-4 py-2.5">{t('Hostgroup')}</th>
+        <th className="px-4 py-2.5">{t('Alias')}</th>
+        <th className="px-4 py-2.5">{t('Members')}</th>
+        <th className="px-4 py-2.5">{t('Sub-Groups')}</th>
       </tr>
     }
     renderRow={(g) => (
@@ -32,10 +33,10 @@ export const HostGroupsTab: React.FC<{ items: ConfigHostGroup[] }> = ({ items })
             {g.name}
           </Link>
         </td>
-        <td data-label="Alias" className="px-4 py-2.5 truncate text-slate-600 dark:text-slate-400">
+        <td data-label={t('Alias')} className="px-4 py-2.5 truncate text-slate-600 dark:text-slate-400">
           {g.alias || '—'}
         </td>
-        <td data-label="Members" className="px-4 py-2.5">
+        <td data-label={t('Members')} className="px-4 py-2.5">
           {g.members && g.members.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {g.members.map((m) => (
@@ -52,7 +53,7 @@ export const HostGroupsTab: React.FC<{ items: ConfigHostGroup[] }> = ({ items })
             <span className="text-slate-600 dark:text-slate-400">—</span>
           )}
         </td>
-        <td data-label="Sub-Groups" className="px-4 py-2.5">
+        <td data-label={t('Sub-Groups')} className="px-4 py-2.5">
           {g.hostgroup_members && g.hostgroup_members.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {g.hostgroup_members.map((sub) => (
@@ -78,14 +79,14 @@ export const ServiceGroupsTab: React.FC<{ items: ConfigServiceGroup[] }> = ({ it
   <VirtualConfigTable
     items={items}
     colWidths={['w-[20%]', 'w-[20%]', 'w-[40%]', 'w-[20%]']}
-    emptyText="No servicegroups match the current filter."
+    emptyText={t('No servicegroups match the current filter.')}
     estimateSize={48}
     headers={
       <tr>
-        <th className="px-4 py-2.5">Servicegroup</th>
-        <th className="px-4 py-2.5">Alias</th>
-        <th className="px-4 py-2.5">Members</th>
-        <th className="px-4 py-2.5">Sub-Groups</th>
+        <th className="px-4 py-2.5">{t('Servicegroup')}</th>
+        <th className="px-4 py-2.5">{t('Alias')}</th>
+        <th className="px-4 py-2.5">{t('Members')}</th>
+        <th className="px-4 py-2.5">{t('Sub-Groups')}</th>
       </tr>
     }
     renderRow={(g) => (
@@ -101,10 +102,10 @@ export const ServiceGroupsTab: React.FC<{ items: ConfigServiceGroup[] }> = ({ it
             {g.name}
           </Link>
         </td>
-        <td data-label="Alias" className="px-4 py-2.5 truncate text-slate-600 dark:text-slate-400">
+        <td data-label={t('Alias')} className="px-4 py-2.5 truncate text-slate-600 dark:text-slate-400">
           {g.alias || '—'}
         </td>
-        <td data-label="Members" className="px-4 py-2.5">
+        <td data-label={t('Members')} className="px-4 py-2.5">
           {g.members && g.members.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {g.members.map((m) => (
@@ -121,7 +122,7 @@ export const ServiceGroupsTab: React.FC<{ items: ConfigServiceGroup[] }> = ({ it
             <span className="text-slate-600 dark:text-slate-400">—</span>
           )}
         </td>
-        <td data-label="Sub-Groups" className="px-4 py-2.5">
+        <td data-label={t('Sub-Groups')} className="px-4 py-2.5">
           {g.servicegroup_members && g.servicegroup_members.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {g.servicegroup_members.map((sub) => (

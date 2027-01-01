@@ -6,6 +6,7 @@ import { enterpriseApi } from '../../../api/enterprise';
 import { queryKeys } from '../../../api/queryKeys';
 import { useFallbackRefetchInterval } from '../../../api/sse';
 import { QueryStateGuard } from '../../QueryStateGuard';
+import { t } from '../../../i18n/i18n';
 
 export const SLASummaryWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
   const win = typeof config.window === 'string' ? config.window : '';
@@ -23,8 +24,8 @@ export const SLASummaryWidget: React.FC<{ config: Record<string, unknown> }> = (
       isError={q.isError}
       error={q.error}
       hasData={q.data !== undefined}
-      loadingLabel="Evaluating SLAs…"
-      title="Unable to load SLA summary"
+      loadingLabel={t('Evaluating SLAs…')}
+      title={t('Unable to load SLA summary')}
       onRetry={() => void q.refetch()}
     >
       {q.data && (
@@ -32,15 +33,15 @@ export const SLASummaryWidget: React.FC<{ config: Record<string, unknown> }> = (
           <div className="grid grid-cols-3 gap-2 font-mono text-center">
             <div className="rounded-lg bg-emerald-500/10 py-1.5 text-emerald-800 dark:text-emerald-400">
               <div className="font-bold">{q.data.summary.met}</div>
-              <div className="text-[10px]">Met</div>
+              <div className="text-[10px]">{t('Met')}</div>
             </div>
             <div className="rounded-lg bg-amber-500/10 py-1.5 text-amber-800 dark:text-amber-400">
               <div className="font-bold">{q.data.summary.warning}</div>
-              <div className="text-[10px]">At Risk</div>
+              <div className="text-[10px]">{t('At Risk')}</div>
             </div>
             <div className="rounded-lg bg-rose-500/10 py-1.5 text-rose-800 dark:text-rose-400">
               <div className="font-bold">{q.data.summary.breached}</div>
-              <div className="text-[10px]">Breached</div>
+              <div className="text-[10px]">{t('Breached')}</div>
             </div>
           </div>
           {q.data.items.slice(0, 4).map((it) => (

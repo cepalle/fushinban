@@ -10,6 +10,8 @@ import {
   findNearestPointIndex,
 } from '../utils/chartGeometry';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
+import { Trans } from '../i18n/Trans';
+import { msg, t } from '../i18n/i18n';
 
 interface Props {
   points: PerfdataPoint[];
@@ -46,7 +48,12 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
   if (!plot || points.length === 0) {
     return (
       <div className="flex h-44 items-center justify-center rounded-xl border border-dashed border-slate-300 dark:border-slate-800 text-sm text-slate-600 dark:text-slate-400">
-        Waiting for perfdata samples for <span className="ml-1 font-mono">{metric || 'metric'}</span>…
+        <Trans
+          message={msg('Waiting for perfdata samples for {metric}…')}
+          values={{
+            metric: <span className="mx-1 font-mono">{metric || t('metric')}</span>,
+          }}
+        />
       </div>
     );
   }
@@ -78,27 +85,27 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
           <span className="font-mono text-slate-800 dark:text-slate-200 font-semibold">{metric}</span>
           {plot.hasBand && (
             <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300">
-              hourly min/max band
+              {t('hourly min/max band')}
             </span>
           )}
         </div>
         <div className="flex items-center gap-4 tabular-nums">
           <span>
-            last:{' '}
+            {t('last:')}{' '}
             <strong className="text-sky-700 dark:text-sky-400">
               {plot.last.toFixed(2)}
               {plot.uom}
             </strong>
           </span>
           <span>
-            avg:{' '}
+            {t('avg:')}{' '}
             <strong>
               {plot.avg.toFixed(2)}
               {plot.uom}
             </strong>
           </span>
           <span>
-            max:{' '}
+            {t('max:')}{' '}
             <strong>
               {plot.max.toFixed(2)}
               {plot.uom}
@@ -112,7 +119,7 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
           viewBox={`0 0 ${width} ${height}`}
           className="w-full h-auto"
           role="img"
-          aria-label={`Performance chart for ${metric}`}
+          aria-label={t('Performance chart for {metric}', { metric })}
           onMouseLeave={() => setHoverIdx(null)}
         >
           <defs>
@@ -241,8 +248,7 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
             </div>
             {hoverPoint.min != null && hoverPoint.max != null && (
               <div className="text-[10px] text-indigo-300 tabular-nums">
-                min {hoverPoint.min.toFixed(2)} · max {hoverPoint.max.toFixed(2)}
-                {plot.uom}
+                {t('min {min} · max {max}{uom}', { min: hoverPoint.min.toFixed(2), max: hoverPoint.max.toFixed(2), uom: plot.uom })}
               </div>
             )}
           </div>

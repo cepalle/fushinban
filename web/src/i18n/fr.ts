@@ -1,0 +1,1593 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import type { Catalog } from './i18n';
+
+/**
+ * French catalog: the English message, then its translation, under the first file that uses it.
+ * `catalog.test.ts` fails when a message is missing, unused, or has lost one of its {values}.
+ *
+ * Vocabulary: acknowledge = acquitter, check = contrôle, downtime = maintenance (absence for a
+ * contact), draft = brouillon, root problem = problème racine, realm = realm.
+ */
+export const fr = {
+  // App.tsx
+  'Loading view…': 'Chargement de la vue…',
+  'API temporarily unavailable': 'API momentanément indisponible',
+  'Reconnecting to the Fushinban Broker. Your session will resume automatically as soon as the API responds.':
+    'Reconnexion au Broker Fushinban. Votre session reprendra d’elle-même dès que l’API répondra.',
+  'Reconnecting…': 'Reconnexion…',
+  'Retry now': 'Réessayer maintenant',
+  'Restoring session…': 'Reprise de la session…',
+  'Fushinban Console Error': 'Erreur de la console Fushinban',
+
+  // api/requestTimeout.ts
+  'The server did not answer within {seconds} s. The action may have been carried out: check before you try again.':
+    'Le serveur n’a pas répondu en {seconds} s. L’action a peut-être été effectuée : vérifiez avant de réessayer.',
+  'The server did not answer within {seconds} s.': 'Le serveur n’a pas répondu en {seconds} s.',
+
+  // components/BulkActionBar.tsx
+  '{count} {objectLabel} selected': '{count} {objectLabel} sélectionné(s)',
+  'Bulk Recheck': 'Recontrôler',
+  'None of the selected objects has a problem': 'Aucun des objets sélectionnés n’a de problème',
+  'Bulk Ack': 'Acquitter',
+  'Bulk Downtime': 'Mettre en maintenance',
+  Clear: 'Désélectionner',
+
+  // components/BulkActionModal.tsx
+  'Bulk Acknowledge': 'Acquitter la sélection',
+  'Bulk Schedule Downtime': 'Planifier une maintenance pour la sélection',
+  '{count} selected {objectLabel}': '{count} {objectLabel} sélectionné(s)',
+  'Bulk downtime duration': 'Durée de la maintenance de la sélection',
+  Note: 'Note',
+  'Reason or ticket reference...': 'Raison ou numéro de ticket…',
+  '{count} selected {objectLabel} already acknowledged.':
+    '{count} {objectLabel} de la sélection déjà acquitté(s).',
+  '{count} selected {objectLabel} already acknowledged will be left as they are.':
+    '{count} {objectLabel} de la sélection déjà acquitté(s) : rien ne changera pour eux.',
+  'Acknowledge them again (notifies their contacts again)':
+    'Les acquitter de nouveau (prévient encore leurs contacts)',
+  'Acknowledge them again': 'Les acquitter de nouveau',
+  '{count} selected {objectLabel} without any problem will be skipped.':
+    '{count} {objectLabel} de la sélection sans problème seront ignoré(s).',
+  Cancel: 'Annuler',
+  'Applying…': 'Application…',
+  'Apply to {count}': 'Appliquer à {count}',
+
+  // components/CommandModals.tsx
+  'Acknowledge Problem': 'Acquitter le problème',
+  'Schedule Downtime': 'Planifier une maintenance',
+  'Add Operator Comment': 'Ajouter un commentaire',
+  'Send Custom Notification': 'Envoyer une notification',
+  'Submit Passive Check Result': 'Envoyer un résultat passif',
+  'Command failed': 'Échec de la commande',
+  'Already acknowledged by {author}.': 'Déjà acquitté par {author}.',
+  'Already acknowledged.': 'Déjà acquitté.',
+  'The contacts will be notified again.': 'Les contacts seront prévenus de nouveau.',
+  'The contacts will not be notified again.': 'Les contacts ne seront pas prévenus de nouveau.',
+  'Exit State': 'État de sortie',
+  Output: 'Sortie',
+  'Perfdata (optional)': 'Données de performance (facultatif)',
+  Comment: 'Commentaire',
+  'Broadcast (all contacts)': 'Diffuser (tous les contacts)',
+  'Forced (ignore downtime/period)': 'Forcer (ignorer maintenances et périodes)',
+  Persistent: 'Persistant',
+  'Sending…': 'Envoi…',
+  Submit: 'Envoyer',
+
+  // components/ConfigFileEditor.tsx
+  'Failed to save configuration file': 'Impossible d’enregistrer le fichier de configuration',
+  'Failed to delete file': 'Impossible de supprimer le fichier',
+  'Rollback failed for revision #{id}': 'Impossible de revenir à la révision nº {id}',
+  'Config File Editor and Revisions': 'Éditeur de configuration et révisions',
+  'Config File Editor & Revisions': 'Éditeur de configuration et révisions',
+  'Edit live Arbiter .cfg files with optimistic locking, atomic validation, hot reload, line-diff history, and 1-click rollback.':
+    'Modifiez les fichiers .cfg en service : verrou contre les écritures simultanées, validation, rechargement à chaud, historique et retour arrière en un clic.',
+  'Refresh Files': 'Actualiser les fichiers',
+  'New .cfg File': 'Nouveau fichier .cfg',
+
+  // components/ErrorBoundary.tsx
+  'Something went wrong in this view': 'Cette vue a rencontré un problème',
+  'An unexpected rendering error occurred. You can retry rendering this view or reload the console.':
+    'Une erreur d’affichage est survenue. Réessayez, ou rechargez la console.',
+  'Try Again': 'Réessayer',
+  'Reload Console': 'Recharger la console',
+
+  // components/ExtInfoCard.tsx
+  'Extended Info & Runbooks': 'Informations et procédures',
+  'coords: {coords}': 'coordonnées : {coords}',
+  'Notes / Runbook': 'Notes et procédure',
+
+  // components/FilterCombobox.tsx
+  '"{value}" is not in the configuration': '« {value} » n’est pas dans la configuration',
+
+  // components/GlobalSearchModal.tsx
+  'Host search failed': 'Échec de la recherche d’hôtes',
+  'Service search failed': 'Échec de la recherche de services',
+  'Global quick search': 'Recherche rapide',
+  'Search pages, hosts, and services': 'Chercher une page, un hôte ou un service',
+  'Jump to page, host, or service…': 'Aller à une page, un hôte ou un service…',
+  'Searching…': 'Recherche…',
+  'Close global search': 'Fermer la recherche',
+  'Live object search failed: {error}': 'Échec de la recherche d’objets : {error}',
+  'Quick search results': 'Résultats de la recherche rapide',
+  'No pages, hosts, or services matching "{query}".':
+    'Aucune page, aucun hôte ni service pour « {query} ».',
+  'Type to search pages, hosts, and services.':
+    'Tapez pour chercher une page, un hôte ou un service.',
+  '↑↓ navigate · Enter open · Esc close': '↑↓ parcourir · Entrée ouvrir · Échap fermer',
+
+  // components/ImpactGraph.tsx
+  'Showing top {shown} of {total} cluster nodes (root problems and impacts prioritized). Set a {root} node filter to focus on a specific subgraph.':
+    '{shown} nœuds affichés sur {total} (problèmes racines et impacts d’abord). Filtrez par {root} pour voir un sous-graphe précis.',
+  Root: 'racine',
+  'Causal impact dependency graph with {nodes} nodes and {edges} edges. Drag to pan, scroll to zoom, click a node to inspect, or open the Accessible Node List for keyboard navigation.':
+    'Graphe d’impact de {nodes} nœuds et {edges} liens. Glissez pour vous déplacer, utilisez la molette pour zoomer, cliquez sur un nœud pour l’ouvrir, ou ouvrez la liste accessible des nœuds au clavier.',
+  'Click node to open details': 'Cliquez sur le nœud pour ouvrir sa fiche',
+
+  // components/LanguageSelect.tsx
+  Language: 'Langue',
+
+  // components/Layout.tsx
+  CONNECTING: 'CONNEXION',
+  'LIVE SSE': 'EN DIRECT SSE',
+  RECONNECTING: 'RECONNEXION',
+  DISCONNECTED: 'DÉCONNECTÉ',
+  'SIGNED OUT': 'SESSION EXPIRÉE',
+  '{count} unhandled': '{count} non traité(s)',
+  'API unreachable': 'API injoignable',
+  'Storage Connected': 'Stockage connecté',
+  '6-Daemon Monitoring': 'Supervision à 6 démons',
+  'Close navigation menu': 'Fermer le menu',
+  'Nagios Classic UI': 'Interface Nagios classique',
+  'About Fushinban': 'À propos de Fushinban',
+  'Skip to content': 'Aller au contenu',
+  Sidebar: 'Barre latérale',
+  'Navigation menu': 'Menu',
+  'Close navigation backdrop': 'Fermer le menu',
+  'Open navigation menu': 'Ouvrir le menu',
+  'Search… Ctrl+K (open global quick search)': 'Chercher… Ctrl+K (ouvre la recherche rapide)',
+  'Quick search (Ctrl+K or /)': 'Recherche rapide (Ctrl+K ou /)',
+  'Search…': 'Chercher…',
+  'Date format': 'Format de date',
+  'Nagios date_format': 'date_format de Nagios',
+  'Switch to light theme': 'Passer au thème clair',
+  'Switch to dark theme': 'Passer au thème sombre',
+  'Toggle theme': 'Changer de thème',
+  'Sign out': 'Se déconnecter',
+  'Close about dialog': 'Fermer la fenêtre À propos',
+  'Distributed 6-daemon monitoring platform written in Go with root-cause business impact analysis, live SSE telemetry, pure-Go checks, and drop-in legacy compatibility.':
+    'Supervision distribuée en 6 démons, écrite en Go : analyse des causes et de l’impact métier, données en direct (SSE), contrôles en Go pur et compatibilité avec l’existant.',
+  'Nagios 3/4 & Shinken 2.x Compatibility': 'Compatibilité Nagios 3/4 et Shinken 2.x',
+  'Direct {extension} drop-in loading with legacy auto-converter':
+    'Chargement direct des {extension}, avec conversion des anciens formats',
+  'Nested host/service/contact groups, globs, wildcards, and timeperiods':
+    'Groupes d’hôtes, de services et de contacts imbriqués, jokers et périodes',
+  'Standard & on-demand macros plus Nagios range thresholds':
+    'Macros standard et à la demande, seuils en intervalles Nagios',
+  '{count} {pipe} external commands & raw command pipe':
+    '{count} commandes externes {pipe} et tube de commandes',
+  'Nagios 4.6 HTML & JSON CGIs under {path} with {file}':
+    'CGI HTML et JSON de Nagios 4.6 sous {path}, avec {file}',
+  'NSCA v3 passive intake, NRPE v2–v4 probes, SNMP traps, and Livestatus LQL queries':
+    'Résultats passifs NSCA v3, sondes NRPE v2 à v4, traps SNMP et requêtes Livestatus LQL',
+  Close: 'Fermer',
+
+  // components/LegacyConfigImporter.tsx
+  'Migration failed': 'Échec de la conversion',
+  '{name}: only .cfg files are supported': '{name} : seuls les fichiers .cfg sont acceptés',
+  '{name}: exceeds 4 MB upload limit': '{name} : dépasse la limite de 4 Mo',
+  '{name}: failed to read file ({error})': '{name} : lecture impossible ({error})',
+  'read error': 'erreur de lecture',
+  'Legacy Config Importer and Auto-Converter': 'Import et conversion d’une ancienne configuration',
+  'Legacy Shinken 2.x / Nagios Auto-Converter & Importer':
+    'Import et conversion Shinken 2.x ou Nagios',
+  'Drop existing client {extension} files (Shinken 2.x or Nagios 3/4): Fushinban supports them natively and auto-converts {interval}, {criticity}, host-template services, {duplicate}, legacy modules, and standard Nagios plugins into pure-Go {builtin} checks.':
+    'Déposez vos fichiers {extension} existants (Shinken 2.x ou Nagios 3/4) : Fushinban les lit tels quels et convertit {interval}, {criticity}, les services portés par un modèle d’hôte, {duplicate}, les anciens modules et les plugins Nagios courants en contrôles {builtin} en Go pur.',
+  'Upload legacy cfg files': 'Envoyer d’anciens fichiers cfg',
+  'Upload .cfg Files': 'Envoyer des .cfg',
+  'Load Shinken 2.x Sample': 'Charger un exemple Shinken 2.x',
+  'Uploaded bundle ({count} file):': 'Envoi ({count} fichier) :',
+  'Uploaded bundle ({count} files):': 'Envoi ({count} fichiers) :',
+  'Remove {name}': 'Retirer {name}',
+  'Legacy Shinken / Nagios Configuration Input': 'Ancienne configuration Shinken ou Nagios',
+  'Legacy configuration input': 'Ancienne configuration',
+  'Paste legacy Nagios/Shinken .cfg or upload multiple .cfg files above...':
+    'Collez un .cfg Nagios ou Shinken, ou envoyez plusieurs fichiers ci-dessus…',
+  'Auto-convert standard Nagios plugins to pure-Go':
+    'Convertir les plugins Nagios courants en Go pur',
+  'Analyze & Convert': 'Analyser et convertir',
+  'Conversion Report & Canonical Fushinban Output': 'Rapport de conversion et résultat Fushinban',
+  'Download .cfg': 'Télécharger le .cfg',
+  'Click {button} to inspect automatic directives, module mappings, and pure-Go plugin rewrites.':
+    'Cliquez sur {button} pour voir les directives ajoutées, les modules remplacés et les plugins réécrits.',
+  'Source: {format}': 'Source : {format}',
+  '{count} conversions': '{count} conversions',
+  '{count} warning(s)': '{count} avertissement(s)',
+  Valid: 'Valide',
+  'Import target path': 'Chemin du fichier importé',
+  'Import into Live Arbiter': 'Importer dans l’Arbiter',
+
+  // components/ListCardControls.tsx
+  'Business impact': 'Impact métier',
+  State: 'État',
+  'Sort by': 'Trier par',
+  'Select all': 'Tout sélectionner',
+
+  // components/ModalDialog.tsx
+  'Close modal': 'Fermer',
+
+  // components/ObjectAnnotationsSection.tsx
+  'Action failed': 'Échec de l’action',
+  'Active Acknowledgements ({count})': 'Acquittements en cours ({count})',
+  'Remove Ack': 'Retirer l’acquittement',
+  'Acknowledged (no detailed entry recorded).': 'Acquitté (sans détail enregistré).',
+  'No active acknowledgements.': 'Aucun acquittement en cours.',
+  sticky: 'tenace',
+  persistent: 'persistant',
+  Acknowledged: 'Acquitté',
+  'Downtimes ({count})': 'Maintenances ({count})',
+  'No active or scheduled downtimes.': 'Aucune maintenance en cours ou prévue.',
+  'Cancel Downtime': 'Annuler la maintenance',
+  'Scheduled maintenance': 'Maintenance prévue',
+  'Comments ({count})': 'Commentaires ({count})',
+  'No operator comments yet.': 'Aucun commentaire.',
+  'Delete Comment': 'Supprimer le commentaire',
+
+  // components/PaginationBar.tsx
+  items: 'éléments',
+  '{count} total': '{count} au total',
+  'Showing {count} {label} · page {page}': '{count} {label} affichés · page {page}',
+  'Updating…': 'Mise à jour…',
+  'Load More': 'Charger la suite',
+  'Previous page': 'Page précédente',
+  Previous: 'Précédente',
+  'Next page': 'Page suivante',
+  Next: 'Suivante',
+
+  // components/PerfdataChart.tsx
+  'Waiting for perfdata samples for {metric}…': 'En attente de données pour {metric}…',
+  metric: 'la métrique',
+  'hourly min/max band': 'min. et max. par heure',
+  'last:': 'dernier :',
+  'avg:': 'moy. :',
+  'max:': 'max. :',
+  'Performance chart for {metric}': 'Graphique de performance de {metric}',
+  'min {min} · max {max}{uom}': 'min {min} · max {max}{uom}',
+
+  // components/QueryStateGuard.tsx
+  'It may have been renamed or removed from the configuration.':
+    'Il a peut-être été renommé ou retiré de la configuration.',
+  'The API answered but refused this request: correct it, then try again.':
+    'L’API a répondu mais refuse cette demande : corrigez-la, puis réessayez.',
+  'Live cluster health cannot be confirmed until the Broker API recovers.':
+    'L’état réel du cluster reste inconnu tant que l’API du Broker ne répond pas.',
+  'API request failed ({status})': 'Échec de la requête à l’API ({status})',
+  error: 'erreur',
+  'Upstream monitoring API returned an error.': 'L’API de supervision a renvoyé une erreur.',
+  'Monitoring API unavailable': 'API de supervision indisponible',
+  'Unable to retrieve live cluster state from Broker API.':
+    'Impossible d’obtenir l’état du cluster auprès de l’API du Broker.',
+  'Loading telemetry…': 'Chargement des données…',
+  'Degraded refresh:': 'Actualisation impossible :',
+  '{error} — showing last known snapshot.': '{error} — dernières données connues affichées.',
+
+  // components/RuntimeControlsStrip.tsx
+  'Failed to toggle {feature}': 'Impossible de changer {feature}',
+  'Checks Enabled': 'Contrôles activés',
+  'Checks Disabled': 'Contrôles désactivés',
+  'Notifications Enabled': 'Notifications activées',
+  'Notifications Disabled': 'Notifications désactivées',
+  'Passive Enabled': 'Résultats passifs acceptés',
+  'Passive Disabled': 'Résultats passifs refusés',
+  'Event Handler Enabled': 'Gestionnaire d’événements activé',
+  'Event Handler Disabled': 'Gestionnaire d’événements désactivé',
+  'Flap:': 'Instabilité :',
+  On: 'Oui',
+  Off: 'Non',
+  'Event Handler': 'Gestionnaire d’événements',
+  active: 'actif',
+  disabled: 'désactivé',
+  'Active Modulations': 'Modulations en cours',
+
+  // components/SavedFiltersMenu.tsx
+  'Saved filters': 'Filtres enregistrés',
+  'Loading…': 'Chargement…',
+  'No saved filters for this list yet.': 'Aucun filtre enregistré pour cette liste.',
+  'Name for the current filters': 'Nom des filtres actuels',
+  Replace: 'Remplacer',
+  Save: 'Enregistrer',
+  'Share with everyone': 'Partager avec tout le monde',
+  'Filter or sort the list, then come back here to save it.':
+    'Filtrez ou triez la liste, puis revenez l’enregistrer ici.',
+  'Saved filters are not available': 'Filtres enregistrés indisponibles',
+
+  // components/SidebarNav.tsx
+  'Primary navigation': 'Navigation principale',
+
+  // components/SortableHeader.tsx
+  'Sorted: {order}': 'Trié : {order}',
+  'Sort: {order}': 'Trier : {order}',
+
+  // components/StateBadge.tsx
+  'Effective BI {value} (escalated from {base})': 'Impact réel {value} (relevé depuis {base})',
+  'Business Impact {value}/5': 'Impact métier {value}/5',
+
+  // components/Timestamp.tsx
+  'Since {date}': 'Depuis le {date}',
+
+  // components/ToastBanner.tsx
+  'Dismiss notification': 'Fermer le message',
+
+  // components/WallModeButton.tsx
+  'Exit Wall Mode': 'Quitter le mode mural',
+  'Wall Mode': 'Mode mural',
+
+  // components/commands/AckOptionsFields.tsx
+  Sticky: 'Jusqu’au retour à la normale',
+  'Notify contacts': 'Prévenir les contacts',
+  'Expire at (optional, uses ACKNOWLEDGE_*_EXPIRE)':
+    'Expire le (facultatif, utilise ACKNOWLEDGE_*_EXPIRE)',
+
+  // components/commands/DowntimeWindowFields.tsx
+  'Downtime duration': 'Durée de la maintenance',
+  'Start Time': 'Début',
+  'End Time': 'Fin',
+  Duration: 'Durée',
+
+  // components/commands/commandModalMachine.ts
+  Custom: 'Personnalisé',
+  'No command modal is active.': 'Aucune commande n’est ouverte.',
+  'Comment text is required.': 'Le commentaire est obligatoire.',
+  'Comment is required for custom notifications.':
+    'Le commentaire est obligatoire pour une notification.',
+  'Output is required for passive check results.':
+    'La sortie est obligatoire pour un résultat passif.',
+
+  // components/config/ConfigCodeEditor.tsx
+  'New .cfg File Path': 'Chemin du nouveau fichier .cfg',
+  'Select a .cfg file': 'Choisissez un fichier .cfg',
+  'Unsaved changes': 'Modifications non enregistrées',
+  'updated {date}': 'modifié le {date}',
+  'Deleting…': 'Suppression…',
+  'Confirm Delete': 'Confirmer la suppression',
+  'Delete File': 'Supprimer le fichier',
+  'Config file content': 'Contenu du fichier de configuration',
+  'Loading file content…': 'Chargement du fichier…',
+  'Select a file on the left or click New .cfg File.':
+    'Choisissez un fichier à gauche ou cliquez sur Nouveau fichier .cfg.',
+  'Keyboard: press {tab} to insert 2 spaces, or {escape} to exit the editor.':
+    'Clavier : {tab} insère 2 espaces, {escape} quitte l’éditeur.',
+  'Commit Message': 'Message de modification',
+  'Describe this configuration change…': 'Décrivez cette modification…',
+  'Validating & Reloading…': 'Validation et rechargement…',
+  'Save & Hot Reload': 'Enregistrer et recharger',
+  'Admin or delegated config editor role required to save changes.':
+    'Il faut être administrateur ou éditeur délégué pour enregistrer.',
+  'Discard unsaved changes': 'Abandonner les modifications',
+  'You have unsaved changes. Discard them and {pendingIntent}?':
+    'Des modifications ne sont pas enregistrées. Les abandonner et {pendingIntent} ?',
+  'Discard & Continue': 'Abandonner et continuer',
+  'Keep Editing': 'Continuer l’édition',
+  'Concurrent modification conflict detected': 'Le fichier a été modifié par quelqu’un d’autre',
+  'Arbiter rejected configuration change': 'L’Arbiter a refusé la modification',
+  'Reload Latest Version': 'Recharger la dernière version',
+
+  // components/config/ConfigFileListSidebar.tsx
+  'Managed Files ({count})': 'Fichiers gérés ({count})',
+  'Administrator or delegated config editor access required to inspect or edit config files.':
+    'Il faut être administrateur ou éditeur délégué pour voir ou modifier les fichiers de configuration.',
+  'Loading .cfg files…': 'Chargement des fichiers .cfg…',
+  'Unable to load config files': 'Impossible de charger les fichiers de configuration',
+  'No editable .cfg files found.': 'Aucun fichier .cfg modifiable.',
+
+  // components/config/ConfigRevisionHistory.tsx
+  'No line changes detected.': 'Aucune ligne modifiée.',
+  'Revision History ({count})': 'Historique des révisions ({count})',
+  'All Files': 'Tous les fichiers',
+  'Administrator access is required to browse full configuration revision history.':
+    'Il faut être administrateur pour parcourir tout l’historique de la configuration.',
+  'Loading revision history…': 'Chargement de l’historique des révisions…',
+  'Failed to load revision history': 'Impossible de charger l’historique des révisions',
+  'No configuration revisions recorded yet. Save an edit above to create the first revision.':
+    'Aucune révision pour l’instant. Enregistrez une modification ci-dessus pour créer la première.',
+  'Config edit': 'Modification',
+  'by {name}': 'par {name}',
+  Diff: 'Différences',
+  'Rolling back…': 'Retour en arrière…',
+  Rollback: 'Revenir à cette version',
+
+  // components/config/ConfigTabs.ts
+  Sun: 'dim.',
+  Mon: 'lun.',
+  Tue: 'mar.',
+  Wed: 'mer.',
+  Thu: 'jeu.',
+  Fri: 'ven.',
+  Sat: 'sam.',
+
+  // components/config/DraftWorkbench.tsx
+  applied: 'appliqué',
+  'Apply & Reload': 'Appliquer et recharger',
+  'pending review': 'à valider',
+  'Approve & Apply': 'Approuver et appliquer',
+  discarded: 'abandonné',
+  draft: 'brouillon',
+  'Draft validated cleanly against the live configuration.':
+    'Brouillon valide avec la configuration en place.',
+  'Validation failed with {count} error(s).': 'Validation refusée : {count} erreur(s).',
+  'Validation failed': 'Validation refusée',
+  'Draft "{title}" submitted for admin review.':
+    'Brouillon « {title} » soumis à un administrateur.',
+  'Submit failed': 'Échec de l’envoi',
+  'Applied "{title}" ({paths}) and reloaded Arbiter.':
+    '« {title} » ({paths}) appliqué et Arbiter rechargé.',
+  'Apply failed': 'Échec de l’application',
+  'Draft removed.': 'Brouillon supprimé.',
+  'Failed to delete draft': 'Impossible de supprimer le brouillon',
+  'Administrator or delegated config editor access is required to manage configuration drafts.':
+    'Il faut être administrateur ou éditeur délégué pour gérer les brouillons de configuration.',
+  'Loading configuration drafts…': 'Chargement des brouillons…',
+  'Unable to load configuration drafts': 'Impossible de charger les brouillons',
+  'No staged change drafts yet. Use the Object Forms tab, Business Indicators builder, or Scheduled Collectors to stage changes.':
+    'Aucun brouillon pour l’instant. Préparez des modifications depuis l’onglet Formulaires, les indicateurs métier ou les collecteurs planifiés.',
+  'author: {name}': 'auteur : {name}',
+  '{count} file(s)': '{count} fichier(s)',
+  'reviewed by {name}': 'relu par {name}',
+  Validate: 'Valider',
+  'Submit for Review': 'Soumettre à validation',
+  'Awaiting admin approval': 'En attente d’un administrateur',
+  'Delete draft {title}': 'Supprimer le brouillon {title}',
+  'Validation passed': 'Validation réussie',
+
+  // components/config/ObjectBrowser.tsx
+  Hosts: 'Hôtes',
+  Services: 'Services',
+  Hostgroups: 'Groupes d’hôtes',
+  Servicegroups: 'Groupes de services',
+  Commands: 'Commandes',
+  TimePeriods: 'Périodes',
+  Contacts: 'Contacts',
+  'Notification Ways': 'Modes de notification',
+  Triggers: 'Déclencheurs',
+  Modulations: 'Modulations',
+  'Discovery Rules': 'Règles de découverte',
+  Realms: 'Realms',
+  'Dependencies & Escalations': 'Dépendances et escalades',
+  'Compiled Object Browser': 'Objets compilés',
+  'Inspect compiled Nagios/Shinken definitions active in the Arbiter snapshot.':
+    'Définitions Nagios/Shinken compilées et en service dans l’Arbiter.',
+  'Filter compiled objects': 'Filtrer les objets compilés',
+  'Filter compiled objects…': 'Filtrer les objets compilés…',
+  'Compiled object categories': 'Catégories d’objets compilés',
+
+  // components/config/ObjectFormEditor.tsx
+  'Render preview failed': 'Échec de l’aperçu',
+  'Failed to stage draft': 'Impossible de créer le brouillon',
+  'Object not found': 'Objet introuvable',
+  'Bulk draft failed': 'Échec du brouillon groupé',
+  'Administrator or delegated config editor access is required to use Structured Object Forms and Bulk Attribute Edit.':
+    'Il faut être administrateur ou éditeur délégué pour utiliser les formulaires et la modification groupée.',
+  'Delegated editor mode — staged drafts are scoped to your assigned contact objects and can be submitted for admin review.':
+    'Édition déléguée : vos brouillons se limitent aux objets de votre contact et se soumettent à un administrateur.',
+  'Structured Object Form': 'Formulaire d’objet',
+  'Generates surgical .cfg edits while preserving surrounding comments and formatting.':
+    'Ne modifie que le nécessaire dans le .cfg : commentaires et mise en forme sont conservés.',
+  'Target .cfg file': 'Fichier .cfg cible',
+  'Target config file': 'Fichier de configuration cible',
+  'Draft title (optional)': 'Titre du brouillon (facultatif)',
+  'e.g. Provision web-03 with SLA': 'par exemple Ajout de web-03 avec SLA',
+  'Loading object form schema…': 'Chargement du formulaire…',
+  'Unable to load object form schema': 'Impossible de charger le formulaire',
+  'Available templates:': 'Modèles disponibles :',
+  '— default —': '— par défaut —',
+  'Preview Diff': 'Voir les différences',
+  'Stage into Draft': 'Mettre en brouillon',
+  'update existing block': 'modifie le bloc existant',
+  'append new block': 'ajoute un bloc',
+  '(no changes)': '(aucune modification)',
+  'Inspect Inheritance Provenance': 'Origine des valeurs héritées',
+  'Load an existing object to inspect which template supplies each directive.':
+    'Chargez un objet existant pour voir quel modèle fournit chaque directive.',
+  'Host name (e.g. web-01)': 'Nom de l’hôte (par exemple web-01)',
+  'Service description': 'Nom du service',
+  Load: 'Charger',
+  'templates: {names}': 'modèles : {names}',
+  'from {sourceName}': 'de {sourceName}',
+  local: 'local',
+  'Bulk Attribute Edit': 'Modification groupée',
+  'Update one directive across many hosts at once inside a single validated draft.':
+    'Modifie une directive sur plusieurs hôtes dans un seul brouillon validé.',
+  'Bulk host targets': 'Hôtes concernés',
+  'Bulk directive key': 'Nom de la directive',
+  'Bulk directive value': 'Valeur de la directive',
+  'Stage Bulk Edit Draft': 'Créer le brouillon groupé',
+
+  // components/config/ValidationResultPanel.tsx
+  'Valid configuration': 'Configuration valide',
+  '{count} error(s)': '{count} erreur(s)',
+  '{count} error(s) found': '{count} erreur(s) trouvée(s)',
+  'line {line}': 'ligne {line}',
+
+  // components/config/ValidatorSandbox.tsx
+  'Nagios/Shinken .cfg Validator Sandbox': 'Validation d’essai d’un .cfg Nagios/Shinken',
+  'Validating…': 'Validation…',
+  'Validator sandbox configuration text': 'Configuration à valider',
+  'Validation Output': 'Résultat de la validation',
+  'Validation request failed': 'Échec de la demande de validation',
+  'Click {button} to compile and verify inheritance, parent cycles, and check_command bp_rule!syntax.':
+    'Cliquez sur {button} pour compiler et vérifier l’héritage, les cycles de parents et la syntaxe bp_rule! des check_command.',
+
+  // components/config/configEditorMachine.ts
+  'switch to {path}': 'passer à {path}',
+  'create a new .cfg file': 'créer un fichier .cfg',
+  'roll back to revision #{id}': 'revenir à la révision nº {id}',
+  'Failed to load {path}': 'Impossible de charger {path}',
+  'File path is required (e.g. custom.cfg).':
+    'Le chemin du fichier est obligatoire (par exemple custom.cfg).',
+  'Configuration file path must end with .cfg.': 'Le chemin du fichier doit finir par .cfg.',
+  'Saved {path} & reloaded Arbiter{details}':
+    '{path} enregistré et Arbiter rechargé{details}',
+  'Deleted {path} and reloaded configuration.': '{path} supprimé et configuration rechargée.',
+  'Rolled back {path} to revision #{revision}{details}':
+    '{path} ramené à la révision nº {revision}{details}',
+
+  // components/config/objectFormMachine.ts
+  Host: 'Hôte',
+  Service: 'Service',
+  'Template (register 0)': 'Modèle (register 0)',
+  'Host Group': 'Groupe d’hôtes',
+  Contact: 'Contact',
+  'Staged draft "{title}" ({id}).': 'Brouillon « {title} » créé ({id}).',
+  'Bulk draft "{title}" created.': 'Brouillon groupé « {title} » créé.',
+
+  // components/config/tabs/CommandsTab.tsx
+  'No commands match the current filter.': 'Aucune commande ne correspond au filtre.',
+  'Command Name': 'Nom de la commande',
+  'Command Line': 'Ligne de commande',
+
+  // components/config/tabs/ContactsTab.tsx
+  'No contacts match the current filter.': 'Aucun contact ne correspond au filtre.',
+  Email: 'E-mail',
+  'Notification Periods': 'Périodes de notification',
+  Groups: 'Groupes',
+
+  // components/config/tabs/DepsEscalationsTab.tsx
+  'Host Dependencies ({count})': 'Dépendances d’hôtes ({count})',
+  'None matching filter.': 'Aucun résultat pour ce filtre.',
+  Edge: 'Lien',
+  'Criteria & Period': 'Critères et période',
+  'Service Dependencies ({count})': 'Dépendances de services ({count})',
+  'Host Escalations ({count})': 'Escalades d’hôtes ({count})',
+  'Host & Range': 'Hôte et plage',
+  'Period & Contacts': 'Période et contacts',
+  'period={period} · contacts={contacts}': 'période={period} · contacts={contacts}',
+  'Service Escalations ({count})': 'Escalades de services ({count})',
+  'Service & Range': 'Service et plage',
+
+  // components/config/tabs/DiscoveryRulesTab.tsx
+  'No discovery rules match the current filter.':
+    'Aucune règle de découverte ne correspond au filtre.',
+  Rule: 'Règle',
+  'Matches Ports': 'Ports reconnus',
+  'Matches Banner': 'Bannière reconnue',
+  'Host Template': 'Modèle d’hôte',
+  'Adds Groups / Services': 'Groupes et services ajoutés',
+  Realm: 'Realm',
+
+  // components/config/tabs/GroupsTab.tsx
+  'No hostgroups match the current filter.': 'Aucun groupe d’hôtes ne correspond au filtre.',
+  Hostgroup: 'Groupe d’hôtes',
+  Alias: 'Alias',
+  Members: 'Membres',
+  'Sub-Groups': 'Sous-groupes',
+  'No servicegroups match the current filter.': 'Aucun groupe de services ne correspond au filtre.',
+  Servicegroup: 'Groupe de services',
+
+  // components/config/tabs/HostsTab.tsx
+  'No hosts match the current filter.': 'Aucun hôte ne correspond au filtre.',
+  Address: 'Adresse',
+  'Check Command': 'Commande de contrôle',
+  Interval: 'Intervalle',
+  'Parents / Groups / Modulations': 'Parents, groupes et modulations',
+  'handler: {command}': 'gestionnaire : {command}',
+
+  // components/config/tabs/ModulationsTab.tsx
+  'Check: {check}': 'Contrôle : {check}',
+  'Result: {result}': 'Résultat : {result}',
+  'Macro: {macro}': 'Macro : {macro}',
+  'No modulations match the current filter.': 'Aucune modulation ne correspond au filtre.',
+  Kind: 'Type',
+  Name: 'Nom',
+  Period: 'Période',
+  Effect: 'Effet',
+
+  // components/config/tabs/NotificationWaysTab.tsx
+  'No notification ways match the current filter.':
+    'Aucun mode de notification ne correspond au filtre.',
+  'Notification Way': 'Mode de notification',
+  'Min BI': 'Impact min.',
+  Periods: 'Périodes',
+  Options: 'Options',
+
+  // components/config/tabs/RealmsTab.tsx
+  'No realms match the current filter.': 'Aucun realm ne correspond au filtre.',
+  Default: 'Par défaut',
+  'Sub-Realms / Members': 'Sous-realms et membres',
+
+  // components/config/tabs/ServicesTab.tsx
+  'No services match the current filter.': 'Aucun service ne correspond au filtre.',
+  'Check Command / BP Rule': 'Commande de contrôle ou règle métier',
+
+  // components/config/tabs/TimePeriodsTab.tsx
+  'No time periods match the current filter.': 'Aucune période ne correspond au filtre.',
+  Windows: 'Plages',
+  'Exceptions / Excludes': 'Exceptions et exclusions',
+  'exclude: {names}': 'exclut : {names}',
+
+  // components/config/tabs/TriggersTab.tsx
+  'No triggers match the current filter.': 'Aucun déclencheur ne correspond au filtre.',
+  Trigger: 'Déclencheur',
+  Status: 'Statut',
+  Condition: 'Condition',
+  Action: 'Action',
+  'Target / Value': 'Cible et valeur',
+
+  // components/detail/LongOutputPanel.tsx
+  'Extended Output': 'Sortie complète',
+  line: 'ligne',
+  lines: 'lignes',
+
+  // components/detail/ObjectCommandBar.tsx
+  'Checking…': 'Contrôle…',
+  'Force Check': 'Forcer un contrôle',
+  'Nothing to acknowledge: there is no problem': 'Rien à acquitter : il n’y a pas de problème',
+  Ack: 'Acquitter',
+  Downtime: 'Maintenance',
+  'Custom Notify': 'Notifier',
+  Passive: 'Résultat passif',
+
+  // components/detail/PerfdataPanel.tsx
+  'Perfdata metrics': 'Métriques',
+  'Perfdata zoom controls': 'Zoom du graphique',
+  'Zoom in time range': 'Réduire la période affichée',
+  'Zoom in': 'Zoom avant',
+  'Zoom out time range': 'Élargir la période affichée',
+  'Zoom out': 'Zoom arrière',
+  'Perfdata time range': 'Période du graphique',
+  'Export CSV of perfdata': 'Exporter en CSV les données de performance',
+  'Export CSV': 'Exporter en CSV',
+  'Failed to load perfdata for {metric}: {error}':
+    'Impossible de charger les données de {metric} : {error}',
+  'request error': 'erreur de requête',
+  Retry: 'Réessayer',
+
+  // components/detail/StateHistoryCard.tsx
+  'State transition timeline': 'Chronologie des états',
+  'Hover timeline for state duration': 'Survolez la chronologie pour voir la durée d’un état',
+
+  // components/discovery/DiscoveryCfgPreview.tsx
+  'Generated Nagios/Shinken .cfg Preview': 'Aperçu du .cfg Nagios/Shinken généré',
+  Copied: 'Copié',
+  Copy: 'Copier',
+  'Validate in Sandbox': 'Valider à l’essai',
+  'Apply to Config': 'Appliquer à la configuration',
+  'Target Config File (.cfg)': 'Fichier de configuration cible (.cfg)',
+  'Validate & Apply': 'Valider et appliquer',
+  'Sandbox Valid': 'Essai valide',
+  'Sandbox Failed': 'Essai refusé',
+  '# No configuration generated for this run.':
+    '# Aucune configuration générée pour cette analyse.',
+
+  // components/discovery/DiscoveryRunHistorySidebar.tsx
+  'Scan history': 'Historique des analyses',
+  'Scan History ({count})': 'Historique des analyses ({count})',
+  'Loading history…': 'Chargement de l’historique…',
+  'No persisted scans yet.': 'Aucune analyse enregistrée.',
+  '{count} found': '{count} trouvé(s)',
+
+  // components/discovery/DiscoveryScanResultsTable.tsx
+  'Scan Results': 'Résultats de l’analyse',
+  'triggered by {name}': 'lancée par {name}',
+  '{count} host found': '{count} hôte trouvé',
+  '{count} hosts found': '{count} hôtes trouvés',
+  'Open Ports': 'Ports ouverts',
+  'HTTP Title': 'Titre HTTP',
+  'Matched Rules': 'Règles reconnues',
+  'Template & Services': 'Modèle et services',
+  'No responsive hosts discovered for this run.': 'Aucun hôte n’a répondu pendant cette analyse.',
+  'tpl: {name}': 'modèle : {name}',
+
+  // components/discovery/HostAnalyzerPanel.tsx
+  'Host analysis failed': 'Échec de l’analyse de l’hôte',
+  'Run host analysis first': 'Lancez d’abord l’analyse de l’hôte',
+  'Analyzed host {name} ({protocol})': 'Hôte {name} analysé ({protocol})',
+  'Staged draft {id} — open Config → Change Drafts to validate & apply.':
+    'Brouillon {id} créé : ouvrez Configuration → Brouillons pour le valider et l’appliquer.',
+  'Draft staging failed': 'Impossible de créer le brouillon',
+  'Host Analyzer (SNMPv2c / WinRM)': 'Analyse d’un hôte (SNMPv2c ou WinRM)',
+  'Inspect a single server or network device to detect OS, disks, services, interfaces, and recommended packs.':
+    'Examine un serveur ou un équipement réseau : système, disques, services, interfaces et packs conseillés.',
+  'Host name (optional)': 'Nom de l’hôte (facultatif)',
+  'Analyzer host name': 'Nom de l’hôte à analyser',
+  'IP / FQDN or WinRM URL': 'IP, nom complet ou URL WinRM',
+  'Analyzer address': 'Adresse à analyser',
+  'Analyzer protocol': 'Protocole d’analyse',
+  'WinRM (Windows WMI)': 'WinRM (Windows WMI)',
+  'SNMP community': 'Communauté SNMP',
+  'WinRM user': 'Utilisateur WinRM',
+  'WinRM username': 'Nom d’utilisateur WinRM',
+  Password: 'Mot de passe',
+  'WinRM password': 'Mot de passe WinRM',
+  'Analyze Host': 'Analyser l’hôte',
+  'Packs:': 'Packs :',
+  none: 'aucun',
+  'Disks ({count})': 'Disques ({count})',
+  'Services ({count})': 'Services ({count})',
+  'Interfaces ({count})': 'Interfaces ({count})',
+
+  // components/discovery/ScheduledSourcesPanel.tsx
+  'Synced {name}: +{added} added, ~{changed} changed, {missing} missing (never auto-deleted).':
+    '{name} synchronisé : +{added} ajouté(s), ~{changed} modifié(s), {missing} absent(s) (jamais supprimés d’office).',
+  'Source run failed': 'Échec de la source',
+  'Scheduled Inventory Sources': 'Sources d’inventaire planifiées',
+  'VMware vSphere, AWS/Azure/GCP/OVH/Scaleway, Kubernetes, CSV/HTTP CMDB, chunked CIDR networks, and LDAP/AD inventory. Proposals stage into Change Drafts and never auto-delete missing hosts.':
+    'VMware vSphere, AWS, Azure, GCP, OVH, Scaleway, Kubernetes, CMDB en CSV ou HTTP, réseaux CIDR et annuaires LDAP/AD. Les propositions arrivent en brouillon ; un hôte absent n’est jamais supprimé d’office.',
+  Refresh: 'Actualiser',
+  'Loading scheduled inventory sources…': 'Chargement des sources d’inventaire…',
+  'Unable to load scheduled inventory sources': 'Impossible de charger les sources d’inventaire',
+  'No {block} blocks compiled yet. Add one in your configuration (e.g. {example}, {others}) to schedule automated discovery.':
+    'Aucun bloc {block} pour l’instant. Ajoutez-en un à votre configuration (par exemple {example}, {others}) pour planifier la découverte.',
+  Source: 'Source',
+  Type: 'Type',
+  'Output File': 'Fichier produit',
+  'Last Run': 'Dernier passage',
+  Delta: 'Écart',
+  Actions: 'Actions',
+  '{status} ({count} seen)': '{status} ({count} vus)',
+  'Never run': 'Jamais lancée',
+  'Review Draft': 'Voir le brouillon',
+  'Run Now': 'Lancer',
+  'Latest sync: {name} — {added} added, {changed} changed, {missing} missing':
+    'Dernière synchronisation : {name} — {added} ajouté(s), {changed} modifié(s), {missing} absent(s)',
+  'Missing (flagged, NOT deleted): {names}': 'Absents (signalés, PAS supprimés) : {names}',
+  'Staged draft': 'Brouillon créé :',
+  'Open Change Drafts': 'Ouvrir les brouillons',
+
+  // components/graph/ImpactGraphAccessibleList.tsx
+  'Accessible impact graph node list': 'Liste accessible des nœuds du graphe d’impact',
+  'Keyboard-Navigable Nodes ({count})': 'Nœuds accessibles au clavier ({count})',
+  'Filter graph node list': 'Filtrer la liste des nœuds',
+  'Filter nodes…': 'Filtrer les nœuds…',
+  'No nodes match filter.': 'Aucun nœud ne correspond au filtre.',
+
+  // components/graph/ImpactGraphToolbar.tsx
+  'Root:': 'Racine :',
+  'Root node filter': 'Filtrer par nœud racine',
+  'All nodes': 'Tous les nœuds',
+  'Radius:': 'Rayon :',
+  'Subgraph radius': 'Rayon du sous-graphe',
+  '{count} hop': '{count} lien',
+  '{count} hops': '{count} liens',
+  'Max Nodes:': 'Nœuds max. :',
+  'Maximum nodes': 'Nombre maximal de nœuds',
+  '{nodes} nodes · {edges} edges': '{nodes} nœuds · {edges} liens',
+  'Reset graph view': 'Recadrer le graphe',
+  'Accessible Node List ({count})': 'Liste accessible des nœuds ({count})',
+
+  // components/impactGraphLayout.ts
+  'BP Rules': 'Règles métier',
+  'Core Hosts': 'Hôtes centraux',
+  'Tier {depth} Hosts': 'Hôtes de niveau {depth}',
+  'Layer {depth}': 'Niveau {depth}',
+
+  // components/legacyImporterMachine.ts
+  'Imported converted configuration into {path} & hot-reloaded Arbiter (hash {hash}).':
+    'Configuration convertie importée dans {path} et Arbiter rechargé (empreinte {hash}).',
+  'Imported converted configuration into {path} & hot-reloaded Arbiter.':
+    'Configuration convertie importée dans {path} et Arbiter rechargé.',
+
+  // components/navigation.ts
+  Monitor: 'Surveiller',
+  Overview: 'Vue d’ensemble',
+  'Root Problems': 'Problèmes racines',
+  'Event Console': 'Console d’événements',
+  'Downtimes & Comments': 'Maintenances et commentaires',
+  Analyze: 'Analyser',
+  'Portals & Views': 'Portails et vues',
+  'Service Weather': 'Météo des services',
+  'Business Indicators': 'Indicateurs métier',
+  'Topology & Graph': 'Topologie et graphe',
+  'History & Audit': 'Historique et audit',
+  'Reports & SLA': 'Rapports et SLA',
+  Configure: 'Configurer',
+  'Config & Validator': 'Configuration',
+  'Monitoring Packs': 'Packs de supervision',
+  Discovery: 'Découverte',
+  Administer: 'Administrer',
+  Operations: 'Exploitation',
+  Livestatus: 'Livestatus',
+  'Users & RBAC': 'Utilisateurs et droits',
+
+  // components/operations/ContactDowntimesSection.tsx
+  'Contact name is required.': 'Le nom du contact est obligatoire.',
+  'Scheduled downtime for contact {name}.': 'Absence planifiée pour le contact {name}.',
+  'Failed to schedule contact downtime': 'Impossible de planifier l’absence du contact',
+  'Cancelled contact downtime {id}.': 'Absence {id} annulée.',
+  'Failed to cancel contact downtime': 'Impossible d’annuler l’absence du contact',
+  'Contact Downtimes ({count} active/scheduled)':
+    'Absences de contacts ({count} en cours ou prévues)',
+  'Read-only ({role}): Operator or Admin role required to manage contact downtimes':
+    'Lecture seule ({role}) : il faut être operator ou admin pour gérer les absences de contacts',
+  'Contact Name': 'Nom du contact',
+  'Contact downtime duration': 'Durée de l’absence du contact',
+  'On-call handoff / PTO window': 'Relève d’astreinte ou congés',
+  'Silences Reactionner alert deliveries for the selected contact while preserving checks and state history.':
+    'Le contact choisi ne reçoit plus d’alertes ; les contrôles et l’historique continuent.',
+  'Scheduling…': 'Planification…',
+  'Schedule Contact Downtime': 'Planifier l’absence',
+  'Loading contact downtimes…': 'Chargement des absences de contacts…',
+  'Unable to load contact downtimes': 'Impossible de charger les absences de contacts',
+  Window: 'Période',
+  Author: 'Auteur',
+  'No contact downtimes scheduled.': 'Aucune absence de contact prévue.',
+  'Cancelling…': 'Annulation…',
+
+  // components/operations/RawCommandPipeSection.tsx
+  'Add Host Comment': 'Commenter un hôte',
+  'Force Host Check': 'Forcer le contrôle d’un hôte',
+  'Passive Service Result': 'Résultat passif d’un service',
+  'Acknowledge Host': 'Acquitter un hôte',
+  'Contact Downtime': 'Absence d’un contact',
+  'Enter an external command line.': 'Saisissez une commande externe.',
+  'External command rejected': 'Commande externe refusée',
+  'Nagios / Shinken External Command Pipe': 'Commandes externes Nagios et Shinken',
+  'External Command Line': 'Commande externe',
+  'Format:': 'Format :',
+  'Dispatching…': 'Envoi…',
+  'Execute Command': 'Exécuter la commande',
+  'Command accepted': 'Commande acceptée',
+  'Recent Pipe Commands': 'Commandes récentes',
+
+  // components/operations/RetentionMaintenanceSection.tsx
+  'Maintenance complete · rolled up {rolledUp} hourly bucket(s), pruned {pruned} expired row(s).':
+    'Entretien terminé · {rolledUp} heure(s) agrégée(s), {pruned} ligne(s) expirée(s) supprimée(s).',
+  'Maintenance prune failed': 'Échec de l’entretien de la base',
+  'SQL Storage Retention & Hourly Rollup': 'Conservation des données et agrégation horaire',
+  'Live row counts across telemetry tables, hourly downsampling buckets, and TTL pruning.':
+    'Nombre de lignes par table, agrégats horaires et purge des données expirées.',
+  'Hide TTL Overrides': 'Masquer les durées',
+  'TTL Overrides': 'Modifier les durées',
+  'Running Rollup & Prune…': 'Agrégation et purge…',
+  'Run Rollup & Prune Now': 'Agréger et purger maintenant',
+  'Read-only ({role}): Admin role required to run rollup & pruning':
+    'Lecture seule ({role}) : il faut être admin pour agréger et purger',
+  'Perfdata Days': 'Jours de données de performance',
+  'Hourly Rollup Days': 'Jours d’agrégats horaires',
+  'State History Days': 'Jours d’historique d’états',
+  'Notification Days': 'Jours de notifications',
+  'Audit Log Days': 'Jours de journal d’audit',
+  'default ({days}d)': 'par défaut ({days} j)',
+  'Loading SQL storage retention metrics…': 'Chargement des données de conservation…',
+  'Unable to load retention stats': 'Impossible de charger les données de conservation',
+  'Raw Perfdata': 'Données de performance brutes',
+  'Hourly Rollups': 'Agrégats horaires',
+  'State History': 'Historique d’états',
+  Notifications: 'Notifications',
+  'Audit Log': 'Journal d’audit',
+  'Last Run:': 'Dernier passage :',
+  Never: 'Jamais',
+  'Rolled Up Last Run:': 'Agrégé au dernier passage :',
+  'Pruned Last Run:': 'Purgé au dernier passage :',
+
+  // components/operations/retentionOverrides.ts
+  'TTL overrides must be positive whole numbers (invalid: {fields}).':
+    'Les durées doivent être des nombres entiers positifs (à corriger : {fields}).',
+
+  // components/portal/CreateSavedViewForm.tsx
+  'View name (e.g. Payments Team Wall)': 'Nom de la vue (par exemple Mur de l’équipe Paiements)',
+  'View kind': 'Type de vue',
+  'Multi-Widget Portal': 'Portail à widgets',
+  'Service List': 'Liste de services',
+  'Team / subject': 'Équipe ou sujet',
+  'Realm filter (optional)': 'Realm (facultatif)',
+  'Save View': 'Enregistrer la vue',
+  'Description (optional)': 'Description (facultatif)',
+  'Share scope': 'Partage',
+  'Private (only me)': 'Privée (moi seulement)',
+  'Specific Contact Groups': 'Certains groupes de contacts',
+  'All Teams': 'Toutes les équipes',
+  'Contact groups (csv, e.g. team-web,sre)':
+    'Groupes de contacts (séparés par des virgules, par exemple team-web,sre)',
+  'Share access': 'Droits du partage',
+  'Read-only (view)': 'Lecture seule',
+  'Collaborative (edit)': 'Modification permise',
+  'Default for team': 'Par défaut pour l’équipe',
+
+  // components/portal/PortalDashboard.tsx
+  'Series targets (one per line: {format})': 'Séries (une par ligne : {format})',
+  'Weather widget grouping': 'Regroupement de la météo',
+  'By Realm': 'Par realm',
+  'By Host Group': 'Par groupe d’hôtes',
+  'By Service Group': 'Par groupe de services',
+  'By Business Impact': 'Par impact métier',
+  'Runbook note text': 'Texte de la note',
+  'Failed to save portal layout': 'Impossible d’enregistrer la disposition',
+  'Live multi-widget team portal': 'Portail d’équipe en direct',
+  'owner: {owner}': 'propriétaire : {owner}',
+  'team: {team}': 'équipe : {team}',
+  'Done Editing': 'Terminer',
+  'Edit Widgets': 'Modifier les widgets',
+  'Save Layout': 'Enregistrer la disposition',
+  'Add widget:': 'Ajouter un widget :',
+  'New widget type': 'Type du nouveau widget',
+  Add: 'Ajouter',
+  'Drag cards or use arrows to reorder widgets.':
+    'Glissez les cartes ou utilisez les flèches pour les réordonner.',
+  'Widget title': 'Titre du widget',
+  'Toggle full width': 'Pleine largeur',
+  'Move {title} up': 'Monter {title}',
+  'Move {title} down': 'Descendre {title}',
+  'Remove {title}': 'Retirer {title}',
+
+  // components/portal/SavedViewCard.tsx
+  'Default team portal': 'Portail par défaut de l’équipe',
+  '· team: {team}': '· équipe : {team}',
+  'Open live portal': 'Ouvrir le portail',
+  'Open view': 'Ouvrir la vue',
+  'Delete {name}': 'Supprimer {name}',
+
+  // components/portal/portalWidgets.ts
+  'Overview KPIs': 'Indicateurs clés',
+  'Multi-Object Chart': 'Graphique comparatif',
+  'SLA Compliance': 'Respect des SLA',
+  'Team Runbook / Note': 'Note d’équipe',
+  'Infrastructure Overview': 'Vue de l’infrastructure',
+  'Active Root Problems': 'Problèmes racines en cours',
+  'Event Stream': 'Flux d’évènements',
+  'Comparative Performance': 'Comparaison de performances',
+  'Shift Handoff & Runbook': 'Relève et procédures',
+
+  // components/portal/savedViewHelpers.ts
+  Portal: 'Portail',
+  view: 'lecture',
+  edit: 'modification',
+  Private: 'Privée',
+  'Groups: {groups} ({access})': 'Groupes : {groups} ({access})',
+  team: 'équipe',
+  'All teams ({access})': 'Toutes les équipes ({access})',
+
+  // components/portal/widgets/CountersWidget.tsx
+  'Loading KPIs…': 'Chargement des indicateurs…',
+  'Unable to load cluster KPIs': 'Impossible de charger les indicateurs',
+  'Hosts UP': 'Hôtes UP',
+  'Services OK': 'Services OK',
+  Warnings: 'Avertissements',
+
+  // components/portal/widgets/EventsWidget.tsx
+  'Loading events…': 'Chargement des événements…',
+  'Unable to load recent events': 'Impossible de charger les événements récents',
+  'No recent events.': 'Aucun événement récent.',
+
+  // components/portal/widgets/MultiPerfdataWidget.tsx
+  'Configure targets as {format} (one per line) to compare multiple objects on one chart.':
+    'Indiquez les séries sous la forme {format} (une par ligne) pour comparer plusieurs objets sur un graphique.',
+  'Loading multi-object metrics…': 'Chargement des métriques…',
+  'Unable to load perfdata batch': 'Impossible de charger les données de performance',
+  'No perfdata samples recorded in window ({from}).':
+    'Aucune donnée de performance sur la période ({from}).',
+  'Multi-object performance chart': 'Graphique comparatif de performance',
+
+  // components/portal/widgets/ProblemsWidget.tsx
+  'Loading root problems…': 'Chargement des problèmes racines…',
+  'Unable to verify root problems': 'Impossible de vérifier les problèmes racines',
+  'All clear — no open root problems.': 'Tout va bien : aucun problème racine en cours.',
+
+  // components/portal/widgets/SLASummaryWidget.tsx
+  'Evaluating SLAs…': 'Calcul des SLA…',
+  'Unable to load SLA summary': 'Impossible de charger le résumé des SLA',
+  Met: 'Respectés',
+  'At Risk': 'Menacés',
+  Breached: 'Dépassés',
+
+  // components/portal/widgets/WeatherWidget.tsx
+  'Loading weather…': 'Chargement de la météo…',
+  'Unable to load service weather': 'Impossible de charger la météo des services',
+  'No tiles available.': 'Rien à afficher.',
+  '{weather} · {count} root': '{weather} · {count} racine(s)',
+
+  // components/reports/AlertSummaryTab.tsx
+  'Aggregating alerts…': 'Calcul des alertes…',
+  'Unable to load alert summary': 'Impossible de charger le résumé des alertes',
+  Target: 'Cible',
+  Total: 'Total',
+  'Severity Breakdown': 'Répartition par gravité',
+  'Last Alert': 'Dernière alerte',
+  'No alerts recorded in this window.': 'Aucune alerte sur cette période.',
+
+  // components/reports/AvailabilityTab.tsx
+  'Include SOFT states': 'Inclure les états SOFT',
+  'Computing availability…': 'Calcul de la disponibilité…',
+  'Unable to load availability report': 'Impossible de charger la disponibilité',
+  Breakdown: 'Répartition',
+  Indeterminate: 'Indéterminé',
+  'No monitored objects found in this window.': 'Aucun objet supervisé sur cette période.',
+
+  // components/reports/HistogramTab.tsx
+  'Bucket:': 'Regrouper par :',
+  'Histogram bucket size': 'Regroupement de l’histogramme',
+  Hour: 'Heure',
+  Day: 'Jour',
+  'Building histogram…': 'Calcul de l’histogramme…',
+  'Unable to load histogram report': 'Impossible de charger l’histogramme',
+  'Alert histogram chart': 'Histogramme des alertes',
+  'Total transitions: {count}': 'Changements d’état : {count}',
+  'No state transitions in this window.': 'Aucun changement d’état sur cette période.',
+
+  // components/reports/SlaComplianceTab.tsx
+  'Simulate default target for unconfigured objects':
+    'Simuler un objectif par défaut pour les objets sans SLA',
+  'Target (%)': 'Objectif (%)',
+  'Export SLA CSV': 'Exporter en CSV les SLA',
+  'Evaluating SLA compliance…': 'Calcul du respect des SLA…',
+  'Unable to load SLA compliance': 'Impossible de charger le respect des SLA',
+  Tracked: 'Suivis',
+  'Loading daily SLA trend…': 'Chargement de la tendance quotidienne…',
+  'Unable to load daily SLA trend': 'Impossible de charger la tendance quotidienne',
+  'Daily SLA Trend & Error Budget Burn-down':
+    'Tendance quotidienne et consommation du budget d’erreur',
+  'All tracked objects': 'tous les objets suivis',
+  'Show all': 'Tout afficher',
+  'Daily SLA availability trend': 'Tendance quotidienne de la disponibilité',
+  'Active SLA Alerts ({count})': 'Alertes SLA en cours ({count})',
+  Object: 'Objet',
+  'Window / Period': 'Fenêtre et période',
+  Actual: 'Mesuré',
+  Margin: 'Marge',
+  'Error Budget Left (s)': 'Budget d’erreur restant (s)',
+  'No host or service declares {directive}. Enable the simulation above or add it to the configuration.':
+    'Aucun hôte ni service ne déclare {directive}. Activez la simulation ci-dessus ou ajoutez-la à la configuration.',
+
+  // components/users/UserModals.tsx
+  Username: 'Nom d’utilisateur',
+  'Display Name': 'Nom affiché',
+  Role: 'Rôle',
+  'Contact scope (optional)': 'Contact associé (facultatif)',
+  'oncall-sre (leave blank for unrestricted)': 'oncall-sre (vide : aucune restriction)',
+  'Restrict visibility to hosts/services assigned to this contact.':
+    'Ne montre que les hôtes et services de ce contact.',
+  'Delegated config editing': 'Édition déléguée de la configuration',
+  'Allows this contact-scoped user to edit host and service .cfg files within their own contact scope.':
+    'Permet à cette personne de modifier les hôtes et services de son contact.',
+  'Reset Password (optional)': 'Nouveau mot de passe (facultatif)',
+  'Minimum 8 characters': '8 caractères au moins',
+  'Leave blank to keep current password (8–72 chars)':
+    'Vide : le mot de passe ne change pas (8 à 72 caractères)',
+  'New User': 'Nouvel utilisateur',
+  'Creating…': 'Création…',
+  'Create User': 'Créer l’utilisateur',
+  'Edit User': 'Modifier l’utilisateur',
+  'Saving…': 'Enregistrement…',
+  'Save Changes': 'Enregistrer',
+  'Delete User': 'Supprimer l’utilisateur',
+  'Permanently remove user {name}? Their active sessions will no longer be valid.':
+    'Supprimer définitivement l’utilisateur {name} ? Ses sessions ouvertes ne seront plus valables.',
+
+  // components/users/UsersTable.tsx
+  'Contact Scope': 'Contact associé',
+  Created: 'Créé le',
+  'No users configured.': 'Aucun utilisateur.',
+  you: 'vous',
+  unrestricted: 'sans restriction',
+  Edit: 'Modifier',
+  'Cannot delete your own account': 'Vous ne pouvez pas supprimer votre propre compte',
+  Delete: 'Supprimer',
+
+  // hooks/useClipboardCopy.ts
+  'Unable to copy to clipboard. Please copy the generated .cfg manually.':
+    'Copie impossible. Copiez le .cfg généré à la main.',
+  'Clipboard API unavailable': 'Presse-papiers indisponible',
+  'Unable to copy to clipboard: {error}': 'Copie impossible : {error}',
+
+  // pages/BusinessIndicatorsPage.tsx
+  'Administrator or delegated config editor access is required to stage drafts.':
+    'Il faut être administrateur ou éditeur délégué pour créer un brouillon.',
+  'Run preview first': 'Lancez d’abord l’aperçu',
+  'Staged into draft {id}.': 'Ajouté au brouillon {id}.',
+  'Staging draft failed': 'Impossible de créer le brouillon',
+  'Business Indicators & Clusters': 'Indicateurs métier et grappes',
+  'Combine host and service checks into high-level business indicators using Shinken bp_rule expressions, with live evaluation.':
+    'Combinez des contrôles d’hôtes et de services en indicateurs métier avec les expressions bp_rule de Shinken, évaluées en direct.',
+  'Cluster Rule Builder': 'Construire une règle',
+  'Virtual Host': 'Hôte virtuel',
+  'Indicator Name': 'Nom de l’indicateur',
+  'Business Impact (0–5)': 'Impact métier (0 à 5)',
+  'Check Interval (s)': 'Intervalle de contrôle (s)',
+  'Expression (bp_rule)': 'Expression (bp_rule)',
+  'Evaluate Live Preview': 'Évaluer en direct',
+  'Live Result & Generated Config': 'Résultat en direct et configuration générée',
+  'Evaluating cluster expression…': 'Évaluation de l’expression…',
+  'Unable to evaluate cluster expression': 'Impossible d’évaluer l’expression',
+  'Click “Evaluate Live Preview” to test your cluster expression against live states.':
+    'Cliquez sur « Évaluer en direct » pour essayer l’expression sur les états actuels.',
+  'Normalized Expression': 'Expression normalisée',
+  Explanation: 'Explication',
+  'Generated .cfg block': 'Bloc .cfg généré',
+  'Stage to Draft': 'Mettre en brouillon',
+  'Active Business Indicators ({count})': 'Indicateurs métier en service ({count})',
+  'Loading active business indicators…': 'Chargement des indicateurs métier…',
+  'Unable to load active business indicators': 'Impossible de charger les indicateurs métier',
+  'No bp_rule services configured yet.': 'Aucun service bp_rule configuré.',
+
+  // pages/ConfigPage.tsx
+  'File Editor': 'Fichiers',
+  'Object Forms': 'Formulaires',
+  'Change Drafts': 'Brouillons',
+  'Validator Sandbox': 'Validation d’essai',
+  'Legacy Importer': 'Import',
+  'Compiled Objects': 'Objets compilés',
+  'Reloaded ({hash})': 'Configuration rechargée ({hash})',
+  Reloaded: 'Configuration rechargée',
+  'Reload failed': 'Échec du rechargement',
+  'Active compiled snapshot, live hot reload, and Nagios/Shinken .cfg validation sandbox.':
+    'Configuration en service, rechargement à chaud et validation d’essai des .cfg Nagios et Shinken.',
+  'loaded {date}': 'chargée le {date}',
+  'Reloading…': 'Rechargement…',
+  'Hot Reload Arbiter': 'Recharger l’Arbiter',
+  'Configuration sections': 'Sections de la configuration',
+  'Loading active configuration snapshot…': 'Chargement de la configuration en service…',
+  'Unable to load compiled configuration snapshot':
+    'Impossible de charger la configuration en service',
+
+  // pages/DiscoveryPage.tsx
+  'Discovery scan failed': 'Échec de l’analyse',
+  'Inventory analysis failed': 'Échec de l’analyse de l’inventaire',
+  'Failed to apply configuration': 'Impossible d’appliquer la configuration',
+  'Config file changed concurrently; retry applying or open Config Editor.':
+    'Le fichier a changé entre-temps : réessayez ou ouvrez l’éditeur de configuration.',
+  'Network Discovery': 'Découverte du réseau',
+  'Probe hosts & CIDRs, match discovery rules, and generate ready-to-validate Nagios/Shinken configuration.':
+    'Sonde des hôtes et des blocs CIDR, applique les règles de découverte et génère une configuration Nagios/Shinken à valider.',
+  'Refresh History': 'Actualiser l’historique',
+  'Auto-Config Rules ({count})': 'Règles de configuration automatique ({count})',
+  'Active discoveryrule directives automatically assign templates, host groups, services, and realms.':
+    'Les règles discoveryrule en service attribuent modèles, groupes d’hôtes, services et realms.',
+  'Loading discovery rules…': 'Chargement des règles de découverte…',
+  'Unable to load discovery rules': 'Impossible de charger les règles de découverte',
+  'No discovery rules loaded. Add {block} blocks in your config to automate template assignment.':
+    'Aucune règle de découverte. Ajoutez des blocs {block} à votre configuration pour attribuer les modèles d’office.',
+  'ports: {ports}': 'ports : {ports}',
+  any: 'tous',
+  'template: {name}': 'modèle : {name}',
+  'realm: {name}': 'realm : {name}',
+  'Collector / API Inventory Import': 'Import d’inventaire',
+  'Inventory assets JSON': 'Inventaire en JSON',
+  'Analyzing…': 'Analyse…',
+  'Analyze & Auto-Configure': 'Analyser et configurer',
+  'Launch Discovery Scan': 'Lancer une analyse',
+  'Read-only ({role}): Admin role required to run scans':
+    'Lecture seule ({role}) : il faut être admin pour lancer une analyse',
+  'Targets (IP, hostname, or CIDR)': 'Cibles (IP, nom d’hôte ou CIDR)',
+  '127.0.0.1 or 10.0.0.0/24': '127.0.0.1 ou 10.0.0.0/24',
+  'TCP Ports (comma-separated)': 'Ports TCP (séparés par des virgules)',
+  'Scanning…': 'Analyse…',
+  'Run Scan': 'Lancer l’analyse',
+  'Loading previous discovery runs…': 'Chargement des analyses précédentes…',
+  'Unable to load discovery scan history': 'Impossible de charger l’historique des analyses',
+  'No discovery runs recorded yet. Launch a scan above to inspect open ports and generate configuration.':
+    'Aucune analyse pour l’instant. Lancez-en une ci-dessus pour voir les ports ouverts et générer une configuration.',
+
+  // pages/DowntimesPage.tsx
+  '{label} succeeded.': '{label} : effectué.',
+  '{label} failed': '{label} : échec',
+  'Global view of scheduled maintenance windows, operator comments, and active acknowledgements.':
+    'Toutes les maintenances prévues, les commentaires et les acquittements en cours.',
+  'Annotation category': 'Catégorie',
+  Downtimes: 'Maintenances',
+  Comments: 'Commentaires',
+  Acknowledgements: 'Acquittements',
+  'Filter by host': 'Filtrer par hôte',
+  'Filter host…': 'Filtrer un hôte…',
+  'Active only': 'En cours seulement',
+  'Loading downtimes…': 'Chargement des maintenances…',
+  'Unable to load downtimes': 'Impossible de charger les maintenances',
+  'No downtimes found.': 'Aucune maintenance.',
+  'Cancel downtime': 'Annuler la maintenance',
+  'Loading comments…': 'Chargement des commentaires…',
+  'Unable to load comments': 'Impossible de charger les commentaires',
+  Content: 'Contenu',
+  'No comments found.': 'Aucun commentaire.',
+  'Delete comment': 'Supprimer le commentaire',
+  'Loading acknowledgements…': 'Chargement des acquittements…',
+  'Unable to load acknowledgements': 'Impossible de charger les acquittements',
+  'Remove acknowledgement': 'Retirer l’acquittement',
+  Remove: 'Retirer',
+
+  // pages/EventConsolePage.tsx
+  'Failed to load older events': 'Impossible de charger les événements plus anciens',
+  'Bulk acknowledge': 'Acquittement groupé',
+  'event(s)': 'événement(s)',
+  'Bulk ack failed': 'Échec de l’acquittement groupé',
+  'Unified event tray pinning open root problems above paginated state transitions and notifications.':
+    'Tous les événements : les problèmes racines en cours restent en haut, suivis des changements d’état et des notifications.',
+  'Filter host, service, message…': 'Filtrer par hôte, service, message…',
+  'Event kind': 'Type d’événement',
+  'All kinds': 'Tous les types',
+  'Root problems': 'Problèmes racines',
+  'State changes': 'Changements d’état',
+  'Event state': 'État de l’événement',
+  'All states': 'Tous les états',
+  'Unhandled only': 'Non traités seulement',
+  '{count} open root problem(s) pinned at top — never hidden behind recent log noise':
+    '{count} problème(s) racine(s) en cours maintenu(s) en haut, devant les événements récents',
+  '{count} selected problem(s)': '{count} problème(s) sélectionné(s)',
+  'Acknowledgement comment': 'Commentaire de l’acquittement',
+  'Acknowledge Selected': 'Acquitter la sélection',
+  'Loading event console…': 'Chargement de la console d’événements…',
+  'Unable to load event console': 'Impossible de charger la console d’événements',
+  Select: 'Sélection',
+  Time: 'Date',
+  Message: 'Message',
+  'No matching events.': 'Aucun événement ne correspond.',
+  'Select {name}': 'Sélectionner {name}',
+  'Loading older events…': 'Chargement des événements plus anciens…',
+  'Load older events': 'Charger les événements plus anciens',
+
+  // pages/HistoryPage.tsx
+  'State Alerts': 'Changements d’état',
+  'State transitions, Reactionner alert deliveries, and operator audit logs.':
+    'Changements d’état, alertes envoyées et actions des utilisateurs.',
+  'History log category': 'Catégorie d’historique',
+  'Search history and audit logs': 'Chercher dans l’historique et l’audit',
+  'Search host, actor, action, output…': 'Chercher un hôte, un auteur, une action, une sortie…',
+  'Page {page} · {count} rows': 'Page {page} · {count} lignes',
+  'Previous history page': 'Page précédente de l’historique',
+  'Next history page': 'Page suivante de l’historique',
+  'Loading logs…': 'Chargement de l’historique…',
+  'Unable to load history & audit logs': 'Impossible de charger l’historique et l’audit',
+  'History entries': 'Entrées de l’historique',
+  'No entries recorded yet.': 'Aucune entrée pour l’instant.',
+  Result: 'Résultat',
+  Actor: 'Auteur',
+  Details: 'Détails',
+
+  // pages/HostDetailPage.tsx
+  'Forced check scheduled for host {name}.': 'Contrôle forcé demandé pour l’hôte {name}.',
+  'Force check failed': 'Échec du contrôle forcé',
+  'Back to Hosts': 'Retour aux hôtes',
+  'Loading host details…': 'Chargement de l’hôte…',
+  'Unable to load host {name}': 'Impossible de charger l’hôte {name}',
+  'attempt {attempt}/{max}': 'essai {attempt}/{max}',
+  'last check': 'dernier contrôle',
+  'Caused by root problem:': 'Causé par le problème racine :',
+  'No service is defined on this host.': 'Aucun service sur cet hôte.',
+  'Recent State History': 'Derniers changements d’état',
+  'No transitions yet.': 'Aucun changement d’état.',
+  'Command dispatched successfully.': 'Commande envoyée.',
+
+  // pages/HostsPage.tsx
+  'Failed to load more hosts': 'Impossible de charger plus d’hôtes',
+  'Bulk recheck': 'Contrôle groupé',
+  'host(s)': 'hôte(s)',
+  'Bulk downtime': 'Maintenance groupée',
+  'Live inventory with parent reachability, realms, and business impact.':
+    'Tous les hôtes en direct : accessibilité, realm et impact métier.',
+  'Filter hosts': 'Filtrer les hôtes',
+  'Filter by host, alias, IP, output…': 'Filtrer par hôte, alias, IP, sortie…',
+  'Filter hosts by state': 'Filtrer les hôtes par état',
+  'Filter hosts by realm': 'Filtrer les hôtes par realm',
+  'Realm…': 'Realm…',
+  'Filter hosts by hostgroup': 'Filtrer les hôtes par groupe',
+  'Hostgroup…': 'Groupe d’hôtes…',
+  'Bulk host actions': 'Actions sur les hôtes sélectionnés',
+  'Loading hosts…': 'Chargement des hôtes…',
+  'Unable to load hosts inventory': 'Impossible de charger les hôtes',
+  hosts: 'hôtes',
+  'Select all visible hosts': 'Sélectionner tous les hôtes affichés',
+  Flags: 'Marques',
+  'Last Check': 'Dernier contrôle',
+  'No hosts match current filters.': 'Aucun hôte ne correspond aux filtres.',
+  'Select host {name}': 'Sélectionner l’hôte {name}',
+
+  // pages/LivestatusPage.tsx
+  'Root Problem Hosts': 'Hôtes en problème racine',
+  'Critical / Warning Services': 'Services CRITICAL ou WARNING',
+  'BP Rule Services': 'Services à règle métier',
+  'Stats by Service State': 'Nombre de services par état',
+  'Cluster Status': 'État du cluster',
+  'Query failed': 'Échec de la requête',
+  'Livestatus Query Console': 'Console de requêtes Livestatus',
+  'Run live Nagios/Shinken Livestatus queries against the cluster state store.':
+    'Interrogez l’état du cluster avec des requêtes Livestatus Nagios/Shinken.',
+  'Livestatus Query': 'Requête Livestatus',
+  'Running…': 'Exécution…',
+  'Execute Query': 'Exécuter la requête',
+  '{count} row(s) in {ms}ms': '{count} ligne(s) en {ms} ms',
+  'Table view': 'Vue en tableau',
+  'JSON view': 'Vue JSON',
+
+  // pages/LoginPage.tsx
+  'SSO sign-in failed ({code}): {reason}': 'Échec de la connexion SSO ({code}) : {reason}',
+  'SSO sign-in failed: {reason}': 'Échec de la connexion SSO : {reason}',
+  'Sign-in failed': 'Échec de la connexion',
+  'Distributed Monitoring Console': 'Console de supervision distribuée',
+  'Enter username': 'Votre nom d’utilisateur',
+  'Enter password': 'Votre mot de passe',
+  'Signing in…': 'Connexion…',
+  'Sign in': 'Se connecter',
+  or: 'ou',
+  'Sign in with {provider}': 'Se connecter avec {provider}',
+  'Development mode: the first account comes from {user} and {password}.':
+    'Mode développement : le premier compte vient de {user} et {password}.',
+
+  // pages/NotFoundPage.tsx
+  'Page not found': 'Page introuvable',
+  'Nothing at {path}. The link may be outdated or mistyped.':
+    'Rien à l’adresse {path}. Le lien est peut-être ancien ou mal saisi.',
+  'Go to the overview': 'Aller à la vue d’ensemble',
+
+  // pages/OperationsPage.tsx
+  'Operations & Maintenance': 'Exploitation et entretien',
+  'Contact alert silences, Nagios/Shinken external command pipe, and database retention maintenance.':
+    'Absences de contacts, commandes externes Nagios/Shinken et conservation des données.',
+  'Refresh All': 'Tout actualiser',
+
+  // pages/PacksPage.tsx
+  'Failed to install pack {name}': 'Impossible d’installer le pack {name}',
+  'Turnkey configuration packs with commands, templates, discovery rules, and triggers.':
+    'Packs prêts à l’emploi : commandes, modèles, règles de découverte et déclencheurs.',
+  '{installed} / {total} installed': '{installed} / {total} installés',
+  'Installed pack': 'Pack installé :',
+  'Filter packs by category': 'Filtrer les packs par catégorie',
+  'Filter monitoring packs': 'Filtrer les packs',
+  'Filter packs or tags…': 'Filtrer par pack ou étiquette…',
+  'Loading monitoring packs…': 'Chargement des packs…',
+  'Unable to load monitoring packs': 'Impossible de charger les packs',
+  'No monitoring packs match your filter.': 'Aucun pack ne correspond au filtre.',
+  Installed: 'Installé',
+  Available: 'Disponible',
+  'Hide .cfg files ({count})': 'Masquer les fichiers .cfg ({count})',
+  'Preview .cfg files ({count})': 'Voir les fichiers .cfg ({count})',
+  '{count} config file': '{count} fichier de configuration',
+  '{count} config files': '{count} fichiers de configuration',
+  'Installing…': 'Installation…',
+  'Reinstall Pack': 'Réinstaller',
+  'Install Pack': 'Installer',
+  'Admin role required': 'Réservé aux admins',
+
+  // pages/PortalsPage.tsx
+  'Portal / view saved.': 'Vue enregistrée.',
+  'Save failed': 'Échec de l’enregistrement',
+  'Portal widget layout saved.': 'Disposition enregistrée.',
+  'Failed to save layout': 'Impossible d’enregistrer la disposition',
+  'View removed.': 'Vue supprimée.',
+  'Delete failed': 'Échec de la suppression',
+  'Portals & Shared Views': 'Portails et vues partagées',
+  'Build live multi-widget monitoring portals, compare metrics across objects, and share by contact group with view or edit rights.':
+    'Composez des portails en direct, comparez les métriques de plusieurs objets et partagez-les par groupe de contacts, en lecture ou en modification.',
+  'Active Live Portal · {access}': 'Portail ouvert · {access}',
+  'Close canvas': 'Fermer le portail',
+  'Loading portals and saved views…': 'Chargement des portails et des vues…',
+  'Unable to load saved views': 'Impossible de charger les vues enregistrées',
+  'No saved views yet. Create your first team portal above.':
+    'Aucune vue enregistrée. Créez votre premier portail d’équipe ci-dessus.',
+
+  // pages/ProblemsPage.tsx
+  'Failed to load more root problems': 'Impossible de charger plus de problèmes racines',
+  'Forced check scheduled for {label}.': 'Contrôle forcé demandé pour {label}.',
+  'Noise-reduced incident triage — downstream impacts are grouped beneath their causal root problem and ranked by effective business impact.':
+    'L’essentiel des incidents : chaque problème racine regroupe ses impacts, les plus graves pour le métier d’abord.',
+  'Filter root problems': 'Filtrer les problèmes racines',
+  'Filter root problems by host, service, output…': 'Filtrer par hôte, service, sortie…',
+  'Filter problems by realm': 'Filtrer les problèmes par realm',
+  'Analyzing causal graph…': 'Recherche des causes…',
+  'Unable to verify root problems — Broker API error':
+    'Problèmes racines inconnus : erreur de l’API du Broker',
+  'root problems': 'problèmes racines',
+  'No root problem matches these filters. There may be others.':
+    'Aucun problème racine ne correspond à ces filtres. Il peut y en avoir d’autres.',
+  'Clear filters': 'Effacer les filtres',
+  'Zero root problems detected across the cluster.': 'Aucun problème racine sur le cluster.',
+  'Collapse impacts for {name}': 'Replier les impacts de {name}',
+  'Expand impacts for {name}': 'Déplier les impacts de {name}',
+  Recheck: 'Recontrôler',
+  'Suppressed Downstream Impacts ({count})': 'Impacts en aval, sans alerte ({count})',
+
+  // pages/ReportsPage.tsx
+  'Last 24h': '24 dernières heures',
+  'Last 7d': '7 derniers jours',
+  'Last 30d': '30 derniers jours',
+  'Object default (fushinban_sla_window)': 'Fenêtre de l’objet (fushinban_sla_window)',
+  'Rolling 24h': '24 h glissantes',
+  'Rolling 7d': '7 jours glissants',
+  'Rolling 30d': '30 jours glissants',
+  'This month (calendar)': 'Ce mois-ci',
+  'This quarter (calendar)': 'Ce trimestre',
+  'This year (calendar)': 'Cette année',
+  'Nagios 4 availability percentages, top alert producers, and alert frequency histograms.':
+    'Disponibilité façon Nagios 4, objets qui alertent le plus et fréquence des alertes.',
+  'Report type': 'Type de rapport',
+  'Availability / SLA': 'Disponibilité',
+  'Alert Summary': 'Résumé des alertes',
+  Histogram: 'Histogramme',
+  'SLA window': 'Fenêtre de SLA',
+  'Report range': 'Période du rapport',
+
+  // pages/ServiceDetailPage.tsx
+  'Forced check scheduled for {host} / {service}.':
+    'Contrôle forcé demandé pour {host} / {service}.',
+  'Back to Services': 'Retour aux services',
+  'Loading service details…': 'Chargement du service…',
+  'Unable to load service {host} / {service}':
+    'Impossible de charger le service {host} / {service}',
+  'host:': 'hôte :',
+  'Business Process Rule': 'Règle métier',
+  'Root cause:': 'Cause racine :',
+  'State Transitions': 'Changements d’état',
+  'No state transitions recorded yet.': 'Aucun changement d’état pour l’instant.',
+
+  // pages/ServicesPage.tsx
+  'Failed to load more services': 'Impossible de charger plus de services',
+  'service(s)': 'service(s)',
+  'Active checks, passive checks, and composite Business Process rules.':
+    'Contrôles actifs, contrôles passifs et règles métier.',
+  'Filter services': 'Filtrer les services',
+  'Filter by host, service, output…': 'Filtrer par hôte, service, sortie…',
+  'Filter services by state': 'Filtrer les services par état',
+  'Filter services by realm': 'Filtrer les services par realm',
+  'Filter services by servicegroup': 'Filtrer les services par groupe',
+  'Servicegroup…': 'Groupe de services…',
+  'BP Rules only': 'Règles métier seulement',
+  'Bulk service actions': 'Actions sur les services sélectionnés',
+  'Loading services…': 'Chargement des services…',
+  'Unable to load services inventory': 'Impossible de charger les services',
+  services: 'services',
+  'Select all visible services': 'Sélectionner tous les services affichés',
+  'Host / Service': 'Hôte et service',
+  Tags: 'Marques',
+  'No services match current filters.': 'Aucun service ne correspond aux filtres.',
+  'Select service {host} / {service}': 'Sélectionner le service {host} / {service}',
+
+  // pages/TacticalOverviewPage.tsx
+  'Live Brok Stream': 'Flux en direct',
+  'Listening for Scheduler events…': 'En attente d’événements du Scheduler…',
+  'Tactical Overview': 'Vue d’ensemble',
+  'Real-time health, root-cause separation, and business impact across all realms.':
+    'Santé en temps réel, causes racines et impact métier de tous les realms.',
+  'Loading tactical cluster overview…': 'Chargement de la vue d’ensemble…',
+  'Unable to load cluster tactical overview': 'Impossible de charger la vue d’ensemble',
+  'Root-Cause Isolation': 'Problèmes racines',
+  '{count} impacts suppressed': '{count} impact(s) sans alerte',
+  'Cluster Daemons': 'Démons du cluster',
+  healthy: 'en bonne santé',
+  'Top Root Problems by Business Impact': 'Problèmes racines par impact métier',
+  'Open triage view →': 'Voir tous les problèmes →',
+  'All systems healthy — zero active root problems.': 'Tout va bien : aucun problème racine.',
+  'Effective BI': 'Impact réel',
+  Impacts: 'Impacts',
+
+  // pages/TopologyPage.tsx
+  'Config compiler, realm dispatcher, failover & hot reload':
+    'Compile la configuration, répartit les realms, gère la bascule et le rechargement à chaud',
+  'Check queues, FSM, bp_rule & root-cause/impact engine':
+    'Planifie les contrôles, calcule les états, les règles bp_rule, les causes et les impacts',
+  'Concurrent active check worker pool': 'Exécute les contrôles actifs en parallèle',
+  'Notification & alert dispatch workers': 'Envoie les notifications et les alertes',
+  'Brok persistence (SQL storage), SSE hub & HTTP API':
+    'Enregistre les données (SQL), diffuse le direct (SSE) et sert l’API HTTP',
+  'Passive check & external command ingestion':
+    'Reçoit les résultats passifs et les commandes externes',
+  'Topology & Impact Graph': 'Topologie et graphe d’impact',
+  'Distributed 6-daemon Fushinban cluster health, config hash sync, and interactive causal dependency DAG.':
+    'Santé des 6 démons, configuration en service et graphe interactif des dépendances.',
+  'Topology views': 'Vues de la topologie',
+  '6 Daemons': '6 démons',
+  'Impact DAG': 'Graphe d’impact',
+  'Loading cluster daemon topology…': 'Chargement de la topologie…',
+  'Unable to load cluster topology': 'Impossible de charger la topologie',
+  'Config SHA-256:': 'SHA-256 de la configuration :',
+  'Daemons:': 'Démons :',
+  '{healthy}/{total} healthy': '{healthy}/{total} en bonne santé',
+  'Realms:': 'Realms :',
+  All: 'Tous',
+  'No instances registered': 'Aucune instance',
+  'Alerts held back because another scheduler could send them too':
+    'Alertes retenues car un autre scheduler pourrait aussi les envoyer',
+  'Alerts that may not have been sent, and were not sent again':
+    'Alertes peut-être non envoyées, et non renvoyées',
+  'The data shown is late: a scheduler or the database does not answer':
+    'Les données affichées ont du retard : un scheduler ou la base ne répond pas',
+  'Loading causal graph…': 'Chargement du graphe…',
+  'Unable to load impact dependency graph': 'Impossible de charger le graphe d’impact',
+  'Root Problem / Critical': 'Problème racine ou critique',
+  'Impact / Unreachable': 'Impact ou injoignable',
+  'Parent Edge / Warning': 'Lien de parenté ou avertissement',
+  'BP Rule Edge': 'Lien de règle métier',
+  Healthy: 'En bonne santé',
+
+  // pages/UsersPage.tsx
+  'Full cluster control, Arbiter hot reload, discovery scans & Users & RBAC management':
+    'Tous les droits : rechargement de l’Arbiter, analyses de découverte, utilisateurs et droits',
+  'Force checks, acknowledgements, downtimes, comments & passive results':
+    'Contrôles forcés, acquittements, maintenances, commentaires et résultats passifs',
+  'Read-only visibility across tactical overview, topology, history, config & Livestatus':
+    'Lecture seule : vue d’ensemble, topologie, historique, configuration et Livestatus',
+  'Failed to create user': 'Impossible de créer l’utilisateur',
+  'Failed to update user': 'Impossible de modifier l’utilisateur',
+  'Failed to delete user': 'Impossible de supprimer l’utilisateur',
+  'Role-based access control and operator account management.': 'Comptes et droits par rôle.',
+  'Administrator Access Required': 'Réservé aux administrateurs',
+  'You are signed in as {name} with the {role} role. Managing accounts, role assignments, and password resets is restricted to {admin} users.':
+    'Vous êtes connecté avec le compte {name}, de rôle {role}. Seul le rôle {admin} gère les comptes, les rôles et les mots de passe.',
+  'Manage cluster accounts, role-based access levels, and operator credentials.':
+    'Gérez les comptes, leurs rôles et leurs mots de passe.',
+  'Loading users…': 'Chargement des utilisateurs…',
+  'Unable to load cluster users': 'Impossible de charger les utilisateurs',
+
+  // pages/WeatherPage.tsx
+  'By Realm (Multi-Site)': 'Par realm (multi-sites)',
+  Storm: 'Orage',
+  Overcast: 'Couvert',
+  'Partly Cloudy': 'Éclaircies',
+  Pending: 'En attente',
+  'At-a-glance health weather across realms, host groups, service groups, and business impact tiers.':
+    'La santé d’un coup d’œil, par realm, groupe d’hôtes, groupe de services ou impact métier.',
+  'Group weather tiles by': 'Regrouper la météo par',
+  'Loading service weather…': 'Chargement de la météo des services…',
+  'No monitored objects found for this grouping.': 'Aucun objet supervisé pour ce regroupement.',
+  Health: 'Santé',
+  'Root Causes': 'Causes racines',
+  'Handled ({count})': 'Traités ({count})',
+
+  // pages/discoveryMachine.ts
+  'Enter at least one target IP, hostname, or CIDR block.':
+    'Indiquez au moins une IP, un nom d’hôte ou un bloc CIDR.',
+  'Target path must end with .cfg (e.g. discovery-scan.cfg).':
+    'Le chemin doit finir par .cfg (par exemple discovery-scan.cfg).',
+  'Validation failed; generated configuration was not applied.':
+    'Validation refusée : la configuration générée n’a pas été appliquée.',
+  'Applied {path}{details}':
+    '{path} appliqué{details}',
+
+  // utils/actionLinks.ts
+  'Action URL': 'Lien d’action',
+
+  // utils/bulkActions.ts
+  'Request failed': 'Échec de la requête',
+  '{action}: {count} {objectLabel} updated.': '{action} : {count} {objectLabel} mis à jour.',
+  '{action}: {succeeded} succeeded, {failed} failed{sample}':
+    '{action} : {succeeded} réussi(s), {failed} en échec{sample}',
+
+  // utils/chartGeometry.ts
+  '{days}d {hours}h': '{days}j {hours}h',
+  '{day}: {pct}% (unplanned downtime: {unplanned}s)':
+    '{day} : {pct} % (panne non prévue : {unplanned} s)',
+
+  // utils/commandBuilder.ts
+  'End time must be after start time.': 'La fin doit être après le début.',
+  'Duration must be a positive number of hours.': 'La durée doit être un nombre d’heures positif.',
+  'Expiration time must be in the future.': 'L’expiration doit être dans le futur.',
+  'Host name is required.': 'Le nom de l’hôte est obligatoire.',
+  'Invalid command timestamp.': 'Date de commande incorrecte.',
+
+  // utils/dateFormat.ts
+  'Strict ISO (UTC)': 'ISO strict (UTC)',
+
+  // utils/discoveryParsers.ts
+  'Invalid port value: "{port}"': 'Port incorrect : « {port} »',
+  'Port out of range (1-65535): {port}': 'Port hors limites (1 à 65535) : {port}',
+  'Invalid JSON: {error}': 'JSON incorrect : {error}',
+  'Invalid JSON payload.': 'JSON incorrect.',
+  'Provide a non-empty JSON array of assets.': 'Fournissez un tableau JSON non vide.',
+  'Invalid inventory assets JSON.': 'Inventaire JSON incorrect.',
+
+  // utils/listSort.ts
+  'highest business impact first': 'impact métier le plus fort d’abord',
+  'worst state first': 'pire état d’abord',
+  'A to Z': 'de A à Z',
+
+  // utils/relativeTime.ts
+  'just now': 'à l’instant',
+  '{duration} ago': 'il y a {duration}',
+  'in {duration}': 'dans {duration}',
+  'for {duration}': 'depuis {duration}',
+} as const satisfies Catalog;

@@ -16,6 +16,7 @@ import {
   buildRawToggleCommand,
   type RawToggleFeature,
 } from '../utils/commandBuilder';
+import { t } from '../i18n/i18n';
 
 interface RuntimeControlsProps {
   objectType: ObjectType;
@@ -60,7 +61,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
       });
       onRefresh();
     } catch (err) {
-      setError(getErrorMessage(err, `Failed to toggle ${feature}`));
+      setError(getErrorMessage(err, t('Failed to toggle {feature}', { feature })));
     } finally {
       setBusyFeature(null);
     }
@@ -78,7 +79,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
       await api.sendRawCommand(cmd);
       onRefresh();
     } catch (err) {
-      setError(getErrorMessage(err, `Failed to toggle ${feature}`));
+      setError(getErrorMessage(err, t('Failed to toggle {feature}', { feature })));
     } finally {
       setBusyFeature(null);
     }
@@ -109,7 +110,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
               ) : (
                 <PauseCircle className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              Checks {activeChecksEnabled ? 'Enabled' : 'Disabled'}
+              {t(activeChecksEnabled ? 'Checks Enabled' : 'Checks Disabled')}
             </button>
             <button
               type="button"
@@ -127,7 +128,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
               ) : (
                 <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              Notifications {notificationsEnabled ? 'Enabled' : 'Disabled'}
+              {t(notificationsEnabled ? 'Notifications Enabled' : 'Notifications Disabled')}
             </button>
             {passiveChecksEnabled !== undefined && (
               <button
@@ -141,7 +142,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
                     : 'border-slate-400/40 bg-slate-500/10 text-slate-600 dark:text-slate-300 hover:bg-slate-500/20'
                 }`}
               >
-                Passive {passiveChecksEnabled ? 'Enabled' : 'Disabled'}
+                {t(passiveChecksEnabled ? 'Passive Enabled' : 'Passive Disabled')}
               </button>
             )}
             {eventHandlerEnabled !== undefined && (
@@ -157,18 +158,18 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
                 }`}
               >
                 <Zap className="h-3.5 w-3.5" aria-hidden="true" />
-                Event Handler {eventHandlerEnabled ? 'Enabled' : 'Disabled'}
+                {t(eventHandlerEnabled ? 'Event Handler Enabled' : 'Event Handler Disabled')}
               </button>
             )}
             <div className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px]">
-              <span className="text-slate-600 dark:text-slate-400">Flap:</span>
+              <span className="text-slate-600 dark:text-slate-400">{t('Flap:')}</span>
               <button
                 type="button"
                 disabled={busyFeature !== null}
                 onClick={() => void handleRawToggle('flap_detection', true)}
                 className="rounded px-1.5 py-0.5 font-medium text-emerald-800 dark:text-emerald-400 hover:bg-emerald-500/15 disabled:opacity-50"
               >
-                On
+                {t('On')}
               </button>
               <button
                 type="button"
@@ -176,7 +177,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
                 onClick={() => void handleRawToggle('flap_detection', false)}
                 className="rounded px-1.5 py-0.5 font-medium text-rose-800 dark:text-rose-400 hover:bg-rose-500/15 disabled:opacity-50"
               >
-                Off
+                {t('Off')}
               </button>
             </div>
           </>
@@ -194,7 +195,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
               ) : (
                 <PauseCircle className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              Checks {activeChecksEnabled ? 'Enabled' : 'Disabled'}
+              {t(activeChecksEnabled ? 'Checks Enabled' : 'Checks Disabled')}
             </span>
             <span
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium ${
@@ -208,7 +209,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
               ) : (
                 <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              Notifications {notificationsEnabled ? 'Enabled' : 'Disabled'}
+              {t(notificationsEnabled ? 'Notifications Enabled' : 'Notifications Disabled')}
             </span>
           </>
         )}
@@ -220,7 +221,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
             <div className="flex items-center gap-2">
               <Zap className="h-3.5 w-3.5 text-amber-500 shrink-0" aria-hidden="true" />
               <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                Event Handler
+                {t('Event Handler')}
               </span>
               <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-800 dark:text-amber-300">
                 {eventHandler}
@@ -232,7 +233,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
                     : 'bg-slate-500/15 text-slate-600 dark:text-slate-400'
                 }`}
               >
-                {eventHandlerEnabled ? 'active' : 'disabled'}
+                {eventHandlerEnabled ? t('active') : t('disabled')}
               </span>
             </div>
           )}
@@ -244,7 +245,7 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
                 aria-hidden="true"
               />
               <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                Active Modulations
+                {t('Active Modulations')}
               </span>
               {modulations.map((mod) => (
                 <span

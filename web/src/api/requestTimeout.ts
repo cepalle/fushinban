@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { type Phrase, phrase } from '../i18n/i18n';
+
 /** A page that shows states has to know quickly that no answer is coming. */
 export const READ_TIMEOUT_MS = 30_000;
 /** The Broker gives up on any request after 60 seconds: past that, the answer is lost. */
@@ -17,7 +19,7 @@ const LONG_READS: readonly string[] = [
 
 export interface RequestTimeout {
   readonly ms: number;
-  readonly message: string;
+  readonly message: Phrase;
 }
 
 /**
@@ -28,9 +30,9 @@ export function requestTimeout(path: string, method = 'GET'): RequestTimeout {
   if (method.toUpperCase() !== 'GET') {
     return {
       ms: LONG_TIMEOUT_MS,
-      message: `The server did not answer within ${LONG_TIMEOUT_MS / 1000} s. The action may have been carried out: check before you try again.`,
+      message: phrase('The server did not answer within {seconds} s. The action may have been carried out: check before you try again.', { seconds: LONG_TIMEOUT_MS / 1000 }),
     };
   }
   const ms = LONG_READS.some((prefix) => path.startsWith(prefix)) ? LONG_TIMEOUT_MS : READ_TIMEOUT_MS;
-  return { ms, message: `The server did not answer within ${ms / 1000} s.` };
+  return { ms, message: phrase('The server did not answer within {seconds} s.', { seconds: ms / 1000 }) };
 }

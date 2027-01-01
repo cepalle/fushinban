@@ -12,6 +12,7 @@ import type {
 import { WeatherGroupBySchema } from '../../api/schemas';
 import { assertNever } from '../../utils/assertNever';
 import { finiteMinMax } from '../../utils/chartGeometry';
+import { type Message, msg, t } from '../../i18n/i18n';
 
 export const SERIES_COLORS: readonly string[] = [
   '#0ea5e9',
@@ -43,121 +44,67 @@ export type PortalWidgetTypeSchemaVerified = _AssertWidgetTypeExact;
 
 export interface WidgetCatalogEntry {
   readonly type: PortalWidgetType;
-  readonly label: string;
-  readonly defaultTitle: string;
+  readonly label: Message;
+  readonly defaultTitle: Message;
   readonly defaultSpan: 1 | 2;
   readonly defaultConfig: Readonly<Record<string, unknown>>;
 }
-
-export const WIDGET_CATALOG: readonly WidgetCatalogEntry[] = [
-  {
-    type: 'counters',
-    label: 'Overview KPIs',
-    defaultTitle: 'Infrastructure Overview',
-    defaultSpan: 2,
-    defaultConfig: {},
-  },
-  {
-    type: 'weather',
-    label: 'Service Weather',
-    defaultTitle: 'Service Weather',
-    defaultSpan: 1,
-    defaultConfig: { group_by: 'realm' },
-  },
-  {
-    type: 'problems',
-    label: 'Root Problems',
-    defaultTitle: 'Active Root Problems',
-    defaultSpan: 1,
-    defaultConfig: { limit: 8 },
-  },
-  {
-    type: 'events',
-    label: 'Event Console',
-    defaultTitle: 'Event Stream',
-    defaultSpan: 1,
-    defaultConfig: { limit: 10, unhandled: false },
-  },
-  {
-    type: 'multi_perfdata',
-    label: 'Multi-Object Chart',
-    defaultTitle: 'Comparative Performance',
-    defaultSpan: 2,
-    defaultConfig: { from: '1h', targets: '' },
-  },
-  {
-    type: 'sla_summary',
-    label: 'SLA Compliance',
-    defaultTitle: 'SLA Compliance',
-    defaultSpan: 1,
-    defaultConfig: { window: '' },
-  },
-  {
-    type: 'markdown_note',
-    label: 'Team Runbook / Note',
-    defaultTitle: 'Shift Handoff & Runbook',
-    defaultSpan: 1,
-    defaultConfig: {
-      text: '- On-call escalation: check Root Problems first.\n- Review SLA error budget weekly.',
-    },
-  },
-];
 
 export function getWidgetCatalogEntry(type: PortalWidgetType): WidgetCatalogEntry {
   switch (type) {
     case 'counters':
       return {
         type: 'counters',
-        label: 'Overview KPIs',
-        defaultTitle: 'Infrastructure Overview',
+        label: msg('Overview KPIs'),
+        defaultTitle: msg('Infrastructure Overview'),
         defaultSpan: 2,
         defaultConfig: {},
       };
     case 'weather':
       return {
         type: 'weather',
-        label: 'Service Weather',
-        defaultTitle: 'Service Weather',
+        label: msg('Service Weather'),
+        defaultTitle: msg('Service Weather'),
         defaultSpan: 1,
         defaultConfig: { group_by: 'realm' },
       };
     case 'problems':
       return {
         type: 'problems',
-        label: 'Root Problems',
-        defaultTitle: 'Active Root Problems',
+        label: msg('Root Problems'),
+        defaultTitle: msg('Active Root Problems'),
         defaultSpan: 1,
         defaultConfig: { limit: 8 },
       };
     case 'events':
       return {
         type: 'events',
-        label: 'Event Console',
-        defaultTitle: 'Event Stream',
+        label: msg('Event Console'),
+        defaultTitle: msg('Event Stream'),
         defaultSpan: 1,
         defaultConfig: { limit: 10, unhandled: false },
       };
     case 'multi_perfdata':
       return {
         type: 'multi_perfdata',
-        label: 'Multi-Object Chart',
-        defaultTitle: 'Comparative Performance',
+        label: msg('Multi-Object Chart'),
+        defaultTitle: msg('Comparative Performance'),
         defaultSpan: 2,
         defaultConfig: { from: '1h', targets: '' },
       };
     case 'sla_summary':
       return {
         type: 'sla_summary',
-        label: 'SLA Compliance',
-        defaultTitle: 'SLA Compliance',
+        label: msg('SLA Compliance'),
+        defaultTitle: msg('SLA Compliance'),
         defaultSpan: 1,
         defaultConfig: { window: '' },
       };
     case 'markdown_note':
       return {
         type: 'markdown_note',
-        label: 'Team Runbook / Note',
-        defaultTitle: 'Shift Handoff & Runbook',
+        label: msg('Team Runbook / Note'),
+        defaultTitle: msg('Shift Handoff & Runbook'),
         defaultSpan: 1,
         defaultConfig: {
           text: '- On-call escalation: check Root Problems first.\n- Review SLA error budget weekly.',
@@ -166,6 +113,15 @@ export function getWidgetCatalogEntry(type: PortalWidgetType): WidgetCatalogEntr
     default:
       return assertNever(type, 'portalWidgets getWidgetCatalogEntry');
   }
+}
+
+export const WIDGET_CATALOG: readonly WidgetCatalogEntry[] =
+  PortalWidgetTypeSchema.options.map(getWidgetCatalogEntry);
+
+/** A title nobody changed is ours, and translated; any other one is what its author wrote. */
+export function widgetTitle(widget: Pick<PortalWidgetConfig, 'type' | 'title'>): string {
+  const { defaultTitle } = getWidgetCatalogEntry(widget.type);
+  return widget.title === defaultTitle ? t(defaultTitle) : widget.title;
 }
 
 export function isPortalWidgetType(raw: unknown): raw is PortalWidgetType {
@@ -193,12 +149,12 @@ const RawPortalWidgetSchema = z.looseObject({
   config: z.record(z.string(), z.unknown()).optional().catch(undefined),
 });
 
+/** In English like any saved title: `widgetTitle` translates them. */
 function defaultPortalWidgets(): PortalWidgetConfig[] {
-  return [
-    { id: 'w-counters', type: 'counters', title: 'Infrastructure Overview', span: 2, config: {} },
-    { id: 'w-weather', type: 'weather', title: 'Service Weather', span: 1, config: { group_by: 'realm' } },
-    { id: 'w-problems', type: 'problems', title: 'Active Root Problems', span: 1, config: { limit: 8 } },
-  ];
+  return (['counters', 'weather', 'problems'] as const).map((type) => {
+    const { defaultTitle, defaultSpan, defaultConfig } = getWidgetCatalogEntry(type);
+    return { id: `w-${type}`, type, title: defaultTitle, span: defaultSpan, config: { ...defaultConfig } };
+  });
 }
 
 export function extractWidgets(view: SavedView): PortalWidgetConfig[] {
@@ -215,7 +171,7 @@ export function extractWidgets(view: SavedView): PortalWidgetConfig[] {
     widgets.push({
       id: item.id && item.id.length > 0 ? item.id : `w-${i + 1}`,
       type: item.type,
-      title: item.title && item.title.length > 0 ? item.title : 'Widget',
+      title: item.title || getWidgetCatalogEntry(item.type).defaultTitle,
       span: item.span === 2 ? 2 : 1,
       config: item.config ? { ...item.config } : {},
     });

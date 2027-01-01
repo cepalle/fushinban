@@ -5,6 +5,7 @@ import { useId } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { ChevronDown } from 'lucide-react';
 import { isNavItemActive, navGroupsFor } from './navigation';
+import { t } from '../i18n/i18n';
 
 interface Props {
   isAdmin: boolean;
@@ -27,7 +28,7 @@ export const SidebarNav: React.FC<Props> = ({
   const baseId = useId();
 
   return (
-    <nav aria-label="Primary navigation" className="flex-1 space-y-3 overflow-y-auto p-3">
+    <nav aria-label={t('Primary navigation')} className="flex-1 space-y-3 overflow-y-auto p-3">
       {navGroupsFor(isAdmin).map((group) => {
         const open = !closedGroups.includes(group.id);
         const listId = `${baseId}-${group.id}`;
@@ -44,7 +45,7 @@ export const SidebarNav: React.FC<Props> = ({
               onClick={() => onToggleGroup(group.id)}
               className="flex w-full items-center gap-2 rounded-lg px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800/70"
             >
-              {group.label}
+              {t(group.label)}
               {hidden.map((item) => (
                 <span key={item.to} className="contents">
                   {badges[item.to]}
@@ -73,7 +74,7 @@ export const SidebarNav: React.FC<Props> = ({
                     }
                   >
                     <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                    {label}
+                    {t(label)}
                     {badges[to]}
                   </NavLink>
                 </li>

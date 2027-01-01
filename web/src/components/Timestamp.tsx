@@ -4,6 +4,7 @@ import type React from 'react';
 import { useNow } from '../hooks/useNow';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 import { relativeTimeLabel, stateAgeLabel } from '../utils/relativeTime';
+import { t } from '../i18n/i18n';
 
 /**
  * A date in the format the user chose, with its distance to now: "2027-01-01 11:48:00 · 12m ago".
@@ -45,7 +46,7 @@ export const StateAge: React.FC<{ since: string | null | undefined; className?: 
   return (
     <time
       dateTime={since}
-      title={`Since ${formatNagiosDate(since, dateFormat)}`}
+      title={t('Since {date}', { date: formatNagiosDate(since, dateFormat) })}
       className={`whitespace-nowrap font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums ${className}`}
     >
       {age}

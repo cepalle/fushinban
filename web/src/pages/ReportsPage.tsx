@@ -13,21 +13,22 @@ import { HistogramTab, type HistogramBucketSize } from '../components/reports/Hi
 import { SlaComplianceTab, type SlaTrendTarget } from '../components/reports/SlaComplianceTab';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { assertNever } from '../utils/assertNever';
+import { type Message, msg, t } from '../i18n/i18n';
 
-const RANGES: ReadonlyArray<{ value: string; label: string }> = [
-  { value: '24h', label: 'Last 24h' },
-  { value: '7d', label: 'Last 7d' },
-  { value: '30d', label: 'Last 30d' },
+const RANGES: ReadonlyArray<{ value: string; label: Message }> = [
+  { value: '24h', label: msg('Last 24h') },
+  { value: '7d', label: msg('Last 7d') },
+  { value: '30d', label: msg('Last 30d') },
 ];
 
-const SLA_WINDOWS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: '', label: 'Object default (fushinban_sla_window)' },
-  { value: '24h', label: 'Rolling 24h' },
-  { value: '7d', label: 'Rolling 7d' },
-  { value: '30d', label: 'Rolling 30d' },
-  { value: 'month', label: 'This month (calendar)' },
-  { value: 'quarter', label: 'This quarter (calendar)' },
-  { value: 'year', label: 'This year (calendar)' },
+const SLA_WINDOWS: ReadonlyArray<{ value: string; label: Message }> = [
+  { value: '', label: msg('Object default (fushinban_sla_window)') },
+  { value: '24h', label: msg('Rolling 24h') },
+  { value: '7d', label: msg('Rolling 7d') },
+  { value: '30d', label: msg('Rolling 30d') },
+  { value: 'month', label: msg('This month (calendar)') },
+  { value: 'quarter', label: msg('This quarter (calendar)') },
+  { value: 'year', label: msg('This year (calendar)') },
 ];
 
 const REPORTS_URL_SCHEMA = {
@@ -126,25 +127,25 @@ export const ReportsPage: React.FC = () => {
         <div>
           <h1 className="inline-flex items-center gap-2 text-2xl font-bold tracking-tight">
             <BarChart3 className="h-6 w-6 text-sky-500" aria-hidden="true" />
-            Reports &amp; SLA
+            {t('Reports & SLA')}
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Nagios 4 availability percentages, top alert producers, and alert frequency histograms.
+            {t('Nagios 4 availability percentages, top alert producers, and alert frequency histograms.')}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <div
             role="tablist"
-            aria-label="Report type"
+            aria-label={t('Report type')}
             className="flex flex-wrap rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
           >
             {(
               [
-                ['availability', 'Availability / SLA'],
-                ['compliance', 'SLA Compliance'],
-                ['summary', 'Alert Summary'],
-                ['histogram', 'Histogram'],
+                ['availability', t('Availability / SLA')],
+                ['compliance', t('SLA Compliance')],
+                ['summary', t('Alert Summary')],
+                ['histogram', t('Histogram')],
               ] as const
             ).map(([id, label]) => (
               <button
@@ -164,27 +165,27 @@ export const ReportsPage: React.FC = () => {
 
           {tab === 'compliance' ? (
             <select
-              aria-label="SLA window"
+              aria-label={t('SLA window')}
               value={slaWindow}
               onChange={(e) => setSlaWindow(e.target.value)}
               className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
             >
               {SLA_WINDOWS.map((w) => (
                 <option key={w.value || 'auto'} value={w.value}>
-                  {w.label}
+                  {t(w.label)}
                 </option>
               ))}
             </select>
           ) : (
             <select
-              aria-label="Report range"
+              aria-label={t('Report range')}
               value={range}
               onChange={(e) => setRange(e.target.value)}
               className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
             >
               {RANGES.map((r) => (
                 <option key={r.value} value={r.value}>
-                  {r.label}
+                  {t(r.label)}
                 </option>
               ))}
             </select>
@@ -195,7 +196,7 @@ export const ReportsPage: React.FC = () => {
             onClick={handleRefresh}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Refresh
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Refresh')}
           </button>
         </div>
       </div>

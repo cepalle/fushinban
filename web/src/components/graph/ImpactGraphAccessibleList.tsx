@@ -7,6 +7,7 @@ import type { ImpactGraphNode } from '../../api/types';
 import { useVirtualList } from '../../hooks/useVirtualList';
 import { StateBadge } from '../StateBadge';
 import { nodeLink } from './impactGraphCanvas';
+import { t } from '../../i18n/i18n';
 
 interface Props {
   nodes: readonly ImpactGraphNode[];
@@ -50,25 +51,25 @@ export const ImpactGraphAccessibleList: React.FC<Props> = ({ nodes, onHoverNode 
 
   return (
     <section
-      aria-label="Accessible impact graph node list"
+      aria-label={t('Accessible impact graph node list')}
       data-testid="impact-graph-accessible-list"
       className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-          Keyboard-Navigable Nodes ({filteredAccessibleNodes.length})
+          {t('Keyboard-Navigable Nodes ({count})', { count: filteredAccessibleNodes.length })}
         </h3>
         <input
-          aria-label="Filter graph node list"
+          aria-label={t('Filter graph node list')}
           value={listSearch}
           onChange={(e) => setListSearch(e.target.value)}
-          placeholder="Filter nodes…"
+          placeholder={t('Filter nodes…')}
           className="w-56 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1 text-xs focus:border-sky-500 focus:outline-none"
         />
       </div>
       <div ref={listScrollRef} className="max-h-72 overflow-y-auto pr-1">
         {nodeRows.length === 0 ? (
-          <div className="py-4 text-center text-xs text-slate-600 dark:text-slate-400">No nodes match filter.</div>
+          <div className="py-4 text-center text-xs text-slate-600 dark:text-slate-400">{t('No nodes match filter.')}</div>
         ) : (
           <ul style={{ height: `${listTotalSize}px`, position: 'relative' }}>
             {listVirtualItems.map((vRow) => {

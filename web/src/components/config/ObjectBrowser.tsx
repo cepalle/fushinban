@@ -19,6 +19,7 @@ import { DiscoveryRulesTab } from './tabs/DiscoveryRulesTab';
 import { RealmsTab } from './tabs/RealmsTab';
 import { DepsEscalationsTab } from './tabs/DepsEscalationsTab';
 import { HostGroupsTab, ServiceGroupsTab } from './tabs/GroupsTab';
+import { t } from '../../i18n/i18n';
 
 interface Props {
   cfg: ConfigObjectsResponse | undefined;
@@ -58,19 +59,19 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
     hostDeps.length + serviceDeps.length + hostEscs.length + serviceEscs.length;
 
   const tabs: Array<{ id: BrowserTab; label: string; count: number }> = [
-    { id: 'hosts', label: 'Hosts', count: hosts.length },
-    { id: 'services', label: 'Services', count: services.length },
-    { id: 'host_groups', label: 'Hostgroups', count: hostGroups.length },
-    { id: 'service_groups', label: 'Servicegroups', count: serviceGroups.length },
-    { id: 'commands', label: 'Commands', count: commands.length },
-    { id: 'time_periods', label: 'TimePeriods', count: timePeriods.length },
-    { id: 'contacts', label: 'Contacts', count: contacts.length },
-    { id: 'notification_ways', label: 'Notification Ways', count: notificationWays.length },
-    { id: 'triggers', label: 'Triggers', count: triggers.length },
-    { id: 'modulations', label: 'Modulations', count: totalModulations },
-    { id: 'discovery_rules', label: 'Discovery Rules', count: discoveryRules.length },
-    { id: 'realms', label: 'Realms', count: realms.length },
-    { id: 'deps_escalations', label: 'Dependencies & Escalations', count: totalDepsEscs },
+    { id: 'hosts', label: t('Hosts'), count: hosts.length },
+    { id: 'services', label: t('Services'), count: services.length },
+    { id: 'host_groups', label: t('Hostgroups'), count: hostGroups.length },
+    { id: 'service_groups', label: t('Servicegroups'), count: serviceGroups.length },
+    { id: 'commands', label: t('Commands'), count: commands.length },
+    { id: 'time_periods', label: t('TimePeriods'), count: timePeriods.length },
+    { id: 'contacts', label: t('Contacts'), count: contacts.length },
+    { id: 'notification_ways', label: t('Notification Ways'), count: notificationWays.length },
+    { id: 'triggers', label: t('Triggers'), count: triggers.length },
+    { id: 'modulations', label: t('Modulations'), count: totalModulations },
+    { id: 'discovery_rules', label: t('Discovery Rules'), count: discoveryRules.length },
+    { id: 'realms', label: t('Realms'), count: realms.length },
+    { id: 'deps_escalations', label: t('Dependencies & Escalations'), count: totalDepsEscs },
   ];
 
   const q = debouncedSearch.trim();
@@ -359,18 +360,18 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
     <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
         <div>
-          <h2 className="text-base font-semibold">Compiled Object Browser</h2>
+          <h2 className="text-base font-semibold">{t('Compiled Object Browser')}</h2>
           <p className="text-xs text-slate-600 dark:text-slate-400">
-            Inspect compiled Nagios/Shinken definitions active in the Arbiter snapshot.
+            {t('Inspect compiled Nagios/Shinken definitions active in the Arbiter snapshot.')}
           </p>
         </div>
         <div className="relative w-full sm:w-72">
           <Search className="absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
           <input
-            aria-label="Filter compiled objects"
+            aria-label={t('Filter compiled objects')}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Filter compiled objects…"
+            placeholder={t('Filter compiled objects…')}
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-8 pr-3 py-1.5 text-xs focus:border-sky-500 focus:outline-none"
           />
         </div>
@@ -379,7 +380,7 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
       {/* Category Tabs */}
       <div
         role="tablist"
-        aria-label="Compiled object categories"
+        aria-label={t('Compiled object categories')}
         className="flex flex-wrap gap-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 px-4 py-2.5"
       >
         {tabs.map((tab) => (

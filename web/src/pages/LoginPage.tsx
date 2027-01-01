@@ -14,14 +14,17 @@ import {
   sanitizeReturnToPath,
   saveOidcReturnTo,
 } from '../utils/safeRedirect';
+import { LanguageSelect } from '../components/LanguageSelect';
+import { msg, t } from '../i18n/i18n';
+import { Trans } from '../i18n/Trans';
 
 function getOidcErrorFromSearch(search: string): string {
   const params = new URLSearchParams(search);
   const desc = params.get('error_description')?.trim();
   const err = params.get('error')?.trim() || params.get('oidc_error')?.trim();
-  if (desc && err) return `SSO sign-in failed (${err}): ${desc}`;
-  if (desc) return `SSO sign-in failed: ${desc}`;
-  if (err) return `SSO sign-in failed: ${err}`;
+  if (desc && err) return t('SSO sign-in failed ({code}): {reason}', { code: err, reason: desc });
+  if (desc) return t('SSO sign-in failed: {reason}', { reason: desc });
+  if (err) return t('SSO sign-in failed: {reason}', { reason: err });
   return '';
 }
 
@@ -77,7 +80,7 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
       onLogin(res.user);
       void navigate(returnTo, { replace: true });
     } catch (err) {
-      setError(getErrorMessage(err, 'Sign-in failed'));
+      setError(getErrorMessage(err, t('Sign-in failed')));
     } finally {
       setBusy(false);
     }
@@ -98,7 +101,7 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
           </div>
           <div>
             <h1 className="text-lg font-bold tracking-tight">Fushinban</h1>
-            <p className="text-xs text-slate-400">Distributed Monitoring Console</p>
+            <p className="text-xs text-slate-400">{t('Distributed Monitoring Console')}</p>
           </div>
         </div>
 
@@ -110,13 +113,13 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
         >
           <div>
             <label htmlFor="login-username" className="mb-1 block text-xs font-medium text-slate-300">
-              Username
+              {t('Username')}
             </label>
             <input
               id="login-username"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="Enter username"
+              placeholder={t('Enter username')}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
               autoComplete="username"
               required
@@ -124,14 +127,14 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
           </div>
           <div>
             <label htmlFor="login-password" className="mb-1 block text-xs font-medium text-slate-300">
-              Password
+              {t('Password')}
             </label>
             <input
               id="login-password"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="Enter password"
+              placeholder={t('Enter password')}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
               autoComplete="current-password"
               required
@@ -153,7 +156,7 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
             className="flex w-full items-center justify-center gap-2 rounded-lg bg-sky-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
           >
             <Lock className="h-4 w-4" aria-hidden="true" />
-            {busy ? 'Signing in…' : 'Sign in'}
+            {busy ? t('Signing in…') : t('Sign in')}
           </button>
         </form>
 
@@ -161,7 +164,7 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
           <div className="mt-4 space-y-3">
             <div className="relative flex items-center py-1">
               <div className="flex-grow border-t border-slate-800" />
-              <span className="mx-3 shrink-0 text-[11px] uppercase tracking-wider text-slate-400">or</span>
+              <span className="mx-3 shrink-0 text-[11px] uppercase tracking-wider text-slate-400">{t('or')}</span>
               <div className="flex-grow border-t border-slate-800" />
             </div>
             <a
@@ -170,14 +173,22 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
               className="flex w-full items-center justify-center gap-2 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-4 py-2.5 text-sm font-semibold text-indigo-200 transition-colors hover:bg-indigo-500/25"
             >
               <KeyRound className="h-4 w-4" aria-hidden="true" />
-              Sign in with {oidcConfig.provider_name || 'SSO'}
+              {t('Sign in with {provider}', { provider: oidcConfig.provider_name || 'SSO' })}
             </a>
           </div>
         )}
 
+        <LanguageSelect className="mt-5 text-xs text-slate-400" />
+
         {import.meta.env.DEV && (
           <div className="mt-5 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px] font-mono text-slate-400">
-            Dev mode hint: default seeded credentials are configured via <span className="text-slate-200">FUSHINBAN_ADMIN_USER</span> / <span className="text-slate-200">FUSHINBAN_ADMIN_PASSWORD</span>.
+            <Trans
+              message={msg('Development mode: the first account comes from {user} and {password}.')}
+              values={{
+                user: <span className="text-slate-200">FUSHINBAN_ADMIN_USER</span>,
+                password: <span className="text-slate-200">FUSHINBAN_ADMIN_PASSWORD</span>,
+              }}
+            />
           </div>
         )}
       </div>

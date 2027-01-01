@@ -3,6 +3,7 @@
 import type React from 'react';
 import { useEffect, useId, useState } from 'react';
 import { ChevronDown, ChevronRight, FileText } from 'lucide-react';
+import { t } from '../../i18n/i18n';
 
 interface LongOutputPanelProps {
   longOutput?: string;
@@ -42,10 +43,10 @@ export const LongOutputPanel: React.FC<LongOutputPanelProps> = ({ longOutput, re
             <ChevronRight className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
           )}
           <FileText className="h-3.5 w-3.5 text-sky-500" aria-hidden="true" />
-          <span>Extended Output</span>
+          <span>{t('Extended Output')}</span>
         </span>
         <span className="rounded bg-slate-200 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
-          {lineCount} {lineCount === 1 ? 'line' : 'lines'}
+          {lineCount} {lineCount === 1 ? t('line') : t('lines')}
         </span>
       </button>
       {open && (

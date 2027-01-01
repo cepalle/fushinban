@@ -2,6 +2,7 @@
 
 import type React from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { t } from '../i18n/i18n';
 
 interface Props {
   loadedCount: number;
@@ -28,7 +29,7 @@ export const PaginationBar: React.FC<Props> = ({
   onNext,
   onLoadMore,
   canLoadMore = false,
-  label = 'items',
+  label = t('items'),
 }) => {
   return (
     <div
@@ -36,13 +37,13 @@ export const PaginationBar: React.FC<Props> = ({
       className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 px-4 py-2.5 text-xs"
     >
       <div className="flex items-center gap-2 font-mono text-slate-600 dark:text-slate-300 tabular-nums">
-        <span className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-semibold text-sky-700 dark:text-sky-300">
-          {total.toLocaleString()} total
+        <span className="shrink-0 whitespace-nowrap rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-semibold text-sky-700 dark:text-sky-300">
+          {t('{count} total', { count: total.toLocaleString() })}
         </span>
         <span>
-          Showing {loadedCount.toLocaleString()} {label} · page {pageIndex + 1}
+          {t('Showing {count} {label} · page {page}', { count: loadedCount.toLocaleString(), label, page: pageIndex + 1 })}
         </span>
-        {isFetching && <span className="text-slate-600 dark:text-slate-400">Updating…</span>}
+        {isFetching && <span className="text-slate-600 dark:text-slate-400">{t('Updating…')}</span>}
       </div>
 
       <div className="flex items-center gap-2">
@@ -53,26 +54,26 @@ export const PaginationBar: React.FC<Props> = ({
             onClick={onLoadMore}
             className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1 font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
           >
-            Load More
+            {t('Load More')}
           </button>
         )}
         <button
           type="button"
           disabled={!hasPrev || isFetching}
           onClick={onPrev}
-          aria-label="Previous page"
+          aria-label={t('Previous page')}
           className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
         >
-          <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" /> Previous
+          <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Previous')}
         </button>
         <button
           type="button"
           disabled={!hasNext || isFetching}
           onClick={onNext}
-          aria-label="Next page"
+          aria-label={t('Next page')}
           className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
         >
-          Next <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+          {t('Next')}{' '}<ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       </div>
     </div>

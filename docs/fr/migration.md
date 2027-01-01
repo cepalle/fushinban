@@ -52,7 +52,7 @@ fushinban check-config -s --config-dir /etc/fushinban
 
 Comparez le nombre d'hôtes, de services, de contacts et de commandes avec la première validation : ils doivent être identiques. Ajoutez `--convert-plugins=false` pour garder vos commandes de plugins, et `--target-mode=cluster` pour garder les définitions des démons.
 
-Une petite configuration peut aussi être convertie dans la Console web, sur la page *Config & Validator*.
+Une petite configuration peut aussi être convertie dans la Console web, sur la page *Configuration*.
 
 ### 3. Importer le passé
 

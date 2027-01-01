@@ -313,7 +313,7 @@ La commande ne fait que lire les fichiers. Elle se termine par `Configuration OK
 
 ## Modifier un système en marche
 
-- **Dans la Console web**, sur la page *Config & Validator*. Une modification est validée avant de remplacer un fichier, comparée ligne par ligne, et annulée en un clic. Si quelqu'un d'autre a changé le même fichier entre-temps, la vôtre est refusée plutôt que d'écraser la sienne.
+- **Dans la Console web**, sur la page *Configuration*. Une modification est validée avant de remplacer un fichier, comparée ligne par ligne, et annulée en un clic. Si quelqu'un d'autre a changé le même fichier entre-temps, la vôtre est refusée plutôt que d'écraser la sienne.
 - **Sur le disque** : modifiez les fichiers, validez-les, puis rechargez avec `systemctl reload`, un `SIGHUP`, ou `POST /api/v1/config/reload`. Sous Windows, utilisez l'API.
 - **Depuis un script**, avec l'API :
 

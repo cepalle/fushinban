@@ -7,6 +7,7 @@ import type { SavedViewKind, ShareAccess, ShareScope } from '../../api/enterpris
 import { useFilterValues } from '../../hooks/useFilterValues';
 import { FilterCombobox } from '../FilterCombobox';
 import { isSavedViewKind, isShareAccess, isShareScope } from './savedViewHelpers';
+import { t } from '../../i18n/i18n';
 
 export interface CreateSavedViewInput {
   readonly name: string;
@@ -84,32 +85,32 @@ export const CreateSavedViewForm: React.FC<Props> = ({ isPending, onCreate }) =>
         required
         value={name}
         onChange={(e) => setName(e.target.value)}
-        placeholder="View name (e.g. Payments Team Wall)"
+        placeholder={t('View name (e.g. Payments Team Wall)')}
         className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 text-xs md:col-span-2"
       />
       <select
-        aria-label="View kind"
+        aria-label={t('View kind')}
         value={kind}
         onChange={(e) => {
           if (isSavedViewKind(e.target.value)) setKind(e.target.value);
         }}
         className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
       >
-        <option value="portal">Multi-Widget Portal</option>
-        <option value="weather">Service Weather</option>
-        <option value="events">Event Console</option>
-        <option value="list">Service List</option>
+        <option value="portal">{t('Multi-Widget Portal')}</option>
+        <option value="weather">{t('Service Weather')}</option>
+        <option value="events">{t('Event Console')}</option>
+        <option value="list">{t('Service List')}</option>
       </select>
       <input
         type="text"
         value={team}
         onChange={(e) => setTeam(e.target.value)}
-        placeholder="Team / subject"
+        placeholder={t('Team / subject')}
         className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 text-xs"
       />
       <FilterCombobox
-        label="Realm filter (optional)"
-        placeholder="Realm filter (optional)"
+        label={t('Realm filter (optional)')}
+        placeholder={t('Realm filter (optional)')}
         value={realmFilter}
         options={filterValues.realms}
         onChange={setRealmFilter}
@@ -123,27 +124,27 @@ export const CreateSavedViewForm: React.FC<Props> = ({ isPending, onCreate }) =>
         className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
       >
         <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-        Save View
+        {t('Save View')}
       </button>
 
       <input
         type="text"
         value={description}
         onChange={(e) => setDescription(e.target.value)}
-        placeholder="Description (optional)"
+        placeholder={t('Description (optional)')}
         className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 text-xs md:col-span-2"
       />
       <select
-        aria-label="Share scope"
+        aria-label={t('Share scope')}
         value={shareScope}
         onChange={(e) => {
           if (isShareScope(e.target.value)) setShareScope(e.target.value);
         }}
         className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
       >
-        <option value="private">Private (only me)</option>
-        <option value="groups">Specific Contact Groups</option>
-        <option value="all">All Teams</option>
+        <option value="private">{t('Private (only me)')}</option>
+        <option value="groups">{t('Specific Contact Groups')}</option>
+        <option value="all">{t('All Teams')}</option>
       </select>
       {shareScope === 'groups' ? (
         <input
@@ -151,14 +152,14 @@ export const CreateSavedViewForm: React.FC<Props> = ({ isPending, onCreate }) =>
           required
           value={shareGroupsInput}
           onChange={(e) => setShareGroupsInput(e.target.value)}
-          placeholder="Contact groups (csv, e.g. team-web,sre)"
+          placeholder={t('Contact groups (csv, e.g. team-web,sre)')}
           className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 text-xs"
         />
       ) : (
         <div className="hidden md:block" />
       )}
       <select
-        aria-label="Share access"
+        aria-label={t('Share access')}
         value={shareAccess}
         onChange={(e) => {
           if (isShareAccess(e.target.value)) setShareAccess(e.target.value);
@@ -166,8 +167,8 @@ export const CreateSavedViewForm: React.FC<Props> = ({ isPending, onCreate }) =>
         disabled={shareScope === 'private'}
         className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs disabled:opacity-50"
       >
-        <option value="view">Read-only (view)</option>
-        <option value="edit">Collaborative (edit)</option>
+        <option value="view">{t('Read-only (view)')}</option>
+        <option value="edit">{t('Collaborative (edit)')}</option>
       </select>
       <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
         <input
@@ -176,7 +177,7 @@ export const CreateSavedViewForm: React.FC<Props> = ({ isPending, onCreate }) =>
           onChange={(e) => setDefaultForTeam(e.target.checked)}
         />
         <Star className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
-        Default for team
+        {t('Default for team')}
       </label>
     </form>
   );

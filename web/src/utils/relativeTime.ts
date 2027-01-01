@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { formatDurationMs } from './chartGeometry';
+import { t } from '../i18n/i18n';
 
 const MINUTE_MS = 60_000;
 
@@ -23,8 +24,10 @@ export function relativeTimeLabel(
   const ms = parseInstant(value);
   if (ms === null) return null;
   const elapsed = nowMs - ms;
-  if (Math.abs(elapsed) < MINUTE_MS) return 'just now';
-  return elapsed > 0 ? `${formatDurationMs(elapsed)} ago` : `in ${formatDurationMs(-elapsed)}`;
+  if (Math.abs(elapsed) < MINUTE_MS) return t('just now');
+  return elapsed > 0
+    ? t('{duration} ago', { duration: formatDurationMs(elapsed) })
+    : t('in {duration}', { duration: formatDurationMs(-elapsed) });
 }
 
 /** How long a state has lasted: "for 2h 15m". Null when its start is not known. */
@@ -35,5 +38,5 @@ export function stateAgeLabel(
   const ms = parseInstant(since);
   if (ms === null) return null;
   const elapsed = nowMs - ms;
-  return elapsed < MINUTE_MS ? 'for <1m' : `for ${formatDurationMs(elapsed)}`;
+  return t('for {duration}', { duration: elapsed < MINUTE_MS ? '<1m' : formatDurationMs(elapsed) });
 }

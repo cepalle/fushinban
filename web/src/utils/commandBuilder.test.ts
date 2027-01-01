@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest';
+import { phrase } from '../i18n/i18n';
 import {
   buildAcknowledgeExpireCommand,
   buildCustomNotificationCommand,
@@ -37,11 +38,11 @@ describe('validateDowntimeWindow & resolveDowntimePreset', () => {
   it('rejects non-positive or non-numeric preset durations', () => {
     expect(validateDowntimeWindow({ mode: 'preset', durationHours: 0 }, FIXED_NOW_MS)).toEqual({
       ok: false,
-      error: 'Duration must be a positive number of hours.',
+      error: phrase('Duration must be a positive number of hours.'),
     });
     expect(resolveDowntimePreset('invalid', '', '', FIXED_NOW_MS)).toEqual({
       ok: false,
-      error: 'Duration must be a positive number of hours.',
+      error: phrase('Duration must be a positive number of hours.'),
     });
   });
 
@@ -60,13 +61,13 @@ describe('validateDowntimeWindow & resolveDowntimePreset', () => {
 
     expect(
       resolveDowntimePreset('custom', '2026-12-30T16:00:00Z', '2026-12-30T14:00:00Z', FIXED_NOW_MS),
-    ).toEqual({ ok: false, error: 'End time must be after start time.' });
+    ).toEqual({ ok: false, error: phrase('End time must be after start time.') });
     expect(
       resolveDowntimePreset('custom', '2026-12-30T14:00:00Z', '2026-12-30T14:00:00Z', FIXED_NOW_MS),
-    ).toEqual({ ok: false, error: 'End time must be after start time.' });
+    ).toEqual({ ok: false, error: phrase('End time must be after start time.') });
     expect(resolveDowntimePreset('custom', 'bad', '2026-12-30T16:00:00Z', FIXED_NOW_MS)).toEqual({
       ok: false,
-      error: 'End time must be after start time.',
+      error: phrase('End time must be after start time.'),
     });
   });
 });
@@ -75,15 +76,15 @@ describe('validateFutureTimestamp & buildAcknowledgeExpireCommand', () => {
   it('rejects past, equal, or unparseable expiration timestamps', () => {
     expect(validateFutureTimestamp('2026-12-30T11:59:59Z', FIXED_NOW_MS)).toEqual({
       ok: false,
-      error: 'Expiration time must be in the future.',
+      error: phrase('Expiration time must be in the future.'),
     });
     expect(validateFutureTimestamp('2026-12-30T12:00:00Z', FIXED_NOW_MS)).toEqual({
       ok: false,
-      error: 'Expiration time must be in the future.',
+      error: phrase('Expiration time must be in the future.'),
     });
     expect(validateFutureTimestamp('invalid', FIXED_NOW_MS)).toEqual({
       ok: false,
-      error: 'Expiration time must be in the future.',
+      error: phrase('Expiration time must be in the future.'),
     });
   });
 
@@ -177,7 +178,7 @@ describe('buildCustomNotificationCommand', () => {
         },
         FIXED_NOW_MS,
       ),
-    ).toEqual({ ok: false, error: 'Comment is required for custom notifications.' });
+    ).toEqual({ ok: false, error: phrase('Comment is required for custom notifications.') });
   });
 });
 

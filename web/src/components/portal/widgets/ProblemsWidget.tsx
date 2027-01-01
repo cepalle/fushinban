@@ -8,6 +8,7 @@ import { queryKeys } from '../../../api/queryKeys';
 import { useFallbackRefetchInterval } from '../../../api/sse';
 import { QueryStateGuard } from '../../QueryStateGuard';
 import { StateBadge } from '../../StateBadge';
+import { t } from '../../../i18n/i18n';
 
 export const ProblemsWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
   const limit = typeof config.limit === 'number' && config.limit > 0 ? config.limit : 8;
@@ -26,13 +27,13 @@ export const ProblemsWidget: React.FC<{ config: Record<string, unknown> }> = ({ 
       isError={q.isError}
       error={q.error}
       hasData={q.data !== undefined}
-      loadingLabel="Loading root problems…"
-      title="Unable to verify root problems"
+      loadingLabel={t('Loading root problems…')}
+      title={t('Unable to verify root problems')}
       onRetry={() => void q.refetch()}
     >
       {items.length === 0 ? (
         <div className="text-xs text-emerald-800 dark:text-emerald-400">
-          All clear — no open root problems.
+          {t('All clear — no open root problems.')}
         </div>
       ) : (
         <ul className="space-y-1.5 text-xs">

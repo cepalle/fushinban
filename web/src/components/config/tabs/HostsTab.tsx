@@ -5,21 +5,22 @@ import { Link } from 'react-router-dom';
 import { formatGoDuration, type ConfigHost } from '../../../api/types';
 import { BusinessImpactBar } from '../../StateBadge';
 import { VirtualConfigTable } from '../VirtualConfigTable';
+import { t } from '../../../i18n/i18n';
 
 export const HostsTab: React.FC<{ items: ConfigHost[] }> = ({ items }) => (
   <VirtualConfigTable
     items={items}
     colWidths={['w-[16%]', 'w-[12%]', 'w-[9%]', 'w-[18%]', 'w-[8%]', 'w-[9%]', 'w-[28%]']}
-    emptyText="No hosts match the current filter."
+    emptyText={t('No hosts match the current filter.')}
     headers={
       <tr>
-        <th className="px-4 py-2.5">Host</th>
-        <th className="px-4 py-2.5">Address</th>
-        <th className="px-4 py-2.5">Realm</th>
-        <th className="px-4 py-2.5">Check Command</th>
-        <th className="px-4 py-2.5">Interval</th>
+        <th className="px-4 py-2.5">{t('Host')}</th>
+        <th className="px-4 py-2.5">{t('Address')}</th>
+        <th className="px-4 py-2.5">{t('Realm')}</th>
+        <th className="px-4 py-2.5">{t('Check Command')}</th>
+        <th className="px-4 py-2.5">{t('Interval')}</th>
         <th className="px-4 py-2.5">BI</th>
-        <th className="px-4 py-2.5">Parents / Groups / Modulations</th>
+        <th className="px-4 py-2.5">{t('Parents / Groups / Modulations')}</th>
       </tr>
     }
     renderRow={(h) => {
@@ -43,32 +44,32 @@ export const HostsTab: React.FC<{ items: ConfigHost[] }> = ({ items }) => (
             </Link>
             {h.alias && <div className="truncate text-[11px] text-slate-600 dark:text-slate-400">{h.alias}</div>}
           </td>
-          <td data-label="Address" className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
+          <td data-label={t('Address')} className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
             {h.address}
           </td>
-          <td data-label="Realm" className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{h.realm || '—'}</td>
-          <td data-label="Check Command" className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
+          <td data-label={t('Realm')} className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{h.realm || '—'}</td>
+          <td data-label={t('Check Command')} className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
             <div className="truncate">{h.check_command || '—'}</div>
             {h.event_handler && (
               <div className="truncate text-[10px] text-amber-800 dark:text-amber-400">
-                handler: {h.event_handler}
+                {t('handler: {command}', { command: h.event_handler })}
               </div>
             )}
           </td>
-          <td data-label="Interval" className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+          <td data-label={t('Interval')} className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
             {formatGoDuration(h.check_interval)}
           </td>
           <td data-label="BI" className="px-4 py-2.5">
             <BusinessImpactBar value={h.business_impact ?? 0} />
           </td>
-          <td data-label="Parents / Groups / Modulations" className="px-4 py-2.5">
+          <td data-label={t('Parents / Groups / Modulations')} className="px-4 py-2.5">
             <div className="flex flex-wrap gap-1">
               {h.parents?.map((p) => (
                 <span
                   key={`p-${p}`}
                   className="rounded bg-slate-200 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px]"
                 >
-                  parent:{p}
+                  {`parent:${p}`}
                 </span>
               ))}
               {h.host_groups?.map((g) => (
@@ -84,7 +85,7 @@ export const HostsTab: React.FC<{ items: ConfigHost[] }> = ({ items }) => (
                   key={`m-${m}`}
                   className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
                 >
-                  mod:{m}
+                  {`mod:${m}`}
                 </span>
               ))}
             </div>

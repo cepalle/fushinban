@@ -7,13 +7,14 @@ import type { DiscoveryRun, ValidationResult } from '../../api/types';
 import { useClipboardCopy } from '../../hooks/useClipboardCopy';
 import type { ApplyState, DiscoveryMsg } from '../../pages/discoveryMachine';
 import { ValidationResultPanel } from '../config/ValidationResultPanel';
+import { type DisplayText, show, t } from '../../i18n/i18n';
 
 interface Props {
   run: DiscoveryRun;
   isAdmin: boolean;
   validating: boolean;
   validation: ValidationResult | null;
-  validationError: string;
+  validationError: DisplayText;
   applying: boolean;
   apply: ApplyState;
   dispatch: React.Dispatch<DiscoveryMsg>;
@@ -40,7 +41,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <FileCode2 className="h-4 w-4 text-sky-500" aria-hidden="true" />
-          <h2 className="text-base font-semibold">Generated Nagios/Shinken .cfg Preview</h2>
+          <h2 className="text-base font-semibold">{t('Generated Nagios/Shinken .cfg Preview')}</h2>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -54,7 +55,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
             ) : (
               <Copy className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            {copied ? 'Copied' : 'Copy'}
+            {copied ? t('Copied') : t('Copy')}
           </button>
           <button
             type="button"
@@ -63,7 +64,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
           >
             <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-            {validating ? 'Validating…' : 'Validate in Sandbox'}
+            {validating ? t('Validating…') : t('Validate in Sandbox')}
           </button>
           {isAdmin && (
             <button
@@ -73,7 +74,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
             >
               <Save className="h-3.5 w-3.5" aria-hidden="true" />
-              Apply to Config
+              {t('Apply to Config')}
             </button>
           )}
         </div>
@@ -84,7 +85,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
           role="status"
           className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 font-mono text-xs text-emerald-800 dark:text-emerald-300"
         >
-          {apply.success}
+          {show(apply.success)}
         </div>
       )}
 
@@ -93,7 +94,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
           role="alert"
           className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300"
         >
-          {apply.error}
+          {show(apply.error)}
         </div>
       )}
 
@@ -110,7 +111,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
               htmlFor="discovery-apply-path"
               className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
             >
-              Target Config File (.cfg)
+              {t('Target Config File (.cfg)')}
             </label>
             <input
               id="discovery-apply-path"
@@ -126,7 +127,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
             disabled={applying}
             className="rounded-lg bg-sky-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
           >
-            {applying ? 'Applying…' : 'Validate & Apply'}
+            {applying ? t('Applying…') : t('Validate & Apply')}
           </button>
           <button
             type="button"
@@ -134,7 +135,7 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
             onClick={() => dispatch({ type: 'close_apply_form' })}
             className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            Cancel
+            {t('Cancel')}
           </button>
         </form>
       )}
@@ -153,21 +154,21 @@ export const DiscoveryCfgPreview: React.FC<Props> = ({
           role="alert"
           className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300"
         >
-          {validationError}
+          {show(validationError)}
         </div>
       )}
 
       {validation && (
         <ValidationResultPanel
           result={validation}
-          validLabel="Sandbox Valid"
-          invalidLabel="Sandbox Failed"
+          validLabel={t('Sandbox Valid')}
+          invalidLabel={t('Sandbox Failed')}
           compact
         />
       )}
 
       <pre tabIndex={0} className="max-h-96 overflow-auto rounded-xl border border-slate-700 bg-slate-950 p-4 font-mono text-xs text-slate-200">
-        {run.generated_cfg || '# No configuration generated for this run.'}
+        {run.generated_cfg || t('# No configuration generated for this run.')}
       </pre>
     </div>
   );

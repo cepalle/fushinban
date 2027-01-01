@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest';
+import { phrase } from '../../i18n/i18n';
 import {
   createCommandModalModel,
   updateCommandModal,
@@ -51,7 +52,7 @@ describe('commandModalMachine', () => {
     m = updateCommandModal(m, { type: 'set_ack_expire', value: '2026-12-30T09:00:00Z' });
     expect(validateCommandModalSubmission(m, NOW_1)).toEqual({
       ok: false,
-      error: 'Expiration time must be in the future.',
+      error: phrase('Expiration time must be in the future.'),
     });
 
     m = updateCommandModal(m, { type: 'set_ack_expire', value: '2026-12-30T12:00:00Z' });
@@ -102,7 +103,7 @@ describe('commandModalMachine', () => {
     m = updateCommandModal(m, { type: 'set_custom_end', value: '2026-12-30T16:00:00Z' });
     expect(validateCommandModalSubmission(m, NOW_1)).toEqual({
       ok: false,
-      error: 'End time must be after start time.',
+      error: phrase('End time must be after start time.'),
     });
 
     m = updateCommandModal(m, { type: 'set_custom_end', value: '2026-12-30T20:00:00Z' });

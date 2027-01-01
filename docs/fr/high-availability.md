@@ -106,11 +106,11 @@ Le chart Helm et `docker compose --profile cluster` font tout cela pour vous. Vo
 - Un seul Broker à la fois enregistre les résultats d'un Scheduler. Un autre prend le relais s'il s'arrête.
 - Un Scheduler inscrit une alerte dans la base avant de la confier, et seul le propriétaire de l'hôte peut le faire.
 
-La page *Topology* de la Console web et `GET /api/v1/topology` montrent qui est actif. Tous les démons doivent avoir le même `config_hash`.
+La page *Topologie et graphe* de la Console web et `GET /api/v1/topology` montrent qui est actif. Tous les démons doivent avoir le même `config_hash`.
 
 ## Faites l'essai
 
-Arrêtez un Scheduler, puis regardez la page *Topology* : la réserve doit devenir active en une dizaine de secondes. Faites-le avant d'en avoir besoin.
+Arrêtez un Scheduler, puis regardez la page *Topologie et graphe* : la réserve doit devenir active en une dizaine de secondes. Faites-le avant d'en avoir besoin.
 
 ```bash
 docker compose --profile cluster stop scheduler-1

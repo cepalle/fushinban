@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest';
+import { show } from '../../i18n/i18n';
 import { parseRetentionOverrides } from './retentionOverrides';
 
 const EMPTY = {
@@ -63,7 +64,7 @@ describe('parseRetentionOverrides', () => {
         'Notification Days',
         'Audit Log Days',
       ]);
-      expect(res.error).toContain('positive whole numbers');
+      expect(show(res.error)).toContain('positive whole numbers');
     }
   });
 });

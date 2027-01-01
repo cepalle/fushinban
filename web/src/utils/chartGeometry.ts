@@ -2,6 +2,7 @@
 
 import type { SLADailyRollupPoint } from '../api/enterprise';
 import type { HistogramBucket, PerfdataPoint, StateHistoryEntry } from '../api/types';
+import { type Phrase, phrase, t } from '../i18n/i18n';
 
 export interface ChartPadding {
   readonly top: number;
@@ -72,7 +73,7 @@ export interface TimelineSegment {
   readonly stateLabel: string;
   readonly stateTypeLabel: string;
   readonly output: string;
-  readonly durationLabel: string;
+  readonly durationMs: number;
 }
 
 export interface StateHistoryTimeline {
@@ -126,7 +127,7 @@ export interface SlaTrendBar {
   readonly width: number;
   readonly height: number;
   readonly fill: string;
-  readonly title: string;
+  readonly title: Phrase;
 }
 
 export interface SlaTrendChartLayout {
@@ -446,7 +447,7 @@ export function formatDurationMs(ms: number): string {
   const days = Math.floor(totalSec / 86_400);
   const hours = Math.floor((totalSec % 86_400) / 3600);
   const mins = Math.floor((totalSec % 3600) / 60);
-  if (days > 0) return `${days}d ${hours}h`;
+  if (days > 0) return t('{days}d {hours}h', { days, hours });
   if (hours > 0) return `${hours}h ${mins}m`;
   return `${mins}m`;
 }
@@ -492,7 +493,7 @@ export function buildStateHistoryTimeline(
       stateLabel,
       stateTypeLabel: item.entry.state_type === 1 ? 'HARD' : 'SOFT',
       output: item.entry.output,
-      durationLabel: formatDurationMs(durMs),
+      durationMs: durMs,
     };
   });
 
@@ -556,7 +557,7 @@ export function computeSlaTrendChart(
       width: 16,
       height,
       fill,
-      title: `${pt.day}: ${pt.pct.toFixed(2)}% (unplanned downtime: ${Math.round(pt.unplanned)}s)`,
+      title: phrase('{day}: {pct}% (unplanned downtime: {unplanned}s)', { day: pt.day, pct: pt.pct.toFixed(2), unplanned: Math.round(pt.unplanned) }),
     };
   });
   return { viewBoxWidth, viewBoxHeight, bars };

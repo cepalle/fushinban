@@ -16,6 +16,7 @@ import {
   savedViewsOf,
   type FilteredPage,
 } from './portal/savedViewHelpers';
+import { t } from '../i18n/i18n';
 
 /**
  * Names the filters and the order of a list, to find them back in one click. They are ordinary
@@ -97,7 +98,7 @@ export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> 
         onClick={() => setOpen((prev) => !prev)}
         className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
       >
-        <Bookmark className="h-3.5 w-3.5" aria-hidden="true" /> Saved filters
+        <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Saved filters')}
         <ChevronDown className="h-3 w-3" aria-hidden="true" />
       </button>
 
@@ -107,9 +108,9 @@ export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> 
           className="absolute left-0 z-30 mt-1 w-72 max-w-[calc(100vw-2rem)] space-y-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 text-xs shadow-xl sm:left-auto sm:right-0"
         >
           {query.data === undefined ? (
-            query.isLoading && <p className="text-slate-600 dark:text-slate-400">Loading…</p>
+            query.isLoading && <p className="text-slate-600 dark:text-slate-400">{t('Loading…')}</p>
           ) : views.length === 0 ? (
-            <p className="text-slate-600 dark:text-slate-400">No saved filters for this list yet.</p>
+            <p className="text-slate-600 dark:text-slate-400">{t('No saved filters for this list yet.')}</p>
           ) : (
             <ul className="max-h-64 space-y-0.5 overflow-y-auto">
               {views.map((view) => {
@@ -133,7 +134,7 @@ export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> 
                     {(mine || user.role === 'admin') && (
                       <button
                         type="button"
-                        aria-label={`Delete ${view.name}`}
+                        aria-label={t('Delete {name}', { name: view.name })}
                         disabled={deleteMutation.isPending}
                         onClick={() => deleteMutation.mutate(view.id)}
                         className="rounded-lg p-1.5 text-slate-600 dark:text-slate-400 hover:bg-rose-500/10 hover:text-rose-700 dark:hover:text-rose-300 disabled:opacity-50"
@@ -162,8 +163,8 @@ export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> 
                     maxLength={120}
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    aria-label="Name for the current filters"
-                    placeholder="Name for the current filters"
+                    aria-label={t('Name for the current filters')}
+                    placeholder={t('Name for the current filters')}
                     className="min-w-0 flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5"
                   />
                   <button
@@ -171,7 +172,7 @@ export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> 
                     disabled={!canSave}
                     className="rounded-lg bg-sky-700 px-3 py-1.5 font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
                   >
-                    {sameName ? 'Replace' : 'Save'}
+                    {sameName ? t('Replace') : t('Save')}
                   </button>
                 </div>
                 {user.role === 'admin' && !sameName && (
@@ -181,20 +182,20 @@ export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> 
                       checked={shareWithAll}
                       onChange={(e) => setShareWithAll(e.target.checked)}
                     />
-                    Share with everyone
+                    {t('Share with everyone')}
                   </label>
                 )}
               </>
             ) : (
               <p className="text-slate-600 dark:text-slate-400">
-                Filter or sort the list, then come back here to save it.
+                {t('Filter or sort the list, then come back here to save it.')}
               </p>
             )}
           </form>
 
           {error && (
             <p role="alert" className="text-rose-800 dark:text-rose-300">
-              {getErrorMessage(error, 'Saved filters are not available')}
+              {getErrorMessage(error, t('Saved filters are not available'))}
             </p>
           )}
         </div>

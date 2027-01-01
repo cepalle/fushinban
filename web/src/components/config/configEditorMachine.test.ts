@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { ConfigRevision } from '../../api/types';
+import { show } from '../../i18n/i18n';
 import {
   NEW_FILE_TEMPLATE,
   activeTargetPath,
@@ -93,7 +94,7 @@ describe('configEditorMachine', () => {
     // Request select_file -> sets pendingIntent instead of discarding
     const pendingSelect = updateConfigEditor(m, { type: 'select_file', path: 'other.cfg' });
     expect(pendingSelect.pendingIntent).toEqual({ kind: 'select_file', path: 'other.cfg' });
-    expect(pendingSelect.pendingIntent && pendingIntentLabel(pendingSelect.pendingIntent)).toBe(
+    expect(pendingSelect.pendingIntent && show(pendingIntentLabel(pendingSelect.pendingIntent))).toBe(
       'switch to other.cfg',
     );
     expect(pendingSelect.selectedPath).toBe('hosts.cfg');
@@ -118,7 +119,7 @@ describe('configEditorMachine', () => {
     // Pending new_file
     const pendingNew = updateConfigEditor(m, { type: 'start_new_file' });
     expect(pendingNew.pendingIntent).toEqual({ kind: 'new_file' });
-    expect(pendingNew.pendingIntent && pendingIntentLabel(pendingNew.pendingIntent)).toBe(
+    expect(pendingNew.pendingIntent && show(pendingIntentLabel(pendingNew.pendingIntent))).toBe(
       'create a new .cfg file',
     );
     const confirmedNew = updateConfigEditor(pendingNew, {
@@ -136,7 +137,7 @@ describe('configEditorMachine', () => {
       isAdmin: true,
     });
     expect(pendingRollback.pendingIntent).toEqual({ kind: 'rollback', revision: sampleRevision });
-    expect(pendingRollback.pendingIntent && pendingIntentLabel(pendingRollback.pendingIntent)).toBe(
+    expect(pendingRollback.pendingIntent && show(pendingIntentLabel(pendingRollback.pendingIntent))).toBe(
       'roll back to revision #42',
     );
     const confirmedRollback = updateConfigEditor(pendingRollback, {
@@ -158,11 +159,11 @@ describe('configEditorMachine', () => {
 
     const emptyPathErr = updateConfigEditor(m, { type: 'request_save', canEditConfig: true });
     expect(emptyPathErr.operation).toEqual({ kind: 'idle' });
-    expect(emptyPathErr.saveError).toContain('required');
+    expect(show(emptyPathErr.saveError)).toContain('required');
 
     m = updateConfigEditor(m, { type: 'set_new_file_path', path: 'bad.txt' });
     const badExtErr = updateConfigEditor(m, { type: 'request_save', canEditConfig: true });
-    expect(badExtErr.saveError).toContain('.cfg');
+    expect(show(badExtErr.saveError)).toContain('.cfg');
 
     m = updateConfigEditor(m, { type: 'set_new_file_path', path: 'custom.cfg' });
     m = updateConfigEditor(m, { type: 'set_editor_content', content: '# custom' });
@@ -193,7 +194,7 @@ describe('configEditorMachine', () => {
     expect(saved.creatingNew).toBe(false);
     expect(saved.loadedSha).toBe('abcdef1234567890');
     expect(saved.loadedUpdatedAt).toBe('2027-02-03T04:05:06.000Z');
-    expect(saved.saveSuccess).toContain('Saved custom.cfg & reloaded Arbiter');
+    expect(show(saved.saveSuccess)).toContain('Saved custom.cfg & reloaded Arbiter');
     expect(isConfigEditorDirty(saved)).toBe(false);
 
     // Updating existing file sends optimistic lock expected_sha256 and handles conflict failure
@@ -261,7 +262,7 @@ describe('configEditorMachine', () => {
         message: 'rolled back',
       },
     });
-    expect(afterRollback.rollbackBanner).toContain('Rolled back hosts.cfg to revision #42');
+    expect(show(afterRollback.rollbackBanner)).toContain('Rolled back hosts.cfg to revision #42');
     expect(afterRollback.operation).toEqual({
       kind: 'loading',
       epoch: rolling.epoch + 1,
@@ -303,6 +304,6 @@ describe('configEditorMachine', () => {
     expect(deleted.selectedPath).toBe('');
     expect(deleted.loadedPath).toBe('');
     expect(deleted.confirmDelete).toBe(false);
-    expect(deleted.saveSuccess).toBe('Deleted custom.cfg and reloaded configuration.');
+    expect(show(deleted.saveSuccess)).toBe('Deleted custom.cfg and reloaded configuration.');
   });
 });

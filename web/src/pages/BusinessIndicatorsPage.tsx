@@ -12,6 +12,7 @@ import { serviceStateName, type AuthUser } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { StateBadge } from '../components/StateBadge';
 import { useClipboardCopy } from '../hooks/useClipboardCopy';
+import { t } from '../i18n/i18n';
 
 export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
@@ -33,9 +34,9 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
   const stageDraftMutation = useMutation({
     mutationFn: async () => {
       if (!canEditConfig) {
-        throw new Error('Administrator or delegated config editor access is required to stage drafts.');
+        throw new Error(t('Administrator or delegated config editor access is required to stage drafts.'));
       }
-      if (!preview) throw new Error('Run preview first');
+      if (!preview) throw new Error(t('Run preview first'));
       const rendered = await enterpriseApi.renderConfigBlock({
         path: 'business-indicators.cfg',
         action: 'upsert',
@@ -66,12 +67,12 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
     },
     onSuccess: (d) => {
       setDraftErrorMsg('');
-      setDraftMsg(`Staged into draft ${d.id}.`);
+      setDraftMsg(t('Staged into draft {id}.', { id: d.id }));
       void qc.invalidateQueries({ queryKey: queryKeys.configDrafts });
     },
     onError: (err) => {
       setDraftMsg('');
-      setDraftErrorMsg(getErrorMessage(err, 'Staging draft failed'));
+      setDraftErrorMsg(getErrorMessage(err, t('Staging draft failed')));
     },
   });
 
@@ -110,19 +111,19 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
       <div>
         <h1 className="inline-flex items-center gap-2 text-2xl font-bold tracking-tight">
           <Layers className="h-6 w-6 text-sky-500" aria-hidden="true" />
-          Business Indicators &amp; Clusters
+          {t('Business Indicators & Clusters')}
         </h1>
         <p className="text-sm text-slate-600 dark:text-slate-400">
-          Combine host and service checks into high-level business indicators using Shinken bp_rule expressions, with live evaluation.
+          {t('Combine host and service checks into high-level business indicators using Shinken bp_rule expressions, with live evaluation.')}
         </p>
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="space-y-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
-          <h2 className="text-base font-semibold">Cluster Rule Builder</h2>
+          <h2 className="text-base font-semibold">{t('Cluster Rule Builder')}</h2>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="space-y-1 text-xs">
-              <span className="text-slate-600 dark:text-slate-400">Virtual Host</span>
+              <span className="text-slate-600 dark:text-slate-400">{t('Virtual Host')}</span>
               <input
                 type="text"
                 value={hostName}
@@ -131,7 +132,7 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
               />
             </label>
             <label className="space-y-1 text-xs">
-              <span className="text-slate-600 dark:text-slate-400">Indicator Name</span>
+              <span className="text-slate-600 dark:text-slate-400">{t('Indicator Name')}</span>
               <input
                 type="text"
                 value={serviceDesc}
@@ -140,7 +141,7 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
               />
             </label>
             <label className="space-y-1 text-xs">
-              <span className="text-slate-600 dark:text-slate-400">Business Impact (0–5)</span>
+              <span className="text-slate-600 dark:text-slate-400">{t('Business Impact (0–5)')}</span>
               <input
                 type="number"
                 min={0}
@@ -151,7 +152,7 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
               />
             </label>
             <label className="space-y-1 text-xs">
-              <span className="text-slate-600 dark:text-slate-400">Check Interval (s)</span>
+              <span className="text-slate-600 dark:text-slate-400">{t('Check Interval (s)')}</span>
               <input
                 type="number"
                 min={10}
@@ -164,7 +165,7 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
 
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="text-slate-600 dark:text-slate-400">Expression (bp_rule)</span>
+              <span className="text-slate-600 dark:text-slate-400">{t('Expression (bp_rule)')}</span>
               <div className="flex flex-wrap gap-1">
                 {(['&', '|', '2 of: h1,s1, h2,s2, h3,s3', 'h:web,HTTP'] as const).map((op) => (
                   <button
@@ -179,7 +180,7 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
               </div>
             </div>
             <textarea
-              aria-label="Expression (bp_rule)"
+              aria-label={t('Expression (bp_rule)')}
               rows={4}
               value={expression}
               onChange={(e) => setExpression(e.target.value)}
@@ -203,13 +204,13 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
             className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
           >
             <Play className="h-3.5 w-3.5" aria-hidden="true" />
-            Evaluate Live Preview
+            {t('Evaluate Live Preview')}
           </button>
         </div>
 
         <div className="space-y-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-base font-semibold">Live Result &amp; Generated Config</h2>
+            <h2 className="text-base font-semibold">{t('Live Result & Generated Config')}</h2>
             {preview && <StateBadge state={preview.state} />}
           </div>
           <QueryStateGuard
@@ -217,29 +218,29 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
             isError={previewMutation.isError}
             error={previewMutation.error}
             hasData={preview !== null}
-            loadingLabel="Evaluating cluster expression…"
-            title="Unable to evaluate cluster expression"
+            loadingLabel={t('Evaluating cluster expression…')}
+            title={t('Unable to evaluate cluster expression')}
             onRetry={() => {
               if (expression.trim()) previewMutation.mutate();
             }}
           >
             {!preview ? (
               <div className="py-12 text-center text-xs text-slate-600 dark:text-slate-400">
-                Click “Evaluate Live Preview” to test your cluster expression against live states.
+                {t('Click “Evaluate Live Preview” to test your cluster expression against live states.')}
               </div>
             ) : (
               <div className="space-y-3 text-xs">
                 <div className="rounded-lg bg-slate-50 dark:bg-slate-950/60 p-3 font-mono">
-                  <div className="text-[10px] uppercase text-slate-600 dark:text-slate-400">Normalized Expression</div>
+                  <div className="text-[10px] uppercase text-slate-600 dark:text-slate-400">{t('Normalized Expression')}</div>
                   <div className="mt-0.5">{preview.normalized}</div>
                 </div>
                 <div className="rounded-lg bg-slate-50 dark:bg-slate-950/60 p-3">
-                  <div className="text-[10px] uppercase text-slate-600 dark:text-slate-400">Explanation</div>
+                  <div className="text-[10px] uppercase text-slate-600 dark:text-slate-400">{t('Explanation')}</div>
                   <div className="mt-0.5 font-mono">{preview.explanation || '—'}</div>
                 </div>
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
-                    <span className="text-[10px] uppercase text-slate-600 dark:text-slate-400">Generated .cfg block</span>
+                    <span className="text-[10px] uppercase text-slate-600 dark:text-slate-400">{t('Generated .cfg block')}</span>
                     <div className="flex items-center gap-1.5">
                       {canEditConfig && (
                         <button
@@ -249,7 +250,7 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
                           className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300 disabled:opacity-50"
                         >
                           <FilePlus2 className="h-3 w-3" aria-hidden="true" />
-                          Stage to Draft
+                          {t('Stage to Draft')}
                         </button>
                       )}
                       <button
@@ -258,7 +259,7 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
                         className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2 py-0.5 text-[11px]"
                       >
                         {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-                        {copied ? 'Copied' : 'Copy'}
+                        {copied ? t('Copied') : t('Copy')}
                       </button>
                     </div>
                   </div>
@@ -277,7 +278,7 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
                     >
                       {draftMsg}{' '}
                       <Link to="/config?section=drafts" className="underline font-semibold">
-                        Open Change Drafts
+                        {t('Open Change Drafts')}
                       </Link>
                     </div>
                   )}
@@ -292,18 +293,18 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
       </div>
 
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
-        <h2 className="mb-3 text-base font-semibold">Active Business Indicators ({bpServices.length})</h2>
+        <h2 className="mb-3 text-base font-semibold">{t('Active Business Indicators ({count})', { count: bpServices.length })}</h2>
         <QueryStateGuard
           isLoading={bpServicesQuery.isLoading}
           isError={bpServicesQuery.isError}
           error={bpServicesQuery.error}
           hasData={bpServicesQuery.data !== undefined}
-          loadingLabel="Loading active business indicators…"
-          title="Unable to load active business indicators"
+          loadingLabel={t('Loading active business indicators…')}
+          title={t('Unable to load active business indicators')}
           onRetry={() => void bpServicesQuery.refetch()}
         >
           {bpServices.length === 0 ? (
-            <p className="text-xs text-slate-600 dark:text-slate-400">No bp_rule services configured yet.</p>
+            <p className="text-xs text-slate-600 dark:text-slate-400">{t('No bp_rule services configured yet.')}</p>
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
               {bpServices.map((svc) => (

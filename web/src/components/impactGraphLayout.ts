@@ -7,6 +7,7 @@ import {
   type CanvasBounds,
   type Point2D,
 } from './impactGraphMath';
+import { phrase, type Phrase } from '../i18n/i18n';
 
 export const NODE_W = 192;
 export const NODE_H = 44;
@@ -33,7 +34,7 @@ export interface NodeRect {
 
 export interface ImpactGraphColumn {
   readonly depth: number;
-  readonly title: string;
+  readonly title: Phrase;
   readonly nodes: readonly ImpactGraphNode[];
   readonly x: number;
 }
@@ -66,15 +67,15 @@ function minRoleDepth(node: ImpactGraphNode | undefined): number {
   return node.object_type === 'service' ? 1 : 0;
 }
 
-function columnTitleFor(depth: number, nodes: readonly ImpactGraphNode[]): string {
-  if (nodes.length > 0 && nodes.every((n) => n.is_bp_rule)) return 'BP Rules';
+function columnTitleFor(depth: number, nodes: readonly ImpactGraphNode[]): Phrase {
+  if (nodes.length > 0 && nodes.every((n) => n.is_bp_rule)) return phrase('BP Rules');
   if (nodes.length > 0 && nodes.every((n) => n.object_type === 'host')) {
-    return depth === 0 ? 'Core Hosts' : `Tier ${depth} Hosts`;
+    return depth === 0 ? phrase('Core Hosts') : phrase('Tier {depth} Hosts', { depth });
   }
   if (nodes.length > 0 && nodes.every((n) => n.object_type === 'service' && !n.is_bp_rule)) {
-    return 'Services';
+    return phrase('Services');
   }
-  return `Layer ${depth + 1}`;
+  return phrase('Layer {depth}', { depth: depth + 1 });
 }
 
 function compareByImpact(a: ImpactGraphNode, b: ImpactGraphNode): number {

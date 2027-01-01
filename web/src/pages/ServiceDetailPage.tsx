@@ -22,6 +22,7 @@ import { PerfdataPanel, type PerfdataRange } from '../components/detail/Perfdata
 import { StateHistoryCard } from '../components/detail/StateHistoryCard';
 import { StateAge, Timestamp } from '../components/Timestamp';
 import { graphNodePath, listReturnPath } from '../utils/objectLink';
+import { t } from '../i18n/i18n';
 
 export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const { host = '', service = '' } = useParams();
@@ -67,13 +68,13 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const forceCheckMutation = useMutation({
     mutationFn: () => api.forceCheck('service', host, service),
     onSuccess: () => {
-      setNotice({ kind: 'success', message: `Forced check scheduled for ${host} / ${service}.` });
+      setNotice({ kind: 'success', message: t('Forced check scheduled for {host} / {service}.', { host, service }) });
       refresh();
     },
     onError: (err) => {
       setNotice({
         kind: 'error',
-        message: getErrorMessage(err, 'Force check failed'),
+        message: getErrorMessage(err, t('Force check failed')),
       });
     },
   });
@@ -84,7 +85,7 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         to={listReturnPath('/services', location.state)}
         className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-sky-500"
       >
-        <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" /> Back to Services
+        <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Back to Services')}
       </Link>
 
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
@@ -94,8 +95,8 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         isError={isError}
         error={error}
         hasData={Boolean(data)}
-        loadingLabel="Loading service details…"
-        title={`Unable to load service ${host} / ${service}`}
+        loadingLabel={t('Loading service details…')}
+        title={t('Unable to load service {host} / {service}', { host, service })}
         onRetry={() => void refetch()}
       >
         {data && (() => {
@@ -121,17 +122,18 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       />
                     </div>
                     <div className="font-mono text-xs text-slate-600 dark:text-slate-400">
-                      host:{' '}
+                      {t('host:')}{' '}
                       <Link
                         to={`/hosts/${encodeURIComponent(s.host_name)}`}
                         className="text-sky-700 dark:text-sky-400 underline"
                       >
                         {s.host_name}
-                      </Link>{' '}
-                      · realm={s.realm} · attempt {s.attempt}/{s.max_attempts}
+                      </Link>{' '}· realm={s.realm} ·{' '}
+                      {t('attempt {attempt}/{max}', { attempt: s.attempt, max: s.max_attempts })}
                       {s.last_check && (
                         <>
-                          {' · last check '}
+                          {' · '}
+                          {t('last check')}{' '}
                           <Timestamp value={s.last_check} />
                         </>
                       )}
@@ -147,7 +149,7 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     {s.bp_rule && (
                       <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-xs space-y-1">
                         <div className="font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300 text-[10px]">
-                          Business Process Rule
+                          {t('Business Process Rule')}
                         </div>
                         <div className="font-mono text-sky-900 dark:text-sky-100">{s.bp_rule}</div>
                         {s.bp_explanation && (
@@ -160,7 +162,7 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
                     {s.source_problems && s.source_problems.length > 0 && (
                       <div className="text-xs text-violet-700 dark:text-violet-400">
-                        Root cause:{' '}
+                        {t('Root cause:')}{' '}
                         {s.source_problems.map((node, i) => (
                           <span key={node}>
                             {i > 0 && ', '}
@@ -229,8 +231,8 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               />
 
               <StateHistoryCard
-                title="State Transitions"
-                emptyLabel="No state transitions recorded yet."
+                title={t('State Transitions')}
+                emptyLabel={t('No state transitions recorded yet.')}
                 history={data.history}
                 maxHeightClass="max-h-72"
               />
@@ -245,7 +247,7 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   currentAck={currentAckOf(s)}
                   onClose={() => setModal(null)}
                   onSuccess={() => {
-                    setNotice({ kind: 'success', message: 'Command dispatched successfully.' });
+                    setNotice({ kind: 'success', message: t('Command dispatched successfully.') });
                     refresh();
                   }}
                 />

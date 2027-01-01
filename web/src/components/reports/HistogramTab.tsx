@@ -5,6 +5,7 @@ import { useMemo } from 'react';
 import type { HistogramReport } from '../../api/types';
 import { HISTOGRAM_SERIES, computeHistogramChart } from '../../utils/chartGeometry';
 import { QueryStateGuard } from '../QueryStateGuard';
+import { t } from '../../i18n/i18n';
 
 export type HistogramBucketSize = 'hour' | 'day';
 
@@ -36,9 +37,9 @@ export const HistogramTab: React.FC<Props> = ({
   return (
     <div className="space-y-3">
       <div className="flex items-center gap-2 text-xs">
-        <span className="text-slate-600 dark:text-slate-400">Bucket:</span>
+        <span className="text-slate-600 dark:text-slate-400">{t('Bucket:')}</span>
         <select
-          aria-label="Histogram bucket size"
+          aria-label={t('Histogram bucket size')}
           value={bucket}
           onChange={(e) => {
             if (isHistogramBucketSize(e.target.value)) {
@@ -47,8 +48,8 @@ export const HistogramTab: React.FC<Props> = ({
           }}
           className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs"
         >
-          <option value="hour">Hour</option>
-          <option value="day">Day</option>
+          <option value="hour">{t('Hour')}</option>
+          <option value="day">{t('Day')}</option>
         </select>
       </div>
 
@@ -57,8 +58,8 @@ export const HistogramTab: React.FC<Props> = ({
         isError={isError}
         error={error}
         hasData={data !== undefined}
-        loadingLabel="Building histogram…"
-        title="Unable to load histogram report"
+        loadingLabel={t('Building histogram…')}
+        title={t('Unable to load histogram report')}
         onRetry={onRetry}
       >
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-4">
@@ -67,7 +68,7 @@ export const HistogramTab: React.FC<Props> = ({
               <svg
                 viewBox={`0 0 ${chart.viewBoxWidth} ${chart.viewBoxHeight}`}
                 role="img"
-                aria-label="Alert histogram chart"
+                aria-label={t('Alert histogram chart')}
                 className="h-56 w-full"
                 data-testid="reports-histogram-svg"
               >
@@ -98,12 +99,12 @@ export const HistogramTab: React.FC<Props> = ({
                     {s.label}
                   </span>
                 ))}
-                <span className="ml-auto">Total transitions: {data.total}</span>
+                <span className="ml-auto">{t('Total transitions: {count}', { count: data.total })}</span>
               </div>
             </>
           ) : (
             <div className="py-10 text-center text-xs text-slate-600 dark:text-slate-400">
-              No state transitions in this window.
+              {t('No state transitions in this window.')}
             </div>
           )}
         </div>

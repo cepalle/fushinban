@@ -3,6 +3,7 @@
 import type React from 'react';
 import { Maximize2, Minimize2 } from 'lucide-react';
 import { useWallMode } from '../hooks/useWallMode';
+import { t } from '../i18n/i18n';
 
 export const WallModeButton: React.FC<{ className?: string }> = ({ className = '' }) => {
   const { wallMode, toggleWallMode } = useWallMode();
@@ -22,7 +23,7 @@ export const WallModeButton: React.FC<{ className?: string }> = ({ className = '
       ) : (
         <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
       )}
-      {wallMode ? 'Exit Wall Mode' : 'Wall Mode'}
+      {wallMode ? t('Exit Wall Mode') : t('Wall Mode')}
     </button>
   );
 };

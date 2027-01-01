@@ -15,6 +15,7 @@ import {
   type StateHistoryEntry,
 } from '../api/types';
 import type { ToastNotice } from '../components/ToastBanner';
+import { type DisplayText, phrase, t } from '../i18n/i18n';
 
 export interface BulkResult {
   succeeded: number;
@@ -50,7 +51,7 @@ export async function runBounded<T>(
       } catch (err) {
         failed += 1;
         const label = describe ? describe(item) : `#${idx + 1}`;
-        const msg = getErrorMessage(err, 'Request failed');
+        const msg = getErrorMessage(err, t('Request failed'));
         errors.push(`${label}: ${msg}`);
       }
     }
@@ -327,17 +328,17 @@ export function buildSLAComplianceCsv(
  * Formats a standardized success or partial-failure toast notice for bounded bulk operations.
  */
 export function formatBulkNotice(
-  action: string,
-  objectLabel: string,
+  action: DisplayText,
+  objectLabel: DisplayText,
   res: BulkResult,
 ): ToastNotice {
   if (res.failed === 0) {
-    return { kind: 'success', message: `${action}: ${res.succeeded} ${objectLabel} updated.` };
+    return { kind: 'success', message: phrase('{action}: {count} {objectLabel} updated.', { action, count: res.succeeded, objectLabel }) };
   }
   const sample = res.errors[0] ? ` (${res.errors[0]})` : '';
   return {
     kind: 'error',
-    message: `${action}: ${res.succeeded} succeeded, ${res.failed} failed${sample}`,
+    message: phrase('{action}: {succeeded} succeeded, {failed} failed{sample}', { action, succeeded: res.succeeded, failed: res.failed, sample }),
   };
 }
 

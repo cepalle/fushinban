@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { show } from '../i18n/i18n';
 import { ApiError, api } from './client';
 import { LONG_TIMEOUT_MS, READ_TIMEOUT_MS, requestTimeout } from './requestTimeout';
 import { shouldRetryRead } from './retryPolicy';
@@ -15,8 +16,8 @@ describe('requestTimeout', () => {
   });
 
   it('says that an action may have been carried out', () => {
-    expect(requestTimeout('/api/v1/hosts').message).not.toContain('carried out');
-    expect(requestTimeout('/api/v1/hosts', 'POST').message).toContain('may have been carried out');
+    expect(show(requestTimeout('/api/v1/hosts').message)).not.toContain('carried out');
+    expect(show(requestTimeout('/api/v1/hosts', 'POST').message)).toContain('may have been carried out');
   });
 });
 

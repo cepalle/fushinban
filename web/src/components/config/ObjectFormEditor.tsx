@@ -19,6 +19,7 @@ import {
   parseBulkTargetNames,
   updateObjectForm,
 } from './objectFormMachine';
+import { t } from '../../i18n/i18n';
 
 export const ObjectFormEditor: React.FC<{
   user?: AuthUser;
@@ -64,7 +65,7 @@ export const ObjectFormEditor: React.FC<{
         dispatch({
           type: 'render_failed',
           version,
-          message: getErrorMessage(err, 'Render preview failed'),
+          message: getErrorMessage(err, t('Render preview failed')),
         });
       });
     return () => {
@@ -98,7 +99,7 @@ export const ObjectFormEditor: React.FC<{
         dispatch({
           type: 'stage_draft_failed',
           version,
-          message: getErrorMessage(err, 'Failed to stage draft'),
+          message: getErrorMessage(err, t('Failed to stage draft')),
         });
       });
     return () => {
@@ -120,7 +121,7 @@ export const ObjectFormEditor: React.FC<{
     onError: (err) => {
       dispatch({
         type: 'provenance_failed',
-        message: getErrorMessage(err, 'Object not found'),
+        message: getErrorMessage(err, t('Object not found')),
       });
     },
   });
@@ -143,7 +144,7 @@ export const ObjectFormEditor: React.FC<{
     onError: (err) => {
       dispatch({
         type: 'bulk_draft_failed',
-        message: getErrorMessage(err, 'Bulk draft failed'),
+        message: getErrorMessage(err, t('Bulk draft failed')),
       });
     },
   });
@@ -163,7 +164,7 @@ export const ObjectFormEditor: React.FC<{
   if (!canEditConfig) {
     return (
       <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-6 text-xs text-amber-800 dark:text-amber-300">
-        Administrator or delegated config editor access is required to use Structured Object Forms and Bulk Attribute Edit.
+        {t('Administrator or delegated config editor access is required to use Structured Object Forms and Bulk Attribute Edit.')}
       </div>
     );
   }
@@ -175,7 +176,7 @@ export const ObjectFormEditor: React.FC<{
       )}
       {!isAdmin && (
         <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-700 dark:text-sky-300">
-          Delegated editor mode — staged drafts are scoped to your assigned contact objects and can be submitted for admin review.
+          {t('Delegated editor mode — staged drafts are scoped to your assigned contact objects and can be submitted for admin review.')}
         </div>
       )}
 
@@ -183,9 +184,9 @@ export const ObjectFormEditor: React.FC<{
         <div className="space-y-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 lg:col-span-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-base font-semibold">Structured Object Form</h2>
+              <h2 className="text-base font-semibold">{t('Structured Object Form')}</h2>
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                Generates surgical .cfg edits while preserving surrounding comments and formatting.
+                {t('Generates surgical .cfg edits while preserving surrounding comments and formatting.')}
               </p>
             </div>
             <div className="flex flex-wrap gap-1">
@@ -200,7 +201,7 @@ export const ObjectFormEditor: React.FC<{
                       : 'border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  {ot.label}
+                  {t(ot.label)}
                 </button>
               ))}
             </div>
@@ -208,22 +209,22 @@ export const ObjectFormEditor: React.FC<{
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="space-y-1 text-xs">
-              <span className="font-medium text-slate-600 dark:text-slate-300">Target .cfg file</span>
+              <span className="font-medium text-slate-600 dark:text-slate-300">{t('Target .cfg file')}</span>
               <input
                 type="text"
                 value={model.targetPath}
                 onChange={(e) => dispatch({ type: 'set_target_path', path: e.target.value })}
-                aria-label="Target config file"
+                aria-label={t('Target config file')}
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 font-mono"
               />
             </label>
             <label className="space-y-1 text-xs">
-              <span className="font-medium text-slate-600 dark:text-slate-300">Draft title (optional)</span>
+              <span className="font-medium text-slate-600 dark:text-slate-300">{t('Draft title (optional)')}</span>
               <input
                 type="text"
                 value={model.draftTitle}
                 onChange={(e) => dispatch({ type: 'set_draft_title', title: e.target.value })}
-                placeholder="e.g. Provision web-03 with SLA"
+                placeholder={t('e.g. Provision web-03 with SLA')}
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5"
               />
             </label>
@@ -234,14 +235,14 @@ export const ObjectFormEditor: React.FC<{
             isError={schemaQuery.isError}
             error={schemaQuery.error}
             hasData={Boolean(schemaQuery.data)}
-            loadingLabel="Loading object form schema…"
-            title="Unable to load object form schema"
+            loadingLabel={t('Loading object form schema…')}
+            title={t('Unable to load object form schema')}
             onRetry={() => void schemaQuery.refetch()}
           >
             {templateSuggestions.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                 <span className="text-slate-600 dark:text-slate-400 inline-flex items-center gap-1">
-                  <Layers className="h-3 w-3" aria-hidden="true" /> Available templates:
+                  <Layers className="h-3 w-3" aria-hidden="true" />{' '}{t('Available templates:')}
                 </span>
                 {templateSuggestions.slice(0, 12).map((tpl) => (
                   <button
@@ -274,7 +275,7 @@ export const ObjectFormEditor: React.FC<{
                     >
                       {f.options.map((opt) => (
                         <option key={opt || 'empty'} value={opt}>
-                          {opt || '— default —'}
+                          {opt || t('— default —')}
                         </option>
                       ))}
                     </select>
@@ -303,7 +304,7 @@ export const ObjectFormEditor: React.FC<{
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-              Preview Diff
+              {t('Preview Diff')}
             </button>
             <button
               type="button"
@@ -312,7 +313,7 @@ export const ObjectFormEditor: React.FC<{
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              Stage into Draft
+              {t('Stage into Draft')}
             </button>
           </div>
 
@@ -321,10 +322,10 @@ export const ObjectFormEditor: React.FC<{
               <div className="flex items-center justify-between text-slate-400">
                 <span className="inline-flex items-center gap-1.5">
                   <FileDiff className="h-3.5 w-3.5" aria-hidden="true" />
-                  {rendered.path} ({rendered.matched ? 'update existing block' : 'append new block'})
+                  {rendered.path} ({rendered.matched ? t('update existing block') : t('append new block')})
                 </span>
               </div>
-              <pre tabIndex={0} className="overflow-x-auto whitespace-pre-wrap">{rendered.diff || '(no changes)'}</pre>
+              <pre tabIndex={0} className="overflow-x-auto whitespace-pre-wrap">{rendered.diff || t('(no changes)')}</pre>
             </div>
           )}
         </div>
@@ -333,17 +334,17 @@ export const ObjectFormEditor: React.FC<{
           <div className="space-y-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4">
             <h3 className="inline-flex items-center gap-1.5 text-sm font-semibold">
               <Search className="h-4 w-4 text-sky-500" aria-hidden="true" />
-              Inspect Inheritance Provenance
+              {t('Inspect Inheritance Provenance')}
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Load an existing object to inspect which template supplies each directive.
+              {t('Load an existing object to inspect which template supplies each directive.')}
             </p>
             {model.objectType === 'service' && (
               <input
                 type="text"
                 value={model.provHost}
                 onChange={(e) => dispatch({ type: 'set_prov_host', value: e.target.value })}
-                placeholder="Host name (e.g. web-01)"
+                placeholder={t('Host name (e.g. web-01)')}
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono"
               />
             )}
@@ -352,7 +353,7 @@ export const ObjectFormEditor: React.FC<{
                 type="text"
                 value={model.provName}
                 onChange={(e) => dispatch({ type: 'set_prov_name', value: e.target.value })}
-                placeholder={model.objectType === 'service' ? 'Service description' : 'Host name (e.g. web-01)'}
+                placeholder={model.objectType === 'service' ? t('Service description') : t('Host name (e.g. web-01)')}
                 className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono"
               />
               <button
@@ -361,7 +362,7 @@ export const ObjectFormEditor: React.FC<{
                 onClick={() => provMutation.mutate()}
                 className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-700 disabled:opacity-40"
               >
-                Load
+                {t('Load')}
               </button>
             </div>
 
@@ -370,7 +371,7 @@ export const ObjectFormEditor: React.FC<{
                 <div className="text-slate-600 dark:text-slate-400">
                   {model.provenance.file}:{model.provenance.line}
                   {model.provenance.templates.length > 0
-                    ? ` · templates: ${model.provenance.templates.join(' → ')}`
+                    ? ` · ${t('templates: {names}', { names: model.provenance.templates.join(' → ') })}`
                     : ''}
                 </div>
                 {model.provenance.fields.map((f) => (
@@ -388,7 +389,7 @@ export const ObjectFormEditor: React.FC<{
                           : 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-400'
                       }`}
                     >
-                      {f.source_type === 'template' ? `from ${f.source_name}` : 'local'}
+                      {f.source_type === 'template' ? t('from {sourceName}', { sourceName: f.source_name }) : t('local')}
                     </span>
                   </div>
                 ))}
@@ -399,17 +400,17 @@ export const ObjectFormEditor: React.FC<{
           <div className="space-y-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4">
             <h3 className="inline-flex items-center gap-1.5 text-sm font-semibold">
               <Sparkles className="h-4 w-4 text-amber-500" aria-hidden="true" />
-              Bulk Attribute Edit
+              {t('Bulk Attribute Edit')}
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Update one directive across many hosts at once inside a single validated draft.
+              {t('Update one directive across many hosts at once inside a single validated draft.')}
             </p>
             <textarea
               rows={2}
               value={model.bulkTargets}
               onChange={(e) => dispatch({ type: 'set_bulk_targets', value: e.target.value })}
               placeholder="web-01, web-02, app-01"
-              aria-label="Bulk host targets"
+              aria-label={t('Bulk host targets')}
               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent p-2 text-xs font-mono"
             />
             <div className="grid grid-cols-2 gap-2">
@@ -417,7 +418,7 @@ export const ObjectFormEditor: React.FC<{
                 type="text"
                 value={model.bulkKey}
                 onChange={(e) => dispatch({ type: 'set_bulk_key', value: e.target.value })}
-                aria-label="Bulk directive key"
+                aria-label={t('Bulk directive key')}
                 placeholder="fushinban_sla_target"
                 className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono"
               />
@@ -425,7 +426,7 @@ export const ObjectFormEditor: React.FC<{
                 type="text"
                 value={model.bulkVal}
                 onChange={(e) => dispatch({ type: 'set_bulk_val', value: e.target.value })}
-                aria-label="Bulk directive value"
+                aria-label={t('Bulk directive value')}
                 placeholder="99.9"
                 className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono"
               />
@@ -436,7 +437,7 @@ export const ObjectFormEditor: React.FC<{
               onClick={() => bulkMutation.mutate()}
               className="w-full rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 disabled:opacity-40"
             >
-              Stage Bulk Edit Draft
+              {t('Stage Bulk Edit Draft')}
             </button>
           </div>
         </div>

@@ -48,6 +48,7 @@ Read [CONTRIBUTING.md](./CONTRIBUTING.md) for the full architecture contract and
    - Zero unchecked `as` casts on JSON, `<select>` values, URL params, or dynamic config—write type guards and use `assertNever`.
    - Register every React Query key in `web/src/api/queryKeys.ts` and wire invalidation/SSE resync (`invalidateAfterCommand`, `invalidateAfterConfigChange`, `sseMachine.ts`, `ssePatch.ts`).
    - Reuse `QueryStateGuard` (no silent empty/false-green error states), `useUrlSyncedFilters`, `useVirtualList`, `useDebouncedValue`, `runBounded` (no sequential `for ... await` bulk loops), and `finiteMinMax` (no `Math.min(...arr)` / `Math.max(...arr)` spreads).
+   - Show text through `t('…')` / `<Trans>` (`web/src/i18n/`), hold constants in `msg('…')`, and add the French text to `fr.ts` (the compiler and `catalog.test.ts` check it). Pure code whose result is kept (machines, validators, memoized layouts) returns `phrase('…')`, which the component displays with `show()`. Never translate states, plugin output, API errors or saved data.
    - Never persist tokens in `localStorage` (HttpOnly cookies only) and **never use `dangerouslySetInnerHTML`**.
 
 9. **Keep Docs, Skills & Helm Charts in Lockstep**

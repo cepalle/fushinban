@@ -8,6 +8,7 @@ import {
   type CommandValidationResult,
   type DowntimeWindow,
 } from '../../utils/commandBuilder';
+import { type DisplayText, phrase } from '../../i18n/i18n';
 
 export type CommandModalKind =
   | 'ack'
@@ -20,7 +21,8 @@ export type DowntimePresetId = '0.5' | '2' | '6' | '8' | '24' | 'custom';
 
 export interface DowntimePresetOption {
   readonly id: DowntimePresetId;
-  readonly label: string;
+  /** A duration, the same in every language, or a message. */
+  readonly label: DisplayText;
 }
 
 export const DEFAULT_DOWNTIME_PRESETS: readonly DowntimePresetOption[] = [
@@ -28,7 +30,7 @@ export const DEFAULT_DOWNTIME_PRESETS: readonly DowntimePresetOption[] = [
   { id: '2', label: '2h' },
   { id: '6', label: '6h' },
   { id: '24', label: '24h' },
-  { id: 'custom', label: 'Custom' },
+  { id: 'custom', label: phrase('Custom') },
 ];
 
 export const CONTACT_DOWNTIME_PRESETS: readonly DowntimePresetOption[] = [
@@ -36,7 +38,7 @@ export const CONTACT_DOWNTIME_PRESETS: readonly DowntimePresetOption[] = [
   { id: '2', label: '2h' },
   { id: '8', label: '8h' },
   { id: '24', label: '24h' },
-  { id: 'custom', label: 'Custom' },
+  { id: 'custom', label: phrase('Custom') },
 ];
 
 export interface CurrentAck {
@@ -66,7 +68,7 @@ export type CommandModalModel =
       /** Bulk: also acknowledge the objects that already are. */
       readonly includeAcknowledged: boolean;
       readonly ackExpire: string;
-      readonly validationError: string;
+      readonly validationError: DisplayText;
     }
   | {
       readonly tag: 'downtime';
@@ -74,27 +76,27 @@ export type CommandModalModel =
       readonly durationPreset: DowntimePresetId;
       readonly customStart: string;
       readonly customEnd: string;
-      readonly validationError: string;
+      readonly validationError: DisplayText;
     }
   | {
       readonly tag: 'comment';
       readonly comment: string;
       readonly persistent: boolean;
-      readonly validationError: string;
+      readonly validationError: DisplayText;
     }
   | {
       readonly tag: 'custom_notification';
       readonly comment: string;
       readonly broadcast: boolean;
       readonly forced: boolean;
-      readonly validationError: string;
+      readonly validationError: DisplayText;
     }
   | {
       readonly tag: 'passive';
       readonly exitCode: number;
       readonly output: string;
       readonly perfRaw: string;
-      readonly validationError: string;
+      readonly validationError: DisplayText;
     };
 
 export type CommandModalMsg =
@@ -119,7 +121,7 @@ export type CommandModalMsg =
   | { readonly type: 'set_exit_code'; readonly value: number }
   | { readonly type: 'set_output'; readonly value: string }
   | { readonly type: 'set_perf_raw'; readonly value: string }
-  | { readonly type: 'set_validation_error'; readonly error: string };
+  | { readonly type: 'set_validation_error'; readonly error: DisplayText };
 
 export type CommandModalSubmission =
   | {
@@ -276,7 +278,7 @@ export function validateCommandModalSubmission(
 ): CommandValidationResult<CommandModalSubmission> {
   switch (model.tag) {
     case 'closed':
-      return { ok: false, error: 'No command modal is active.' };
+      return { ok: false, error: phrase('No command modal is active.') };
     case 'ack': {
       const expireTrimmed = model.ackExpire.trim();
       if (expireTrimmed) {
@@ -317,7 +319,7 @@ export function validateCommandModalSubmission(
     case 'comment': {
       const trimmed = model.comment.trim();
       if (!trimmed) {
-        return { ok: false, error: 'Comment text is required.' };
+        return { ok: false, error: phrase('Comment text is required.') };
       }
       return {
         ok: true,
@@ -331,7 +333,7 @@ export function validateCommandModalSubmission(
     case 'custom_notification': {
       const trimmed = model.comment.trim();
       if (!trimmed) {
-        return { ok: false, error: 'Comment is required for custom notifications.' };
+        return { ok: false, error: phrase('Comment is required for custom notifications.') };
       }
       return {
         ok: true,
@@ -346,7 +348,7 @@ export function validateCommandModalSubmission(
     case 'passive': {
       const trimmed = model.output.trim();
       if (!trimmed) {
-        return { ok: false, error: 'Output is required for passive check results.' };
+        return { ok: false, error: phrase('Output is required for passive check results.') };
       }
       return {
         ok: true,

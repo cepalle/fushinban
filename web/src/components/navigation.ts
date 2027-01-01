@@ -21,17 +21,18 @@ import {
   Wrench,
   type LucideIcon,
 } from 'lucide-react';
+import { type Message, msg } from '../i18n/i18n';
 
 export interface NavItem {
   readonly to: string;
-  readonly label: string;
+  readonly label: Message;
   readonly icon: LucideIcon;
   readonly adminOnly?: boolean;
 }
 
 export interface NavGroup {
   readonly id: string;
-  readonly label: string;
+  readonly label: Message;
   readonly items: readonly NavItem[];
 }
 
@@ -39,44 +40,44 @@ export interface NavGroup {
 export const NAV_GROUPS: readonly NavGroup[] = [
   {
     id: 'monitor',
-    label: 'Monitor',
+    label: msg('Monitor'),
     items: [
-      { to: '/', label: 'Overview', icon: LayoutDashboard },
-      { to: '/problems', label: 'Root Problems', icon: AlertTriangle },
-      { to: '/events', label: 'Event Console', icon: Inbox },
-      { to: '/hosts', label: 'Hosts', icon: Server },
-      { to: '/services', label: 'Services', icon: Activity },
-      { to: '/downtimes', label: 'Downtimes & Comments', icon: Clock },
+      { to: '/', label: msg('Overview'), icon: LayoutDashboard },
+      { to: '/problems', label: msg('Root Problems'), icon: AlertTriangle },
+      { to: '/events', label: msg('Event Console'), icon: Inbox },
+      { to: '/hosts', label: msg('Hosts'), icon: Server },
+      { to: '/services', label: msg('Services'), icon: Activity },
+      { to: '/downtimes', label: msg('Downtimes & Comments'), icon: Clock },
     ],
   },
   {
     id: 'analyze',
-    label: 'Analyze',
+    label: msg('Analyze'),
     items: [
-      { to: '/portals', label: 'Portals & Views', icon: LayoutGrid },
-      { to: '/weather', label: 'Service Weather', icon: CloudSun },
-      { to: '/business-indicators', label: 'Business Indicators', icon: Layers },
-      { to: '/topology', label: 'Topology & Graph', icon: Network },
-      { to: '/history', label: 'History & Audit', icon: History },
-      { to: '/reports', label: 'Reports & SLA', icon: BarChart3 },
+      { to: '/portals', label: msg('Portals & Views'), icon: LayoutGrid },
+      { to: '/weather', label: msg('Service Weather'), icon: CloudSun },
+      { to: '/business-indicators', label: msg('Business Indicators'), icon: Layers },
+      { to: '/topology', label: msg('Topology & Graph'), icon: Network },
+      { to: '/history', label: msg('History & Audit'), icon: History },
+      { to: '/reports', label: msg('Reports & SLA'), icon: BarChart3 },
     ],
   },
   {
     id: 'configure',
-    label: 'Configure',
+    label: msg('Configure'),
     items: [
-      { to: '/config', label: 'Config & Validator', icon: FileCode2 },
-      { to: '/packs', label: 'Monitoring Packs', icon: Package },
-      { to: '/discovery', label: 'Discovery', icon: Radar },
+      { to: '/config', label: msg('Config & Validator'), icon: FileCode2 },
+      { to: '/packs', label: msg('Monitoring Packs'), icon: Package },
+      { to: '/discovery', label: msg('Discovery'), icon: Radar },
     ],
   },
   {
     id: 'administer',
-    label: 'Administer',
+    label: msg('Administer'),
     items: [
-      { to: '/operations', label: 'Operations', icon: Wrench },
-      { to: '/livestatus', label: 'Livestatus', icon: Terminal },
-      { to: '/users', label: 'Users & RBAC', icon: Users, adminOnly: true },
+      { to: '/operations', label: msg('Operations'), icon: Wrench },
+      { to: '/livestatus', label: msg('Livestatus'), icon: Terminal },
+      { to: '/users', label: msg('Users & RBAC'), icon: Users, adminOnly: true },
     ],
   },
 ];

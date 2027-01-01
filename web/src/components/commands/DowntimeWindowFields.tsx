@@ -6,6 +6,7 @@ import {
   type DowntimePresetId,
   type DowntimePresetOption,
 } from './commandModalMachine';
+import { show, t } from '../../i18n/i18n';
 
 interface DowntimePresetButtonsProps {
   durationPreset: DowntimePresetId;
@@ -19,7 +20,7 @@ export const DowntimePresetButtons: React.FC<DowntimePresetButtonsProps> = ({
   durationPreset,
   onSelectPreset,
   presets = DEFAULT_DOWNTIME_PRESETS,
-  groupAriaLabel = 'Downtime duration',
+  groupAriaLabel = t('Downtime duration'),
   disabled = false,
 }) => {
   return (
@@ -42,7 +43,7 @@ export const DowntimePresetButtons: React.FC<DowntimePresetButtonsProps> = ({
             onClick={() => onSelectPreset(p.id)}
             className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${cls}`}
           >
-            {p.label}
+            {show(p.label)}
           </button>
         );
       })}
@@ -75,7 +76,7 @@ export const DowntimeCustomRangeInputs: React.FC<DowntimeCustomRangeInputsProps>
     <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2">
       <div>
         <label htmlFor={`${idPrefix}-start`} className={labelClass}>
-          Start Time
+          {t('Start Time')}
         </label>
         <input
           id={`${idPrefix}-start`}
@@ -88,7 +89,7 @@ export const DowntimeCustomRangeInputs: React.FC<DowntimeCustomRangeInputsProps>
       </div>
       <div>
         <label htmlFor={`${idPrefix}-end`} className={labelClass}>
-          End Time
+          {t('End Time')}
         </label>
         <input
           id={`${idPrefix}-end`}
@@ -124,13 +125,13 @@ export const DowntimeWindowFields: React.FC<DowntimeWindowFieldsProps> = ({
   onChangeCustomStart,
   onChangeCustomEnd,
   presets = DEFAULT_DOWNTIME_PRESETS,
-  groupAriaLabel = 'Downtime duration',
+  groupAriaLabel = t('Downtime duration'),
   disabled = false,
 }) => {
   return (
     <div className="space-y-2">
       <span className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-        Duration
+        {t('Duration')}
       </span>
       <DowntimePresetButtons
         durationPreset={durationPreset}

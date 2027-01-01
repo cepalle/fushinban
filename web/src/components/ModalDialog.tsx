@@ -4,6 +4,7 @@ import type React from 'react';
 import { useCallback, useId, useRef } from 'react';
 import { X } from 'lucide-react';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import { t } from '../i18n/i18n';
 
 interface ModalDialogProps {
   open: boolean;
@@ -35,7 +36,7 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
   icon,
   titleClassName = '',
   ariaLabel,
-  closeLabel = 'Close modal',
+  closeLabel = t('Close modal'),
   maxWidthClass = 'max-w-md',
   align = 'center',
   panelClassName,

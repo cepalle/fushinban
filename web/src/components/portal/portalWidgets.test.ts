@@ -38,7 +38,7 @@ describe('portalWidgets', () => {
     });
     expect(extractWidgets(view)).toEqual([
       { id: 'w1', type: 'weather', title: 'Regional Weather', span: 2, config: { group_by: 'hostgroup' } },
-      { id: 'w-5', type: 'problems', title: 'Widget', span: 1, config: {} },
+      { id: 'w-5', type: 'problems', title: 'Active Root Problems', span: 1, config: {} },
     ]);
 
     const emptyDefaults = extractWidgets(makeView({ widgets: [{ type: 'unknown' }] }));

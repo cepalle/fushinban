@@ -5,19 +5,20 @@ import { Link } from 'react-router-dom';
 import { formatGoDuration, type ConfigService } from '../../../api/types';
 import { BusinessImpactBar } from '../../StateBadge';
 import { VirtualConfigTable } from '../VirtualConfigTable';
+import { t } from '../../../i18n/i18n';
 
 export const ServicesTab: React.FC<{ items: ConfigService[] }> = ({ items }) => (
   <VirtualConfigTable
     items={items}
     colWidths={['w-[25%]', 'w-[10%]', 'w-[34%]', 'w-[10%]', 'w-[11%]', 'w-[10%]']}
-    emptyText="No services match the current filter."
+    emptyText={t('No services match the current filter.')}
     headers={
       <tr>
-        <th className="px-4 py-2.5">Service</th>
-        <th className="px-4 py-2.5">Realm</th>
-        <th className="px-4 py-2.5">Check Command / BP Rule</th>
-        <th className="px-4 py-2.5">Interval</th>
-        <th className="px-4 py-2.5">Period</th>
+        <th className="px-4 py-2.5">{t('Service')}</th>
+        <th className="px-4 py-2.5">{t('Realm')}</th>
+        <th className="px-4 py-2.5">{t('Check Command / BP Rule')}</th>
+        <th className="px-4 py-2.5">{t('Interval')}</th>
+        <th className="px-4 py-2.5">{t('Period')}</th>
         <th className="px-4 py-2.5">BI</th>
       </tr>
     }
@@ -34,8 +35,8 @@ export const ServicesTab: React.FC<{ items: ConfigService[] }> = ({ items }) => 
             {s.host_name} / {s.description}
           </Link>
         </td>
-        <td data-label="Realm" className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{s.realm || '—'}</td>
-        <td data-label="Check Command / BP Rule" className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
+        <td data-label={t('Realm')} className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{s.realm || '—'}</td>
+        <td data-label={t('Check Command / BP Rule')} className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
           {s.bp_rule ? (
             <span className="rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] text-sky-700 dark:text-sky-300">
               BP: {s.bp_rule}
@@ -44,10 +45,10 @@ export const ServicesTab: React.FC<{ items: ConfigService[] }> = ({ items }) => 
             s.check_command || '—'
           )}
         </td>
-        <td data-label="Interval" className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+        <td data-label={t('Interval')} className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
           {formatGoDuration(s.check_interval)}
         </td>
-        <td data-label="Period" className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{s.check_period || '—'}</td>
+        <td data-label={t('Period')} className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{s.check_period || '—'}</td>
         <td data-label="BI" className="px-4 py-2.5">
           <BusinessImpactBar value={s.business_impact ?? 0} />
         </td>

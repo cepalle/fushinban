@@ -8,6 +8,7 @@ import type {
   ConfigServiceEscalation,
 } from '../../../api/types';
 import { VirtualConfigTable } from '../VirtualConfigTable';
+import { t } from '../../../i18n/i18n';
 
 interface Props {
   hostDeps: ConfigHostDependency[];
@@ -25,18 +26,18 @@ export const DepsEscalationsTab: React.FC<Props> = ({
   <div className="divide-y divide-slate-200 dark:divide-slate-800">
     <div className="p-4 space-y-2">
       <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-        Host Dependencies ({hostDeps.length})
+        {t('Host Dependencies ({count})', { count: hostDeps.length })}
       </h3>
       <VirtualConfigTable
         items={hostDeps}
         colWidths={['w-[45%]', 'w-[55%]']}
-        emptyText="None matching filter."
+        emptyText={t('None matching filter.')}
         estimateSize={36}
         maxHeightClass="max-h-60"
         headers={
           <tr>
-            <th className="px-3 py-2">Edge</th>
-            <th className="px-3 py-2">Criteria &amp; Period</th>
+            <th className="px-3 py-2">{t('Edge')}</th>
+            <th className="px-3 py-2">{t('Criteria & Period')}</th>
           </tr>
         }
         renderRow={(d, i) => (
@@ -48,10 +49,8 @@ export const DepsEscalationsTab: React.FC<Props> = ({
               <span className="font-semibold text-sky-700 dark:text-sky-400">{d.host_name}</span> →{' '}
               <span className="font-semibold">{d.dependent_host_name}</span>
             </td>
-            <td data-label="Criteria &amp; Period" className="px-3 py-2 truncate text-[11px] text-slate-600 dark:text-slate-400">
-              exec=[{(d.execution_failure_criteria ?? []).join(',') || '—'}] · notif=[
-              {(d.notification_failure_criteria ?? []).join(',') || '—'}] · period=
-              {d.dependency_period || '24x7'}
+            <td data-label={t('Criteria & Period')} className="px-3 py-2 truncate text-[11px] text-slate-600 dark:text-slate-400">
+              {`exec=[${(d.execution_failure_criteria ?? []).join(',') || '—'}] · notif=[${(d.notification_failure_criteria ?? []).join(',') || '—'}] · period=${d.dependency_period || '24x7'}`}
             </td>
           </tr>
         )}
@@ -60,18 +59,18 @@ export const DepsEscalationsTab: React.FC<Props> = ({
 
     <div className="p-4 space-y-2">
       <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-        Service Dependencies ({serviceDeps.length})
+        {t('Service Dependencies ({count})', { count: serviceDeps.length })}
       </h3>
       <VirtualConfigTable
         items={serviceDeps}
         colWidths={['w-[48%]', 'w-[52%]']}
-        emptyText="None matching filter."
+        emptyText={t('None matching filter.')}
         estimateSize={36}
         maxHeightClass="max-h-60"
         headers={
           <tr>
-            <th className="px-3 py-2">Edge</th>
-            <th className="px-3 py-2">Criteria &amp; Period</th>
+            <th className="px-3 py-2">{t('Edge')}</th>
+            <th className="px-3 py-2">{t('Criteria & Period')}</th>
           </tr>
         }
         renderRow={(d, i) => (
@@ -88,10 +87,8 @@ export const DepsEscalationsTab: React.FC<Props> = ({
                 {d.dependent_host_name}/{d.dependent_service_description}
               </span>
             </td>
-            <td data-label="Criteria &amp; Period" className="px-3 py-2 truncate text-[11px] text-slate-600 dark:text-slate-400">
-              exec=[{(d.execution_failure_criteria ?? []).join(',') || '—'}] · notif=[
-              {(d.notification_failure_criteria ?? []).join(',') || '—'}] · period=
-              {d.dependency_period || '24x7'}
+            <td data-label={t('Criteria & Period')} className="px-3 py-2 truncate text-[11px] text-slate-600 dark:text-slate-400">
+              {`exec=[${(d.execution_failure_criteria ?? []).join(',') || '—'}] · notif=[${(d.notification_failure_criteria ?? []).join(',') || '—'}] · period=${d.dependency_period || '24x7'}`}
             </td>
           </tr>
         )}
@@ -100,18 +97,18 @@ export const DepsEscalationsTab: React.FC<Props> = ({
 
     <div className="p-4 space-y-2">
       <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-        Host Escalations ({hostEscs.length})
+        {t('Host Escalations ({count})', { count: hostEscs.length })}
       </h3>
       <VirtualConfigTable
         items={hostEscs}
         colWidths={['w-[45%]', 'w-[55%]']}
-        emptyText="None matching filter."
+        emptyText={t('None matching filter.')}
         estimateSize={36}
         maxHeightClass="max-h-60"
         headers={
           <tr>
-            <th className="px-3 py-2">Host &amp; Range</th>
-            <th className="px-3 py-2">Period &amp; Contacts</th>
+            <th className="px-3 py-2">{t('Host & Range')}</th>
+            <th className="px-3 py-2">{t('Period & Contacts')}</th>
           </tr>
         }
         renderRow={(e, i) => (
@@ -123,11 +120,10 @@ export const DepsEscalationsTab: React.FC<Props> = ({
               {e.host_name} (#{e.first_notification}..
               {e.last_notification === 0 ? '∞' : `#${e.last_notification}`})
             </td>
-            <td data-label="Period &amp; Contacts" className="px-3 py-2 truncate text-[11px] text-slate-600 dark:text-slate-400">
-              period={e.escalation_period || '24x7'} · contacts=
-              {[...(e.contacts ?? []), ...(e.contact_groups ?? []).map((g) => `@${g}`)].join(
+            <td data-label={t('Period & Contacts')} className="px-3 py-2 truncate text-[11px] text-slate-600 dark:text-slate-400">
+              {t('period={period} · contacts={contacts}', { period: e.escalation_period || '24x7', contacts: [...(e.contacts ?? []), ...(e.contact_groups ?? []).map((g) => `@${g}`)].join(
                 ', ',
-              ) || '—'}
+              ) || '—' })}
             </td>
           </tr>
         )}
@@ -136,18 +132,18 @@ export const DepsEscalationsTab: React.FC<Props> = ({
 
     <div className="p-4 space-y-2">
       <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-        Service Escalations ({serviceEscs.length})
+        {t('Service Escalations ({count})', { count: serviceEscs.length })}
       </h3>
       <VirtualConfigTable
         items={serviceEscs}
         colWidths={['w-[45%]', 'w-[55%]']}
-        emptyText="None matching filter."
+        emptyText={t('None matching filter.')}
         estimateSize={36}
         maxHeightClass="max-h-60"
         headers={
           <tr>
-            <th className="px-3 py-2">Service &amp; Range</th>
-            <th className="px-3 py-2">Period &amp; Contacts</th>
+            <th className="px-3 py-2">{t('Service & Range')}</th>
+            <th className="px-3 py-2">{t('Period & Contacts')}</th>
           </tr>
         }
         renderRow={(e, i) => (
@@ -159,11 +155,10 @@ export const DepsEscalationsTab: React.FC<Props> = ({
               {e.host_name}/{e.service_description} (#{e.first_notification}..
               {e.last_notification === 0 ? '∞' : `#${e.last_notification}`})
             </td>
-            <td data-label="Period &amp; Contacts" className="px-3 py-2 truncate text-[11px] text-slate-600 dark:text-slate-400">
-              period={e.escalation_period || '24x7'} · contacts=
-              {[...(e.contacts ?? []), ...(e.contact_groups ?? []).map((g) => `@${g}`)].join(
+            <td data-label={t('Period & Contacts')} className="px-3 py-2 truncate text-[11px] text-slate-600 dark:text-slate-400">
+              {t('period={period} · contacts={contacts}', { period: e.escalation_period || '24x7', contacts: [...(e.contacts ?? []), ...(e.contact_groups ?? []).map((g) => `@${g}`)].join(
                 ', ',
-              ) || '—'}
+              ) || '—' })}
             </td>
           </tr>
         )}

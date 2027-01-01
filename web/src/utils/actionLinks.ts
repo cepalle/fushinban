@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { t } from '../i18n/i18n';
+
 export interface ActionLink {
   url: string;
   label: string;
@@ -24,6 +26,6 @@ export function parseActionLinks(raw?: string): ActionLink[] {
     .split('|')
     .map((part) => part.split(','))
     .filter((fields) => fields.length === 3)
-    .map(([url = '', , label = '']) => ({ url: url.trim(), label: label.trim() || 'Action URL' }));
-  return (links.length > 0 ? links : [{ url: text, label: 'Action URL' }]).filter((link) => isSafeHttpUrl(link.url));
+    .map(([url = '', , label = '']) => ({ url: url.trim(), label: label.trim() || t('Action URL') }));
+  return (links.length > 0 ? links : [{ url: text, label: t('Action URL') }]).filter((link) => isSafeHttpUrl(link.url));
 }

@@ -16,13 +16,15 @@ import {
   usersModalReducer,
   type UsersModalModel,
 } from './usersModalMachine';
+import { Trans } from '../i18n/Trans';
+import { type Message, msg, t } from '../i18n/i18n';
 
 export type { UsersModalModel };
 
-const ROLE_DESCRIPTIONS: Record<UserRole, string> = {
-  admin: 'Full cluster control, Arbiter hot reload, discovery scans & Users & RBAC management',
-  operator: 'Force checks, acknowledgements, downtimes, comments & passive results',
-  viewer: 'Read-only visibility across tactical overview, topology, history, config & Livestatus',
+const ROLE_DESCRIPTIONS: Record<UserRole, Message> = {
+  admin: msg('Full cluster control, Arbiter hot reload, discovery scans & Users & RBAC management'),
+  operator: msg('Force checks, acknowledgements, downtimes, comments & passive results'),
+  viewer: msg('Read-only visibility across tactical overview, topology, history, config & Livestatus'),
 };
 
 export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
@@ -67,7 +69,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     } catch (err) {
       dispatchModal({
         type: 'submit_failed',
-        error: getErrorMessage(err, 'Failed to create user'),
+        error: getErrorMessage(err, t('Failed to create user')),
       });
     }
   };
@@ -94,7 +96,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     } catch (err) {
       dispatchModal({
         type: 'submit_failed',
-        error: getErrorMessage(err, 'Failed to update user'),
+        error: getErrorMessage(err, t('Failed to update user')),
       });
     }
   };
@@ -110,7 +112,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     } catch (err) {
       dispatchModal({
         type: 'submit_failed',
-        error: getErrorMessage(err, 'Failed to delete user'),
+        error: getErrorMessage(err, t('Failed to delete user')),
       });
     }
   };
@@ -119,9 +121,9 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     return (
       <div className="space-y-6">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Users &amp; RBAC</h1>
+          <h1 className="text-2xl font-bold tracking-tight">{t('Users & RBAC')}</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Role-based access control and operator account management.
+            {t('Role-based access control and operator account management.')}
           </p>
         </div>
 
@@ -130,15 +132,20 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             <ShieldAlert className="h-5 w-5" aria-hidden="true" />
           </div>
           <div className="space-y-2">
-            <h2 className="text-base font-semibold">Administrator Access Required</h2>
+            <h2 className="text-base font-semibold">{t('Administrator Access Required')}</h2>
             <p className="text-sm text-slate-600 dark:text-slate-400">
-              You are signed in as{' '}
-              <span className="font-mono font-semibold text-slate-900 dark:text-slate-200">
-                {user.username}
-              </span>{' '}
-              with the <RoleBadge role={user.role} /> role. Managing accounts, role assignments, and
-              password resets is restricted to{' '}
-              <span className="font-mono font-semibold">admin</span> users.
+              <Trans
+                message={msg('You are signed in as {name} with the {role} role. Managing accounts, role assignments, and password resets is restricted to {admin} users.')}
+                values={{
+                  name: (
+                    <span className="font-mono font-semibold text-slate-900 dark:text-slate-200">
+                      {user.username}
+                    </span>
+                  ),
+                  role: <RoleBadge role={user.role} />,
+                  admin: <span className="font-mono font-semibold">admin</span>,
+                }}
+              />
             </p>
           </div>
         </div>
@@ -156,9 +163,9 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Users &amp; RBAC</h1>
+          <h1 className="text-2xl font-bold tracking-tight">{t('Users & RBAC')}</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Manage cluster accounts, role-based access levels, and operator credentials.
+            {t('Manage cluster accounts, role-based access levels, and operator credentials.')}
           </p>
         </div>
         <button
@@ -166,7 +173,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           onClick={() => dispatchModal({ type: 'open_create' })}
           className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-800"
         >
-          <UserPlus className="h-3.5 w-3.5" aria-hidden="true" /> New User
+          <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('New User')}
         </button>
       </div>
 
@@ -180,7 +187,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               <RoleBadge role={r} />
               <span className="font-mono text-lg font-bold tabular-nums">{roleCounts[r]}</span>
             </div>
-            <p className="text-xs text-slate-600 dark:text-slate-400">{ROLE_DESCRIPTIONS[r]}</p>
+            <p className="text-xs text-slate-600 dark:text-slate-400">{t(ROLE_DESCRIPTIONS[r])}</p>
           </div>
         ))}
       </div>
@@ -190,8 +197,8 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         isError={loadIsError}
         error={loadError}
         hasData={usersData !== undefined}
-        loadingLabel="Loading users…"
-        title="Unable to load cluster users"
+        loadingLabel={t('Loading users…')}
+        title={t('Unable to load cluster users')}
         onRetry={() => void refetchUsers()}
       >
         <UsersTable

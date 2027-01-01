@@ -3,6 +3,7 @@
 import type { MigrateConfigRequest, MigrateConfigResponse, MigrationReport } from '../api/types';
 import { assertNever } from '../utils/assertNever';
 import type { ToastNotice } from './ToastBanner';
+import { type DisplayText, phrase } from '../i18n/i18n';
 
 export const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_LEGACY_TARGET_PATH = 'packs/imported-legacy.cfg';
@@ -99,7 +100,7 @@ export type LegacyImporterMsg =
       readonly epoch: number;
       readonly response: MigrateConfigResponse;
     }
-  | { readonly type: 'convert_failed'; readonly epoch: number; readonly message: string }
+  | { readonly type: 'convert_failed'; readonly epoch: number; readonly message: DisplayText }
   | { readonly type: 'dismiss_notice' };
 
 export function createInitialLegacyImporterModel(): LegacyImporterModel {
@@ -199,9 +200,14 @@ export function updateLegacyImporter(
       const notice: ToastNotice | null = msg.response.applied
         ? {
             kind: 'success',
-            message: `Imported converted configuration into ${destPath} & hot-reloaded Arbiter${
-              msg.response.config_hash ? ` (hash ${msg.response.config_hash})` : ''
-            }.`,
+            message: msg.response.config_hash
+              ? phrase('Imported converted configuration into {path} & hot-reloaded Arbiter (hash {hash}).', {
+                  path: destPath,
+                  hash: msg.response.config_hash,
+                })
+              : phrase('Imported converted configuration into {path} & hot-reloaded Arbiter.', {
+                  path: destPath,
+                }),
           }
         : null;
       return {

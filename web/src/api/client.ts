@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { z } from 'zod';
+import { formatMessage, show, type DisplayText, type Phrase } from '../i18n/i18n';
 import { assertNever } from '../utils/assertNever';
 import {
   AcknowledgementListSchema,
@@ -145,6 +146,18 @@ export class ApiError extends Error {
   }
 }
 
+/** No answer came in time. Said by the console, not by the API: hence translated. */
+export class RequestTimeoutError extends ApiError {
+  readonly phrase: Phrase;
+
+  constructor(reason: Phrase) {
+    const detail = formatMessage(reason.message, reason.vars);
+    super(0, detail, undefined, { status: 0, detail, code: 'request_timeout' });
+    this.name = 'RequestTimeoutError';
+    this.phrase = reason;
+  }
+}
+
 export class ResponseValidationError extends ApiError {
   readonly issues: readonly z.core.$ZodIssue[];
 
@@ -253,11 +266,7 @@ async function performFetch<T>(
     return await read(await fetchChecked(path, { ...init, signal: controller.signal }));
   } catch (err) {
     if (controller.signal.aborted) {
-      throw new ApiError(0, timeout.message, undefined, {
-        status: 0,
-        detail: timeout.message,
-        code: 'request_timeout',
-      });
+      throw new RequestTimeoutError(timeout.message);
     }
     throw err;
   } finally {
@@ -326,8 +335,15 @@ async function parseJsonBody(resp: Response, path: string): Promise<unknown> {
   }
 }
 
-export function getErrorMessage(err: unknown, fallback: string): string {
+/** What went wrong, to keep in a state and `show` where it is displayed. */
+export function errorText(err: unknown, fallback: DisplayText): DisplayText {
+  if (err instanceof RequestTimeoutError) return err.phrase;
   return err instanceof Error && err.message ? err.message : fallback;
+}
+
+/** What went wrong, to display at once. */
+export function getErrorMessage(err: unknown, fallback: string): string {
+  return show(errorText(err, fallback));
 }
 
 export async function requestVoid(path: string, init: RequestOptions = {}): Promise<void> {

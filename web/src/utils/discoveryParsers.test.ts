@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest';
+import { phrase, show } from '../i18n/i18n';
 import {
   DEFAULT_INVENTORY_JSON,
   parseInventoryAssetsJson,
@@ -12,9 +13,9 @@ describe('discoveryParsers', () => {
     expect(parsePorts('')).toEqual({ ports: undefined });
     expect(parsePorts('   ')).toEqual({ ports: undefined });
     expect(parsePorts('80, 443 80, 5432')).toEqual({ ports: [80, 443, 5432] });
-    expect(parsePorts('80,abc')).toEqual({ error: 'Invalid port value: "abc"' });
-    expect(parsePorts('0')).toEqual({ error: 'Port out of range (1-65535): 0' });
-    expect(parsePorts('70000')).toEqual({ error: 'Port out of range (1-65535): 70000' });
+    expect(parsePorts('80,abc')).toEqual({ error: phrase('Invalid port value: "{port}"', { port: 'abc' }) });
+    expect(parsePorts('0')).toEqual({ error: phrase('Port out of range (1-65535): {port}', { port: 0 }) });
+    expect(parsePorts('70000')).toEqual({ error: phrase('Port out of range (1-65535): {port}', { port: 70000 }) });
   });
 
   it('validates inventory assets JSON strictly with Zod', () => {
@@ -29,19 +30,19 @@ describe('discoveryParsers', () => {
     const badSyntax = parseInventoryAssetsJson('{not valid json');
     expect(badSyntax.ok).toBe(false);
     if (!badSyntax.ok) {
-      expect(badSyntax.error).toMatch(/Invalid JSON/i);
+      expect(show(badSyntax.error)).toMatch(/Invalid JSON/i);
     }
 
     const notArray = parseInventoryAssetsJson('{"host_name":"a","address":"1.2.3.4"}');
     expect(notArray).toEqual({
       ok: false,
-      error: 'Provide a non-empty JSON array of assets.',
+      error: phrase('Provide a non-empty JSON array of assets.'),
     });
 
     const emptyArray = parseInventoryAssetsJson('[]');
     expect(emptyArray).toEqual({
       ok: false,
-      error: 'Provide a non-empty JSON array of assets.',
+      error: phrase('Provide a non-empty JSON array of assets.'),
     });
 
     const missingAddress = parseInventoryAssetsJson('[{"host_name":"app-01"}]');

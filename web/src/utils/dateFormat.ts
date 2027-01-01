@@ -2,6 +2,7 @@
 
 import { useCallback, useSyncExternalStore } from 'react';
 import { assertNever } from './assertNever';
+import { type DisplayText, phrase } from '../i18n/i18n';
 
 export type NagiosDateFormat = 'us' | 'euro' | 'iso8601' | 'strict-iso8601';
 
@@ -9,11 +10,12 @@ export const DATE_FORMAT_STORAGE_KEY = 'fushinban_date_format';
 
 export const NAGIOS_DATE_FORMATS: ReadonlyArray<{
   value: NagiosDateFormat;
-  label: string;
+  /** A standard or a region, written the same everywhere, or a message. */
+  label: DisplayText;
   example: string;
 }> = [
   { value: 'iso8601', label: 'ISO-8601', example: 'YYYY-MM-DD HH:mm:ss' },
-  { value: 'strict-iso8601', label: 'Strict ISO (UTC)', example: 'YYYY-MM-DDTHH:mm:ssZ' },
+  { value: 'strict-iso8601', label: phrase('Strict ISO (UTC)'), example: 'YYYY-MM-DDTHH:mm:ssZ' },
   { value: 'us', label: 'US', example: 'MM-DD-YYYY HH:mm:ss' },
   { value: 'euro', label: 'Euro', example: 'DD-MM-YYYY HH:mm:ss' },
 ];

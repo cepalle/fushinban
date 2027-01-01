@@ -1,24 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type { QueryClient } from '@tanstack/react-query';
-import { ApiError, api, getErrorMessage } from '../../api/client';
+import { ApiError, api, errorText } from '../../api/client';
 import { invalidateAfterConfigChange } from '../../api/queryKeys';
 import type { ValidationIssue } from '../../api/types';
+import { phrase, type DisplayText } from '../../i18n/i18n';
 import { assertNever } from '../../utils/assertNever';
 import type { ConfigEditorMsg, ConfigEditorOperation } from './configEditorMachine';
 
 type RunningOperation = Exclude<ConfigEditorOperation, { kind: 'idle' }>;
 
 interface ChangeFailure {
-  readonly message: string;
+  readonly message: DisplayText;
   readonly code?: string;
   readonly issues?: readonly ValidationIssue[];
 }
 
-function changeFailure(err: unknown, fallback: string): ChangeFailure {
-  return err instanceof ApiError
-    ? { message: err.message, code: err.code, issues: err.errors }
-    : { message: getErrorMessage(err, fallback) };
+function changeFailure(err: unknown, fallback: DisplayText): ChangeFailure {
+  const message = errorText(err, fallback);
+  return err instanceof ApiError ? { message, code: err.code, issues: err.errors } : { message };
 }
 
 async function run(op: RunningOperation, qc: QueryClient): Promise<ConfigEditorMsg> {
@@ -29,7 +29,7 @@ async function run(op: RunningOperation, qc: QueryClient): Promise<ConfigEditorM
         const entry = await api.getConfigFile(op.path);
         return { type: 'load_succeeded', epoch, entry, fallbackPath: op.path };
       } catch (err) {
-        const message = getErrorMessage(err, `Failed to load ${op.path}`);
+        const message = errorText(err, phrase('Failed to load {path}', { path: op.path }));
         return { type: 'load_failed', epoch, path: op.path, message };
       }
     case 'saving':
@@ -38,7 +38,7 @@ async function run(op: RunningOperation, qc: QueryClient): Promise<ConfigEditorM
         void invalidateAfterConfigChange(qc);
         return { type: 'save_succeeded', epoch, response, savedAtIso: new Date().toISOString() };
       } catch (err) {
-        return { type: 'save_failed', epoch, ...changeFailure(err, 'Failed to save configuration file') };
+        return { type: 'save_failed', epoch, ...changeFailure(err, phrase('Failed to save configuration file')) };
       }
     case 'deleting':
       try {
@@ -46,7 +46,7 @@ async function run(op: RunningOperation, qc: QueryClient): Promise<ConfigEditorM
         void invalidateAfterConfigChange(qc);
         return { type: 'delete_succeeded', epoch };
       } catch (err) {
-        return { type: 'delete_failed', epoch, ...changeFailure(err, 'Failed to delete file') };
+        return { type: 'delete_failed', epoch, ...changeFailure(err, phrase('Failed to delete file')) };
       }
     case 'rolling_back':
       try {
@@ -54,7 +54,8 @@ async function run(op: RunningOperation, qc: QueryClient): Promise<ConfigEditorM
         void invalidateAfterConfigChange(qc);
         return { type: 'rollback_succeeded', epoch, response };
       } catch (err) {
-        const message = getErrorMessage(err, `Rollback failed for revision #${op.revisionId}`);
+        const fallback = phrase('Rollback failed for revision #{id}', { id: op.revisionId });
+        const message = errorText(err, fallback);
         return { type: 'rollback_failed', epoch, message };
       }
     default:

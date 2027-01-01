@@ -10,6 +10,8 @@ import {
   type UsersModalMsg,
 } from '../../pages/usersModalMachine';
 import { ModalDialog } from '../ModalDialog';
+import { Trans } from '../../i18n/Trans';
+import { msg, t } from '../../i18n/i18n';
 
 interface UserFormFieldsProps {
   mode: 'create' | 'edit';
@@ -43,7 +45,7 @@ const UserFormFields: React.FC<UserFormFieldsProps> = ({
             htmlFor="new-username"
             className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
           >
-            Username
+            {t('Username')}
           </label>
           <input
             id="new-username"
@@ -62,7 +64,7 @@ const UserFormFields: React.FC<UserFormFieldsProps> = ({
           htmlFor={`${prefix}-display-name`}
           className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
         >
-          Display Name
+          {t('Display Name')}
         </label>
         <input
           id={`${prefix}-display-name`}
@@ -80,7 +82,7 @@ const UserFormFields: React.FC<UserFormFieldsProps> = ({
           htmlFor={`${prefix}-role`}
           className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
         >
-          Role
+          {t('Role')}
         </label>
         <select
           id={`${prefix}-role`}
@@ -104,7 +106,7 @@ const UserFormFields: React.FC<UserFormFieldsProps> = ({
           htmlFor={`${prefix}-contact-name`}
           className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
         >
-          Contact scope (optional)
+          {t('Contact scope (optional)')}
         </label>
         <input
           id={`${prefix}-contact-name`}
@@ -113,12 +115,12 @@ const UserFormFields: React.FC<UserFormFieldsProps> = ({
           onChange={(e) => dispatch({ type: 'set_contact_name', value: e.target.value })}
           maxLength={128}
           placeholder={
-            mode === 'create' ? 'oncall-sre' : 'oncall-sre (leave blank for unrestricted)'
+            mode === 'create' ? 'oncall-sre' : t('oncall-sre (leave blank for unrestricted)')
           }
           className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-sm focus:border-sky-500 focus:outline-none"
         />
         <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
-          Restrict visibility to hosts/services assigned to this contact.
+          {t('Restrict visibility to hosts/services assigned to this contact.')}
         </p>
       </div>
 
@@ -131,10 +133,9 @@ const UserFormFields: React.FC<UserFormFieldsProps> = ({
           className="mt-0.5"
         />
         <span>
-          <span className="font-semibold">Delegated config editing</span>
+          <span className="font-semibold">{t('Delegated config editing')}</span>
           <span className="block text-[11px] text-slate-600 dark:text-slate-400">
-            Allows this contact-scoped user to edit host and service .cfg files within their own
-            contact scope.
+            {t('Allows this contact-scoped user to edit host and service .cfg files within their own contact scope.')}
           </span>
         </span>
       </label>
@@ -144,7 +145,7 @@ const UserFormFields: React.FC<UserFormFieldsProps> = ({
           htmlFor={`${prefix}-password`}
           className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
         >
-          {mode === 'create' ? 'Password' : 'Reset Password (optional)'}
+          {mode === 'create' ? t('Password') : t('Reset Password (optional)')}
         </label>
         <input
           id={`${prefix}-password`}
@@ -157,8 +158,8 @@ const UserFormFields: React.FC<UserFormFieldsProps> = ({
           maxLength={72}
           placeholder={
             mode === 'create'
-              ? 'Minimum 8 characters'
-              : 'Leave blank to keep current password (8–72 chars)'
+              ? t('Minimum 8 characters')
+              : t('Leave blank to keep current password (8–72 chars)')
           }
           className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
         />
@@ -193,7 +194,7 @@ export const UserModals: React.FC<UserModalsProps> = ({
           open
           busy={modal.busy}
           onClose={onClose}
-          title="New User"
+          title={t('New User')}
           icon={<Users className="h-4 w-4 text-sky-500" aria-hidden="true" />}
         >
           <form onSubmit={onCreate} className="space-y-4">
@@ -225,14 +226,14 @@ export const UserModals: React.FC<UserModalsProps> = ({
                 onClick={onClose}
                 className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
               >
-                Cancel
+                {t('Cancel')}
               </button>
               <button
                 type="submit"
                 disabled={modal.busy}
                 className="rounded-lg bg-sky-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
               >
-                {modal.busy ? 'Creating…' : 'Create User'}
+                {modal.busy ? t('Creating…') : t('Create User')}
               </button>
             </div>
           </form>
@@ -244,7 +245,7 @@ export const UserModals: React.FC<UserModalsProps> = ({
           open
           busy={modal.busy}
           onClose={onClose}
-          title="Edit User"
+          title={t('Edit User')}
           subtitle={modal.target.username}
           icon={<Shield className="h-4 w-4 text-sky-500" aria-hidden="true" />}
         >
@@ -276,14 +277,14 @@ export const UserModals: React.FC<UserModalsProps> = ({
                 onClick={onClose}
                 className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
               >
-                Cancel
+                {t('Cancel')}
               </button>
               <button
                 type="submit"
                 disabled={modal.busy}
                 className="rounded-lg bg-sky-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
               >
-                {modal.busy ? 'Saving…' : 'Save Changes'}
+                {modal.busy ? t('Saving…') : t('Save Changes')}
               </button>
             </div>
           </form>
@@ -295,15 +296,18 @@ export const UserModals: React.FC<UserModalsProps> = ({
           open
           busy={modal.busy}
           onClose={onClose}
-          title="Delete User"
+          title={t('Delete User')}
           titleClassName="text-rose-800 dark:text-rose-400"
           maxWidthClass="max-w-sm"
           panelClassName="p-5 space-y-4"
         >
           <p className="text-sm text-slate-600 dark:text-slate-300">
-            Permanently remove user{' '}
-            <span className="font-mono font-semibold">{modal.target.username}</span>? Their active
-            sessions will no longer be valid.
+            <Trans
+              message={msg('Permanently remove user {name}? Their active sessions will no longer be valid.')}
+              values={{
+                name: <span className="font-mono font-semibold">{modal.target.username}</span>,
+              }}
+            />
           </p>
           {modal.error && (
             <div
@@ -320,7 +324,7 @@ export const UserModals: React.FC<UserModalsProps> = ({
               onClick={onClose}
               className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
             >
-              Cancel
+              {t('Cancel')}
             </button>
             <button
               type="button"
@@ -328,7 +332,7 @@ export const UserModals: React.FC<UserModalsProps> = ({
               onClick={onDelete}
               className="rounded-lg bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
             >
-              {modal.busy ? 'Deleting…' : 'Confirm Delete'}
+              {modal.busy ? t('Deleting…') : t('Confirm Delete')}
             </button>
           </div>
         </ModalDialog>

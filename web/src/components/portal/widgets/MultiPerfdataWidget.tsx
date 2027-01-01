@@ -11,6 +11,8 @@ import {
   computeMultiSeriesGeometry,
   parseBatchTargets,
 } from '../portalWidgets';
+import { Trans } from '../../../i18n/Trans';
+import { msg, t } from '../../../i18n/i18n';
 
 export const MultiPerfdataWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
   const targets = parseBatchTargets(config.targets);
@@ -26,8 +28,12 @@ export const MultiPerfdataWidget: React.FC<{ config: Record<string, unknown> }> 
   if (targets.length === 0) {
     return (
       <div className="text-xs text-slate-600 dark:text-slate-400">
-        Configure targets as <code className="font-mono">host/service/metric</code> (one per line)
-        to compare multiple objects on one chart.
+        <Trans
+          message={msg('Configure targets as {format} (one per line) to compare multiple objects on one chart.')}
+          values={{
+            format: <code className="font-mono">host/service/metric</code>,
+          }}
+        />
       </div>
     );
   }
@@ -42,20 +48,20 @@ export const MultiPerfdataWidget: React.FC<{ config: Record<string, unknown> }> 
       isError={q.isError}
       error={q.error}
       hasData={q.data !== undefined}
-      loadingLabel="Loading multi-object metrics…"
-      title="Unable to load perfdata batch"
+      loadingLabel={t('Loading multi-object metrics…')}
+      title={t('Unable to load perfdata batch')}
       onRetry={() => void q.refetch()}
     >
       {geometry === null ? (
         <div className="text-xs text-slate-600 dark:text-slate-400">
-          No perfdata samples recorded in window ({from}).
+          {t('No perfdata samples recorded in window ({from}).', { from })}
         </div>
       ) : (
         <div className="space-y-2">
           <svg
             viewBox="0 0 420 130"
             role="img"
-            aria-label="Multi-object performance chart"
+            aria-label={t('Multi-object performance chart')}
             className="h-36 w-full"
             data-testid="multi-perfdata-svg"
           >

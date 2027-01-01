@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { t } from '../i18n/i18n';
 
 export interface ClipboardCopyState {
   readonly copied: boolean;
@@ -15,7 +16,7 @@ export interface ClipboardCopyState {
  */
 export function useClipboardCopy(
   resetDelayMs = 1500,
-  fallbackError = 'Unable to copy to clipboard. Please copy the generated .cfg manually.',
+  fallbackError = t('Unable to copy to clipboard. Please copy the generated .cfg manually.'),
 ): ClipboardCopyState {
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState('');
@@ -48,7 +49,7 @@ export function useClipboardCopy(
           clipboard === null ||
           typeof Reflect.get(clipboard, 'writeText') !== 'function'
         ) {
-          throw new Error('Clipboard API unavailable');
+          throw new Error(t('Clipboard API unavailable'));
         }
         await navigator.clipboard.writeText(text);
         setCopied(true);
@@ -61,7 +62,7 @@ export function useClipboardCopy(
         setCopied(false);
         setCopyError(
           err instanceof Error && err.message
-            ? `Unable to copy to clipboard: ${err.message}`
+            ? t('Unable to copy to clipboard: {error}', { error: err.message })
             : fallbackError,
         );
         return false;
