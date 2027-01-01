@@ -32,6 +32,9 @@ const (
 	// finishTimeout is how long MongoDB itself keeps a transaction whose client disappeared.
 	finishTimeout = time.Minute
 	finishWait    = 500 * time.Millisecond
+	// See abandon.
+	killInterval = time.Second
+	killsNeeded  = 5
 )
 
 // Engine is a MongoDB database.
@@ -177,7 +180,11 @@ func (e *Engine) Update(ctx context.Context, fn func(docstore.Tx) error) error {
 		tx := &transaction{Engine: e, session: session}
 		defer tx.unlock()
 		if err := fn(tx); err != nil {
-			finish(ctx, session, session.AbortTransaction)
+			if requestLost(err) {
+				e.abandon(ctx, session)
+			} else {
+				finish(ctx, session, session.AbortTransaction)
+			}
 			// The transaction was not committed, so it can always run again.
 			return hasLabel(err, "TransientTransactionError"), wrap(err)
 		}
@@ -206,6 +213,41 @@ func finish(ctx context.Context, session *mongo.Session, step func(context.Conte
 	select {
 	case <-done:
 	case <-time.After(finishWait):
+	}
+}
+
+// requestLost tells whether a request may still be on its way to the database.
+func requestLost(err error) bool {
+	return mongo.IsNetworkError(err) || mongo.IsTimeout(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// abandon ends a transaction that lost a request. When the network is back, that request can arrive
+// after the one that aborts: it then opens the transaction again, and its locks hold back everyone
+// until MongoDB gives up, a minute later. So the session is killed several times, and only then may
+// it serve again.
+func (e *Engine) abandon(ctx context.Context, session *mongo.Session) {
+	id := session.ID()
+	finish(ctx, session, func(ctx context.Context) error {
+		var killing sync.WaitGroup
+		defer killing.Wait()
+		killing.Go(func() { e.killTransactions(ctx, id) })
+		return session.AbortTransaction(ctx)
+	})
+}
+
+// killTransactions ends what the session does, and what arrives for it in the next seconds.
+func (e *Engine) killTransactions(ctx context.Context, sessionID bson.Raw) {
+	for killed := 0; killed < killsNeeded; {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(killInterval):
+		}
+		attempt, cancel := context.WithTimeout(ctx, 2*killInterval)
+		if e.client.Database("admin").RunCommand(attempt, bson.D{{Key: "killSessions", Value: bson.A{sessionID}}}).Err() == nil {
+			killed++
+		}
+		cancel()
 	}
 }
 
