@@ -22,7 +22,7 @@ var version = "dev"
 
 const (
 	defaultShutdownTimeout = 5 * time.Second
-	defaultAdminPassword   = "nezuban-admin"
+	defaultAdminPassword   = "nezuban-admin" // #nosec G101 -- published, and refused outside dev mode
 	defaultLivestatusAddr  = "127.0.0.1:6557"
 )
 

@@ -174,7 +174,7 @@ func (a *AuthManager) SeedDefaultAdmin(ctx context.Context, st store.AuthStore, 
 		username = "admin"
 	}
 	if password == "" {
-		password = "nezuban-admin"
+		password = "nezuban-admin" // #nosec G101 -- published, and refused outside dev mode
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
