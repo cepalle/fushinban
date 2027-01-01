@@ -306,7 +306,7 @@ func (s *Store) LastStateChanges(ctx context.Context, f store.HistoryFilter, bef
 	}
 	visible := store.VisibilityOf(f.AllowedHosts, f.AllowedServices)
 	missing := mem.ObjectsByHost(func(host, desc string) bool {
-		return (f.HostName == "" || host == f.HostName) && (f.ServiceDesc == "" || desc == f.ServiceDesc) && visible.Allows(host, desc)
+		return f.Concerns(host, desc) && visible.Allows(host, desc)
 	})
 	rng := span(f)
 	rng.Reverse = true

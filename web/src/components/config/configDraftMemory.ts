@@ -5,7 +5,8 @@ import { suspendConfigEditor, type ConfigEditorModel } from './configEditorMachi
 let kept: { readonly username: string; readonly model: ConfigEditorModel } | null = null;
 
 /**
- * Keeps the unsaved edits of a user while the editor is not on screen (another tab, another page).
+ * Keeps the unsaved edits of a user, and the change being saved, while the editor is not on screen
+ * (another tab, another page).
  * In memory only: configuration files may hold secrets.
  */
 export function keepConfigDraft(username: string, model: ConfigEditorModel): void {

@@ -221,7 +221,6 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
               <StateHistoryCard
                 title="State Transitions"
-                objectType="service"
                 emptyLabel="No state transitions recorded yet."
                 history={data.history}
                 maxHeightClass="max-h-72"

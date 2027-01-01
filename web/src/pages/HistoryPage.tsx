@@ -54,6 +54,14 @@ interface HistoryCursorEntry {
 
 const INITIAL_STACK: HistoryCursorEntry[] = [{ cursor: '', offset: 0 }];
 
+/** The pages gone through, which only make sense for the log and the search they were read with. */
+interface HistoryPaging {
+  tab: HistoryTab;
+  q: string;
+  stack: HistoryCursorEntry[];
+  pageIndex: number;
+}
+
 function formatAuditDetails(details: AuditEntry['details']): string {
   if (details === undefined || details === null) return '—';
   if (typeof details === 'string') return details.trim() || '—';
@@ -78,19 +86,24 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     ? (['state', 'notification', 'audit'] as const)
     : (['state', 'notification'] as const);
   const debouncedQ = useDebouncedValue(q, 250);
-  const [paging, setPaging] = useState<{ q: string; stack: HistoryCursorEntry[]; pageIndex: number }>({
-    q: '',
+  const [paging, setPaging] = useState<HistoryPaging>({
+    tab: effectiveTab,
+    q: debouncedQ,
     stack: INITIAL_STACK,
     pageIndex: 0,
   });
   const refetchInterval = useFallbackRefetchInterval(15_000, 30_000);
 
-  // Tie paging state to debouncedQ so typing never resets page ahead of debounce or fires a stale-cursor query.
-  const cursorStack = paging.q === debouncedQ ? paging.stack : INITIAL_STACK;
-  const pageIndex = paging.q === debouncedQ ? paging.pageIndex : 0;
+  // A cursor of another log or another search is never sent, whatever changed them: a click, typing
+  // once it is debounced, or the Back button.
+  const pagingApplies = paging.tab === effectiveTab && paging.q === debouncedQ;
+  const cursorStack = pagingApplies ? paging.stack : INITIAL_STACK;
+  const pageIndex = pagingApplies ? paging.pageIndex : 0;
+  const goToPage = (stack: HistoryCursorEntry[], index: number) =>
+    setPaging({ tab: effectiveTab, q: debouncedQ, stack, pageIndex: index });
 
   const handleTabChange = (nextTab: HistoryTab) => {
-    setPaging({ q: debouncedQ, stack: INITIAL_STACK, pageIndex: 0 });
+    goToPage(INITIAL_STACK, 0);
     setFilter('tab', nextTab, { replace: false });
   };
 
@@ -133,7 +146,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       : { cursor: '', offset: currentEntry.offset + PAGE_SIZE };
     const nextStack = cursorStack.slice(0, pageIndex + 1);
     nextStack.push(nextEntry);
-    setPaging({ q: debouncedQ, stack: nextStack, pageIndex: pageIndex + 1 });
+    goToPage(nextStack, pageIndex + 1);
   };
 
   const { scrollRef, virtualItems, paddingTop, paddingBottom } = useVirtualList({
@@ -200,9 +213,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <button
             type="button"
             disabled={pageIndex === 0 || isFetching}
-            onClick={() =>
-              setPaging({ q: debouncedQ, stack: cursorStack, pageIndex: Math.max(0, pageIndex - 1) })
-            }
+            onClick={() => goToPage(cursorStack, Math.max(0, pageIndex - 1))}
             aria-label="Previous history page"
             className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-sans font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >

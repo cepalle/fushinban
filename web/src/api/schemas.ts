@@ -558,6 +558,7 @@ export const HostDetailResponseSchema = z.looseObject({
   acknowledgements: z.array(AcknowledgementSchema),
   comments: z.array(CommentSchema),
   history: z.array(StateHistoryEntrySchema),
+  host_history: z.array(StateHistoryEntrySchema),
   metrics: z.array(z.string()),
 });
 

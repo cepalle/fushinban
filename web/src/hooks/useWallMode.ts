@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useCallback, useEffect, useState } from 'react';
+import { isTypingTarget } from '../utils/keyboard';
 import { isModalOpen } from './useFocusTrap';
 
 const WALL_MODE_CLASS = 'fushinban-wall-mode';
@@ -67,7 +68,9 @@ export function useWallMode(): {
   useEffect(() => {
     if (!wallMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isModalOpen()) exitWallMode();
+      // Escape first closes what has the focus: a menu, which says so, or a field being filled in.
+      if (e.key !== 'Escape' || e.defaultPrevented || isModalOpen() || isTypingTarget(e.target)) return;
+      exitWallMode();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => {

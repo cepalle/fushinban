@@ -388,6 +388,21 @@ func testHistoryParity(t *testing.T, st FullStore) {
 		t.Fatalf("ListStateHistory LIKE escape mismatch: %+v err=%v", histPct, err)
 	}
 
+	// The services of a host may change often enough to push its own changes out of a page.
+	for i := range 3 {
+		e := domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: "hist-h1", ServiceDesc: "noisy", State: "CRITICAL",
+			StateType: domain.StateHard, Output: "noise", OccurredAt: base.Add(-time.Duration(i+1) * time.Second),
+		}
+		if err := st.AppendStateHistory(ctx, e); err != nil {
+			t.Fatalf("AppendStateHistory(service): %v", err)
+		}
+	}
+	histHost, err := st.ListStateHistory(ctx, store.HistoryFilter{HostName: "hist-h1", HostsOnly: true, Limit: 3})
+	if err != nil || len(histHost) != 3 || histHost[0].Output == "noise" || histHost[2].Output != "oldest 100%" {
+		t.Fatalf("ListStateHistory HostsOnly mismatch: %+v err=%v", histHost, err)
+	}
+
 	// Notifications: ordering, offset, and Query filter.
 	notifs := []store.NotificationLogEntry{
 		{ObjectType: domain.ObjectHost, HostName: "hist-h1", NotificationType: "PROBLEM", State: "DOWN", ContactName: "alice", Output: "first alert", Success: true, OccurredAt: base.Add(-3 * time.Minute)},

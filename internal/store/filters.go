@@ -48,6 +48,14 @@ func (v Visibility) Allows(host, desc string) bool {
 	return ok
 }
 
+// Concerns reports whether f asks for the history of a host, or of one of its services when desc is
+// set. What the user may see is another matter.
+func (f *HistoryFilter) Concerns(host, desc string) bool {
+	return (f.HostName == "" || host == f.HostName) &&
+		(f.ServiceDesc == "" || desc == f.ServiceDesc) &&
+		(!f.HostsOnly || desc == "")
+}
+
 // historyMatch holds what the filters of the three histories have in common, ready to compare.
 type historyMatch struct {
 	f       HistoryFilter
@@ -71,9 +79,7 @@ func (m *historyMatch) at(when time.Time) bool {
 }
 
 func (m *historyMatch) object(host, desc string) bool {
-	return (m.f.HostName == "" || host == m.f.HostName) &&
-		(m.f.ServiceDesc == "" || desc == m.f.ServiceDesc) &&
-		m.visible.Allows(host, desc)
+	return m.f.Concerns(host, desc) && m.visible.Allows(host, desc)
 }
 
 func (m *historyMatch) text(fields ...string) bool {

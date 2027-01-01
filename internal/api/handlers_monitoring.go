@@ -167,12 +167,13 @@ func servePagedList[T any](
 }
 
 type objectDetailBundle struct {
-	services  []domain.ServiceStatus
-	downtimes []domain.Downtime
-	acks      []domain.Acknowledgement
-	comments  []domain.Comment
-	history   []domain.StateHistoryEntry
-	metrics   []string
+	services    []domain.ServiceStatus
+	downtimes   []domain.Downtime
+	acks        []domain.Acknowledgement
+	comments    []domain.Comment
+	history     []domain.StateHistoryEntry
+	hostHistory []domain.StateHistoryEntry
+	metrics     []string
 }
 
 // loadObjectDetailBundle fans out the independent detail sub-queries for a host
@@ -202,6 +203,13 @@ func (s *Server) loadObjectDetailBundle(ctx context.Context, hostName, serviceDe
 		b.history, err = s.historyStore.ListStateHistory(gCtx, store.HistoryFilter{HostName: hostName, ServiceDesc: serviceDesc, Limit: 30})
 		return err
 	})
+	if serviceDesc == "" {
+		// Apart from the changes of the services, which may fill the whole page above.
+		g.Go(func() (err error) {
+			b.hostHistory, err = s.historyStore.ListStateHistory(gCtx, store.HistoryFilter{HostName: hostName, HostsOnly: true, Limit: 30})
+			return err
+		})
+	}
 	g.Go(func() (err error) {
 		b.metrics, err = s.perfdataStore.ListPerfdataMetrics(gCtx, hostName, serviceDesc)
 		return err
@@ -216,6 +224,7 @@ func (s *Server) loadObjectDetailBundle(ctx context.Context, hostName, serviceDe
 	b.acks = redactAcknowledgementsForRole(b.acks, role)
 	b.comments = redactCommentsForRole(b.comments, role)
 	b.history = redactStateHistoryForRole(b.history, role)
+	b.hostHistory = redactStateHistoryForRole(b.hostHistory, role)
 	return b, nil
 }
 
@@ -298,6 +307,7 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 		"acknowledgements": nonNilSlice(bundle.acks),
 		"comments":         nonNilSlice(bundle.comments),
 		"history":          nonNilSlice(bundle.history),
+		"host_history":     nonNilSlice(bundle.hostHistory),
 		"metrics":          nonNilSlice(bundle.metrics),
 	})
 }

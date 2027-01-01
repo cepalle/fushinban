@@ -156,12 +156,18 @@ export function isConfigEditorDirty(model: ConfigEditorModel): boolean {
 }
 
 /**
- * What to keep of an editor that leaves the screen: null without unsaved edits. Nobody waits for the
- * operation under way any more, and the questions asked on screen are dropped.
+ * What to keep of an editor that leaves the screen: null without unsaved edits nor a change under
+ * way. The result of that change is still to come; the questions asked on screen are dropped.
  */
 export function suspendConfigEditor(model: ConfigEditorModel): ConfigEditorModel | null {
-  if (!isConfigEditorDirty(model)) return null;
-  return { ...model, operation: { kind: 'idle' }, pendingIntent: null, confirmDelete: false };
+  const mutating = isConfigEditorMutating(model.operation);
+  if (!mutating && !isConfigEditorDirty(model)) return null;
+  return {
+    ...model,
+    operation: mutating ? model.operation : { kind: 'idle' },
+    pendingIntent: null,
+    confirmDelete: false,
+  };
 }
 
 export function isConflictErrorCode(code: string): boolean {

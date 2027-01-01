@@ -38,6 +38,7 @@ import type { AuthUser } from '../api/types';
 import { api } from '../api/client';
 import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval, useStreamStatus, type StreamStatus } from '../api/sse';
+import { isTypingTarget } from '../utils/keyboard';
 import { isModalOpen, useFocusTrap } from '../hooks/useFocusTrap';
 import {
   NAGIOS_DATE_FORMATS,
@@ -202,19 +203,8 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
         setSearchOpen((prev) => !prev && !isModalOpen());
         return;
       }
-      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isModalOpen()) {
-        const target = e.target;
-        if (target instanceof HTMLElement) {
-          const tag = target.tagName;
-          if (
-            tag === 'INPUT' ||
-            tag === 'TEXTAREA' ||
-            tag === 'SELECT' ||
-            target.isContentEditable
-          ) {
-            return;
-          }
-        }
+      const slash = e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey;
+      if (slash && !isModalOpen() && !isTypingTarget(e.target)) {
         e.preventDefault();
         setSearchOpen(true);
       }

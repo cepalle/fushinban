@@ -3,15 +3,18 @@
 import type React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ApiError, api } from '../api/client';
-import type { AuthUser, HostStatus, OverviewStats } from '../api/types';
+import type { AuthUser, HostStatus, OverviewStats, SaveConfigFileResponse } from '../api/types';
 import { ConfigFileEditor } from '../components/ConfigFileEditor';
+import { keepConfigDraft } from '../components/config/configDraftMemory';
+import { createInitialConfigEditorModel } from '../components/config/configEditorMachine';
 import { Layout } from '../components/Layout';
 import { ModalDialog } from '../components/ModalDialog';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { WallModeButton } from '../components/WallModeButton';
+import { HistoryPage } from '../pages/HistoryPage';
 import { HostDetailPage } from '../pages/HostDetailPage';
 import { HostsPage } from '../pages/HostsPage';
 import { NotFoundPage } from '../pages/NotFoundPage';
@@ -170,6 +173,22 @@ describe('Shell', () => {
     expect(document.documentElement).not.toHaveClass('fushinban-wall-mode');
   });
 
+  it('keeps wall mode when Escape leaves a field or closes a menu', () => {
+    render(
+      <>
+        <WallModeButton />
+        <input aria-label="Filter" />
+        <button type="button" onKeyDown={(e) => e.preventDefault()}>
+          Menu
+        </button>
+      </>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /wall/i }));
+    fireEvent.keyDown(screen.getByLabelText('Filter'), { key: 'Escape' });
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Menu' }), { key: 'Escape' });
+    expect(document.documentElement).toHaveClass('fushinban-wall-mode');
+  });
+
   it('says that an address leads nowhere', () => {
     renderAt(<NotFoundPage />, '/hots');
     expect(screen.getByRole('heading', { name: 'Page not found' })).toBeInTheDocument();
@@ -283,6 +302,41 @@ describe('Hosts', () => {
   });
 });
 
+describe('HistoryPage', () => {
+  it('starts a log at its first page when the Back button brings it back', async () => {
+    const page = vi.spyOn(api, 'historyPage').mockImplementation((tab, _q, limit, position) =>
+      Promise.resolve({ items: [], limit, next_cursor: `${tab}-after-${position?.cursor ?? 'start'}` }),
+    );
+    const Back: React.FC = () => {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => void navigate(-1)}>
+          Back
+        </button>
+      );
+    };
+    renderAt(
+      <>
+        <Back />
+        <HistoryPage user={admin} />
+      </>,
+      '/history',
+    );
+    const next = () => screen.getByRole('button', { name: 'Next history page' });
+    await waitFor(() => expect(next()).toBeEnabled());
+    fireEvent.click(screen.getByRole('tab', { name: 'Notifications' }));
+    await waitFor(() => expect(next()).toBeEnabled());
+    fireEvent.click(next());
+    await screen.findByText(/^Page 2/);
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+
+    expect(await screen.findByText(/^Page 1/)).toBeInTheDocument();
+    for (const [tab, , , position] of page.mock.calls) {
+      if (tab === 'state') expect(position?.cursor).toBeUndefined();
+    }
+  });
+});
+
 describe('ConfigFileEditor', () => {
   it('keeps unsaved edits while the editor is off screen, for the same user only', async () => {
     vi.spyOn(api, 'listConfigFiles').mockResolvedValue({
@@ -310,5 +364,65 @@ describe('ConfigFileEditor', () => {
     expect(await screen.findByDisplayValue('old')).toBeInTheDocument();
     expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
     other.unmount();
+  });
+
+  const entry = { path: 'hosts.cfg', sha256: 'abc', size: 4, updated_at: '2026-01-01T00:00:00Z' };
+
+  it('gets the result of a save that ended while the editor was off screen', async () => {
+    vi.spyOn(api, 'listConfigFiles').mockResolvedValue({ files: [entry] });
+    vi.spyOn(api, 'getConfigFile').mockResolvedValue({ ...entry, content: 'old' });
+    vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([]);
+    let finish: (response: SaveConfigFileResponse) => void = () => undefined;
+    const save = vi
+      .spyOn(api, 'saveConfigFile')
+      .mockReturnValue(new Promise((resolve) => (finish = resolve)));
+
+    const first = renderAt(<ConfigFileEditor user={admin} />);
+    const field = await screen.findByDisplayValue('old');
+    fireEvent.change(field, { target: { value: 'edited' } });
+    fireEvent.submit(field);
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    first.unmount();
+    await act(async () => {
+      finish({ path: 'hosts.cfg', sha256: 'def', ok: true });
+      await Promise.resolve();
+    });
+
+    const second = renderAt(<ConfigFileEditor user={admin} />);
+    expect(await screen.findByText(/^Saved hosts\.cfg/)).toBeInTheDocument();
+    expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByDisplayValue('edited'), { target: { value: 'again' } });
+    fireEvent.submit(screen.getByDisplayValue('again'));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+    expect(save.mock.calls[1]?.[0]).toMatchObject({ content: 'again', expected_sha256: 'def' });
+    second.unmount();
+    keepConfigDraft(admin.username, createInitialConfigEditorModel());
+  });
+
+  it('tells that a deletion failed while the editor was off screen', async () => {
+    vi.spyOn(api, 'listConfigFiles').mockResolvedValue({ files: [entry] });
+    vi.spyOn(api, 'getConfigFile').mockResolvedValue({ ...entry, content: 'old' });
+    vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([]);
+    let fail: (reason: Error) => void = () => undefined;
+    const remove = vi
+      .spyOn(api, 'deleteConfigFile')
+      .mockReturnValue(new Promise((_resolve, reject) => (fail = reject)));
+
+    const first = renderAt(<ConfigFileEditor user={admin} />);
+    await screen.findByDisplayValue('old');
+    fireEvent.click(screen.getByRole('button', { name: /^Delete/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Confirm/ }));
+    await waitFor(() => expect(remove).toHaveBeenCalledTimes(1));
+    first.unmount();
+
+    const second = renderAt(<ConfigFileEditor user={admin} />);
+    await act(async () => {
+      fail(new Error('still used by web-01'));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText(/still used by web-01/)).toBeInTheDocument();
+    expect(remove).toHaveBeenCalledTimes(1);
+    second.unmount();
+    keepConfigDraft(admin.username, createInitialConfigEditorModel());
   });
 });

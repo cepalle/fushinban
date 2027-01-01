@@ -2,7 +2,7 @@
 
 import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
-import type { ObjectType, StateHistoryEntry } from '../../api/types';
+import type { StateHistoryEntry } from '../../api/types';
 import { buildStateHistoryTimeline } from '../../utils/chartGeometry';
 import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
 import { StateBadge, StateTypePill } from '../StateBadge';
@@ -10,9 +10,10 @@ import { StateBadge, StateTypePill } from '../StateBadge';
 interface Props {
   title: string;
   emptyLabel: string;
-  /** Newest events of the object; those of a host come with the ones of its services. */
+  /** Newest events to list. */
   history: StateHistoryEntry[];
-  objectType: ObjectType;
+  /** Newest events of the object alone, for a host whose `history` also holds those of its services. */
+  ownHistory?: StateHistoryEntry[];
   maxHeightClass?: string;
 }
 
@@ -23,9 +24,10 @@ export const StateHistoryCard: React.FC<Props> = ({
   title,
   emptyLabel,
   history,
-  objectType,
+  ownHistory,
   maxHeightClass = 'max-h-64',
 }) => {
+  const drawn = ownHistory ?? history;
   const [dateFormat] = useDateFormat();
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
@@ -34,15 +36,11 @@ export const StateHistoryCard: React.FC<Props> = ({
     setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), CLOCK_REFRESH_MS);
     return () => window.clearInterval(timer);
-  }, [history]);
+  }, [drawn]);
 
   const timeline = useMemo(
-    () =>
-      buildStateHistoryTimeline(
-        history.filter((e) => e.object_type === objectType),
-        nowMs,
-      ),
-    [history, objectType, nowMs],
+    () => buildStateHistoryTimeline(drawn, nowMs),
+    [drawn, nowMs],
   );
   const hovered = hoveredIdx !== null ? timeline.segments[hoveredIdx] : undefined;
 
@@ -108,7 +106,7 @@ export const StateHistoryCard: React.FC<Props> = ({
                 <StateBadge state={e.state} />
                 <StateTypePill stateType={e.state_type} />
                 <span className="truncate font-mono text-slate-700 dark:text-slate-300">
-                  {objectType === 'host' && e.service_desc && (
+                  {ownHistory && e.service_desc && (
                     <span className="font-semibold">{e.service_desc}: </span>
                   )}
                   {e.output}

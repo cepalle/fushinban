@@ -99,6 +99,8 @@ type ServiceFilter struct {
 type HistoryFilter struct {
 	HostName    string
 	ServiceDesc string
+	// HostsOnly leaves the entries of services out (state_history, notifications).
+	HostsOnly bool
 	// AllowedHosts and AllowedServices restrict state_history and notifications as they do in
 	// ServiceFilter: to what concerns those hosts, their services, and those services.
 	AllowedHosts    []string

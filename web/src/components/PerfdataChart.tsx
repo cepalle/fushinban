@@ -235,7 +235,7 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
         {hoverPoint && hoverIdx !== null && (
           <div className="pointer-events-none absolute top-3 right-4 rounded-lg border border-slate-700 bg-slate-900/95 px-2.5 py-1.5 text-[11px] font-mono text-slate-200 shadow-lg">
             <div>{hoverTimeLabel}</div>
-            <div className="text-sky-700 dark:text-sky-400 font-bold tabular-nums">
+            <div className="text-sky-400 font-bold tabular-nums">
               {hoverPoint.value.toFixed(2)}
               {plot.uom}
             </div>

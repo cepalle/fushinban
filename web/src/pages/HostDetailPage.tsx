@@ -218,9 +218,9 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
                 <StateHistoryCard
                   title="Recent State History"
-                  objectType="host"
                   emptyLabel="No transitions yet."
                   history={data.history}
+                  ownHistory={data.host_history}
                   maxHeightClass="max-h-64"
                 />
               </div>

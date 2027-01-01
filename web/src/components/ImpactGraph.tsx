@@ -385,7 +385,7 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
 
         {hoveredRect && (
           <div className="pointer-events-none absolute top-3 right-3 rounded-xl border border-slate-700 bg-slate-900/95 px-3 py-2 text-xs text-slate-100 shadow-lg space-y-0.5">
-            <div className="font-mono font-semibold text-sky-700 dark:text-sky-400">
+            <div className="font-mono font-semibold text-sky-400">
               {hoveredRect.node.host_name}
               {hoveredRect.node.service_desc ? ` / ${hoveredRect.node.service_desc}` : ''}
             </div>
@@ -393,7 +393,7 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
               state={hoveredRect.node.state} · BI {hoveredRect.node.effective_business_impact} ·
               realm={hoveredRect.node.realm}
             </div>
-            <div className="text-[10px] text-slate-600 dark:text-slate-400">Click node to open details</div>
+            <div className="text-[10px] text-slate-400">Click node to open details</div>
           </div>
         )}
       </div>

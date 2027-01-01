@@ -571,6 +571,7 @@ describe('HostDetailPage & ServiceDetailPage v2 upgrades', () => {
         },
       ],
       history: [],
+      host_history: [],
       metrics: [],
     });
 
@@ -770,6 +771,7 @@ describe('HostDetailPage & ServiceDetailPage v2 upgrades', () => {
         },
       ],
       history: [],
+      host_history: [],
       metrics: [],
     });
 
@@ -824,6 +826,7 @@ describe('HostDetailPage & ServiceDetailPage v2 upgrades', () => {
       downtimes: [],
       comments: [],
       history: [],
+      host_history: [],
       metrics: [],
     });
 
