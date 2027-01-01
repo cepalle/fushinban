@@ -38,7 +38,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8090/api/v1/problems
 
 | Address | Gives |
 | --- | --- |
-| `/api/v1/overview`, `/api/v1/problems` | Totals, and open problems by cause |
+| `/api/v1/overview`, `/api/v1/problems` | Totals, and open problems by cause. Filter the problems with `q` and `realm` |
 | `/api/v1/hosts`, `/api/v1/services` | States |
 | `/api/v1/perfdata`, `/api/v1/history` | Measurements, and past events |
 | `/api/v1/reports/availability` | Availability over a period. Also `/summary` and `/histogram` |

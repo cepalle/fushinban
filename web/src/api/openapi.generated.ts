@@ -689,7 +689,7 @@ export interface paths {
         };
         /**
          * Subscribe to live Server-Sent Events (SSE) monitoring stream
-         * @description Streams real-time `StreamEvent` frames (`event: update`) with instance-scoped `<instanceID>:<seq>` IDs, bounded replay via `Last-Event-ID` or `?last_event_id=`, deterministic `event: resync` on cross-Broker instance mismatch, zero-client subscription gaps, buffer overflow, or `slow_consumer` client queue overflow, role-aware secret redaction for `operator` and `viewer` callers, periodic keepalive pings with live token-version revocation checks (failing closed after 3 consecutive verification errors), and graceful `event: session_expired` termination when the JWT expires or is revoked.
+         * @description Streams real-time `StreamEvent` frames (`event: update`) with instance-scoped `<instanceID>:<seq>` IDs, bounded replay via `Last-Event-ID` or `?last_event_id=`, deterministic `event: resync` on cross-Broker instance mismatch, zero-client subscription gaps, buffer overflow, or `slow_consumer` client queue overflow, role-aware secret redaction for `operator` and `viewer` callers, periodic `event: heartbeat` keepalives with live token-version revocation checks (failing closed after 3 consecutive verification errors), and graceful `event: session_expired` termination when the JWT expires or is revoked.
          */
         get: operations["subscribeStream"];
         put?: never;
@@ -3963,6 +3963,10 @@ export interface operations {
     listProblems: {
         parameters: {
             query?: {
+                /** @description Realm name, letter case ignored */
+                realm?: string;
+                /** @description Free-text search filter across host, service description, and output */
+                q?: string;
                 /** @description Maximum items per page (1..5000, default 1000) */
                 limit?: components["parameters"]["LimitParam"];
                 /** @description Opaque base64url pagination cursor returned by `X-Next-Cursor` or `next_cursor` */

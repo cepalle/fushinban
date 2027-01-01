@@ -203,6 +203,18 @@ func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, e
 	return query(ctx, s, func(m *memory.Store) ([]store.ProblemSummary, error) { return m.ListRootProblems(ctx) })
 }
 
+// ListRootProblemsPage implements store.StateStore.
+func (s *Store) ListRootProblemsPage(ctx context.Context, f store.ProblemFilter) ([]store.ProblemSummary, int, error) {
+	total := 0
+	page, err := query(ctx, s, func(m *memory.Store) ([]store.ProblemSummary, error) {
+		var page []store.ProblemSummary
+		var err error
+		page, total, err = m.ListRootProblemsPage(ctx, f)
+		return page, err
+	})
+	return page, total, err
+}
+
 // GetOverview implements store.StateStore.
 func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 	return query(ctx, s, func(m *memory.Store) (store.OverviewStats, error) {

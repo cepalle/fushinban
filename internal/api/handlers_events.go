@@ -114,11 +114,15 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 
 	if cur.Page == 0 && (kindFilter == "" || kindFilter == "problem") {
 		g.Go(func() error {
-			problems, pErr := s.stateStore.ListRootProblems(gCtx)
+			problems, _, pErr := s.stateStore.ListRootProblemsPage(gCtx, store.ProblemFilter{
+				Realm:           filter.Realm,
+				AllowedHosts:    scope.Hosts(),
+				AllowedServices: scope.Services(),
+			})
 			if pErr != nil {
 				return pErr
 			}
-			openProblems = buildProblemConsoleEvents(problemsInScope(scope, problems), filter, role, now)
+			openProblems = buildProblemConsoleEvents(problems, filter, role, now)
 			return nil
 		})
 	}

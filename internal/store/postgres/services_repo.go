@@ -1015,49 +1015,139 @@ func (s *Store) GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey,
 	return out, mapPGError(err)
 }
 
+// ListRootProblems implements store.StateStore.
 func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, error) {
-	out, err := listRootProblemsLimitQ(ctx, s.pool, 1000)
+	out, err := rootProblemsQ(ctx, s.pool, store.ProblemFilter{}.Normalized())
 	return out, mapPGError(err)
 }
 
-func listRootProblemsLimitQ(ctx context.Context, q rowQuerier, limit int) ([]store.ProblemSummary, error) {
-	if limit <= 0 {
-		limit = 1000
+// ListRootProblemsPage implements store.StateStore.
+func (s *Store) ListRootProblemsPage(ctx context.Context, f store.ProblemFilter) ([]store.ProblemSummary, int, error) {
+	f = f.Normalized()
+	if f.Query != "" && f.Redact != nil {
+		out, total, err := s.searchRedactedProblems(ctx, f)
+		return out, total, mapPGError(err)
 	}
+	var (
+		out   []store.ProblemSummary
+		total int
+	)
+	err := s.inReadOnlyTx(ctx, func(tx pgx.Tx) error {
+		hostWhere, svcWhere, args := rootProblemWheres(f)
+		if err := tx.QueryRow(ctx, "SELECT (SELECT COUNT(*) FROM host_states hs WHERE "+hostWhere+
+			")::INT + (SELECT COUNT(*) FROM service_states ss WHERE "+svcWhere+")::INT", args...).Scan(&total); err != nil {
+			return err
+		}
+		if f.Offset >= total {
+			out = []store.ProblemSummary{}
+			return nil
+		}
+		var err error
+		out, err = rootProblemsQ(ctx, tx, f)
+		return err
+	})
+	return out, total, mapPGError(err)
+}
+
+// searchRedactedProblems reads every problem that contains the query, and keeps those in which it
+// can still be seen once the output is redacted.
+func (s *Store) searchRedactedProblems(ctx context.Context, f store.ProblemFilter) ([]store.ProblemSummary, int, error) {
+	all := f
+	all.Limit, all.Offset = 0, 0
+	out, total, query := []store.ProblemSummary{}, 0, strings.ToLower(f.Query)
+	err := eachRootProblem(ctx, s.pool, all, func(p store.ProblemSummary) {
+		if !f.MatchesText(query, p.HostName, p.ServiceDesc, p.Output) {
+			return
+		}
+		if total >= f.Offset && len(out) < f.Limit {
+			out = append(out, p)
+		}
+		total++
+	})
+	return out, total, err
+}
+
+// rootProblemWheres returns the conditions on host_states hs and service_states ss, which share
+// their arguments.
+func rootProblemWheres(f store.ProblemFilter) (hostWhere, svcWhere string, args []any) {
+	arg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	pg := textenc.SanitizeUTF8
+	hosts := []string{"hs.is_problem = TRUE", "hs.state IN (1, 2)"}
+	svcs := []string{"ss.is_problem = TRUE", "ss.state IN (1, 2, 3)"}
+	if f.Realm != "" {
+		p := arg(pg(f.Realm))
+		hosts = append(hosts, "LOWER(hs.realm) = LOWER("+p+"::TEXT)")
+		svcs = append(svcs, "LOWER(ss.realm) = LOWER("+p+"::TEXT)")
+	}
+	if f.Query != "" {
+		p := arg(escapeLikePattern(pg(f.Query)))
+		hosts = append(hosts, fmt.Sprintf(`(hs.name ILIKE %[1]s ESCAPE '\' OR hs.output ILIKE %[1]s ESCAPE '\')`, p))
+		svcs = append(svcs, fmt.Sprintf(`(ss.host_name ILIKE %[1]s ESCAPE '\' OR ss.description ILIKE %[1]s ESCAPE '\' OR ss.output ILIKE %[1]s ESCAPE '\')`, p))
+	}
+	if cond := visibilityCondition("hs.name", "''", f.AllowedHosts, f.AllowedServices, arg); cond != "" {
+		hosts = append(hosts, cond)
+	}
+	if cond := visibilityCondition("ss.host_name", "ss.description", f.AllowedHosts, f.AllowedServices, arg); cond != "" {
+		svcs = append(svcs, cond)
+	}
+	return strings.Join(hosts, " AND "), strings.Join(svcs, " AND "), args
+}
+
+func rootProblemsQ(ctx context.Context, q rowQuerier, f store.ProblemFilter) ([]store.ProblemSummary, error) {
+	out := []store.ProblemSummary{}
+	err := eachRootProblem(ctx, q, f, func(p store.ProblemSummary) { out = append(out, p) })
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// eachRootProblem calls fn with the root problems that match f, in the order of
+// store.CompareProblems. Without a limit it goes through all of them.
+func eachRootProblem(ctx context.Context, q rowQuerier, f store.ProblemFilter, fn func(store.ProblemSummary)) error {
+	hostWhere, svcWhere, args := rootProblemWheres(f)
+	var inner, outer string
+	if f.Limit > 0 {
+		args = append(args, f.Limit+f.Offset, f.Limit, f.Offset)
+		n := len(args)
+		inner = fmt.Sprintf(" LIMIT $%d", n-2)
+		outer = fmt.Sprintf(" LIMIT $%d OFFSET $%d", n-1, n)
+	}
+	// The names sort as Go sorts them, byte by byte, whatever the collation of the database.
 	rows, err := q.Query(ctx, `
 		SELECT object_type, host_name, service_desc, state_code, state_type, output,
 		       business_impact, effective_business_impact, acknowledged, in_downtime,
 		       flapping, impacts, problem_started_at, last_check, realm
 		FROM (
 			(
-				SELECT 'host'::TEXT AS object_type, name AS host_name, ''::TEXT AS service_desc,
-				       state AS state_code, state_type, output, business_impact, effective_business_impact,
-				       acknowledged, in_downtime, flapping, impacts, problem_started_at, last_check, realm
-				FROM host_states
-				WHERE is_problem = TRUE AND state IN (1, 2)
-				ORDER BY effective_business_impact DESC, name ASC
-				LIMIT $1
+				SELECT 'host'::TEXT AS object_type, hs.name AS host_name, ''::TEXT AS service_desc,
+				       hs.state AS state_code, hs.state_type, hs.output, hs.business_impact, hs.effective_business_impact,
+				       hs.acknowledged, hs.in_downtime, hs.flapping, hs.impacts, hs.problem_started_at, hs.last_check, hs.realm,
+				       CASE hs.state WHEN 1 THEN 5 ELSE 3 END AS severity
+				FROM host_states hs
+				WHERE `+hostWhere+`
+				ORDER BY hs.effective_business_impact DESC, severity DESC, hs.name COLLATE "C" ASC`+inner+`
 			)
 			UNION ALL
 			(
-				SELECT 'service'::TEXT AS object_type, host_name, description AS service_desc,
-				       state AS state_code, state_type, output, business_impact, effective_business_impact,
-				       acknowledged, in_downtime, flapping, impacts, problem_started_at, last_check, realm
-				FROM service_states
-				WHERE is_problem = TRUE AND state IN (1, 2, 3)
-				ORDER BY effective_business_impact DESC, host_name ASC, description ASC
-				LIMIT $1
+				SELECT 'service'::TEXT AS object_type, ss.host_name, ss.description AS service_desc,
+				       ss.state AS state_code, ss.state_type, ss.output, ss.business_impact, ss.effective_business_impact,
+				       ss.acknowledged, ss.in_downtime, ss.flapping, ss.impacts, ss.problem_started_at, ss.last_check, ss.realm,
+				       CASE ss.state WHEN 2 THEN 4 WHEN 3 THEN 2 ELSE 1 END AS severity
+				FROM service_states ss
+				WHERE `+svcWhere+`
+				ORDER BY ss.effective_business_impact DESC, severity DESC, ss.host_name COLLATE "C" ASC, ss.description COLLATE "C" ASC`+inner+`
 			)
 		) p
-		ORDER BY effective_business_impact DESC, host_name ASC, service_desc ASC
-		LIMIT $1
-	`, limit)
+		ORDER BY effective_business_impact DESC, severity DESC, host_name COLLATE "C" ASC, service_desc COLLATE "C" ASC`+outer, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
 
-	out := []store.ProblemSummary{}
 	for rows.Next() {
 		var (
 			p          store.ProblemSummary
@@ -1072,7 +1162,7 @@ func listRootProblemsLimitQ(ctx context.Context, q rowQuerier, limit int) ([]sto
 			&bi, &effBI, &p.Acknowledged, &p.InDowntime,
 			&p.Flapping, &impactsRaw, &p.ProblemStartedAt, &p.LastCheck, &p.Realm,
 		); err != nil {
-			return nil, err
+			return err
 		}
 		p.ObjectType = domain.ObjectType(objType)
 		if p.ObjectType == domain.ObjectHost {
@@ -1084,11 +1174,11 @@ func listRootProblemsLimitQ(ctx context.Context, q rowQuerier, limit int) ([]sto
 		p.BusinessImpact = domain.BusinessImpact(bi)
 		p.EffectiveBusinessImpact = domain.BusinessImpact(effBI)
 		if err := unmarshalJSONB(impactsRaw, &p.Impacts); err != nil {
-			return nil, fmt.Errorf("decode root problem impacts: %w", err)
+			return fmt.Errorf("decode root problem impacts: %w", err)
 		}
-		out = append(out, p)
+		fn(p)
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
 
 // GetOverview computes cluster counters directly on the hot single tables (no metadata JOIN)
@@ -1166,7 +1256,7 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 			return err
 		}
 
-		problems, err := listRootProblemsLimitQ(ctx, tx, 10)
+		problems, err := rootProblemsQ(ctx, tx, store.ProblemFilter{Limit: store.MaxTopImpacts})
 		if err != nil {
 			return err
 		}

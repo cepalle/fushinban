@@ -593,70 +593,83 @@ func (s *Store) GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey,
 	return out, nil
 }
 
-func (s *Store) listRootProblemsLocked(limit int) []store.ProblemSummary {
-	if limit <= 0 {
-		limit = 1000
+// rootProblemsLocked returns a page of root problems. Only the problems of the page are copied
+// whole: an outage makes a lot of them.
+func (s *Store) rootProblemsLocked(f store.ProblemFilter) ([]store.ProblemSummary, int) {
+	f = f.Normalized()
+	query := strings.ToLower(f.Query)
+	visible := store.VisibilityOf(f.AllowedHosts, f.AllowedServices)
+	kept := func(host, desc, realm string) bool {
+		return (f.Realm == "" || strings.EqualFold(realm, f.Realm)) && visible.Allows(host, desc)
 	}
-	out := []store.ProblemSummary{}
+	var out []store.ProblemSummary
 	for _, h := range s.hosts {
-		if !h.State.IsProblem() || !h.IsProblem {
+		if !h.State.IsProblem() || !h.IsProblem || !kept(h.Name, "", h.Realm) {
 			continue
 		}
-		var impacts []string
-		if len(h.Impacts) > 0 {
-			impacts = append([]string(nil), h.Impacts...)
+		if query != "" && !f.MatchesText(query, h.Name, "", s.materializeHostOutputLocked(h.Name, h.Output)) {
+			continue
 		}
 		out = append(out, store.ProblemSummary{
 			ObjectType: domain.ObjectHost, HostName: h.Name, State: h.State.String(),
-			StateType: h.StateType, Output: s.materializeHostOutputLocked(h.Name, h.Output), BusinessImpact: h.BusinessImpact,
+			StateType: h.StateType, Output: h.Output, BusinessImpact: h.BusinessImpact,
 			EffectiveBusinessImpact: h.EffectiveBusinessImpact, Acknowledged: h.Acknowledged,
-			InDowntime: h.InDowntime, Flapping: h.Flapping, Impacts: impacts,
+			InDowntime: h.InDowntime, Flapping: h.Flapping, Impacts: h.Impacts,
 			ProblemStartedAt: h.ProblemStartedAt, LastCheck: h.LastCheck, Realm: h.Realm,
 		})
 	}
 	for _, svc := range s.services {
-		if !svc.State.IsProblem() || !svc.IsProblem {
+		if !svc.State.IsProblem() || !svc.IsProblem || !kept(svc.HostName, svc.Description, svc.Realm) {
 			continue
 		}
-		var impacts []string
-		if len(svc.Impacts) > 0 {
-			impacts = append([]string(nil), svc.Impacts...)
+		if query != "" && !f.MatchesText(query, svc.HostName, svc.Description, s.materializeServiceOutputLocked(svc.Key(), svc.Output)) {
+			continue
 		}
 		out = append(out, store.ProblemSummary{
 			ObjectType: domain.ObjectService, HostName: svc.HostName, ServiceDesc: svc.Description,
-			State: svc.State.String(), StateType: svc.StateType, Output: s.materializeServiceOutputLocked(svc.Key(), svc.Output),
+			State: svc.State.String(), StateType: svc.StateType, Output: svc.Output,
 			BusinessImpact: svc.BusinessImpact, EffectiveBusinessImpact: svc.EffectiveBusinessImpact,
 			Acknowledged: svc.Acknowledged, InDowntime: svc.InDowntime, Flapping: svc.Flapping,
-			Impacts: impacts, ProblemStartedAt: svc.ProblemStartedAt, LastCheck: svc.LastCheck, Realm: svc.Realm,
+			Impacts: svc.Impacts, ProblemStartedAt: svc.ProblemStartedAt, LastCheck: svc.LastCheck, Realm: svc.Realm,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].EffectiveBusinessImpact != out[j].EffectiveBusinessImpact {
-			return out[i].EffectiveBusinessImpact > out[j].EffectiveBusinessImpact
-		}
-		if out[i].HostName != out[j].HostName {
-			return out[i].HostName < out[j].HostName
-		}
-		return out[i].ServiceDesc < out[j].ServiceDesc
-	})
-	if len(out) == 0 {
-		return []store.ProblemSummary{}
+	total := len(out)
+	if f.Offset >= total {
+		return []store.ProblemSummary{}, total
 	}
-	if len(out) > limit {
-		out = out[:limit]
+	slices.SortFunc(out, func(a, b store.ProblemSummary) int { return store.CompareProblems(&a, &b) })
+	page := slices.Clone(out[f.Offset:min(f.Offset+f.Limit, total)])
+	for i := range page {
+		p := &page[i]
+		if p.ObjectType == domain.ObjectHost {
+			p.Output = s.materializeHostOutputLocked(p.HostName, p.Output)
+		} else {
+			p.Output = s.materializeServiceOutputLocked(domain.ServiceKey{HostName: p.HostName, Description: p.ServiceDesc}, p.Output)
+		}
+		if len(p.Impacts) == 0 {
+			p.Impacts = nil
+		} else {
+			p.Impacts = slices.Clone(p.Impacts)
+		}
 	}
-	res := make([]store.ProblemSummary, len(out))
-	copy(res, out)
-	return res
+	return page, total
 }
 
+// ListRootProblems implements store.StateStore.
 func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, error) {
+	page, _, err := s.ListRootProblemsPage(ctx, store.ProblemFilter{})
+	return page, err
+}
+
+// ListRootProblemsPage implements store.StateStore.
+func (s *Store) ListRootProblemsPage(ctx context.Context, f store.ProblemFilter) ([]store.ProblemSummary, int, error) {
 	if err := checkCtx(ctx); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
-	return s.listRootProblemsLocked(1000), nil
+	page, total := s.rootProblemsLocked(f)
+	return page, total, nil
 }
 
 func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
@@ -667,31 +680,16 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 		HostsByState:    map[string]int{"UP": 0, "DOWN": 0, "UNREACHABLE": 0, "PENDING": 0},
 		ServicesByState: map[string]int{"OK": 0, "WARNING": 0, "CRITICAL": 0, "UNKNOWN": 0, "PENDING": 0},
 		StorageBackend:  "In-Memory",
-		TopImpacts:      []store.ProblemSummary{},
 	}
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
-	var probs []store.ProblemSummary
 	stats.TotalHosts = len(s.hosts)
 	for _, h := range s.hosts {
 		stats.HostsByState[h.State.String()]++
 		if h.IsProblem {
 			stats.RootProblems++
-			if h.State.IsProblem() {
-				if !h.Acknowledged && !h.InDowntime {
-					stats.UnhandledProblems++
-				}
-				var impacts []string
-				if len(h.Impacts) > 0 {
-					impacts = append([]string(nil), h.Impacts...)
-				}
-				probs = append(probs, store.ProblemSummary{
-					ObjectType: domain.ObjectHost, HostName: h.Name, State: h.State.String(),
-					StateType: h.StateType, Output: s.materializeHostOutputLocked(h.Name, h.Output), BusinessImpact: h.BusinessImpact,
-					EffectiveBusinessImpact: h.EffectiveBusinessImpact, Acknowledged: h.Acknowledged,
-					InDowntime: h.InDowntime, Flapping: h.Flapping, Impacts: impacts,
-					ProblemStartedAt: h.ProblemStartedAt, LastCheck: h.LastCheck, Realm: h.Realm,
-				})
+			if h.State.IsProblem() && !h.Acknowledged && !h.InDowntime {
+				stats.UnhandledProblems++
 			}
 		}
 		if h.IsImpact {
@@ -706,21 +704,8 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 		}
 		if svc.IsProblem {
 			stats.RootProblems++
-			if svc.State.IsProblem() {
-				if !svc.Acknowledged && !svc.InDowntime {
-					stats.UnhandledProblems++
-				}
-				var impacts []string
-				if len(svc.Impacts) > 0 {
-					impacts = append([]string(nil), svc.Impacts...)
-				}
-				probs = append(probs, store.ProblemSummary{
-					ObjectType: domain.ObjectService, HostName: svc.HostName, ServiceDesc: svc.Description,
-					State: svc.State.String(), StateType: svc.StateType, Output: s.materializeServiceOutputLocked(svc.Key(), svc.Output),
-					BusinessImpact: svc.BusinessImpact, EffectiveBusinessImpact: svc.EffectiveBusinessImpact,
-					Acknowledged: svc.Acknowledged, InDowntime: svc.InDowntime, Flapping: svc.Flapping,
-					Impacts: impacts, ProblemStartedAt: svc.ProblemStartedAt, LastCheck: svc.LastCheck, Realm: svc.Realm,
-				})
+			if svc.State.IsProblem() && !svc.Acknowledged && !svc.InDowntime {
+				stats.UnhandledProblems++
 			}
 		}
 		if svc.IsImpact {
@@ -733,23 +718,7 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 			stats.DaemonsHealthy++
 		}
 	}
-	if len(probs) > 0 {
-		sort.Slice(probs, func(i, j int) bool {
-			if probs[i].EffectiveBusinessImpact != probs[j].EffectiveBusinessImpact {
-				return probs[i].EffectiveBusinessImpact > probs[j].EffectiveBusinessImpact
-			}
-			if probs[i].HostName != probs[j].HostName {
-				return probs[i].HostName < probs[j].HostName
-			}
-			return probs[i].ServiceDesc < probs[j].ServiceDesc
-		})
-		if len(probs) > 10 {
-			probs = probs[:10]
-		}
-		top := make([]store.ProblemSummary, len(probs))
-		copy(top, probs)
-		stats.TopImpacts = top
-	}
+	stats.TopImpacts, _ = s.rootProblemsLocked(store.ProblemFilter{Limit: store.MaxTopImpacts})
 	return stats, nil
 }
 
