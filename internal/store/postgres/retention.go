@@ -278,6 +278,26 @@ func batchDeleteConn(ctx context.Context, conn *pgxpool.Conn, table, whereClause
 	return total, nil
 }
 
+type retentionCutoffs struct {
+	perfdata     time.Time
+	hourly       time.Time
+	history      time.Time
+	notification time.Time
+	audit        time.Time
+	comments     time.Time
+}
+
+func computeRetentionCutoffs(now time.Time, policy store.RetentionPolicy) retentionCutoffs {
+	return retentionCutoffs{
+		perfdata:     now.Add(-time.Duration(policy.PerfdataDays) * 24 * time.Hour),
+		hourly:       now.Add(-time.Duration(policy.HourlyRollupDays) * 24 * time.Hour),
+		history:      now.Add(-time.Duration(policy.HistoryDays) * 24 * time.Hour),
+		notification: now.Add(-time.Duration(policy.NotificationDays) * 24 * time.Hour),
+		audit:        now.Add(-time.Duration(policy.AuditDays) * 24 * time.Hour),
+		comments:     now.Add(-time.Duration(policy.CommentsDays) * 24 * time.Hour),
+	}
+}
+
 // RunRetentionMaintenance aggregates complete closed hours of perfdata_points into
 // perfdata_hourly (with 1h lookback or full backfill when policy.BackfillRollups is true),
 // persists the rollup watermark in maintenance_runs, detaches+drops expired daily perfdata
@@ -289,19 +309,19 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 
 	lockConn, err := s.pool.Acquire(ctx)
 	if err != nil {
-		return domain.RetentionStats{}, fmt.Errorf("acquire retention lock conn: %w", err)
+		return domain.RetentionStats{}, fmt.Errorf("acquire retention lock conn: %w", mapPGError(err))
 	}
 	defer lockConn.Release()
 
 	resetStmtTimeout, err := disableStatementTimeout(ctx, lockConn)
 	if err != nil {
-		return domain.RetentionStats{}, err
+		return domain.RetentionStats{}, mapPGError(err)
 	}
 	defer resetStmtTimeout()
 
 	var locked bool
 	if err := lockConn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", retentionAdvisoryLockID).Scan(&locked); err != nil {
-		return domain.RetentionStats{}, fmt.Errorf("acquire retention advisory lock: %w", err)
+		return domain.RetentionStats{}, fmt.Errorf("acquire retention advisory lock: %w", mapPGError(err))
 	}
 	if !locked {
 		return s.GetRetentionStats(ctx)
@@ -314,10 +334,54 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		}
 	}()
 
-	// Acquire partitionAdvisoryLockID around partition creation so concurrent EnsurePerfdataPartitions
-	// calls never race with RunRetentionMaintenance.
+	if err := s.ensureRetentionPartitionsLocked(ctx, lockConn, now); err != nil {
+		return domain.RetentionStats{}, err
+	}
+
+	cutoffs := computeRetentionCutoffs(now, policy)
+	currentHour := now.Truncate(time.Hour)
+	changedTables := make(map[string]bool, 6)
+
+	// Step 1: Roll up complete closed hours (time < currentHour) in 24h chunks BEFORE any DETACH/DROP/DELETE.
+	rolledUp, err := s.rollupPerfdataHourlyConn(ctx, lockConn, policy, currentHour, cutoffs)
+	if err != nil {
+		return domain.RetentionStats{}, err
+	}
+	if rolledUp > 0 {
+		changedTables["perfdata_hourly"] = true
+	}
+
+	// Step 2: DETACH PARTITION CONCURRENTLY + DROP TABLE for fully-expired daily perfdata partitions.
+	var pruned int64
+	droppedRows, err := s.dropExpiredPerfdataPartitionsConn(ctx, lockConn, cutoffs.perfdata)
+	if err != nil {
+		return domain.RetentionStats{}, fmt.Errorf("drop expired perfdata partitions: %w", err)
+	}
+	pruned += droppedRows
+	if droppedRows > 0 {
+		changedTables["perfdata_points"] = true
+	}
+
+	// Step 3: Paced 10,000-row deletes across operational, historical, revision, and dictionary tables.
+	tablePruned, err := s.pruneExpiredTablesConn(ctx, lockConn, policy, now, cutoffs, changedTables)
+	if err != nil {
+		return domain.RetentionStats{}, err
+	}
+	pruned += tablePruned
+
+	analyzeRetentionTablesConn(ctx, lockConn, changedTables)
+
+	if err := s.recordMaintenanceRunConn(ctx, lockConn, currentHour, pruned, rolledUp); err != nil {
+		return domain.RetentionStats{}, err
+	}
+	return s.getRetentionStatsQ(ctx, lockConn)
+}
+
+// ensureRetentionPartitionsLocked acquires partitionAdvisoryLockID around partition creation
+// so concurrent EnsurePerfdataPartitions calls never race with RunRetentionMaintenance.
+func (s *Store) ensureRetentionPartitionsLocked(ctx context.Context, lockConn *pgxpool.Conn, now time.Time) error {
 	if err := acquireAdvisoryLockPolling(ctx, lockConn, partitionAdvisoryLockID); err != nil {
-		return domain.RetentionStats{}, fmt.Errorf("acquire partition advisory lock: %w", mapPGError(err))
+		return fmt.Errorf("acquire partition advisory lock: %w", mapPGError(err))
 	}
 	partErr := s.ensurePerfdataPartitionsConn(ctx, lockConn, now, s.effectivePartitionDaysAhead())
 	unlockPartCtx, unlockPartCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
@@ -327,31 +391,26 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		_ = lockConn.Conn().Close(closeCtx)
 		closeCancel()
-		return domain.RetentionStats{}, fmt.Errorf("release partition advisory lock: %w", mapPGError(unlockPartErr))
+		return fmt.Errorf("release partition advisory lock: %w", mapPGError(unlockPartErr))
 	}
 	if partErr != nil {
-		return domain.RetentionStats{}, fmt.Errorf("ensure perfdata partitions: %w", partErr)
+		return fmt.Errorf("ensure perfdata partitions: %w", partErr)
 	}
+	return nil
+}
 
-	perfdataCutoff := now.Add(-time.Duration(policy.PerfdataDays) * 24 * time.Hour)
-	hourlyCutoff := now.Add(-time.Duration(policy.HourlyRollupDays) * 24 * time.Hour)
-	historyCutoff := now.Add(-time.Duration(policy.HistoryDays) * 24 * time.Hour)
-	notifCutoff := now.Add(-time.Duration(policy.NotificationDays) * 24 * time.Hour)
-	auditCutoff := now.Add(-time.Duration(policy.AuditDays) * 24 * time.Hour)
-	commentsCutoff := now.Add(-time.Duration(policy.CommentsDays) * 24 * time.Hour)
-
-	currentHour := now.Truncate(time.Hour)
-	safeUpdateBoundary := perfdataCutoff.Truncate(time.Hour).Add(time.Hour)
+func (s *Store) rollupPerfdataHourlyConn(ctx context.Context, lockConn *pgxpool.Conn, policy store.RetentionPolicy, currentHour time.Time, cutoffs retentionCutoffs) (int64, error) {
+	safeUpdateBoundary := cutoffs.perfdata.Truncate(time.Hour).Add(time.Hour)
 
 	var lastRollupHour *time.Time
-	err = lockConn.QueryRow(ctx, `
+	err := lockConn.QueryRow(ctx, `
 		SELECT last_rollup_hour FROM maintenance_runs WHERE job_name = $1
 	`, retentionJobName).Scan(&lastRollupHour)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return domain.RetentionStats{}, fmt.Errorf("read maintenance_runs watermark: %w", err)
+		return 0, fmt.Errorf("read maintenance_runs watermark: %w", mapPGError(err))
 	}
 
-	rollupFrom := hourlyCutoff.Truncate(time.Hour)
+	rollupFrom := cutoffs.hourly.Truncate(time.Hour)
 	if policy.BackfillRollups {
 		safeUpdateBoundary = rollupFrom
 	} else if lastRollupHour != nil {
@@ -362,70 +421,56 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		}
 	}
 
-	// Step 1: Roll up complete closed hours (time < currentHour) in 24h chunks BEFORE any DETACH/DROP/DELETE.
 	var rolledUp int64
-	if rollupFrom.Before(currentHour) {
-		const rollupChunk = 24 * time.Hour
-		for wStart := rollupFrom; wStart.Before(currentHour); {
-			wEnd := wStart.Add(rollupChunk)
-			if wEnd.After(currentHour) {
-				wEnd = currentHour
-			}
-			rollupTag, err := lockConn.Exec(ctx, `
-				INSERT INTO perfdata_hourly (bucket, host_name, service_desc, metric, avg_val, min_val, max_val, samples, uom, warn, crit)
-				SELECT
-					date_trunc('hour', time, 'UTC') AS bucket,
-					host_name,
-					service_desc,
-					metric,
-					AVG(value) AS avg_val,
-					MIN(value) AS min_val,
-					MAX(value) AS max_val,
-					COUNT(*)::INT AS samples,
-					MAX(uom) AS uom,
-					MAX(warn) AS warn,
-					MAX(crit) AS crit
-				FROM perfdata_points
-				WHERE time >= $1 AND time < $2
-				GROUP BY date_trunc('hour', time, 'UTC'), host_name, service_desc, metric
-				ON CONFLICT (bucket, host_name, service_desc, metric) DO UPDATE SET
-					avg_val = EXCLUDED.avg_val,
-					min_val = EXCLUDED.min_val,
-					max_val = EXCLUDED.max_val,
-					samples = EXCLUDED.samples,
-					uom = EXCLUDED.uom,
-					warn = EXCLUDED.warn,
-					crit = EXCLUDED.crit
-				WHERE perfdata_hourly.bucket >= $3
-				  AND EXCLUDED.samples >= perfdata_hourly.samples
-				  AND (perfdata_hourly.samples IS DISTINCT FROM EXCLUDED.samples
-				       OR perfdata_hourly.avg_val IS DISTINCT FROM EXCLUDED.avg_val)
-			`, wStart, wEnd, safeUpdateBoundary)
-			if err != nil {
-				return domain.RetentionStats{}, fmt.Errorf("rollup perfdata_hourly: %w", err)
-			}
-			rolledUp += rollupTag.RowsAffected()
-			wStart = wEnd
+	if !rollupFrom.Before(currentHour) {
+		return 0, nil
+	}
+	const rollupChunk = 24 * time.Hour
+	for wStart := rollupFrom; wStart.Before(currentHour); {
+		wEnd := wStart.Add(rollupChunk)
+		if wEnd.After(currentHour) {
+			wEnd = currentHour
 		}
+		rollupTag, err := lockConn.Exec(ctx, `
+			INSERT INTO perfdata_hourly (bucket, host_name, service_desc, metric, avg_val, min_val, max_val, samples, uom, warn, crit)
+			SELECT
+				date_trunc('hour', time, 'UTC') AS bucket,
+				host_name,
+				service_desc,
+				metric,
+				AVG(value) AS avg_val,
+				MIN(value) AS min_val,
+				MAX(value) AS max_val,
+				COUNT(*)::INT AS samples,
+				MAX(uom) AS uom,
+				MAX(warn) AS warn,
+				MAX(crit) AS crit
+			FROM perfdata_points
+			WHERE time >= $1 AND time < $2
+			GROUP BY date_trunc('hour', time, 'UTC'), host_name, service_desc, metric
+			ON CONFLICT (bucket, host_name, service_desc, metric) DO UPDATE SET
+				avg_val = EXCLUDED.avg_val,
+				min_val = EXCLUDED.min_val,
+				max_val = EXCLUDED.max_val,
+				samples = EXCLUDED.samples,
+				uom = EXCLUDED.uom,
+				warn = EXCLUDED.warn,
+				crit = EXCLUDED.crit
+			WHERE perfdata_hourly.bucket >= $3
+			  AND EXCLUDED.samples >= perfdata_hourly.samples
+			  AND (perfdata_hourly.samples IS DISTINCT FROM EXCLUDED.samples
+			       OR perfdata_hourly.avg_val IS DISTINCT FROM EXCLUDED.avg_val)
+		`, wStart, wEnd, safeUpdateBoundary)
+		if err != nil {
+			return rolledUp, fmt.Errorf("rollup perfdata_hourly: %w", mapPGError(err))
+		}
+		rolledUp += rollupTag.RowsAffected()
+		wStart = wEnd
 	}
+	return rolledUp, nil
+}
 
-	changedTables := make(map[string]bool, 6)
-	if rolledUp > 0 {
-		changedTables["perfdata_hourly"] = true
-	}
-
-	// Step 2: DETACH PARTITION CONCURRENTLY + DROP TABLE for fully-expired daily perfdata partitions.
-	var pruned int64
-	droppedRows, err := s.dropExpiredPerfdataPartitionsConn(ctx, lockConn, perfdataCutoff)
-	if err != nil {
-		return domain.RetentionStats{}, fmt.Errorf("drop expired perfdata partitions: %w", err)
-	}
-	pruned += droppedRows
-	if droppedRows > 0 {
-		changedTables["perfdata_points"] = true
-	}
-
-	// Step 3: Paced 10,000-row deletes across operational and historical tables.
+func (s *Store) pruneExpiredTablesConn(ctx context.Context, lockConn *pgxpool.Conn, policy store.RetentionPolicy, now time.Time, cutoffs retentionCutoffs, changedTables map[string]bool) (int64, error) {
 	var perfRelkind string
 	if err := lockConn.QueryRow(ctx, `
 		SELECT c.relkind::TEXT
@@ -433,7 +478,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = current_schema() AND c.relname = 'perfdata_points'
 	`).Scan(&perfRelkind); err != nil {
-		return domain.RetentionStats{}, fmt.Errorf("check perfdata_points relkind for prune: %w", mapPGError(err))
+		return 0, fmt.Errorf("check perfdata_points relkind for prune: %w", mapPGError(err))
 	}
 
 	type pruneStep struct {
@@ -443,36 +488,37 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	}
 	var steps []pruneStep
 	if perfRelkind != "p" {
-		steps = append(steps, pruneStep{table: "perfdata_points", where: "time < $1", cutoff: perfdataCutoff})
+		steps = append(steps, pruneStep{table: "perfdata_points", where: "time < $1", cutoff: cutoffs.perfdata})
 	}
 	steps = append(steps,
-		pruneStep{table: "perfdata_hourly", where: "bucket < $1", cutoff: hourlyCutoff},
-		pruneStep{table: "perfdata_metric_catalog", where: "last_seen < $1", cutoff: hourlyCutoff},
-		pruneStep{table: "state_history", where: "occurred_at < $1", cutoff: historyCutoff},
-		pruneStep{table: "notifications", where: "occurred_at < $1", cutoff: notifCutoff},
-		pruneStep{table: "audit_log", where: "occurred_at < $1", cutoff: auditCutoff},
-		pruneStep{table: "comments", where: "persistent = FALSE AND created_at < $1", cutoff: commentsCutoff},
-		pruneStep{table: "downtimes", where: "end_time < $1 AND COALESCE(expires_at, end_time) < $1", cutoff: historyCutoff},
-		pruneStep{table: "contact_downtimes", where: "end_time < $1", cutoff: historyCutoff},
-		pruneStep{table: "acknowledgements", where: "(active = FALSE AND created_at < $1) OR (expires_at IS NOT NULL AND expires_at < $1)", cutoff: historyCutoff},
+		pruneStep{table: "perfdata_hourly", where: "bucket < $1", cutoff: cutoffs.hourly},
+		pruneStep{table: "perfdata_metric_catalog", where: "last_seen < $1", cutoff: cutoffs.hourly},
+		pruneStep{table: "state_history", where: "occurred_at < $1", cutoff: cutoffs.history},
+		pruneStep{table: "notifications", where: "occurred_at < $1", cutoff: cutoffs.notification},
+		pruneStep{table: "audit_log", where: "occurred_at < $1", cutoff: cutoffs.audit},
+		pruneStep{table: "comments", where: "persistent = FALSE AND created_at < $1", cutoff: cutoffs.comments},
+		pruneStep{table: "downtimes", where: "end_time < $1 AND COALESCE(expires_at, end_time) < $1", cutoff: cutoffs.history},
+		pruneStep{table: "contact_downtimes", where: "end_time < $1", cutoff: cutoffs.history},
+		pruneStep{table: "acknowledgements", where: "(active = FALSE AND created_at < $1) OR (expires_at IS NOT NULL AND expires_at < $1)", cutoff: cutoffs.history},
 		pruneStep{
 			table: "runtime_overrides",
 			where: `updated_at < $1 AND (removed OR (host_name <> '' AND NOT EXISTS (
 				SELECT 1 FROM host_states hs WHERE hs.name = runtime_overrides.host_name)))`,
-			cutoff: historyCutoff,
+			cutoff: cutoffs.history,
 		},
 		pruneStep{table: "oidc_states", where: "expires_at < $1", cutoff: now},
 		pruneStep{table: "sse_tickets", where: "expires_at < $1", cutoff: now},
-		pruneStep{table: "notification_outbox", where: "status IN ('delivered', 'dead_letter', 'unconfirmed') AND updated_at < $1", cutoff: notifCutoff},
-		pruneStep{table: "alert_latest_object_state", where: "updated_at < $1", cutoff: notifCutoff},
-		pruneStep{table: "discovery_runs", where: "started_at < $1", cutoff: historyCutoff},
-		pruneStep{table: "config_snapshots", where: "loaded_at < $1 AND id <> COALESCE((SELECT id FROM config_snapshots ORDER BY loaded_at DESC, id DESC LIMIT 1), -1)", cutoff: historyCutoff},
+		pruneStep{table: "notification_outbox", where: "status IN ('delivered', 'dead_letter', 'unconfirmed') AND updated_at < $1", cutoff: cutoffs.notification},
+		pruneStep{table: "alert_latest_object_state", where: "updated_at < $1", cutoff: cutoffs.notification},
+		pruneStep{table: "discovery_runs", where: "started_at < $1", cutoff: cutoffs.history},
+		pruneStep{table: "config_snapshots", where: "loaded_at < $1 AND id <> COALESCE((SELECT id FROM config_snapshots ORDER BY loaded_at DESC, id DESC LIMIT 1), -1)", cutoff: cutoffs.history},
 	)
 
+	var pruned int64
 	for _, stp := range steps {
 		deleted, err := batchDeleteConn(ctx, lockConn, stp.table, stp.where, stp.cutoff)
 		if err != nil {
-			return domain.RetentionStats{}, fmt.Errorf("prune %s: %w", stp.table, err)
+			return pruned, fmt.Errorf("prune %s: %w", stp.table, err)
 		}
 		pruned += deleted
 		if deleted > 0 {
@@ -481,9 +527,9 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	}
 
 	// Prune old config_revisions while always preserving the latest 5 revisions per path.
-	revPruned, err := pruneConfigRevisionsConn(ctx, lockConn, historyCutoff, 5)
+	revPruned, err := pruneConfigRevisionsConn(ctx, lockConn, cutoffs.history, 5)
 	if err != nil {
-		return domain.RetentionStats{}, fmt.Errorf("prune config_revisions: %w", err)
+		return pruned, fmt.Errorf("prune config_revisions: %w", err)
 	}
 	pruned += revPruned
 
@@ -492,10 +538,13 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	maxAgeCutoff := time.Now().UTC().AddDate(0, 0, -90)
 	dictPruned, err := s.pruneOutputDictionariesConn(ctx, lockConn, dictCutoff, maxAgeCutoff)
 	if err != nil {
-		return domain.RetentionStats{}, fmt.Errorf("prune output_dictionaries: %w", err)
+		return pruned, fmt.Errorf("prune output_dictionaries: %w", err)
 	}
 	pruned += dictPruned
+	return pruned, nil
+}
 
+func analyzeRetentionTablesConn(ctx context.Context, lockConn *pgxpool.Conn, changedTables map[string]bool) {
 	for _, tbl := range []string{"perfdata_points", "perfdata_hourly", "perfdata_metric_catalog", "state_history", "notifications", "audit_log", "comments"} {
 		if !changedTables[tbl] {
 			continue
@@ -504,7 +553,9 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 			slog.Warn("retention ANALYZE failed", "table", tbl, "error", err)
 		}
 	}
+}
 
+func (s *Store) recordMaintenanceRunConn(ctx context.Context, lockConn *pgxpool.Conn, currentHour time.Time, pruned, rolledUp int64) error {
 	runAt := time.Now().UTC()
 	if _, err := lockConn.Exec(ctx, `
 		INSERT INTO maintenance_runs (job_name, last_run_at, last_rollup_hour, pruned_last_run, rolled_up_last_run, updated_at)
@@ -516,7 +567,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 			rolled_up_last_run = EXCLUDED.rolled_up_last_run,
 			updated_at         = EXCLUDED.updated_at
 	`, retentionJobName, runAt, currentHour, pruned, rolledUp); err != nil {
-		return domain.RetentionStats{}, fmt.Errorf("persist maintenance_runs: %w", err)
+		return fmt.Errorf("persist maintenance_runs: %w", mapPGError(err))
 	}
 
 	s.retMu.Lock()
@@ -524,8 +575,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	s.prunedLastRun = pruned
 	s.rolledUpLastRun = rolledUp
 	s.retMu.Unlock()
-
-	return s.getRetentionStatsQ(ctx, lockConn)
+	return nil
 }
 
 func (s *Store) pruneOutputDictionariesConn(ctx context.Context, conn *pgxpool.Conn, cutoff, maxAgeCutoff time.Time) (int64, error) {
@@ -673,7 +723,7 @@ func (s *Store) dropExpiredPerfdataPartitionsConn(ctx context.Context, conn *pgx
 		var pi partInfo
 		if err := rows.Scan(&pi.name, &pi.estRows, &pi.detachPending); err != nil {
 			rows.Close()
-			return 0, err
+			return 0, mapPGError(err)
 		}
 		candidates = append(candidates, pi)
 	}
@@ -833,14 +883,14 @@ func (s *Store) getRetentionStatsQ(ctx context.Context, q retentionQuerier) (dom
 		GROUP BY l.tbl
 	`)
 	if err != nil {
-		return stats, fmt.Errorf("query retention stats: %w", err)
+		return stats, fmt.Errorf("query retention stats: %w", mapPGError(err))
 	}
 	for rows.Next() {
 		var tbl string
 		var cnt int64
 		if scanErr := rows.Scan(&tbl, &cnt); scanErr != nil {
 			rows.Close()
-			return stats, scanErr
+			return stats, mapPGError(scanErr)
 		}
 		switch tbl {
 		case "perfdata_points":
@@ -857,14 +907,14 @@ func (s *Store) getRetentionStatsQ(ctx context.Context, q retentionQuerier) (dom
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return stats, err
+		return stats, mapPGError(err)
 	}
 	rows.Close()
 
 	// output_dictionaries is small (bounded by families/history); use an exact count
 	// so newly saved dictionaries are immediately visible without waiting for pgstat flush.
 	if err := q.QueryRow(ctx, "SELECT COUNT(*) FROM output_dictionaries").Scan(&stats.OutputDictionaryRows); err != nil {
-		return stats, err
+		return stats, mapPGError(err)
 	}
 
 	var (
@@ -885,7 +935,7 @@ func (s *Store) getRetentionStatsQ(ctx context.Context, q retentionQuerier) (dom
 		return stats, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return stats, fmt.Errorf("query maintenance_runs: %w", err)
+		return stats, fmt.Errorf("query maintenance_runs: %w", mapPGError(err))
 	}
 
 	s.retMu.RLock()

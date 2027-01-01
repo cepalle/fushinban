@@ -9,6 +9,7 @@ import {
   computePerfdataPlot,
   findNearestPointIndex,
 } from '../utils/chartGeometry';
+import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 interface Props {
   points: PerfdataPoint[];
@@ -17,6 +18,7 @@ interface Props {
 }
 
 export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 }) => {
+  const [dateFormat] = useDateFormat();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const rawGradId = useId();
   // React useId() can contain colons; strip non-alphanumerics so url(#id) is always CSS/SVG safe.
@@ -28,18 +30,18 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
   );
 
   const firstTimeLabel = useMemo(
-    () => (points[0] ? new Date(points[0].time).toLocaleString() : ''),
-    [points],
+    () => (points[0] ? formatNagiosDate(points[0].time, dateFormat) : ''),
+    [points, dateFormat],
   );
   const lastTimeLabel = useMemo(() => {
     const last = points[points.length - 1];
-    return last ? new Date(last.time).toLocaleString() : '';
-  }, [points]);
+    return last ? formatNagiosDate(last.time, dateFormat) : '';
+  }, [points, dateFormat]);
   const hoverTimeLabel = useMemo(() => {
     if (hoverIdx === null) return '';
     const p = points[hoverIdx];
-    return p ? new Date(p.time).toLocaleString() : '';
-  }, [points, hoverIdx]);
+    return p ? formatNagiosDate(p.time, dateFormat) : '';
+  }, [points, hoverIdx, dateFormat]);
 
   if (!plot || points.length === 0) {
     return (

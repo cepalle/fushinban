@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type { SLADailyRollupPoint } from '../api/enterprise';
-import type { PerfdataPoint } from '../api/types';
+import type { HistogramBucket, PerfdataPoint, StateHistoryEntry } from '../api/types';
 
 export interface ChartPadding {
   readonly top: number;
@@ -60,6 +60,79 @@ export interface DailySlaTrendPoint {
   readonly day: string;
   readonly pct: number;
   readonly unplanned: number;
+}
+
+export interface TimelineSegment {
+  readonly id: number | string;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly widthPct: number;
+  readonly xPct: number;
+  readonly color: string;
+  readonly stateLabel: string;
+  readonly stateTypeLabel: string;
+  readonly output: string;
+  readonly durationLabel: string;
+}
+
+export interface StateHistoryTimeline {
+  readonly segments: readonly TimelineSegment[];
+  readonly startMs: number;
+  readonly endMs: number;
+}
+
+export interface HistogramSeriesSpec {
+  readonly key: string;
+  readonly color: string;
+  readonly label: string;
+}
+
+export const HISTOGRAM_SERIES: readonly HistogramSeriesSpec[] = [
+  { key: 'CRITICAL', color: '#f43f5e', label: 'CRITICAL' },
+  { key: 'DOWN', color: '#e11d48', label: 'DOWN' },
+  { key: 'UNREACHABLE', color: '#f97316', label: 'UNREACHABLE' },
+  { key: 'WARNING', color: '#f59e0b', label: 'WARNING' },
+  { key: 'UNKNOWN', color: '#8b5cf6', label: 'UNKNOWN' },
+  { key: 'OK', color: '#10b981', label: 'OK' },
+  { key: 'UP', color: '#059669', label: 'UP' },
+];
+
+export interface HistogramBarRect {
+  readonly key: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly color: string;
+  readonly title: string;
+}
+
+export interface HistogramColumnLayout {
+  readonly label: string;
+  readonly bars: readonly HistogramBarRect[];
+}
+
+export interface HistogramChartLayout {
+  readonly viewBoxWidth: number;
+  readonly viewBoxHeight: number;
+  readonly maxBucketTotal: number;
+  readonly columns: readonly HistogramColumnLayout[];
+}
+
+export interface SlaTrendBar {
+  readonly day: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly fill: string;
+  readonly title: string;
+}
+
+export interface SlaTrendChartLayout {
+  readonly viewBoxWidth: number;
+  readonly viewBoxHeight: number;
+  readonly bars: readonly SlaTrendBar[];
 }
 
 /**
@@ -339,4 +412,152 @@ export function aggregateDailySlaTrend(
       pct: d.total > 0 ? (d.avail / d.total) * 100 : 100,
       unplanned: d.unplanned,
     }));
+}
+
+/**
+ * Returns the canonical timeline bar fill color for a Nagios/Shinken host or service state.
+ */
+export function stateTimelineColor(state: string): string {
+  switch (state.toUpperCase()) {
+    case 'OK':
+    case 'UP':
+      return '#10b981';
+    case 'WARNING':
+      return '#f59e0b';
+    case 'CRITICAL':
+    case 'DOWN':
+      return '#f43f5e';
+    case 'UNREACHABLE':
+      return '#f97316';
+    case 'UNKNOWN':
+      return '#8b5cf6';
+    default:
+      return '#64748b';
+  }
+}
+
+/**
+ * Formats a millisecond duration into a compact human-readable label (e.g. "2d 4h", "3h 12m", "45s").
+ */
+export function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '<1s';
+  const totalSec = Math.floor(ms / 1000);
+  if (totalSec < 60) return `${Math.max(1, totalSec)}s`;
+  const days = Math.floor(totalSec / 86_400);
+  const hours = Math.floor((totalSec % 86_400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m`;
+}
+
+/**
+ * Computes normalized percentage-width SVG segments for a host or service state-transition timeline.
+ */
+export function buildStateHistoryTimeline(
+  history: readonly Pick<StateHistoryEntry, 'id' | 'occurred_at' | 'state' | 'state_type' | 'output'>[],
+): StateHistoryTimeline {
+  if (history.length === 0) return { segments: [], startMs: 0, endMs: 0 };
+  const sorted = history
+    .map((entry) => ({ entry, ts: Date.parse(entry.occurred_at) }))
+    .filter((x) => Number.isFinite(x.ts))
+    .sort((a, b) => a.ts - b.ts);
+  if (sorted.length === 0) return { segments: [], startMs: 0, endMs: 0 };
+
+  const first = sorted[0];
+  const last = sorted[sorted.length - 1];
+  if (!first || !last) return { segments: [], startMs: 0, endMs: 0 };
+
+  const startMs = first.ts;
+  const rawSpan = Math.max(0, last.ts - startMs);
+  const tailPad = rawSpan > 0 ? Math.max(60_000, Math.round(rawSpan * 0.08)) : 60_000;
+  const endMs = last.ts + tailPad;
+  const totalSpan = Math.max(1, endMs - startMs);
+
+  const segments: TimelineSegment[] = sorted.map((item, idx) => {
+    const next = sorted[idx + 1];
+    const segStart = item.ts;
+    const segEnd = next ? next.ts : endMs;
+    const durMs = Math.max(0, segEnd - segStart);
+    const xPct = ((segStart - startMs) / totalSpan) * 100;
+    const widthPct = Math.max(0.5, ((segEnd - segStart) / totalSpan) * 100);
+    const stateLabel = item.entry.state.toUpperCase();
+    return {
+      id: item.entry.id,
+      startMs: segStart,
+      endMs: segEnd,
+      xPct,
+      widthPct: Math.min(100 - xPct, widthPct),
+      color: stateTimelineColor(stateLabel),
+      stateLabel,
+      stateTypeLabel: item.entry.state_type === 1 ? 'HARD' : 'SOFT',
+      output: item.entry.output,
+      durationLabel: formatDurationMs(durMs),
+    };
+  });
+
+  return { segments, startMs, endMs };
+}
+
+/**
+ * Computes stacked bar SVG geometry for an alert frequency histogram.
+ */
+export function computeHistogramChart(
+  buckets: readonly HistogramBucket[],
+  series: readonly HistogramSeriesSpec[] = HISTOGRAM_SERIES,
+): HistogramChartLayout {
+  const bounds = finiteMinMax(buckets.map((b) => b.total));
+  const maxBucketTotal = Math.max(1, bounds?.max ?? 0);
+  const viewBoxWidth = Math.max(100, buckets.length * 14);
+  const viewBoxHeight = 140;
+
+  const columns: HistogramColumnLayout[] = buckets.map((b, idx) => {
+    const x = idx * 14 + 2;
+    let yCursor = 128;
+    const bars: HistogramBarRect[] = [];
+    for (const s of series) {
+      const count = b.counts[s.key] ?? 0;
+      if (count <= 0) continue;
+      const height = (count / maxBucketTotal) * 116;
+      yCursor -= height;
+      bars.push({
+        key: s.key,
+        x,
+        y: yCursor,
+        width: 10,
+        height,
+        color: s.color,
+        title: `${b.label} · ${s.label}: ${count}`,
+      });
+    }
+    return { label: b.label, bars };
+  });
+
+  return { viewBoxWidth, viewBoxHeight, maxBucketTotal, columns };
+}
+
+/**
+ * Computes bar SVG geometry for the daily SLA availability trend chart.
+ */
+export function computeSlaTrendChart(
+  series: readonly DailySlaTrendPoint[],
+): SlaTrendChartLayout {
+  const viewBoxWidth = Math.max(120, series.length * 24);
+  const viewBoxHeight = 96;
+  const bars: SlaTrendBar[] = series.map((pt, idx) => {
+    const x = idx * 24 + 4;
+    const clamped = Math.max(0, Math.min(100, pt.pct));
+    const height = Math.max(2, (clamped / 100) * 78);
+    const fill = clamped < 99 ? '#f43f5e' : clamped < 99.8 ? '#f59e0b' : '#10b981';
+    return {
+      day: pt.day,
+      x,
+      y: 86 - height,
+      width: 16,
+      height,
+      fill,
+      title: `${pt.day}: ${pt.pct.toFixed(2)}% (unplanned downtime: ${Math.round(pt.unplanned)}s)`,
+    };
+  });
+  return { viewBoxWidth, viewBoxHeight, bars };
 }

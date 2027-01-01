@@ -18,14 +18,135 @@ import (
 
 	"github.com/cepalle/fushinban/internal/discovery"
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/fsutil"
 	"github.com/cepalle/fushinban/internal/netguard"
 )
 
-const maxCollectorBodyBytes = 16 << 20 // 16 MiB
+const (
+	maxCollectorBodyBytes         = 16 << 20 // 16 MiB
+	maxCollectorErrorSnippetBytes = 512
+)
 
 func isInsecureOption(src domain.CollectorSource) bool {
 	v := strings.ToLower(strings.TrimSpace(src.Options["insecure"]))
 	return v == "1" || v == "true" || v == "yes"
+}
+
+type httpFetchConfig struct {
+	method        string
+	label         string
+	accept        string
+	headers       map[string]string
+	maxBytes      int64
+	tokenHeader   string // non-empty: attach creds.Token directly to this header instead of Bearer
+	disableAuth   bool
+	bearerOnly    bool
+	basicAuthOnly bool
+}
+
+type httpFetchOption func(*httpFetchConfig)
+
+func withHTTPMethod(method string) httpFetchOption {
+	return func(c *httpFetchConfig) { c.method = method }
+}
+
+func withHTTPLabel(label string) httpFetchOption {
+	return func(c *httpFetchConfig) { c.label = label }
+}
+
+func withHTTPAccept(accept string) httpFetchOption {
+	return func(c *httpFetchConfig) { c.accept = accept }
+}
+
+func withHTTPHeader(key, value string) httpFetchOption {
+	return func(c *httpFetchConfig) {
+		if value == "" {
+			return
+		}
+		if c.headers == nil {
+			c.headers = make(map[string]string)
+		}
+		c.headers[key] = value
+	}
+}
+
+func withHTTPMaxBytes(maxBytes int64) httpFetchOption {
+	return func(c *httpFetchConfig) { c.maxBytes = maxBytes }
+}
+
+func withHTTPTokenHeader(header string) httpFetchOption {
+	return func(c *httpFetchConfig) { c.tokenHeader = header }
+}
+
+func withHTTPNoDefaultAuth() httpFetchOption {
+	return func(c *httpFetchConfig) { c.disableAuth = true }
+}
+
+func withHTTPBearerOnly() httpFetchOption {
+	return func(c *httpFetchConfig) { c.bearerOnly = true }
+}
+
+func withHTTPBasicAuthOnly() httpFetchOption {
+	return func(c *httpFetchConfig) { c.basicAuthOnly = true }
+}
+
+func (r *Registry) fetchHTTP(ctx context.Context, src domain.CollectorSource, targetURL string, creds Credentials, opts ...httpFetchOption) ([]byte, error) {
+	cfg := httpFetchConfig{
+		method:   http.MethodGet,
+		label:    "collector HTTP",
+		maxBytes: maxCollectorBodyBytes,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, cfg.method, targetURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.disableAuth {
+		switch {
+		case cfg.basicAuthOnly:
+			if creds.Username != "" {
+				req.SetBasicAuth(creds.Username, creds.Password)
+			}
+		case creds.Token != "":
+			if cfg.tokenHeader != "" {
+				req.Header.Set(cfg.tokenHeader, creds.Token)
+			} else {
+				req.Header.Set("Authorization", "Bearer "+creds.Token)
+			}
+		case !cfg.bearerOnly && creds.Username != "":
+			req.SetBasicAuth(creds.Username, creds.Password)
+		}
+	}
+	if cfg.accept != "" {
+		req.Header.Set("Accept", cfg.accept)
+	}
+	for k, v := range cfg.headers {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := r.httpClient(isInsecureOption(src)).Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%s request failed: %w", cfg.label, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= 300 {
+		if snippet, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCollectorErrorSnippetBytes)); readErr == nil {
+			if detail := strings.Join(strings.Fields(string(snippet)), " "); detail != "" {
+				if len(detail) > 160 {
+					detail = detail[:160] + "..."
+				}
+				return nil, fmt.Errorf("%s HTTP %d: %s", cfg.label, resp.StatusCode, detail)
+			}
+		}
+		return nil, fmt.Errorf("%s HTTP %d", cfg.label, resp.StatusCode)
+	}
+	return fsutil.ReadBounded(resp.Body, cfg.maxBytes, cfg.label)
 }
 
 // ---------- 1. VMware vSphere / ESXi REST Collector ----------
@@ -41,27 +162,19 @@ func (c *vmwareCollector) Collect(ctx context.Context, src domain.CollectorSourc
 	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 		base = "https://" + base
 	}
-	client := c.reg.httpClient(isInsecureOption(src))
 
 	// Authenticate with vSphere CIS REST session API when username/password provided.
 	sessionID := creds.Token
 	if sessionID == "" && creds.Username != "" {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/rest/com/vmware/cis/session", nil)
+		body, err := c.reg.fetchHTTP(
+			ctx, src, base+"/rest/com/vmware/cis/session", creds,
+			withHTTPMethod(http.MethodPost),
+			withHTTPLabel("vmware session login"),
+			withHTTPBasicAuthOnly(),
+			withHTTPMaxBytes(1<<20),
+		)
 		if err != nil {
 			return nil, err
-		}
-		req.SetBasicAuth(creds.Username, creds.Password)
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("vmware session login failed: %w", err)
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, fmt.Errorf("read vmware session response: %w", readErr)
-		}
-		if resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("vmware session login HTTP %d", resp.StatusCode)
 		}
 		var sess struct {
 			Value string `json:"value"`
@@ -70,36 +183,31 @@ func (c *vmwareCollector) Collect(ctx context.Context, src domain.CollectorSourc
 			return nil, fmt.Errorf("vmware session response missing token")
 		}
 		sessionID = sess.Value
-	}
-
-	doGET := func(path string) ([]byte, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
-		if err != nil {
-			return nil, err
-		}
-		if sessionID != "" {
-			req.Header.Set("vmware-api-session-id", sessionID)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = resp.Body.Close() }()
-		body, err := io.ReadAll(io.LimitReader(resp.Body, maxCollectorBodyBytes))
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("vmware %s HTTP %d", path, resp.StatusCode)
-		}
-		return body, nil
+		defer func() {
+			dCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			delReq, delErr := http.NewRequestWithContext(dCtx, http.MethodDelete, base+"/rest/com/vmware/cis/session", nil)
+			if delErr != nil {
+				return
+			}
+			delReq.Header.Set("vmware-api-session-id", sessionID)
+			if delResp, doErr := c.reg.httpClient(isInsecureOption(src)).Do(delReq); doErr == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(delResp.Body, 4096)) //nolint:errcheck // best-effort drain of CIS logout response
+				_ = delResp.Body.Close()
+			}
+		}()
 	}
 
 	vmURL := "/rest/vcenter/vm"
 	if folder := strings.TrimSpace(src.Options["folder"]); folder != "" {
 		vmURL += "?filter.folders.1=" + url.QueryEscape(folder)
 	}
-	vmBody, err := doGET(vmURL)
+	vmBody, err := c.reg.fetchHTTP(
+		ctx, src, base+vmURL, Credentials{},
+		withHTTPLabel("vmware "+vmURL),
+		withHTTPNoDefaultAuth(),
+		withHTTPHeader("vmware-api-session-id", sessionID),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -116,30 +224,16 @@ type cloudCollector struct {
 func (c *cloudCollector) registry() *Registry { return c.reg }
 
 func (c *cloudCollector) Collect(ctx context.Context, src domain.CollectorSource, creds Credentials) ([]CollectedAsset, error) {
-	urlStr := strings.TrimSpace(src.Address)
-	client := c.reg.httpClient(isInsecureOption(src))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
+	opts := []httpFetchOption{
+		withHTTPLabel(c.provider + " cloud inventory"),
+		withHTTPAccept("application/json"),
+	}
+	if c.provider == "scaleway" {
+		opts = append(opts, withHTTPTokenHeader("X-Auth-Token"))
+	}
+	body, err := c.reg.fetchHTTP(ctx, src, strings.TrimSpace(src.Address), creds, opts...)
 	if err != nil {
 		return nil, err
-	}
-	if creds.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+creds.Token)
-		req.Header.Set("X-Auth-Token", creds.Token)
-	} else if creds.Username != "" {
-		req.SetBasicAuth(creds.Username, creds.Password)
-	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("%s cloud inventory request failed: %w", c.provider, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCollectorBodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("%s cloud inventory HTTP %d", c.provider, resp.StatusCode)
 	}
 	return parseCloudInventoryPayload(c.provider, src.Realm, body)
 }
@@ -154,30 +248,14 @@ func (c *kubernetesCollector) registry() *Registry { return c.reg }
 
 func (c *kubernetesCollector) Collect(ctx context.Context, src domain.CollectorSource, creds Credentials) ([]CollectedAsset, error) {
 	base := strings.TrimRight(strings.TrimSpace(src.Address), "/")
-	client := c.reg.httpClient(isInsecureOption(src))
 	ns := strings.TrimSpace(src.Options["namespace"])
 
 	fetch := func(path string) ([]byte, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
-		if err != nil {
-			return nil, err
-		}
-		if creds.Token != "" {
-			req.Header.Set("Authorization", "Bearer "+creds.Token)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = resp.Body.Close() }()
-		body, err := io.ReadAll(io.LimitReader(resp.Body, maxCollectorBodyBytes))
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("kubernetes %s HTTP %d", path, resp.StatusCode)
-		}
-		return body, nil
+		return c.reg.fetchHTTP(
+			ctx, src, base+path, creds,
+			withHTTPLabel("kubernetes "+path),
+			withHTTPBearerOnly(),
+		)
 	}
 
 	// Nodes
@@ -217,30 +295,13 @@ func (c *csvCollector) Collect(ctx context.Context, src domain.CollectorSource, 
 	var data []byte
 	var err error
 	if strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://") {
-		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, addr, nil)
-		if rErr != nil {
-			return nil, rErr
-		}
-		if creds.Token != "" {
-			req.Header.Set("Authorization", "Bearer "+creds.Token)
-		} else if creds.Username != "" {
-			req.SetBasicAuth(creds.Username, creds.Password)
-		}
-		resp, dErr := c.reg.httpClient(isInsecureOption(src)).Do(req)
-		if dErr != nil {
-			return nil, dErr
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("csv source HTTP %d", resp.StatusCode)
-		}
-		data, err = io.ReadAll(io.LimitReader(resp.Body, maxCollectorBodyBytes))
+		data, err = c.reg.fetchHTTP(ctx, src, addr, creds, withHTTPLabel("csv source"))
 	} else {
 		csvDir := ""
 		if c.reg != nil {
 			csvDir = c.reg.AllowedCSVDir
 		}
-		data, err = readConfinedFile(csvDir, addr, maxCollectorBodyBytes, "csv source")
+		data, err = fsutil.ReadConfinedFile(csvDir, addr, maxCollectorBodyBytes, "csv source")
 	}
 	if err != nil {
 		return nil, err
@@ -255,27 +316,13 @@ type httpJSONCollector struct {
 func (c *httpJSONCollector) registry() *Registry { return c.reg }
 
 func (c *httpJSONCollector) Collect(ctx context.Context, src domain.CollectorSource, creds Credentials) ([]CollectedAsset, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(src.Address), nil)
+	body, err := c.reg.fetchHTTP(
+		ctx, src, strings.TrimSpace(src.Address), creds,
+		withHTTPLabel("http_json source"),
+		withHTTPAccept("application/json"),
+	)
 	if err != nil {
 		return nil, err
-	}
-	if creds.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+creds.Token)
-	} else if creds.Username != "" {
-		req.SetBasicAuth(creds.Username, creds.Password)
-	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := c.reg.httpClient(isInsecureOption(src)).Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCollectorBodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("http_json source HTTP %d", resp.StatusCode)
 	}
 	return parseHTTPJSONAssets(body)
 }
@@ -408,12 +455,14 @@ func (c *ldapInventoryCollector) Collect(ctx context.Context, src domain.Collect
 		deadline = d
 	}
 	_ = conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
 
 	in := bufio.NewReader(conn)
-	if err := ldapSimpleBind(conn, in, creds.Username, creds.Password); err != nil {
+	if err := ldapSimpleBind(ctx, conn, in, creds.Username, creds.Password); err != nil {
 		return nil, fmt.Errorf("ldap bind: %w", err)
 	}
-	entries, err := ldapSearchSubtree(conn, in, baseDN)
+	entries, err := ldapSearchSubtree(ctx, conn, in, baseDN)
 	if err != nil {
 		return nil, fmt.Errorf("ldap search: %w", err)
 	}
@@ -456,13 +505,25 @@ func ldapReadMessage(in *bufio.Reader) (op byte, val, controls []byte, err error
 	return parseLDAPMessagePayload(msg[hdr:])
 }
 
-func ldapSimpleBind(conn io.Writer, in *bufio.Reader, bindDN, password string) error {
+func ldapSimpleBind(ctx context.Context, conn io.Writer, in *bufio.Reader, bindDN, password string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	msg := buildLDAPSimpleBindMessage(1, bindDN, password)
 	if _, err := conn.Write(msg); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	op, val, _, err := ldapReadMessage(in)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return err
 	}
 	if op != 0x61 { // BindResponse
@@ -474,19 +535,31 @@ func ldapSimpleBind(conn io.Writer, in *bufio.Reader, bindDN, password string) e
 // ldapSearchSubtree reads every entry below baseDN, page by page: a directory refuses to give more
 // than its limit at once, which is 1000 entries in Active Directory. A part of the entries is never
 // returned as the whole, because the hosts of the rest would be reported as missing.
-func ldapSearchSubtree(conn io.Writer, in *bufio.Reader, baseDN string) ([]map[string]string, error) {
+func ldapSearchSubtree(ctx context.Context, conn io.Writer, in *bufio.Reader, baseDN string) ([]map[string]string, error) {
 	search := buildLDAPSearchRequest(baseDN)
 
 	var entries []map[string]string
 	var cookie []byte
 	for page := 0; ; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("after %d entries: %w", len(entries), err)
+		}
 		msg := buildLDAPPagedSearchMessage(2+page%100, search, cookie, ldapPageSize)
 		if _, err := conn.Write(msg); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("after %d entries: %w", len(entries), ctxErr)
+			}
 			return nil, err
 		}
 		for {
+			if err := ctx.Err(); err != nil {
+				return nil, fmt.Errorf("after %d entries: %w", len(entries), err)
+			}
 			op, val, controls, err := ldapReadMessage(in)
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, fmt.Errorf("after %d entries: %w", len(entries), ctxErr)
+				}
 				return nil, fmt.Errorf("after %d entries: %w", len(entries), err)
 			}
 			if op == 0x65 { // SearchResultDone

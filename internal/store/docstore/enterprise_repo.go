@@ -5,10 +5,8 @@ package docstore
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/cepalle/fushinban/internal/store"
 )
@@ -48,31 +46,37 @@ func (s *Store) GetSavedView(ctx context.Context, id string) (*store.SavedView, 
 
 // SaveSavedView implements store.SavedViewStore.
 func (s *Store) SaveSavedView(ctx context.Context, v store.SavedView) (*store.SavedView, error) {
-	v.ID = strings.TrimSpace(v.ID)
-	v.Name = strings.TrimSpace(v.Name)
-	v.Kind = strings.TrimSpace(v.Kind)
-	v.Owner = strings.TrimSpace(v.Owner)
-	if v.ID == "" || v.Name == "" || v.Owner == "" || !store.ValidateSavedViewKind(v.Kind) {
-		return nil, fmt.Errorf("%w: saved view requires id, name, owner, and valid kind", store.ErrValidation)
+	v, err := store.ValidateSavedView(v)
+	if err != nil {
+		return nil, err
 	}
 	v = store.NormalizeSavedView(v)
-	err := s.update(ctx, "", func(u *unit) error {
-		now := time.Now().UTC()
-		if existing, exists, err := getJSON[store.SavedView](ctx, u, viewTable, nameKey(v.ID)); err != nil {
+	var saved store.SavedView
+	err = s.update(ctx, "", func(u *unit) error {
+		now, err := u.Now(ctx)
+		if err != nil {
+			return err
+		}
+		cur := v
+		if existing, exists, err := getJSON[store.SavedView](ctx, u, viewTable, nameKey(cur.ID)); err != nil {
 			return err
 		} else if exists {
-			v.Owner = existing.Owner
-			v.CreatedAt = existing.CreatedAt
-		} else if v.CreatedAt.IsZero() {
-			v.CreatedAt = now
+			cur.Owner = existing.Owner
+			cur.CreatedAt = existing.CreatedAt
+		} else if cur.CreatedAt.IsZero() {
+			cur.CreatedAt = now
 		}
-		v.UpdatedAt = now
-		return putJSON(u, viewTable, nameKey(v.ID), "", v)
+		cur.UpdatedAt = now
+		if err := putJSON(u, viewTable, nameKey(cur.ID), "", cur); err != nil {
+			return err
+		}
+		saved = cur
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &v, nil
+	return &saved, nil
 }
 
 // DeleteSavedView implements store.SavedViewStore.

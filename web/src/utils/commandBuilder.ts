@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type { ObjectType } from '../api/types';
+import { assertNever } from './assertNever';
 import { sanitizeCommandField } from './bulkActions';
 
 export type CommandValidationResult<T> =
@@ -45,6 +46,16 @@ export interface CustomNotificationCommandParams {
   readonly forced: boolean;
   readonly author: string;
   readonly comment: string;
+}
+
+export type RawToggleFeature = 'passive_checks' | 'event_handler' | 'flap_detection';
+
+export interface RawToggleCommandParams {
+  readonly feature: RawToggleFeature;
+  readonly enabled: boolean;
+  readonly objectType: ObjectType;
+  readonly hostName: string;
+  readonly serviceDesc?: string;
 }
 
 export type DowntimeDisplayStatus = 'CANCELLED' | 'ACTIVE' | 'SCHEDULED' | 'ENDED';
@@ -197,6 +208,37 @@ export function buildCustomNotificationCommand(
       ? `[${nowUnix}] SEND_CUSTOM_SVC_NOTIFICATION;${safeHost};${safeSvc};${opts};${safeAuthor};${safeComment}`
       : `[${nowUnix}] SEND_CUSTOM_HOST_NOTIFICATION;${safeHost};${opts};${safeAuthor};${safeComment}`;
   return { ok: true, value: line };
+}
+
+/**
+ * Builds a sanitized Nagios/Shinken external command line to enable or disable
+ * passive checks, event handlers, or flap detection on a host or service.
+ */
+export function buildRawToggleCommand(
+  params: RawToggleCommandParams,
+  nowMs: number,
+): string {
+  const ts = Number.isFinite(nowMs) ? Math.floor(nowMs / 1000) : 0;
+  const host = sanitizeCommandField(params.hostName);
+  const svc = sanitizeCommandField(params.serviceDesc ?? '');
+  const verb = params.enabled ? 'ENABLE' : 'DISABLE';
+  const isSvc = params.objectType === 'service' && svc.length > 0;
+  switch (params.feature) {
+    case 'passive_checks':
+      return isSvc
+        ? `[${ts}] ${verb}_PASSIVE_SVC_CHECKS;${host};${svc}`
+        : `[${ts}] ${verb}_PASSIVE_HOST_CHECKS;${host}`;
+    case 'event_handler':
+      return isSvc
+        ? `[${ts}] ${verb}_SVC_EVENT_HANDLER;${host};${svc}`
+        : `[${ts}] ${verb}_HOST_EVENT_HANDLER;${host}`;
+    case 'flap_detection':
+      return isSvc
+        ? `[${ts}] ${verb}_SVC_FLAP_DETECTION;${host};${svc}`
+        : `[${ts}] ${verb}_HOST_FLAP_DETECTION;${host}`;
+    default:
+      return assertNever(params.feature, 'RawToggleFeature');
+  }
 }
 
 /**

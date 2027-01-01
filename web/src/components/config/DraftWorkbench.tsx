@@ -3,7 +3,8 @@
 import type React from 'react';
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { CheckCircle2, FileCheck2, Send, Trash2, XCircle } from 'lucide-react';
+import { CheckCircle2, FileCheck2, Send, Trash2 } from 'lucide-react';
+import { getErrorMessage } from '../../api/client';
 import {
   enterpriseApi,
   type ConfigDraft,
@@ -14,6 +15,7 @@ import type { AuthUser } from '../../api/types';
 import { assertNever } from '../../utils/assertNever';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { ToastBanner, type ToastNotice } from '../ToastBanner';
+import { ValidationResultPanel } from './ValidationResultPanel';
 
 interface DraftStatusPresentation {
   readonly badgeClass: string;
@@ -101,7 +103,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
       });
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Validation failed' });
+      setNotice({ kind: 'error', message: getErrorMessage(err, 'Validation failed') });
     },
   });
 
@@ -112,7 +114,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
       void qc.invalidateQueries({ queryKey: queryKeys.configDrafts });
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Submit failed' });
+      setNotice({ kind: 'error', message: getErrorMessage(err, 'Submit failed') });
     },
   });
 
@@ -126,7 +128,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
       void invalidateAfterConfigChange(qc, { includePacks: true, includeRuntime: true });
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Apply failed' });
+      setNotice({ kind: 'error', message: getErrorMessage(err, 'Apply failed') });
     },
   });
 
@@ -139,7 +141,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
     onError: (err) => {
       setNotice({
         kind: 'error',
-        message: err instanceof Error ? err.message : 'Failed to delete draft',
+        message: getErrorMessage(err, 'Failed to delete draft'),
       });
     },
   });
@@ -265,25 +267,12 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
 
                   {val && (
                     <div className="space-y-2">
-                      <div
-                        className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium ${
-                          val.valid
-                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                            : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
-                        }`}
-                      >
-                        {val.valid ? (
-                          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        ) : (
-                          <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                        )}
-                        {val.valid ? 'Validation passed' : `${val.errors.length} validation error(s)`}
-                      </div>
-                      {val.errors.map((e, i) => (
-                        <div key={i} className="rounded bg-rose-500/10 px-2.5 py-1 font-mono text-[11px] text-rose-600 dark:text-rose-300">
-                          {e.object ? `[${e.object}] ` : ''}{e.message}
-                        </div>
-                      ))}
+                      <ValidationResultPanel
+                        result={val}
+                        validLabel="Validation passed"
+                        invalidLabel="Validation failed"
+                        compact
+                      />
                       {val.diffs.map((df) =>
                         df.diff ? (
                           <pre

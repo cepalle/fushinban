@@ -400,32 +400,33 @@ func (s *Store) UpsertServiceStatus(ctx context.Context, svc domain.ServiceStatu
 		if err != nil {
 			return err
 		}
-		tx, err := s.pool.Begin(ctx)
+		var rawFK error
+		err = s.inTx(ctx, func(tx pgx.Tx) error {
+			tag, execErr := tx.Exec(ctx, serviceHotUpsertSQL, hotArgs...)
+			if execErr != nil {
+				if isLongOutputDictFKViolation(execErr) {
+					rawFK = execErr
+				}
+				return execErr
+			}
+			if tag.RowsAffected() > 0 {
+				if _, execErr := tx.Exec(ctx, serviceMetadataUpsertSQL, metaArgs...); execErr != nil {
+					return execErr
+				}
+			}
+			return nil
+		})
 		if err != nil {
-			return mapPGError(err)
-		}
-		tag, err := tx.Exec(ctx, serviceHotUpsertSQL, hotArgs...)
-		if err != nil {
-			_ = tx.Rollback(ctx)
-			if isLongOutputDictFKViolation(err) {
+			if rawFK != nil {
 				if id, ok := hotArgs[9].(pgtype.Int4); ok && id.Valid && id.Int32 > 0 && s.outputCodec != nil {
 					s.outputCodec.EvictDictionary(id.Int32)
 				}
 				if attempt == 0 {
 					continue
 				}
-				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, err)
+				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, rawFK)
 			}
-			return mapPGError(err)
-		}
-		if tag.RowsAffected() > 0 {
-			if _, err := tx.Exec(ctx, serviceMetadataUpsertSQL, metaArgs...); err != nil {
-				_ = tx.Rollback(ctx)
-				return mapPGError(err)
-			}
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return mapPGError(err)
+			return err
 		}
 		return nil
 	}
@@ -464,26 +465,25 @@ func (s *Store) SyncSchedulerStateFenced(ctx context.Context, schedulerName stri
 		if err != nil {
 			return err
 		}
-		tx, err := s.pool.Begin(ctx)
+		var rawFK error
+		err = s.inTx(ctx, func(tx pgx.Tx) error {
+			txErr := syncSchedulerStatePreparedTx(ctx, tx, schedulerName, epoch, 0, sortedHosts, hostHot, sortedSvcs, svcHot)
+			if isLongOutputDictFKViolation(txErr) {
+				rawFK = txErr
+			}
+			return txErr
+		})
 		if err != nil {
-			return mapPGError(err)
-		}
-		err = syncSchedulerStatePreparedTx(ctx, tx, schedulerName, epoch, 0, sortedHosts, hostHot, sortedSvcs, svcHot)
-		if err != nil {
-			_ = tx.Rollback(ctx)
-			if isLongOutputDictFKViolation(err) {
+			if rawFK != nil {
 				if _, evictErr := s.evictMissingDicts(ctx, collectHotDictIDs(hostHot, svcHot)); evictErr != nil {
 					return mapPGError(evictErr)
 				}
 				if attempt == 0 {
 					continue
 				}
-				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, err)
+				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, rawFK)
 			}
-			return mapPGError(err)
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return mapPGError(err)
+			return err
 		}
 		return nil
 	}
@@ -1016,7 +1016,8 @@ func (s *Store) GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey,
 }
 
 func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, error) {
-	return listRootProblemsLimitQ(ctx, s.pool, 1000)
+	out, err := listRootProblemsLimitQ(ctx, s.pool, 1000)
+	return out, mapPGError(err)
 }
 
 func listRootProblemsLimitQ(ctx context.Context, q rowQuerier, limit int) ([]store.ProblemSummary, error) {
@@ -1101,122 +1102,110 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 		TopImpacts:      []store.ProblemSummary{},
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
+	err := s.inReadOnlyTx(ctx, func(tx pgx.Tx) error {
+		batch := &pgx.Batch{}
+		batch.Queue(`
+			SELECT
+				COUNT(*)::INT,
+				COUNT(*) FILTER (WHERE state = 0)::INT,
+				COUNT(*) FILTER (WHERE state = 1)::INT,
+				COUNT(*) FILTER (WHERE state = 2)::INT,
+				COUNT(*) FILTER (WHERE state = 3)::INT,
+				COUNT(*) FILTER (WHERE is_problem)::INT,
+				COUNT(*) FILTER (WHERE is_impact)::INT,
+				COUNT(*) FILTER (WHERE state IN (1, 2) AND NOT acknowledged AND NOT in_downtime AND is_problem)::INT
+			FROM host_states
+		`)
+		batch.Queue(`
+			SELECT
+				COUNT(*)::INT,
+				COUNT(*) FILTER (WHERE state = 0)::INT,
+				COUNT(*) FILTER (WHERE state = 1)::INT,
+				COUNT(*) FILTER (WHERE state = 2)::INT,
+				COUNT(*) FILTER (WHERE state = 3)::INT,
+				COUNT(*) FILTER (WHERE state = 4)::INT,
+				COUNT(*) FILTER (WHERE has_bp_rule)::INT,
+				COUNT(*) FILTER (WHERE is_problem)::INT,
+				COUNT(*) FILTER (WHERE is_impact)::INT,
+				COUNT(*) FILTER (WHERE state IN (1, 2, 3) AND NOT acknowledged AND NOT in_downtime AND is_problem)::INT
+			FROM service_states
+		`)
+		batch.Queue(`SELECT COUNT(*)::INT, COUNT(*) FILTER (WHERE healthy)::INT FROM daemons`)
+		br := tx.SendBatch(ctx, batch)
+
+		var hUp, hDown, hUnreach, hPending, hRoot, hImp, hUnhandled int
+		if err := br.QueryRow().Scan(&stats.TotalHosts, &hUp, &hDown, &hUnreach, &hPending, &hRoot, &hImp, &hUnhandled); err != nil {
+			_ = br.Close()
+			return err
+		}
+		stats.HostsByState["UP"] = hUp
+		stats.HostsByState["DOWN"] = hDown
+		stats.HostsByState["UNREACHABLE"] = hUnreach
+		stats.HostsByState["PENDING"] = hPending
+
+		var sOK, sWarn, sCrit, sUnk, sPend, sBP, sRoot, sImp, sUnhandled int
+		if err := br.QueryRow().Scan(&stats.TotalServices, &sOK, &sWarn, &sCrit, &sUnk, &sPend, &sBP, &sRoot, &sImp, &sUnhandled); err != nil {
+			_ = br.Close()
+			return err
+		}
+		stats.ServicesByState["OK"] = sOK
+		stats.ServicesByState["WARNING"] = sWarn
+		stats.ServicesByState["CRITICAL"] = sCrit
+		stats.ServicesByState["UNKNOWN"] = sUnk
+		stats.ServicesByState["PENDING"] = sPend
+		stats.BPRuleServices = sBP
+		stats.RootProblems = hRoot + sRoot
+		stats.ImpactedNodes = hImp + sImp
+		stats.UnhandledProblems = hUnhandled + sUnhandled
+
+		if err := br.QueryRow().Scan(&stats.DaemonsTotal, &stats.DaemonsHealthy); err != nil {
+			_ = br.Close()
+			return err
+		}
+		if err := br.Close(); err != nil {
+			return err
+		}
+
+		problems, err := listRootProblemsLimitQ(ctx, tx, 10)
+		if err != nil {
+			return err
+		}
+		if problems != nil {
+			stats.TopImpacts = problems
+		}
+		return nil
 	})
-	if err != nil {
-		return stats, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	batch := &pgx.Batch{}
-	batch.Queue(`
-		SELECT
-			COUNT(*)::INT,
-			COUNT(*) FILTER (WHERE state = 0)::INT,
-			COUNT(*) FILTER (WHERE state = 1)::INT,
-			COUNT(*) FILTER (WHERE state = 2)::INT,
-			COUNT(*) FILTER (WHERE state = 3)::INT,
-			COUNT(*) FILTER (WHERE is_problem)::INT,
-			COUNT(*) FILTER (WHERE is_impact)::INT,
-			COUNT(*) FILTER (WHERE state IN (1, 2) AND NOT acknowledged AND NOT in_downtime AND is_problem)::INT
-		FROM host_states
-	`)
-	batch.Queue(`
-		SELECT
-			COUNT(*)::INT,
-			COUNT(*) FILTER (WHERE state = 0)::INT,
-			COUNT(*) FILTER (WHERE state = 1)::INT,
-			COUNT(*) FILTER (WHERE state = 2)::INT,
-			COUNT(*) FILTER (WHERE state = 3)::INT,
-			COUNT(*) FILTER (WHERE state = 4)::INT,
-			COUNT(*) FILTER (WHERE has_bp_rule)::INT,
-			COUNT(*) FILTER (WHERE is_problem)::INT,
-			COUNT(*) FILTER (WHERE is_impact)::INT,
-			COUNT(*) FILTER (WHERE state IN (1, 2, 3) AND NOT acknowledged AND NOT in_downtime AND is_problem)::INT
-		FROM service_states
-	`)
-	batch.Queue(`SELECT COUNT(*)::INT, COUNT(*) FILTER (WHERE healthy)::INT FROM daemons`)
-	br := tx.SendBatch(ctx, batch)
-
-	var hUp, hDown, hUnreach, hPending, hRoot, hImp, hUnhandled int
-	if err := br.QueryRow().Scan(&stats.TotalHosts, &hUp, &hDown, &hUnreach, &hPending, &hRoot, &hImp, &hUnhandled); err != nil {
-		_ = br.Close()
-		return stats, err
-	}
-	stats.HostsByState["UP"] = hUp
-	stats.HostsByState["DOWN"] = hDown
-	stats.HostsByState["UNREACHABLE"] = hUnreach
-	stats.HostsByState["PENDING"] = hPending
-
-	var sOK, sWarn, sCrit, sUnk, sPend, sBP, sRoot, sImp, sUnhandled int
-	if err := br.QueryRow().Scan(&stats.TotalServices, &sOK, &sWarn, &sCrit, &sUnk, &sPend, &sBP, &sRoot, &sImp, &sUnhandled); err != nil {
-		_ = br.Close()
-		return stats, err
-	}
-	stats.ServicesByState["OK"] = sOK
-	stats.ServicesByState["WARNING"] = sWarn
-	stats.ServicesByState["CRITICAL"] = sCrit
-	stats.ServicesByState["UNKNOWN"] = sUnk
-	stats.ServicesByState["PENDING"] = sPend
-	stats.BPRuleServices = sBP
-	stats.RootProblems = hRoot + sRoot
-	stats.ImpactedNodes = hImp + sImp
-	stats.UnhandledProblems = hUnhandled + sUnhandled
-
-	if err := br.QueryRow().Scan(&stats.DaemonsTotal, &stats.DaemonsHealthy); err != nil {
-		_ = br.Close()
-		return stats, err
-	}
-	if err := br.Close(); err != nil {
-		return stats, err
-	}
-
-	problems, err := listRootProblemsLimitQ(ctx, tx, 10)
-	if err != nil {
-		return stats, err
-	}
-	if problems != nil {
-		stats.TopImpacts = problems
-	}
-	return stats, nil
+	return stats, err
 }
 
 // GetScheduleQueueStats implements store.ScheduleQueueStatsStore via a single lightweight
 // COUNT(*) FILTER batch on hot tables without touching metadata JOINs or long_output blobs.
 func (s *Store) GetScheduleQueueStats(ctx context.Context) (store.ScheduleQueueStats, error) {
 	var out store.ScheduleQueueStats
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
+	err := s.inReadOnlyTx(ctx, func(tx pgx.Tx) error {
+		batch := &pgx.Batch{}
+		batch.Queue(`SELECT COUNT(*) FILTER (WHERE active_checks_enabled AND next_check IS NOT NULL)::INT FROM host_states`)
+		batch.Queue(`SELECT COUNT(*) FILTER (WHERE active_checks_enabled AND next_check IS NOT NULL)::INT FROM service_states`)
+		batch.Queue(`
+			SELECT
+				COUNT(*) FILTER (WHERE start_time > NOW())::INT,
+				COUNT(*) FILTER (WHERE start_time <= NOW() AND end_time > NOW())::INT
+			FROM downtimes
+			WHERE ` + downtimePendingSQL)
+		br := tx.SendBatch(ctx, batch)
+		if err := br.QueryRow().Scan(&out.HostChecks); err != nil {
+			_ = br.Close()
+			return err
+		}
+		if err := br.QueryRow().Scan(&out.ServiceChecks); err != nil {
+			_ = br.Close()
+			return err
+		}
+		if err := br.QueryRow().Scan(&out.ScheduledDowntimeStart, &out.ScheduledDowntimeEnd); err != nil {
+			_ = br.Close()
+			return err
+		}
+		return br.Close()
 	})
-	if err != nil {
-		return out, mapPGError(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	batch := &pgx.Batch{}
-	batch.Queue(`SELECT COUNT(*) FILTER (WHERE active_checks_enabled AND next_check IS NOT NULL)::INT FROM host_states`)
-	batch.Queue(`SELECT COUNT(*) FILTER (WHERE active_checks_enabled AND next_check IS NOT NULL)::INT FROM service_states`)
-	batch.Queue(`
-		SELECT
-			COUNT(*) FILTER (WHERE start_time > NOW())::INT,
-			COUNT(*) FILTER (WHERE start_time <= NOW() AND end_time > NOW())::INT
-		FROM downtimes
-		WHERE ` + downtimePendingSQL)
-	br := tx.SendBatch(ctx, batch)
-	if err := br.QueryRow().Scan(&out.HostChecks); err != nil {
-		_ = br.Close()
-		return out, mapPGError(err)
-	}
-	if err := br.QueryRow().Scan(&out.ServiceChecks); err != nil {
-		_ = br.Close()
-		return out, mapPGError(err)
-	}
-	if err := br.QueryRow().Scan(&out.ScheduledDowntimeStart, &out.ScheduledDowntimeEnd); err != nil {
-		_ = br.Close()
-		return out, mapPGError(err)
-	}
-	return out, mapPGError(br.Close())
+	return out, err
 }

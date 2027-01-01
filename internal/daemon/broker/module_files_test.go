@@ -130,7 +130,7 @@ func TestBuiltinModulesAreRegistered(t *testing.T) {
 		"perfdata-file":    path("perf.log"),
 		"service-perfdata": path("svc-perf.log"),
 		"host-perfdata":    path("host-perf.log"),
-		"syslog":           {"network": "udp", "addr": "127.0.0.1:1514"},
+		"syslog":           {"network": "udp", "addr": "127.0.0.1:1514", "allow_loopback": true},
 		"audit-log":        {},
 	}
 	names := make([]string, 0, len(configs))
@@ -400,7 +400,7 @@ func TestLogRotationPeriods(t *testing.T) {
 
 func TestSyslogDoesNotWaitForEachLine(t *testing.T) {
 	mod := &syslogModule{}
-	startModule(t, mod, nil, map[string]any{"network": "tcp", "addr": "127.0.0.1:1", "timeout": "1s"})
+	startModule(t, mod, nil, map[string]any{"network": "tcp", "addr": "127.0.0.1:1", "timeout": "1s", "allow_loopback": true})
 	event := mustBrok(t, 1, domain.BrokStateHistory, time.Now(), domain.StateHistoryEntry{HostName: "web", State: "DOWN"})
 	began := time.Now()
 	if err := mod.HandleBroks(t.Context(), slices.Repeat([]domain.Brok{event}, 50)); err == nil {

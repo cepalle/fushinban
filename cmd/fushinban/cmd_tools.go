@@ -4,7 +4,6 @@ package main
 
 import (
 	"cmp"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -27,6 +25,7 @@ import (
 	"github.com/cepalle/fushinban/internal/fsutil"
 	"github.com/cepalle/fushinban/internal/migration"
 	"github.com/cepalle/fushinban/internal/nagfmt"
+	"github.com/cepalle/fushinban/internal/netguard"
 	"github.com/cepalle/fushinban/internal/store"
 	"github.com/cepalle/fushinban/internal/store/database"
 )
@@ -250,9 +249,7 @@ func runMigrateConfig(args []string, stdout, stderr io.Writer) error {
 	}
 
 	if *jsonOut {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(report); err != nil {
+		if err := writePrettyJSON(stdout, report); err != nil {
 			return err
 		}
 		return valErr
@@ -357,9 +354,7 @@ func runImportLegacyData(args []string, logDefaults logFlags, stdout, stderr io.
 	}
 
 	if *jsonOut {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(rep)
+		return writePrettyJSON(stdout, rep)
 	}
 
 	mode := "IMPORTED"
@@ -406,7 +401,7 @@ func runDiscover(args []string, stdout, stderr io.Writer) error {
 
 	policy := discovery.DefaultPolicy()
 	if strings.TrimSpace(*allowedCIDRsRaw) != "" {
-		cidrs, err := parseCIDRList(*allowedCIDRsRaw)
+		cidrs, err := netguard.ParseCIDRs(*allowedCIDRsRaw)
 		if err != nil {
 			return newUsageError("parse --allowed-cidrs: %w", err)
 		}
@@ -479,6 +474,8 @@ func runDiscover(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+const maxPackFileBytes = 10 << 20
+
 func runPacks(args []string, stdout, stderr io.Writer) error {
 	topFS := newFlagSet("packs", stderr)
 	topFS.Usage = func() {
@@ -498,236 +495,224 @@ func runPacks(args []string, stdout, stderr io.Writer) error {
 
 	switch rest[0] {
 	case "list":
-		fs := newFlagSet("packs list", stderr)
-		packsDir := fs.String("packs-dir", envStr("FUSHINBAN_PACKS_DIR", ""), "optional directory of custom monitoring packs")
-		if handled, err := parseFlagsNoPositional(fs, rest[1:], stderr); err != nil {
-			return err
-		} else if handled {
-			return nil
-		}
-		reg, err := loadPacksRegistry(*packsDir)
-		if err != nil {
-			return err
-		}
-		list := reg.List()
-		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tVERSION\tCATEGORY\tTAGS\tDESCRIPTION")
-		for _, p := range list {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
-				p.Name, p.Version, p.Category, strings.Join(p.Tags, ","), p.Description)
-		}
-		return tw.Flush()
-
+		return runPacksList(rest[1:], stdout, stderr)
 	case "install":
-		fs := newFlagSet("packs install", stderr)
-		cfgDir := fs.String("config-dir", envStr("FUSHINBAN_CONFIG_DIR", "./configs/demo"), "target config directory")
-		packsDir := fs.String("packs-dir", envStr("FUSHINBAN_PACKS_DIR", ""), "optional directory of custom monitoring packs")
-		fs.Usage = func() {
-			fmt.Fprintln(stderr, "Usage: fushinban packs install [flags] <pack-name>")
-			fs.PrintDefaults()
-		}
-
-		// Two-pass flag.FlagSet parsing cleanly supports both:
-		//   fushinban packs install --config-dir <dir> <name>
-		//   fushinban packs install <name> --config-dir <dir>
-		// while preserving standard -h/--help handling and rejecting stray positional args.
-		if err := fs.Parse(rest[1:]); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return nil
-			}
-			return usageError{err: err}
-		}
-		var packName string
-		if fs.NArg() > 0 {
-			packName = fs.Arg(0)
-			if tail := fs.Args()[1:]; len(tail) > 0 {
-				if err := fs.Parse(tail); err != nil {
-					if errors.Is(err, flag.ErrHelp) {
-						return nil
-					}
-					return usageError{err: err}
-				}
-				if fs.NArg() > 0 {
-					err := newUsageError("unexpected positional argument(s) for packs install: %s", strings.Join(fs.Args(), " "))
-					fmt.Fprintln(stderr, err)
-					return err
-				}
-			}
-		}
-		if strings.TrimSpace(packName) == "" {
-			fs.Usage()
-			return newUsageError("usage: fushinban packs install [flags] <pack-name>")
-		}
-
-		reg, err := loadPacksRegistry(*packsDir)
-		if err != nil {
-			return err
-		}
-
-		destPacksDir := filepath.Join(*cfgDir, "packs")
-		var (
-			prevTarget string
-			prevBytes  []byte
-			existed    bool
-		)
-		if m, ok := reg.Get(packName); ok {
-			prevTarget = filepath.Join(destPacksDir, fmt.Sprintf("pack-%s.cfg", m.Name))
-			if info, lerr := os.Lstat(prevTarget); lerr == nil && info.Mode().IsRegular() {
-				if b, rerr := os.ReadFile(prevTarget); rerr == nil {
-					prevBytes = b
-					existed = true
-				}
-			}
-		}
-
-		targetPath, err := reg.Install(packName, destPacksDir)
-		if err != nil {
-			if errors.Is(err, domain.ErrNotFound) {
-				var names []string
-				for _, p := range reg.List() {
-					names = append(names, p.Name)
-				}
-				return fmt.Errorf("%w (available: %s)", err, strings.Join(names, ", "))
-			}
-			return err
-		}
-
-		_, res, err := config.LoadDirectory(*cfgDir)
-		if err != nil {
-			if existed && prevTarget == targetPath {
-				if rbErr := writeFileAtomic(targetPath, prevBytes, 0o600); rbErr != nil {
-					return fmt.Errorf("installed pack failed validation (%w) and rollback failed: %w", err, rbErr)
-				}
-			} else if rbErr := os.Remove(targetPath); rbErr != nil && !errors.Is(rbErr, os.ErrNotExist) {
-				return fmt.Errorf("installed pack failed validation (%w) and rollback removal failed: %w", err, rbErr)
-			}
-			return fmt.Errorf("installed pack failed validation (rolled back): %w", err)
-		}
-		fmt.Fprintf(stdout, "Installed pack %q to %s (config hash: %s)\n", packName, targetPath, res.Hash)
-		return nil
-
+		return runPacksInstall(rest[1:], stdout, stderr)
 	case "search":
-		fs := newFlagSet("packs search", stderr)
-		packsDir := fs.String("packs-dir", envStr("FUSHINBAN_PACKS_DIR", ""), "optional directory of custom monitoring packs")
-		fs.Usage = func() {
-			fmt.Fprintln(stderr, "Usage: fushinban packs search [flags] <query>")
-			fs.PrintDefaults()
-		}
-		query, err := parsePackSingleArg(fs, rest[1:], stderr, "packs search")
-		if err != nil {
-			return err
-		}
-		if query == "" {
-			return nil
-		}
-		reg, err := loadPacksRegistry(*packsDir)
-		if err != nil {
-			return err
-		}
-		q := strings.ToLower(strings.TrimSpace(query))
-		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tVERSION\tCATEGORY\tTAGS\tDESCRIPTION")
-		matches := 0
-		for _, p := range reg.List() {
-			if strings.Contains(strings.ToLower(p.Name), q) ||
-				strings.Contains(strings.ToLower(p.Category), q) ||
-				strings.Contains(strings.ToLower(p.Description), q) ||
-				strings.Contains(strings.ToLower(strings.Join(p.Tags, " ")), q) {
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
-					p.Name, p.Version, p.Category, strings.Join(p.Tags, ","), p.Description)
-				matches++
-			}
-		}
-		if matches == 0 {
-			fmt.Fprintf(stdout, "No packs matched %q.\n", query)
-			return nil
-		}
-		return tw.Flush()
-
+		return runPacksSearch(rest[1:], stdout, stderr)
 	case "info":
-		fs := newFlagSet("packs info", stderr)
-		packsDir := fs.String("packs-dir", envStr("FUSHINBAN_PACKS_DIR", ""), "optional directory of custom monitoring packs")
-		fs.Usage = func() {
-			fmt.Fprintln(stderr, "Usage: fushinban packs info [flags] <pack-name>")
-			fs.PrintDefaults()
-		}
-		packName, err := parsePackSingleArg(fs, rest[1:], stderr, "packs info")
-		if err != nil {
-			return err
-		}
-		if packName == "" {
-			return nil
-		}
-		reg, err := loadPacksRegistry(*packsDir)
-		if err != nil {
-			return err
-		}
-		p, ok := reg.Get(packName)
-		if !ok {
-			return fmt.Errorf("%w: pack %q", domain.ErrNotFound, packName)
-		}
-		fmt.Fprintf(stdout, "Name:        %s\n", p.Name)
-		fmt.Fprintf(stdout, "Version:     %s\n", p.Version)
-		fmt.Fprintf(stdout, "Category:    %s\n", p.Category)
-		fmt.Fprintf(stdout, "Tags:        %s\n", strings.Join(p.Tags, ", "))
-		fmt.Fprintf(stdout, "Description: %s\n", p.Description)
-		if len(p.Files) > 0 {
-			keys := make([]string, 0, len(p.Files))
-			for k := range p.Files {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			fmt.Fprintln(stdout, "Files:")
-			for _, k := range keys {
-				fmt.Fprintf(stdout, "  - %s\n", k)
-			}
-		}
-		return nil
-
+		return runPacksInfo(rest[1:], stdout, stderr)
 	case "uninstall":
-		fs := newFlagSet("packs uninstall", stderr)
-		cfgDir := fs.String("config-dir", envStr("FUSHINBAN_CONFIG_DIR", "./configs/demo"), "target config directory")
-		fs.Usage = func() {
-			fmt.Fprintln(stderr, "Usage: fushinban packs uninstall [flags] <pack-name>")
-			fs.PrintDefaults()
-		}
-		packName, err := parsePackSingleArg(fs, rest[1:], stderr, "packs uninstall")
-		if err != nil {
-			return err
-		}
-		if packName == "" {
-			return nil
-		}
-		norm := strings.ToLower(strings.TrimSpace(packName))
-		if strings.ContainsAny(norm, `/\`) || strings.Contains(norm, "..") || norm == "" {
-			return newUsageError("invalid pack name %q", packName)
-		}
-		targetPath := filepath.Join(*cfgDir, "packs", fmt.Sprintf("pack-%s.cfg", norm))
-		prevBytes, err := os.ReadFile(targetPath) // #nosec G304 -- sanitized pack name under cfgDir/packs
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("%w: pack %q is not installed at %s", domain.ErrNotFound, norm, targetPath)
-			}
-			return err
-		}
-		if err := os.Remove(targetPath); err != nil {
-			return err
-		}
-		_, res, valErr := config.LoadDirectory(*cfgDir)
-		if valErr != nil {
-			if rbErr := writeFileAtomic(targetPath, prevBytes, 0o600); rbErr != nil {
-				return fmt.Errorf("uninstalling pack failed validation (%w) and rollback failed: %w", valErr, rbErr)
-			}
-			return fmt.Errorf("uninstalling pack failed validation (restored): %w", valErr)
-		}
-		fmt.Fprintf(stdout, "Uninstalled pack %q from %s (config hash: %s)\n", norm, targetPath, res.Hash)
-		return nil
-
+		return runPacksUninstall(rest[1:], stdout, stderr)
 	default:
 		err := newUsageError("unknown packs subcommand %q (expected list, search, info, install, or uninstall)", rest[0])
 		fmt.Fprintln(stderr, err)
 		return err
 	}
+}
+
+func runPacksList(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("packs list", stderr)
+	packsDir := fs.String("packs-dir", envStr("FUSHINBAN_PACKS_DIR", ""), "optional directory of custom monitoring packs")
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+	reg, err := loadPacksRegistry(*packsDir)
+	if err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tVERSION\tCATEGORY\tTAGS\tDESCRIPTION")
+	for _, p := range reg.List() {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+			p.Name, p.Version, p.Category, strings.Join(p.Tags, ","), p.Description)
+	}
+	return tw.Flush()
+}
+
+func runPacksInstall(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("packs install", stderr)
+	cfgDir := fs.String("config-dir", envStr("FUSHINBAN_CONFIG_DIR", "./configs/demo"), "target config directory")
+	packsDir := fs.String("packs-dir", envStr("FUSHINBAN_PACKS_DIR", ""), "optional directory of custom monitoring packs")
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "Usage: fushinban packs install [flags] <pack-name>")
+		fs.PrintDefaults()
+	}
+
+	packName, err := parsePackSingleArg(fs, args, stderr, "packs install")
+	if err != nil {
+		return err
+	}
+	if packName == "" {
+		return nil
+	}
+
+	reg, err := loadPacksRegistry(*packsDir)
+	if err != nil {
+		return err
+	}
+
+	destPacksDir := filepath.Join(*cfgDir, "packs")
+	var (
+		prevTarget string
+		prevBytes  []byte
+		existed    bool
+	)
+	if m, ok := reg.Get(packName); ok {
+		packFile := fmt.Sprintf("pack-%s.cfg", m.Name)
+		prevTarget = filepath.Join(destPacksDir, packFile)
+		if info, lerr := os.Lstat(prevTarget); lerr == nil && info.Mode().IsRegular() {
+			if b, rerr := fsutil.ReadConfinedFile(destPacksDir, packFile, maxPackFileBytes, "pack file"); rerr == nil {
+				prevBytes = b
+				existed = true
+			}
+		}
+	}
+
+	targetPath, err := reg.Install(packName, destPacksDir)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			var names []string
+			for _, p := range reg.List() {
+				names = append(names, p.Name)
+			}
+			return fmt.Errorf("%w (available: %s)", err, strings.Join(names, ", "))
+		}
+		return err
+	}
+
+	_, res, err := config.LoadDirectory(*cfgDir)
+	if err != nil {
+		if existed && prevTarget == targetPath {
+			if rbErr := fsutil.WriteFileAtomic(targetPath, prevBytes, 0o600); rbErr != nil {
+				return fmt.Errorf("installed pack failed validation (%w) and rollback failed: %w", err, rbErr)
+			}
+		} else if rbErr := os.Remove(targetPath); rbErr != nil && !errors.Is(rbErr, os.ErrNotExist) {
+			return fmt.Errorf("installed pack failed validation (%w) and rollback removal failed: %w", err, rbErr)
+		}
+		return fmt.Errorf("installed pack failed validation (rolled back): %w", err)
+	}
+	fmt.Fprintf(stdout, "Installed pack %q to %s (config hash: %s)\n", packName, targetPath, res.Hash)
+	return nil
+}
+
+func runPacksSearch(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("packs search", stderr)
+	packsDir := fs.String("packs-dir", envStr("FUSHINBAN_PACKS_DIR", ""), "optional directory of custom monitoring packs")
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "Usage: fushinban packs search [flags] <query>")
+		fs.PrintDefaults()
+	}
+	query, err := parsePackSingleArg(fs, args, stderr, "packs search")
+	if err != nil {
+		return err
+	}
+	if query == "" {
+		return nil
+	}
+	reg, err := loadPacksRegistry(*packsDir)
+	if err != nil {
+		return err
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tVERSION\tCATEGORY\tTAGS\tDESCRIPTION")
+	matches := 0
+	for _, p := range reg.List() {
+		if strings.Contains(strings.ToLower(p.Name), q) ||
+			strings.Contains(strings.ToLower(p.Category), q) ||
+			strings.Contains(strings.ToLower(p.Description), q) ||
+			strings.Contains(strings.ToLower(strings.Join(p.Tags, " ")), q) {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+				p.Name, p.Version, p.Category, strings.Join(p.Tags, ","), p.Description)
+			matches++
+		}
+	}
+	if matches == 0 {
+		fmt.Fprintf(stdout, "No packs matched %q.\n", query)
+		return nil
+	}
+	return tw.Flush()
+}
+
+func runPacksInfo(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("packs info", stderr)
+	packsDir := fs.String("packs-dir", envStr("FUSHINBAN_PACKS_DIR", ""), "optional directory of custom monitoring packs")
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "Usage: fushinban packs info [flags] <pack-name>")
+		fs.PrintDefaults()
+	}
+	packName, err := parsePackSingleArg(fs, args, stderr, "packs info")
+	if err != nil {
+		return err
+	}
+	if packName == "" {
+		return nil
+	}
+	reg, err := loadPacksRegistry(*packsDir)
+	if err != nil {
+		return err
+	}
+	p, ok := reg.Get(packName)
+	if !ok {
+		return fmt.Errorf("%w: pack %q", domain.ErrNotFound, packName)
+	}
+	fmt.Fprintf(stdout, "Name:        %s\n", p.Name)
+	fmt.Fprintf(stdout, "Version:     %s\n", p.Version)
+	fmt.Fprintf(stdout, "Category:    %s\n", p.Category)
+	fmt.Fprintf(stdout, "Tags:        %s\n", strings.Join(p.Tags, ", "))
+	fmt.Fprintf(stdout, "Description: %s\n", p.Description)
+	if len(p.Files) > 0 {
+		fmt.Fprintln(stdout, "Files:")
+		for _, k := range slices.Sorted(maps.Keys(p.Files)) {
+			fmt.Fprintf(stdout, "  - %s\n", k)
+		}
+	}
+	return nil
+}
+
+func runPacksUninstall(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("packs uninstall", stderr)
+	cfgDir := fs.String("config-dir", envStr("FUSHINBAN_CONFIG_DIR", "./configs/demo"), "target config directory")
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "Usage: fushinban packs uninstall [flags] <pack-name>")
+		fs.PrintDefaults()
+	}
+	packName, err := parsePackSingleArg(fs, args, stderr, "packs uninstall")
+	if err != nil {
+		return err
+	}
+	if packName == "" {
+		return nil
+	}
+	norm := strings.ToLower(strings.TrimSpace(packName))
+	if strings.ContainsAny(norm, `/\`) || strings.Contains(norm, "..") || norm == "" {
+		return newUsageError("invalid pack name %q", packName)
+	}
+	destPacksDir := filepath.Join(*cfgDir, "packs")
+	packFile := fmt.Sprintf("pack-%s.cfg", norm)
+	targetPath := filepath.Join(destPacksDir, packFile)
+	prevBytes, err := fsutil.ReadConfinedFile(destPacksDir, packFile, maxPackFileBytes, "pack file")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: pack %q is not installed at %s", domain.ErrNotFound, norm, targetPath)
+		}
+		return err
+	}
+	if err := os.Remove(targetPath); err != nil {
+		return err
+	}
+	_, res, valErr := config.LoadDirectory(*cfgDir)
+	if valErr != nil {
+		if rbErr := fsutil.WriteFileAtomic(targetPath, prevBytes, 0o600); rbErr != nil {
+			return fmt.Errorf("uninstalling pack failed validation (%w) and rollback failed: %w", valErr, rbErr)
+		}
+		return fmt.Errorf("uninstalling pack failed validation (restored): %w", valErr)
+	}
+	fmt.Fprintf(stdout, "Uninstalled pack %q from %s (config hash: %s)\n", norm, targetPath, res.Hash)
+	return nil
 }
 
 func parsePackSingleArg(fs *flag.FlagSet, args []string, stderr io.Writer, label string) (string, error) {
@@ -759,10 +744,6 @@ func parsePackSingleArg(fs *flag.FlagSet, args []string, stderr io.Writer, label
 		return "", newUsageError("usage: fushinban %s [flags] <arg>", label)
 	}
 	return arg, nil
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	return fsutil.WriteFileAtomic(path, data, perm)
 }
 
 func runMigrate(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {

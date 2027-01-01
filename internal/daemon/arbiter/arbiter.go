@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"uuid"
 
 	"github.com/cepalle/fushinban/internal/bprule"
 	"github.com/cepalle/fushinban/internal/clock"
@@ -98,6 +99,24 @@ type compiledSnapshot struct {
 	triggers         []domain.Trigger
 }
 
+func sortedMapValues[K comparable, V any](m map[K]V, cmpFn func(a, b V) int) []V {
+	out := make([]V, 0, len(m))
+	for _, v := range m {
+		out = append(out, v)
+	}
+	slices.SortFunc(out, cmpFn)
+	return out
+}
+
+func sortedSliceCopy[V any](in []V, cmpFn func(a, b V) int) []V {
+	out := slices.Clone(in)
+	if out == nil {
+		out = make([]V, 0)
+	}
+	slices.SortFunc(out, cmpFn)
+	return out
+}
+
 func buildCompiledSnapshot(compiled *config.CompiledConfig, val config.ValidationResult, loadedAt time.Time) *compiledSnapshot {
 	edges := computeEdges(compiled)
 	counts := compiled.Counts()
@@ -106,171 +125,58 @@ func buildCompiledSnapshot(compiled *config.CompiledConfig, val config.Validatio
 		rawSummary = json.RawMessage(`{}`)
 	}
 
-	hosts := make([]domain.Host, 0, len(compiled.Hosts))
-	for _, h := range compiled.Hosts {
-		hosts = append(hosts, h)
-	}
-	sort.Slice(hosts, func(i, j int) bool { return hosts[i].Name < hosts[j].Name })
-
-	services := make([]domain.Service, 0, len(compiled.Services))
-	for _, s := range compiled.Services {
-		services = append(services, s)
-	}
-	sort.Slice(services, func(i, j int) bool {
-		if services[i].HostName != services[j].HostName {
-			return services[i].HostName < services[j].HostName
-		}
-		return services[i].Description < services[j].Description
+	hosts := sortedMapValues(compiled.Hosts, func(a, b domain.Host) int { return cmp.Compare(a.Name, b.Name) })
+	services := sortedMapValues(compiled.Services, func(a, b domain.Service) int {
+		return cmp.Or(cmp.Compare(a.HostName, b.HostName), cmp.Compare(a.Description, b.Description))
 	})
-
-	commands := make([]domain.Command, 0, len(compiled.Commands))
-	for _, c := range compiled.Commands {
-		commands = append(commands, c)
-	}
-	sort.Slice(commands, func(i, j int) bool { return commands[i].Name < commands[j].Name })
-
-	contacts := make([]domain.Contact, 0, len(compiled.Contacts))
-	for _, c := range compiled.Contacts {
-		contacts = append(contacts, c)
-	}
-	sort.Slice(contacts, func(i, j int) bool { return contacts[i].Name < contacts[j].Name })
-
-	contactGroups := make([]domain.ContactGroup, 0, len(compiled.ContactGrp))
-	for _, g := range compiled.ContactGrp {
-		contactGroups = append(contactGroups, g)
-	}
-	sort.Slice(contactGroups, func(i, j int) bool { return contactGroups[i].Name < contactGroups[j].Name })
-
-	hostGroups := make([]domain.HostGroup, 0, len(compiled.HostGrp))
-	for _, g := range compiled.HostGrp {
-		hostGroups = append(hostGroups, g)
-	}
-	sort.Slice(hostGroups, func(i, j int) bool { return hostGroups[i].Name < hostGroups[j].Name })
-
-	serviceGroups := make([]domain.ServiceGroup, 0, len(compiled.ServiceGrp))
-	for _, g := range compiled.ServiceGrp {
-		serviceGroups = append(serviceGroups, g)
-	}
-	sort.Slice(serviceGroups, func(i, j int) bool { return serviceGroups[i].Name < serviceGroups[j].Name })
-
-	periods := make([]domain.TimePeriod, 0, len(compiled.TimePeriod))
-	for _, p := range compiled.TimePeriod {
-		periods = append(periods, p)
-	}
-	sort.Slice(periods, func(i, j int) bool { return periods[i].Name < periods[j].Name })
-
-	realms := make([]domain.Realm, 0, len(compiled.Realms))
-	for _, r := range compiled.Realms {
-		realms = append(realms, r)
-	}
-	sort.Slice(realms, func(i, j int) bool { return realms[i].Name < realms[j].Name })
-
-	hostDeps := make([]domain.HostDependency, len(compiled.HostDeps))
-	copy(hostDeps, compiled.HostDeps)
-	slices.SortFunc(hostDeps, func(a, b domain.HostDependency) int {
-		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.DependentHostName, b.DependentHostName); x != 0 {
-			return x
-		}
-		return cmp.Compare(a.DependencyPeriod, b.DependencyPeriod)
+	commands := sortedMapValues(compiled.Commands, func(a, b domain.Command) int { return cmp.Compare(a.Name, b.Name) })
+	contacts := sortedMapValues(compiled.Contacts, func(a, b domain.Contact) int { return cmp.Compare(a.Name, b.Name) })
+	contactGroups := sortedMapValues(compiled.ContactGrp, func(a, b domain.ContactGroup) int { return cmp.Compare(a.Name, b.Name) })
+	hostGroups := sortedMapValues(compiled.HostGrp, func(a, b domain.HostGroup) int { return cmp.Compare(a.Name, b.Name) })
+	serviceGroups := sortedMapValues(compiled.ServiceGrp, func(a, b domain.ServiceGroup) int { return cmp.Compare(a.Name, b.Name) })
+	periods := sortedMapValues(compiled.TimePeriod, func(a, b domain.TimePeriod) int { return cmp.Compare(a.Name, b.Name) })
+	realms := sortedMapValues(compiled.Realms, func(a, b domain.Realm) int { return cmp.Compare(a.Name, b.Name) })
+	hostDeps := sortedSliceCopy(compiled.HostDeps, func(a, b domain.HostDependency) int {
+		return cmp.Or(
+			cmp.Compare(a.HostName, b.HostName),
+			cmp.Compare(a.DependentHostName, b.DependentHostName),
+			cmp.Compare(a.DependencyPeriod, b.DependencyPeriod),
+		)
 	})
-
-	serviceDeps := make([]domain.ServiceDependency, len(compiled.ServiceDeps))
-	copy(serviceDeps, compiled.ServiceDeps)
-	slices.SortFunc(serviceDeps, func(a, b domain.ServiceDependency) int {
-		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.ServiceDescription, b.ServiceDescription); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.DependentHostName, b.DependentHostName); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.DependentServiceDescription, b.DependentServiceDescription); x != 0 {
-			return x
-		}
-		return cmp.Compare(a.DependencyPeriod, b.DependencyPeriod)
+	serviceDeps := sortedSliceCopy(compiled.ServiceDeps, func(a, b domain.ServiceDependency) int {
+		return cmp.Or(
+			cmp.Compare(a.HostName, b.HostName),
+			cmp.Compare(a.ServiceDescription, b.ServiceDescription),
+			cmp.Compare(a.DependentHostName, b.DependentHostName),
+			cmp.Compare(a.DependentServiceDescription, b.DependentServiceDescription),
+			cmp.Compare(a.DependencyPeriod, b.DependencyPeriod),
+		)
 	})
-
-	hostEscs := make([]domain.HostEscalation, len(compiled.HostEscs))
-	copy(hostEscs, compiled.HostEscs)
-	slices.SortFunc(hostEscs, func(a, b domain.HostEscalation) int {
-		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.FirstNotification, b.FirstNotification); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.LastNotification, b.LastNotification); x != 0 {
-			return x
-		}
-		return cmp.Compare(a.EscalationPeriod, b.EscalationPeriod)
+	hostEscs := sortedSliceCopy(compiled.HostEscs, func(a, b domain.HostEscalation) int {
+		return cmp.Or(
+			cmp.Compare(a.HostName, b.HostName),
+			cmp.Compare(a.FirstNotification, b.FirstNotification),
+			cmp.Compare(a.LastNotification, b.LastNotification),
+			cmp.Compare(a.EscalationPeriod, b.EscalationPeriod),
+		)
 	})
-
-	serviceEscs := make([]domain.ServiceEscalation, len(compiled.ServiceEscs))
-	copy(serviceEscs, compiled.ServiceEscs)
-	slices.SortFunc(serviceEscs, func(a, b domain.ServiceEscalation) int {
-		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.ServiceDescription, b.ServiceDescription); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.FirstNotification, b.FirstNotification); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.LastNotification, b.LastNotification); x != 0 {
-			return x
-		}
-		return cmp.Compare(a.EscalationPeriod, b.EscalationPeriod)
+	serviceEscs := sortedSliceCopy(compiled.ServiceEscs, func(a, b domain.ServiceEscalation) int {
+		return cmp.Or(
+			cmp.Compare(a.HostName, b.HostName),
+			cmp.Compare(a.ServiceDescription, b.ServiceDescription),
+			cmp.Compare(a.FirstNotification, b.FirstNotification),
+			cmp.Compare(a.LastNotification, b.LastNotification),
+			cmp.Compare(a.EscalationPeriod, b.EscalationPeriod),
+		)
 	})
-
-	checkMods := make([]domain.CheckModulation, 0, len(compiled.CheckMods))
-	for _, m := range compiled.CheckMods {
-		checkMods = append(checkMods, m)
-	}
-	sort.Slice(checkMods, func(i, j int) bool { return checkMods[i].Name < checkMods[j].Name })
-
-	resultMods := make([]domain.ResultModulation, 0, len(compiled.ResultMods))
-	for _, m := range compiled.ResultMods {
-		resultMods = append(resultMods, m)
-	}
-	sort.Slice(resultMods, func(i, j int) bool { return resultMods[i].Name < resultMods[j].Name })
-
-	biMods := make([]domain.BusinessImpactModulation, 0, len(compiled.BIMods))
-	for _, m := range compiled.BIMods {
-		biMods = append(biMods, m)
-	}
-	sort.Slice(biMods, func(i, j int) bool { return biMods[i].Name < biMods[j].Name })
-
-	macroMods := make([]domain.MacroModulation, 0, len(compiled.MacroMods))
-	for _, m := range compiled.MacroMods {
-		macroMods = append(macroMods, m)
-	}
-	sort.Slice(macroMods, func(i, j int) bool { return macroMods[i].Name < macroMods[j].Name })
-
-	discoveryRules := make([]domain.DiscoveryRule, len(compiled.DiscoveryRules))
-	copy(discoveryRules, compiled.DiscoveryRules)
-	sort.Slice(discoveryRules, func(i, j int) bool { return discoveryRules[i].Name < discoveryRules[j].Name })
-
-	collectorSources := make([]domain.CollectorSource, len(compiled.CollectorSources))
-	copy(collectorSources, compiled.CollectorSources)
-	sort.Slice(collectorSources, func(i, j int) bool { return collectorSources[i].Name < collectorSources[j].Name })
-
-	notificationWays := make([]domain.NotificationWay, 0, len(compiled.NotificationWays))
-	for _, nw := range compiled.NotificationWays {
-		notificationWays = append(notificationWays, nw)
-	}
-	sort.Slice(notificationWays, func(i, j int) bool { return notificationWays[i].Name < notificationWays[j].Name })
-
-	triggers := make([]domain.Trigger, 0, len(compiled.Triggers))
-	for _, tr := range compiled.Triggers {
-		triggers = append(triggers, tr)
-	}
-	sort.Slice(triggers, func(i, j int) bool { return triggers[i].Name < triggers[j].Name })
+	checkMods := sortedMapValues(compiled.CheckMods, func(a, b domain.CheckModulation) int { return cmp.Compare(a.Name, b.Name) })
+	resultMods := sortedMapValues(compiled.ResultMods, func(a, b domain.ResultModulation) int { return cmp.Compare(a.Name, b.Name) })
+	biMods := sortedMapValues(compiled.BIMods, func(a, b domain.BusinessImpactModulation) int { return cmp.Compare(a.Name, b.Name) })
+	macroMods := sortedMapValues(compiled.MacroMods, func(a, b domain.MacroModulation) int { return cmp.Compare(a.Name, b.Name) })
+	discoveryRules := sortedSliceCopy(compiled.DiscoveryRules, func(a, b domain.DiscoveryRule) int { return cmp.Compare(a.Name, b.Name) })
+	collectorSources := sortedSliceCopy(compiled.CollectorSources, func(a, b domain.CollectorSource) int { return cmp.Compare(a.Name, b.Name) })
+	notificationWays := sortedMapValues(compiled.NotificationWays, func(a, b domain.NotificationWay) int { return cmp.Compare(a.Name, b.Name) })
+	triggers := sortedMapValues(compiled.Triggers, func(a, b domain.Trigger) int { return cmp.Compare(a.Name, b.Name) })
 
 	return &compiledSnapshot{
 		cfg:      compiled,
@@ -324,6 +230,7 @@ func buildCompiledSnapshot(compiled *config.CompiledConfig, val config.Validatio
 //  4. mu        (protects in-memory daemon state; never held across network/disk I/O or JSON hashing)
 type Daemon struct {
 	opts              Options
+	instanceID        string
 	clk               clock.Clock
 	logger            *slog.Logger
 	client            *rpc.Client
@@ -469,6 +376,7 @@ func New(opts Options) (*Daemon, error) {
 
 	d := &Daemon{
 		opts:              opts,
+		instanceID:        opts.Name + ":" + uuid.New().String(),
 		clk:               opts.Clock,
 		logger:            logger,
 		client:            client,
@@ -530,6 +438,13 @@ func (d *Daemon) loadDir(dir string) (*config.CompiledConfig, config.ValidationR
 		return d.loadDirFn(dir)
 	}
 	return d.opts.load().directory(dir)
+}
+
+func (d *Daemon) leaseHolder() string {
+	if d.instanceID != "" {
+		return d.instanceID
+	}
+	return d.opts.Name
 }
 
 // Active reports whether this Arbiter is currently the active dispatcher.

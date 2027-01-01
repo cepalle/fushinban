@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/lru"
 	"github.com/cepalle/fushinban/internal/store"
 	"github.com/cepalle/fushinban/internal/store/memory"
 )
@@ -95,13 +96,16 @@ type metricDoc struct {
 }
 
 // metricRefresh is how old the last time a metric was seen may be in the database.
-const metricRefresh = 12 * time.Hour
+const (
+	metricRefresh         = 12 * time.Hour
+	maxMetricCacheEntries = 100_000
+)
 
 // metricCache remembers which metrics are in the database, and when each was last seen, as the
 // keys of their documents and the group they are in.
 type metricCache struct {
 	mu   sync.Mutex
-	seen map[string]string
+	seen *lru.Cache[string, string]
 }
 
 func (c *metricCache) remember(seen map[string]string) {
@@ -111,10 +115,10 @@ func (c *metricCache) remember(seen map[string]string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.seen == nil {
-		c.seen = make(map[string]string)
+		c.seen = lru.New[string, string](maxMetricCacheEntries)
 	}
 	for key, group := range seen {
-		c.seen[key] = group
+		c.seen.Put(key, group)
 	}
 }
 
@@ -129,7 +133,14 @@ func (c *metricCache) stale(metrics map[string]metricDoc) (keys []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for key, m := range metrics {
-		if group, ok := c.seen[key]; !ok || m.LastSeen.Sub(readTimeKey(group)) > metricRefresh {
+		var (
+			group string
+			ok    bool
+		)
+		if c.seen != nil {
+			group, ok = c.seen.Get(key)
+		}
+		if !ok || m.LastSeen.Sub(readTimeKey(group)) > metricRefresh {
 			keys = append(keys, key)
 		}
 	}

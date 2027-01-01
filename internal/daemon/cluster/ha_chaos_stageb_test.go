@@ -1046,7 +1046,11 @@ func TestHAChaos_StageB_TwoSchedulerRebalancePreservesState(t *testing.T) {
 
 	// Trigger rebalance by adding sched-2 to a new Arbiter sharing the same store (wait for lease).
 	// Instead, construct arb2 with both schedulers and let it take over after releasing arb1's lease.
-	if err := st.ReleaseLease(ctx, "arbiter:leader", "arbiter-1"); err != nil {
+	arb1Lease, err := st.GetLease(ctx, "arbiter:leader")
+	if err != nil || arb1Lease == nil {
+		t.Fatalf("GetLease(arbiter:leader): %v (lease=%v)", err, arb1Lease)
+	}
+	if err := st.ReleaseLease(ctx, "arbiter:leader", arb1Lease.Holder); err != nil {
 		t.Fatalf("ReleaseLease: %v", err)
 	}
 	arb2, err := arbiter.New(arbiter.Options{

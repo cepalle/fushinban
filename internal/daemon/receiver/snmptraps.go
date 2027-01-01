@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/cepalle/fushinban/internal/daemon/satellite"
 	"github.com/cepalle/fushinban/internal/memlimit"
 	"github.com/cepalle/fushinban/internal/plugins"
 	"github.com/cepalle/fushinban/internal/rpc"
@@ -194,7 +195,7 @@ func (d *Daemon) forwardTrap(ctx context.Context, trap *receivedTrap) bool {
 				d.traps.forwarded.Add(1)
 				break
 			}
-			if !isRetryableRouteErr(err) || time.Now().After(deadline) || ctx.Err() != nil {
+			if !satellite.IsRetryableRouteErr(err) || time.Now().After(deadline) || ctx.Err() != nil {
 				// Several hosts may share an address, and only one of them have the service.
 				if len(trap.result.Hosts) == 1 {
 					d.logTrap("could not deliver the result of an SNMP trap", "host", host, "service", req.ServiceDesc, "rule", trap.result.Rule, "err", err)

@@ -3,6 +3,7 @@
 import type React from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { RefreshCw } from 'lucide-react';
+import { queryKeys } from '../api/queryKeys';
 import type { AuthUser } from '../api/types';
 import { ContactDowntimesSection } from '../components/operations/ContactDowntimesSection';
 import { RawCommandPipeSection } from '../components/operations/RawCommandPipeSection';
@@ -24,8 +25,8 @@ export const OperationsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <button
           type="button"
           onClick={() => {
-            void qc.invalidateQueries({ queryKey: ['contact-downtimes'] });
-            void qc.invalidateQueries({ queryKey: ['maintenance-stats'] });
+            void qc.invalidateQueries({ queryKey: queryKeys.contactDowntimes });
+            void qc.invalidateQueries({ queryKey: queryKeys.maintenanceStats });
           }}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
         >

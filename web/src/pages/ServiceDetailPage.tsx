@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
-import { api } from '../api/client';
+import { api, getErrorMessage } from '../api/client';
 import { invalidateObject, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import { serviceStateName, type AuthUser } from '../api/types';
@@ -69,7 +69,7 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     onError: (err) => {
       setNotice({
         kind: 'error',
-        message: err instanceof Error ? err.message : 'Force check failed',
+        message: getErrorMessage(err, 'Force check failed'),
       });
     },
   });

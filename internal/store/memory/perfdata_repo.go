@@ -4,7 +4,6 @@ package memory
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"slices"
 	"sort"
@@ -15,41 +14,13 @@ import (
 	"github.com/cepalle/fushinban/internal/store"
 )
 
-func validateFiniteFloatPtr(field string, p *float64) error {
-	return store.ValidateFiniteFloatPtr(p, field)
-}
-
 func secondsBetween(a, b time.Time) float64 {
 	return float64(b.Unix()-a.Unix()) + float64(b.Nanosecond()-a.Nanosecond())/1e9
 }
 
-func validatePerfdataPoint(p domain.PerfdataPoint) error {
-	if err := store.ValidatePerfdataTimestamp(p.Time); err != nil {
-		return err
-	}
-	if math.IsNaN(p.Value) || math.IsInf(p.Value, 0) {
-		return fmt.Errorf("%w: perfdata value must be finite (got %v)", store.ErrValidation, p.Value)
-	}
-	if err := validateFiniteFloatPtr("warn", p.Warn); err != nil {
-		return err
-	}
-	if err := validateFiniteFloatPtr("crit", p.Crit); err != nil {
-		return err
-	}
-	if err := validateFiniteFloatPtr("min", p.Min); err != nil {
-		return err
-	}
-	if err := validateFiniteFloatPtr("max", p.Max); err != nil {
-		return err
-	}
-	return nil
-}
-
 func (s *Store) insertPerfdataLocked(points []domain.PerfdataPoint, brokSource string, epoch, seq int64) error {
-	for _, p := range points {
-		if err := validatePerfdataPoint(p); err != nil {
-			return err
-		}
+	if err := store.ValidatePerfdataPoints(points); err != nil {
+		return err
 	}
 	if s.opts.Sink != nil {
 		s.opts.Sink.Perfdata(points, Origin{Source: brokSource, Epoch: epoch, Seq: seq})
@@ -1019,20 +990,79 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	notifCutoff := now.Add(-time.Duration(policy.NotificationDays) * 24 * time.Hour)
 	auditCutoff := now.Add(-time.Duration(policy.AuditDays) * 24 * time.Hour)
 	commentsCutoff := now.Add(-time.Duration(policy.CommentsDays) * 24 * time.Hour)
-
 	currentHour := now.Truncate(time.Hour)
-	safeUpdateBoundary := perfdataCutoff.Truncate(time.Hour).Add(time.Hour)
-
-	var rolledUp int64
-	var pruned int64
 
 	// 1. Perfdata rollup + pruning under perfMu ONLY (never blocks live stateMu reads/writes).
 	s.perfMu.Lock()
+	rolledUp := s.rollupPerfdataLocked(policy, currentHour, perfdataCutoff, hourlyCutoff)
+	pruned := s.prunePerfdataLocked(perfdataCutoff, hourlyCutoff)
+	s.perfMu.Unlock()
+
+	// 2. Append-only history/notifications/audit pruning under histMu ONLY.
+	s.histMu.Lock()
+	pruned += s.pruneHistoryLocked(historyCutoff, notifCutoff, auditCutoff)
+	s.histMu.Unlock()
+
+	// 3. Outbox & latest alert state pruning under outboxMu ONLY.
+	s.outboxMu.Lock()
+	observeMapPeak(len(s.outbox), &s.peakOutbox)
+	observeMapPeak(len(s.outboxByIdemp), &s.peakOutboxByIdemp)
+	observeMapPeak(len(s.outboxDispatch), &s.peakOutboxDispatch)
+	observeMapPeak(len(s.alertLatestState), &s.peakAlertLatestState)
+	pruned += s.pruneOutboxLocked(notifCutoff)
+	s.outbox = shrinkMapIfSparse(s.outbox, &s.peakOutbox)
+	s.outboxByIdemp = shrinkMapIfSparse(s.outboxByIdemp, &s.peakOutboxByIdemp)
+	s.outboxDispatch = shrinkMapIfSparse(s.outboxDispatch, &s.peakOutboxDispatch)
+	s.alertLatestState = shrinkMapIfSparse(s.alertLatestState, &s.peakAlertLatestState)
+	s.outboxMu.Unlock()
+
+	// 4. Operational, auth ticket, comment, discovery, snapshot & config revision pruning under opsMu ONLY.
+	staleOverrides := s.staleOverrides(historyCutoff)
+	s.opsMu.Lock()
+	pruned += s.pruneOpsLocked(now, historyCutoff, commentsCutoff, staleOverrides)
+	s.opsMu.Unlock()
+
+	// 5. Prune stale unreferenced output dictionaries under brief stateMu.RLock -> dictMu.Lock.
+	dictCutoff := now.AddDate(0, 0, -policy.OutputDictDays)
+	maxAgeCutoff := now.AddDate(0, 0, -90)
+	s.dictMu.RLock()
+	hasDicts := len(s.outputDicts) > 0 || s.peakOutputDicts >= minShrinkMapPeak
+	s.dictMu.RUnlock()
+	if hasDicts {
+		s.stateMu.RLock()
+		s.dictMu.Lock()
+		dictPruned, evictedIDs := s.pruneDictsLocked(dictCutoff, maxAgeCutoff)
+		s.dictMu.Unlock()
+		s.stateMu.RUnlock()
+		pruned += dictPruned
+		if s.outputCodec != nil {
+			for _, id := range evictedIDs {
+				s.outputCodec.EvictDictionary(id)
+			}
+		}
+	}
+
+	runAt := time.Now().UTC()
+	s.perfMu.Lock()
+	s.lastRunAt = &runAt
+	if s.lastRollupHour == nil || currentHour.After(*s.lastRollupHour) {
+		h := currentHour
+		s.lastRollupHour = &h
+	}
+	s.prunedLastRun = pruned
+	s.rolledUpLastRun = rolledUp
+	s.perfMu.Unlock()
+
+	return s.GetRetentionStats(ctx)
+}
+
+func (s *Store) rollupPerfdataLocked(policy store.RetentionPolicy, currentHour, perfdataCutoff, hourlyCutoff time.Time) int64 {
 	observeMapPeak(len(s.perfSeries), &s.peakPerfSeries)
 	observeMapPeak(len(s.perfIdemp), &s.peakPerfIdemp)
 	observeMapPeak(len(s.metricCatalog), &s.peakMetricCatalog)
 	observeMapPeak(len(s.perfdataHourly), &s.peakPerfdataHourly)
 
+	safeUpdateBoundary := perfdataCutoff.Truncate(time.Hour).Add(time.Hour)
 	rollupFrom := hourlyCutoff.Truncate(time.Hour)
 	if policy.BackfillRollups {
 		safeUpdateBoundary = rollupFrom
@@ -1043,6 +1073,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		}
 	}
 
+	var rolledUp int64
 	if rollupFrom.Before(currentHour) {
 		// Aggregate series by series with a single reused hour map instead of one cluster-wide map.
 		seriesBuckets := make(map[time.Time]hourlyAgg)
@@ -1087,8 +1118,12 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		}
 	}
 	observeMapPeak(len(s.perfdataHourly), &s.peakPerfdataHourly)
+	return rolledUp
+}
 
+func (s *Store) prunePerfdataLocked(perfdataCutoff, hourlyCutoff time.Time) int64 {
 	perfCutoffNano := perfdataCutoff.UnixNano()
+	var pruned int64
 	var perfPruned int64
 	for sk, byMetric := range s.perfSeries {
 		for metric, series := range byMetric {
@@ -1217,13 +1252,13 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	s.perfdataHourly = shrinkMapIfSparse(s.perfdataHourly, &s.peakPerfdataHourly)
 	s.perfSeries = shrinkMapIfSparse(s.perfSeries, &s.peakPerfSeries)
 	s.metricCatalog = shrinkMapIfSparse(s.metricCatalog, &s.peakMetricCatalog)
-	s.perfMu.Unlock()
+	return pruned
+}
 
-	// 2. Append-only history/notifications/audit pruning under histMu ONLY.
-	s.histMu.Lock()
+func (s *Store) pruneHistoryLocked(historyCutoff, notifCutoff, auditCutoff time.Time) int64 {
 	observeMapPeak(len(s.historyIdemp), &s.peakHistoryIdemp)
 	observeMapPeak(len(s.notifIdemp), &s.peakNotifIdemp)
-	var n int64
+	var pruned, n int64
 	s.history, n = compactSlice(s.history, func(e domain.StateHistoryEntry) bool {
 		return !e.OccurredAt.Before(historyCutoff)
 	})
@@ -1250,26 +1285,13 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	pruned += n
 	s.historyIdemp = shrinkMapIfSparse(s.historyIdemp, &s.peakHistoryIdemp)
 	s.notifIdemp = shrinkMapIfSparse(s.notifIdemp, &s.peakNotifIdemp)
-	s.histMu.Unlock()
+	return pruned
+}
 
-	// 3. Outbox & latest alert state pruning under outboxMu ONLY.
-	s.outboxMu.Lock()
-	observeMapPeak(len(s.outbox), &s.peakOutbox)
-	observeMapPeak(len(s.outboxByIdemp), &s.peakOutboxByIdemp)
-	observeMapPeak(len(s.outboxDispatch), &s.peakOutboxDispatch)
-	observeMapPeak(len(s.alertLatestState), &s.peakAlertLatestState)
-	pruned += s.pruneOutboxLocked(notifCutoff)
-	s.outbox = shrinkMapIfSparse(s.outbox, &s.peakOutbox)
-	s.outboxByIdemp = shrinkMapIfSparse(s.outboxByIdemp, &s.peakOutboxByIdemp)
-	s.outboxDispatch = shrinkMapIfSparse(s.outboxDispatch, &s.peakOutboxDispatch)
-	s.alertLatestState = shrinkMapIfSparse(s.alertLatestState, &s.peakAlertLatestState)
-	s.outboxMu.Unlock()
-
-	// 4. Operational, auth ticket, comment, discovery, snapshot & config revision pruning under opsMu ONLY.
-	staleOverrides := s.staleOverrides(historyCutoff)
-	s.opsMu.Lock()
+func (s *Store) pruneOpsLocked(now, historyCutoff, commentsCutoff time.Time, staleOverrides []domain.RuntimeOverride) int64 {
 	observeMapPeak(len(s.comments), &s.peakComments)
 	observeMapPeak(len(s.overrides), &s.peakOverrides)
+	var pruned, n int64
 	for _, stale := range staleOverrides {
 		if held, ok := s.overrides[stale.Key()]; ok && held.UpdatedAt.Equal(stale.UpdatedAt) {
 			delete(s.overrides, stale.Key())
@@ -1377,71 +1399,47 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	s.acks = shrinkMapIfSparse(s.acks, &s.peakAcks)
 	s.oidcStates = shrinkMapIfSparse(s.oidcStates, &s.peakOIDCStates)
 	s.sseTickets = shrinkMapIfSparse(s.sseTickets, &s.peakSSETickets)
-	s.opsMu.Unlock()
+	return pruned
+}
 
-	// 5. Prune stale unreferenced output dictionaries under brief stateMu.RLock -> dictMu.Lock.
-	dictCutoff := now.AddDate(0, 0, -policy.OutputDictDays)
-	maxAgeCutoff := now.AddDate(0, 0, -90)
-	s.dictMu.RLock()
-	hasDicts := len(s.outputDicts) > 0 || s.peakOutputDicts >= minShrinkMapPeak
-	s.dictMu.RUnlock()
-	if hasDicts {
-		var evictedIDs []int32
-		s.stateMu.RLock()
-		referenced := make(map[int32]struct{})
-		for _, sl := range s.hostLongOutputs {
-			if len(sl.blob) > 0 && sl.dictID > 0 {
-				referenced[sl.dictID] = struct{}{}
-			}
-		}
-		for _, sl := range s.svcLongOutputs {
-			if len(sl.blob) > 0 && sl.dictID > 0 {
-				referenced[sl.dictID] = struct{}{}
-			}
-		}
-		s.dictMu.Lock()
-		observeMapPeak(len(s.outputDicts), &s.peakOutputDicts)
-		newestByFamily := make(map[string]outputcodec.Dictionary)
-		for _, d := range s.outputDicts {
-			cur, ok := newestByFamily[d.FamilyKey]
-			if !ok || d.CreatedAt.After(cur.CreatedAt) || (d.CreatedAt.Equal(cur.CreatedAt) && d.ID > cur.ID) {
-				newestByFamily[d.FamilyKey] = d
-			}
-		}
-		for id, d := range s.outputDicts {
-			if _, ref := referenced[id]; ref {
-				continue
-			}
-			isNewest := newestByFamily[d.FamilyKey].ID == id
-			if (d.LastUsedAt.Before(dictCutoff) && !isNewest) || d.LastUsedAt.Before(maxAgeCutoff) {
-				delete(s.outputDicts, id)
-				s.changed(KindDictionary, DictionaryKey(id))
-				evictedIDs = append(evictedIDs, id)
-				pruned++
-			}
-		}
-		s.outputDicts = shrinkMapIfSparse(s.outputDicts, &s.peakOutputDicts)
-		s.dictMu.Unlock()
-		s.stateMu.RUnlock()
-		if s.outputCodec != nil {
-			for _, id := range evictedIDs {
-				s.outputCodec.EvictDictionary(id)
-			}
+func (s *Store) pruneDictsLocked(dictCutoff, maxAgeCutoff time.Time) (int64, []int32) {
+	referenced := make(map[int32]struct{})
+	for _, sl := range s.hostLongOutputs {
+		if len(sl.blob) > 0 && sl.dictID > 0 {
+			referenced[sl.dictID] = struct{}{}
 		}
 	}
-
-	runAt := time.Now().UTC()
-	s.perfMu.Lock()
-	s.lastRunAt = &runAt
-	if s.lastRollupHour == nil || currentHour.After(*s.lastRollupHour) {
-		h := currentHour
-		s.lastRollupHour = &h
+	for _, sl := range s.svcLongOutputs {
+		if len(sl.blob) > 0 && sl.dictID > 0 {
+			referenced[sl.dictID] = struct{}{}
+		}
 	}
-	s.prunedLastRun = pruned
-	s.rolledUpLastRun = rolledUp
-	s.perfMu.Unlock()
-
-	return s.GetRetentionStats(ctx)
+	observeMapPeak(len(s.outputDicts), &s.peakOutputDicts)
+	newestByFamily := make(map[string]outputcodec.Dictionary)
+	for _, d := range s.outputDicts {
+		cur, ok := newestByFamily[d.FamilyKey]
+		if !ok || d.CreatedAt.After(cur.CreatedAt) || (d.CreatedAt.Equal(cur.CreatedAt) && d.ID > cur.ID) {
+			newestByFamily[d.FamilyKey] = d
+		}
+	}
+	var (
+		pruned     int64
+		evictedIDs []int32
+	)
+	for id, d := range s.outputDicts {
+		if _, ref := referenced[id]; ref {
+			continue
+		}
+		isNewest := newestByFamily[d.FamilyKey].ID == id
+		if (d.LastUsedAt.Before(dictCutoff) && !isNewest) || d.LastUsedAt.Before(maxAgeCutoff) {
+			delete(s.outputDicts, id)
+			s.changed(KindDictionary, DictionaryKey(id))
+			evictedIDs = append(evictedIDs, id)
+			pruned++
+		}
+	}
+	s.outputDicts = shrinkMapIfSparse(s.outputDicts, &s.peakOutputDicts)
+	return pruned, evictedIDs
 }
 
 func compactSlice[T any](src []T, keep func(T) bool) ([]T, int64) {

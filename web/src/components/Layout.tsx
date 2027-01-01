@@ -41,10 +41,11 @@ import { useFallbackRefetchInterval, useStreamStatus, type StreamStatus } from '
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
   NAGIOS_DATE_FORMATS,
+  isValidDateFormat,
   useDateFormat,
-  type NagiosDateFormat,
 } from '../utils/dateFormat';
 import { GlobalSearchModal } from './GlobalSearchModal';
+import { ModalDialog } from './ModalDialog';
 
 const THEME_STORAGE_KEY = 'fushinban_theme';
 
@@ -153,14 +154,12 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
   const [loggingOut, setLoggingOut] = useState(false);
   const prevPathRef = useRef(location.pathname);
   const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
-  const aboutModalRef = useRef<HTMLDivElement | null>(null);
 
   const closeMobileNav = useCallback(() => setMobileNavOpen(false), []);
   const closeAbout = useCallback(() => setAboutOpen(false), []);
   const closeSearch = useCallback(() => setSearchOpen(false), []);
 
   useFocusTrap(mobileDrawerRef, mobileNavOpen, closeMobileNav);
-  useFocusTrap(aboutModalRef, aboutOpen, closeAbout);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -347,7 +346,9 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
               aria-label="Date format"
               title="Nagios date_format"
               value={dateFormat}
-              onChange={(e) => setDateFormat(e.target.value as NagiosDateFormat)}
+              onChange={(e) => {
+                if (isValidDateFormat(e.target.value)) setDateFormat(e.target.value);
+              }}
               className="hidden md:block rounded-lg border border-slate-200 dark:border-slate-800 bg-transparent px-2 py-1 font-mono text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 focus:border-sky-500 focus:outline-none"
             >
               {NAGIOS_DATE_FORMATS.map((fmt) => (
@@ -406,84 +407,59 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
       <GlobalSearchModal open={searchOpen} onClose={closeSearch} navItems={links} />
 
       {/* Accessible About & Compatibility Modal */}
-      {aboutOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="about-modal-title"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closeAbout();
-          }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-        >
-          <div
-            ref={aboutModalRef}
-            className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4"
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 text-white shadow-sm">
-                  <GitBranch className="h-5 w-5" aria-hidden="true" />
-                </div>
-                <div>
-                  <h2 id="about-modal-title" className="text-base font-bold tracking-tight">
-                    Fushinban
-                  </h2>
-                  <p className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                    {import.meta.env.VITE_APP_VERSION || 'dev'} · AGPL-3.0-or-later
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={closeAbout}
-                aria-label="Close about dialog"
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
-
-            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-              Distributed 6-daemon monitoring platform written in Go with root-cause business impact
-              analysis, live SSE telemetry, pure-Go checks, and drop-in legacy compatibility.
-            </p>
-
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Nagios 3/4 &amp; Shinken 2.x Compatibility
-              </h3>
-              <ul className="list-disc pl-4 space-y-1 text-xs text-slate-700 dark:text-slate-300">
-                <li>Direct <code className="font-mono">.cfg</code> drop-in loading with legacy auto-converter</li>
-                <li>Nested host/service/contact groups, globs, wildcards, and timeperiods</li>
-                <li>Standard &amp; on-demand macros plus Nagios range thresholds</li>
-                <li>172 <code className="font-mono">nagios.cmd</code> external commands &amp; raw command pipe</li>
-                <li>Nagios 4.6 HTML &amp; JSON CGIs under <code className="font-mono">/nagios/</code> with <code className="font-mono">cgi.cfg</code></li>
-                <li>NSCA v3 passive intake, NRPE v2–v4 probes, SNMP traps, and Livestatus LQL queries</li>
-              </ul>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
-              <a
-                href="https://github.com/cepalle/fushinban"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 font-medium text-sky-600 dark:text-sky-400 hover:underline"
-              >
-                github.com/cepalle/fushinban
-                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-              </a>
-              <button
-                type="button"
-                onClick={closeAbout}
-                className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                Close
-              </button>
-            </div>
+      <ModalDialog
+        open={aboutOpen}
+        onClose={closeAbout}
+        title="Fushinban"
+        subtitle={`${import.meta.env.VITE_APP_VERSION || 'dev'} · AGPL-3.0-or-later`}
+        titleClassName="font-bold tracking-tight"
+        closeLabel="Close about dialog"
+        maxWidthClass="max-w-lg"
+        panelClassName="p-6 space-y-4"
+        icon={
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 text-white shadow-sm">
+            <GitBranch className="h-5 w-5" aria-hidden="true" />
           </div>
+        }
+      >
+        <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+          Distributed 6-daemon monitoring platform written in Go with root-cause business impact
+          analysis, live SSE telemetry, pure-Go checks, and drop-in legacy compatibility.
+        </p>
+
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            Nagios 3/4 &amp; Shinken 2.x Compatibility
+          </h3>
+          <ul className="list-disc pl-4 space-y-1 text-xs text-slate-700 dark:text-slate-300">
+            <li>Direct <code className="font-mono">.cfg</code> drop-in loading with legacy auto-converter</li>
+            <li>Nested host/service/contact groups, globs, wildcards, and timeperiods</li>
+            <li>Standard &amp; on-demand macros plus Nagios range thresholds</li>
+            <li>172 <code className="font-mono">nagios.cmd</code> external commands &amp; raw command pipe</li>
+            <li>Nagios 4.6 HTML &amp; JSON CGIs under <code className="font-mono">/nagios/</code> with <code className="font-mono">cgi.cfg</code></li>
+            <li>NSCA v3 passive intake, NRPE v2–v4 probes, SNMP traps, and Livestatus LQL queries</li>
+          </ul>
         </div>
-      )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
+          <a
+            href="https://github.com/cepalle/fushinban"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 font-medium text-sky-600 dark:text-sky-400 hover:underline"
+          >
+            github.com/cepalle/fushinban
+            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+          </a>
+          <button
+            type="button"
+            onClick={closeAbout}
+            className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            Close
+          </button>
+        </div>
+      </ModalDialog>
     </div>
   );
 };

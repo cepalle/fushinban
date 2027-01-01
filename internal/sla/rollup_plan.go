@@ -243,6 +243,73 @@ func PlanWindowRollups(
 	return plan
 }
 
+// ExecuteRollupPlan evaluates a precomputed WindowPlan by invoking measureSegment on
+// each missing backfill day, lead prefix, interior gap, and trailing live segment,
+// returning the merged Availability plus any newly computed backfill daily rollups.
+// If measureSegment returns (nil, nil) for a backfill day, the object has no state yet
+// and ExecuteRollupPlan stops early with (nil, backfilled, nil).
+func ExecuteRollupPlan(
+	obj Object,
+	timePeriod string,
+	plan WindowPlan,
+	measureSegment func(Period) (*Availability, error),
+) (*Availability, []DailyRollup, error) {
+	var backfilled []DailyRollup
+	days := make([]DailyRollup, 0, len(plan.MissingRollupDays)+len(plan.CoveredRollups)+len(plan.GapSegments)+1)
+
+	for _, day := range plan.MissingRollupDays {
+		a, err := measureSegment(Period{From: day, To: day.Add(fullDay)})
+		if err != nil {
+			return nil, backfilled, err
+		}
+		if a == nil {
+			return nil, backfilled, nil
+		}
+		r := RollupFromAvailability(day, timePeriod, *a)
+		backfilled = append(backfilled, r)
+		if !day.Before(plan.WindowFullStart) && day.Before(plan.WindowFullEnd) {
+			days = append(days, r)
+		}
+	}
+
+	if plan.LeadSegment != nil {
+		lead, err := measureSegment(*plan.LeadSegment)
+		if err != nil {
+			return nil, backfilled, err
+		}
+		if lead != nil {
+			days = append(days, RollupFromAvailability(plan.LeadSegment.From, timePeriod, *lead))
+		}
+	}
+
+	days = append(days, plan.CoveredRollups...)
+
+	for _, gap := range plan.GapSegments {
+		g, err := measureSegment(gap)
+		if err != nil {
+			return nil, backfilled, err
+		}
+		if g != nil {
+			days = append(days, RollupFromAvailability(gap.From, timePeriod, *g))
+		}
+	}
+
+	var live *Availability
+	if plan.LiveSegment != nil {
+		var err error
+		live, err = measureSegment(*plan.LiveSegment)
+		if err != nil {
+			return nil, backfilled, err
+		}
+	}
+
+	if len(days) == 0 && live == nil {
+		return nil, backfilled, nil
+	}
+	merged := MergeRollupsAndLive(obj, days, live)
+	return &merged, backfilled, nil
+}
+
 // MergeComplianceResults merges multiple per-target ComplianceResult slices into
 // a single ComplianceResult spanning [from, to], recomputing summary totals and
 // sorting items and alerts deterministically with breaches first, then warnings,

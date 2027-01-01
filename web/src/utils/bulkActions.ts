@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { getErrorMessage } from '../api/client';
 import {
   hostStateName,
   serviceStateName,
@@ -13,6 +14,7 @@ import {
   type ServiceStatus,
   type StateHistoryEntry,
 } from '../api/types';
+import type { ToastNotice } from '../components/ToastBanner';
 
 export interface BulkResult {
   succeeded: number;
@@ -48,7 +50,7 @@ export async function runBounded<T>(
       } catch (err) {
         failed += 1;
         const label = describe ? describe(item) : `#${idx + 1}`;
-        const msg = err instanceof Error ? err.message : 'Request failed';
+        const msg = getErrorMessage(err, 'Request failed');
         errors.push(`${label}: ${msg}`);
       }
     }
@@ -322,10 +324,32 @@ export function buildSLAComplianceCsv(
 }
 
 /**
- * Triggers a browser download of a UTF-8 CSV string.
+ * Formats a standardized success or partial-failure toast notice for bounded bulk operations.
  */
-export function downloadCsvFile(filename: string, csvContent: string): void {
-  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+export function formatBulkNotice(
+  action: string,
+  objectLabel: string,
+  res: BulkResult,
+): ToastNotice {
+  if (res.failed === 0) {
+    return { kind: 'success', message: `${action}: ${res.succeeded} ${objectLabel} updated.` };
+  }
+  const sample = res.errors[0] ? ` (${res.errors[0]})` : '';
+  return {
+    kind: 'error',
+    message: `${action}: ${res.succeeded} succeeded, ${res.failed} failed${sample}`,
+  };
+}
+
+/**
+ * Triggers a browser download of a UTF-8 text payload with deferred Blob URL revocation.
+ */
+export function downloadTextFile(
+  filename: string,
+  content: string,
+  mimeType = 'text/plain;charset=utf-8',
+): void {
+  const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -335,6 +359,13 @@ export function downloadCsvFile(filename: string, csvContent: string): void {
   link.click();
   document.body.removeChild(link);
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Triggers a browser download of a UTF-8 CSV string.
+ */
+export function downloadCsvFile(filename: string, csvContent: string): void {
+  downloadTextFile(filename, csvContent, 'text/csv;charset=utf-8;');
 }
 
 /**

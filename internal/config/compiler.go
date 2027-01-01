@@ -86,15 +86,6 @@ func (c *CompiledConfig) Counts() map[string]int {
 	}
 }
 
-// LoadDirectory loads, inherits, expands, validates, and hashes a config directory.
-func LoadDirectory(dir string) (*CompiledConfig, ValidationResult, error) {
-	raw, err := LoadRawDirectory(dir)
-	if err != nil {
-		return nil, ValidationResult{Valid: false, Errors: []ValidationIssue{{Severity: "error", Object: "config", Message: err.Error()}}}, err
-	}
-	return compileRaw(raw, true)
-}
-
 // ValidateText parses and validates inline .cfg text (used by the API validator sandbox).
 func ValidateText(filename, content string) ValidationResult {
 	raw, err := ParseText(filename, content)
@@ -184,24 +175,17 @@ func sortValidationIssues(issues []ValidationIssue) {
 		return
 	}
 	slices.SortFunc(issues, func(a, b ValidationIssue) int {
-		if c := cmp.Compare(a.File, b.File); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.Line, b.Line); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.Object, b.Object); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Message, b.Message)
+		return cmp.Or(
+			cmp.Compare(a.File, b.File),
+			cmp.Compare(a.Line, b.Line),
+			cmp.Compare(a.Object, b.Object),
+			cmp.Compare(a.Message, b.Message),
+		)
 	})
 }
 
 func compareServiceKeys(a, b domain.ServiceKey) int {
-	if c := cmp.Compare(a.HostName, b.HostName); c != 0 {
-		return c
-	}
-	return cmp.Compare(a.Description, b.Description)
+	return cmp.Or(cmp.Compare(a.HostName, b.HostName), cmp.Compare(a.Description, b.Description))
 }
 
 // trimTrailingNewlineWriter forwards bytes to bw while discarding the single
@@ -412,31 +396,15 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		return "", err
 	}
 	if err := encodeSortedMapStream(bw, tw, elemEnc, c.ContactGrp, func(g domain.ContactGroup) domain.ContactGroup {
-		if len(g.Members) > 1 {
-			members := append([]string(nil), g.Members...)
-			sort.Strings(members)
-			g.Members = members
-		}
-		if len(g.ContactGroupMembers) > 1 {
-			sub := append([]string(nil), g.ContactGroupMembers...)
-			sort.Strings(sub)
-			g.ContactGroupMembers = sub
-		}
+		g.Members = sortedStringsCopy(g.Members)
+		g.ContactGroupMembers = sortedStringsCopy(g.ContactGroupMembers)
 		return g
 	}); err != nil {
 		return "", err
 	}
 	if err := encodeSortedMapStream(bw, tw, elemEnc, c.HostGrp, func(g domain.HostGroup) domain.HostGroup {
-		if len(g.Members) > 1 {
-			members := append([]string(nil), g.Members...)
-			sort.Strings(members)
-			g.Members = members
-		}
-		if len(g.HostGroupMembers) > 1 {
-			sub := append([]string(nil), g.HostGroupMembers...)
-			sort.Strings(sub)
-			g.HostGroupMembers = sub
-		}
+		g.Members = sortedStringsCopy(g.Members)
+		g.HostGroupMembers = sortedStringsCopy(g.HostGroupMembers)
 		return g
 	}); err != nil {
 		return "", err
@@ -447,11 +415,7 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 			slices.SortFunc(members, compareServiceKeys)
 			g.Members = members
 		}
-		if len(g.ServiceGroupMembers) > 1 {
-			sub := append([]string(nil), g.ServiceGroupMembers...)
-			sort.Strings(sub)
-			g.ServiceGroupMembers = sub
-		}
+		g.ServiceGroupMembers = sortedStringsCopy(g.ServiceGroupMembers)
 		return g
 	}); err != nil {
 		return "", err
@@ -459,134 +423,19 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 	if err := encodeSortedMapStream(bw, tw, elemEnc, c.TimePeriod, nil); err != nil {
 		return "", err
 	}
-	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.HostDeps, func(a, b domain.HostDependency) int {
-		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.DependentHostName, b.DependentHostName); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.DependencyPeriod, b.DependencyPeriod); x != 0 {
-			return x
-		}
-		if x := compareBools(a.InheritsParent, b.InheritsParent); x != 0 {
-			return x
-		}
-		if x := slices.Compare(a.ExecutionFailureCriteria, b.ExecutionFailureCriteria); x != 0 {
-			return x
-		}
-		return slices.Compare(a.NotificationFailureCriteria, b.NotificationFailureCriteria)
-	}); err != nil {
+	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.HostDeps, compareHostDep); err != nil {
 		return "", err
 	}
-	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.ServiceDeps, func(a, b domain.ServiceDependency) int {
-		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.ServiceDescription, b.ServiceDescription); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.DependentHostName, b.DependentHostName); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.DependentServiceDescription, b.DependentServiceDescription); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.DependencyPeriod, b.DependencyPeriod); x != 0 {
-			return x
-		}
-		if x := compareBools(a.InheritsParent, b.InheritsParent); x != 0 {
-			return x
-		}
-		if x := slices.Compare(a.ExecutionFailureCriteria, b.ExecutionFailureCriteria); x != 0 {
-			return x
-		}
-		return slices.Compare(a.NotificationFailureCriteria, b.NotificationFailureCriteria)
-	}); err != nil {
+	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.ServiceDeps, compareServiceDep); err != nil {
 		return "", err
 	}
-	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.HostEscs, func(a, b domain.HostEscalation) int {
-		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.FirstNotification, b.FirstNotification); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.LastNotification, b.LastNotification); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.NotificationInterval, b.NotificationInterval); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.EscalationPeriod, b.EscalationPeriod); x != 0 {
-			return x
-		}
-		if x := slices.Compare(a.EscalationOptions, b.EscalationOptions); x != 0 {
-			return x
-		}
-		if x := slices.Compare(a.Contacts, b.Contacts); x != 0 {
-			return x
-		}
-		if x := slices.Compare(a.ContactGroups, b.ContactGroups); x != 0 {
-			return x
-		}
-		return compareEscalationTimes(&a.EscalationTime, &b.EscalationTime)
-	}); err != nil {
+	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.HostEscs, compareHostEsc); err != nil {
 		return "", err
 	}
-	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.ServiceEscs, func(a, b domain.ServiceEscalation) int {
-		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.ServiceDescription, b.ServiceDescription); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.FirstNotification, b.FirstNotification); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.LastNotification, b.LastNotification); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.NotificationInterval, b.NotificationInterval); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.EscalationPeriod, b.EscalationPeriod); x != 0 {
-			return x
-		}
-		if x := slices.Compare(a.EscalationOptions, b.EscalationOptions); x != 0 {
-			return x
-		}
-		if x := slices.Compare(a.Contacts, b.Contacts); x != 0 {
-			return x
-		}
-		if x := slices.Compare(a.ContactGroups, b.ContactGroups); x != 0 {
-			return x
-		}
-		return compareEscalationTimes(&a.EscalationTime, &b.EscalationTime)
-	}); err != nil {
+	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.ServiceEscs, compareServiceEsc); err != nil {
 		return "", err
 	}
-	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.Satellites, func(a, b domain.SatelliteConfig) int {
-		if x := cmp.Compare(string(a.Role), string(b.Role)); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.Name, b.Name); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.Realm, b.Realm); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.Address, b.Address); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.Port, b.Port); x != 0 {
-			return x
-		}
-		if x := compareBools(a.Spare, b.Spare); x != 0 {
-			return x
-		}
-		return slices.Compare(a.Modules, b.Modules)
-	}); err != nil {
+	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.Satellites, compareSatellite); err != nil {
 		return "", err
 	}
 	if err := encodeSortedMapStream(bw, tw, elemEnc, c.CheckMods, nil); err != nil {
@@ -609,42 +458,11 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 			return "", err
 		}
 	}
-	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.DiscoveryRules, func(a, b domain.DiscoveryRule) int {
-		if x := cmp.Compare(a.Name, b.Name); x != 0 {
-			return x
-		}
-		if x := slices.Compare(a.MatchesPorts, b.MatchesPorts); x != 0 {
-			return x
-		}
-		if x := cmp.Or(cmp.Compare(a.PortsPattern, b.PortsPattern), cmp.Compare(a.NotOS, b.NotOS)); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.MatchesBanner, b.MatchesBanner); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.HostTemplate, b.HostTemplate); x != 0 {
-			return x
-		}
-		if x := cmp.Compare(a.Realm, b.Realm); x != 0 {
-			return x
-		}
-		if x := slices.Compare(a.AddHostGroups, b.AddHostGroups); x != 0 {
-			return x
-		}
-		return slices.Compare(a.AddServices, b.AddServices)
-	}); err != nil {
+	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.DiscoveryRules, compareDiscoveryRule); err != nil {
 		return "", err
 	}
 	if len(c.CollectorSources) > 0 {
-		if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.CollectorSources, func(a, b domain.CollectorSource) int {
-			if x := cmp.Compare(a.Name, b.Name); x != 0 {
-				return x
-			}
-			if x := cmp.Compare(a.SourceType, b.SourceType); x != 0 {
-				return x
-			}
-			return cmp.Compare(a.Address, b.Address)
-		}); err != nil {
+		if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.CollectorSources, compareCollectorSource); err != nil {
 			return "", err
 		}
 	}
@@ -657,6 +475,102 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 	}
 	sum := h.Sum(nil)
 	return hex.EncodeToString(sum), nil
+}
+
+func sortedStringsCopy(in []string) []string {
+	if len(in) <= 1 {
+		return in
+	}
+	cp := append([]string(nil), in...)
+	sort.Strings(cp)
+	return cp
+}
+
+func compareHostDep(a, b domain.HostDependency) int {
+	return cmp.Or(
+		cmp.Compare(a.HostName, b.HostName),
+		cmp.Compare(a.DependentHostName, b.DependentHostName),
+		cmp.Compare(a.DependencyPeriod, b.DependencyPeriod),
+		compareBools(a.InheritsParent, b.InheritsParent),
+		slices.Compare(a.ExecutionFailureCriteria, b.ExecutionFailureCriteria),
+		slices.Compare(a.NotificationFailureCriteria, b.NotificationFailureCriteria),
+	)
+}
+
+func compareServiceDep(a, b domain.ServiceDependency) int {
+	return cmp.Or(
+		cmp.Compare(a.HostName, b.HostName),
+		cmp.Compare(a.ServiceDescription, b.ServiceDescription),
+		cmp.Compare(a.DependentHostName, b.DependentHostName),
+		cmp.Compare(a.DependentServiceDescription, b.DependentServiceDescription),
+		cmp.Compare(a.DependencyPeriod, b.DependencyPeriod),
+		compareBools(a.InheritsParent, b.InheritsParent),
+		slices.Compare(a.ExecutionFailureCriteria, b.ExecutionFailureCriteria),
+		slices.Compare(a.NotificationFailureCriteria, b.NotificationFailureCriteria),
+	)
+}
+
+func compareHostEsc(a, b domain.HostEscalation) int {
+	return cmp.Or(
+		cmp.Compare(a.HostName, b.HostName),
+		cmp.Compare(a.FirstNotification, b.FirstNotification),
+		cmp.Compare(a.LastNotification, b.LastNotification),
+		cmp.Compare(a.NotificationInterval, b.NotificationInterval),
+		cmp.Compare(a.EscalationPeriod, b.EscalationPeriod),
+		slices.Compare(a.EscalationOptions, b.EscalationOptions),
+		slices.Compare(a.Contacts, b.Contacts),
+		slices.Compare(a.ContactGroups, b.ContactGroups),
+		compareEscalationTimes(&a.EscalationTime, &b.EscalationTime),
+	)
+}
+
+func compareServiceEsc(a, b domain.ServiceEscalation) int {
+	return cmp.Or(
+		cmp.Compare(a.HostName, b.HostName),
+		cmp.Compare(a.ServiceDescription, b.ServiceDescription),
+		cmp.Compare(a.FirstNotification, b.FirstNotification),
+		cmp.Compare(a.LastNotification, b.LastNotification),
+		cmp.Compare(a.NotificationInterval, b.NotificationInterval),
+		cmp.Compare(a.EscalationPeriod, b.EscalationPeriod),
+		slices.Compare(a.EscalationOptions, b.EscalationOptions),
+		slices.Compare(a.Contacts, b.Contacts),
+		slices.Compare(a.ContactGroups, b.ContactGroups),
+		compareEscalationTimes(&a.EscalationTime, &b.EscalationTime),
+	)
+}
+
+func compareSatellite(a, b domain.SatelliteConfig) int {
+	return cmp.Or(
+		cmp.Compare(string(a.Role), string(b.Role)),
+		cmp.Compare(a.Name, b.Name),
+		cmp.Compare(a.Realm, b.Realm),
+		cmp.Compare(a.Address, b.Address),
+		cmp.Compare(a.Port, b.Port),
+		compareBools(a.Spare, b.Spare),
+		slices.Compare(a.Modules, b.Modules),
+	)
+}
+
+func compareDiscoveryRule(a, b domain.DiscoveryRule) int {
+	return cmp.Or(
+		cmp.Compare(a.Name, b.Name),
+		slices.Compare(a.MatchesPorts, b.MatchesPorts),
+		cmp.Compare(a.PortsPattern, b.PortsPattern),
+		cmp.Compare(a.NotOS, b.NotOS),
+		cmp.Compare(a.MatchesBanner, b.MatchesBanner),
+		cmp.Compare(a.HostTemplate, b.HostTemplate),
+		cmp.Compare(a.Realm, b.Realm),
+		slices.Compare(a.AddHostGroups, b.AddHostGroups),
+		slices.Compare(a.AddServices, b.AddServices),
+	)
+}
+
+func compareCollectorSource(a, b domain.CollectorSource) int {
+	return cmp.Or(
+		cmp.Compare(a.Name, b.Name),
+		cmp.Compare(a.SourceType, b.SourceType),
+		cmp.Compare(a.Address, b.Address),
+	)
 }
 
 func compareEscalationTimes(a, b *domain.EscalationTime) int {

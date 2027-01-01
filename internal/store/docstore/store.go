@@ -76,12 +76,14 @@ const schemaVersion = 1
 // The locks. A transaction that takes several does so in this order: a lease, then one of the
 // others, then lockSequence.
 const (
-	lockSchema   = "schema"
-	lockLease    = "lease:"
-	lockState    = "state"
-	lockConfig   = "config"
-	lockAlerts   = "alerts"
-	lockSequence = "sequence"
+	lockSchema     = "schema"
+	lockLease      = "lease:"
+	lockState      = "state"
+	lockConfig     = "config"
+	lockAlerts     = "alerts"
+	lockOIDCStates = "oidc_states"
+	lockSSETickets = "sse_tickets"
+	lockSequence   = "sequence"
 )
 
 // Options configures a Store.

@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/cepalle/fushinban/internal/daemon/satellite"
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/graph"
@@ -107,12 +109,18 @@ func (d *Daemon) pollTopology(ctx context.Context) {
 	}
 }
 
-func isRetryableRouteErr(err error) bool {
-	code := rpc.HTTPStatusCode(err)
-	return code == http.StatusMisdirectedRequest ||
-		code == http.StatusServiceUnavailable ||
-		code == http.StatusConflict
+type brokerHostRouteTable struct{ d *Daemon }
+
+func (t brokerHostRouteTable) Lookup(hostName string) string {
+	t.d.mu.RLock()
+	u := t.d.hostRoutes[hostName]
+	t.d.mu.RUnlock()
+	return u
 }
+
+func (t brokerHostRouteTable) ActiveURLs() []string        { return t.d.activeSchedulerURLs() }
+func (t brokerHostRouteTable) Evict(hostName, url string)  { t.d.evictHostRoute(hostName, url) }
+func (t brokerHostRouteTable) Update(hostName, url string) { t.d.updateHostRoute(hostName, url) }
 
 func (d *Daemon) schedulerEpochForURL(targetURL string) int64 {
 	d.mu.RLock()
@@ -179,8 +187,9 @@ func (d *Daemon) postCommandToScheduler(ctx context.Context, targetURL string, c
 }
 
 // SendCommand routes an operator command to the owning Scheduler, evicting stale
-// host routes and retrying alternate active Schedulers on HTTP 421, 503, or 409.
-// Commands whose targets are not tied to one host go to all active Schedulers.
+// host routes and retrying alternate active Schedulers on retryable routing, epoch,
+// gateway, or transport errors. Commands whose targets are not tied to one host go
+// to all active Schedulers.
 func (d *Daemon) SendCommand(ctx context.Context, cmd domain.ExternalCommand) error {
 	if cmd.Kind == domain.CmdProcessFile {
 		return domain.ErrProcessFileSource
@@ -198,34 +207,13 @@ func (d *Daemon) SendCommand(ctx context.Context, cmd domain.ExternalCommand) er
 	if cmd.Everywhere() {
 		return satellite.BroadcastCommand(ctx, d.activeSchedulerURLs(), cmd, d.postCommandToScheduler)
 	}
-	targetURL, err := d.schedulerForHost(cmd.HostName)
-	if err != nil {
-		return err
-	}
-	err = d.postCommandToScheduler(ctx, targetURL, cmd)
-	if err == nil || !isRetryableRouteErr(err) {
-		return err
-	}
-
-	d.evictHostRoute(cmd.HostName, targetURL)
-	activeURLs := d.activeSchedulerURLs()
-	triedErrs := []error{err}
-	for _, alt := range activeURLs {
-		if alt == "" || alt == targetURL {
-			continue
-		}
-		if altErr := d.postCommandToScheduler(ctx, alt, cmd); altErr == nil {
-			d.updateHostRoute(cmd.HostName, alt)
-			return nil
-		} else {
-			triedErrs = append(triedErrs, altErr)
-		}
-	}
-	return classifyHostRouteFailure(cmd.HostName, len(activeURLs), triedErrs)
+	return satellite.RouteToHost(ctx, brokerHostRouteTable{d}, cmd.HostName, true, func(callCtx context.Context, targetURL string) error {
+		return d.postCommandToScheduler(callCtx, targetURL, cmd)
+	})
 }
 
 // SubmitPassive routes a passive check via a Receiver if available, else directly to
-// the owning Scheduler with HTTP 421, 503, and 409 route eviction and retry.
+// the owning Scheduler with retryable route eviction and failover across active Schedulers.
 func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest) error {
 	if req.LeaderEpoch == 0 {
 		req.LeaderEpoch = d.leaderEpoch.Load()
@@ -247,38 +235,19 @@ func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest)
 		}
 		lastRecvErr = err
 	}
-	targetURL, err := d.schedulerForHost(req.HostName)
-	if err != nil {
-		if lastRecvErr != nil {
-			return errors.Join(lastRecvErr, err)
+	attempt := 0
+	err := satellite.RouteToHost(ctx, brokerHostRouteTable{d}, req.HostName, true, func(callCtx context.Context, targetURL string) error {
+		sendReq := req
+		if sendReq.SchedulerEpoch == 0 || attempt > 0 {
+			sendReq.SchedulerEpoch = d.schedulerEpochForURL(targetURL)
 		}
-		return err
+		attempt++
+		return d.client.SubmitPassive(callCtx, targetURL, sendReq)
+	})
+	if err != nil && lastRecvErr != nil && errors.Is(err, satellite.ErrNoActiveSchedulers) {
+		return errors.Join(lastRecvErr, err)
 	}
-	if req.SchedulerEpoch == 0 {
-		req.SchedulerEpoch = d.schedulerEpochForURL(targetURL)
-	}
-	err = d.client.SubmitPassive(ctx, targetURL, req)
-	if err == nil || !isRetryableRouteErr(err) {
-		return err
-	}
-
-	d.evictHostRoute(req.HostName, targetURL)
-	activeURLs := d.activeSchedulerURLs()
-	triedErrs := []error{err}
-	for _, alt := range activeURLs {
-		if alt == "" || alt == targetURL {
-			continue
-		}
-		altReq := req
-		altReq.SchedulerEpoch = d.schedulerEpochForURL(alt)
-		if altErr := d.client.SubmitPassive(ctx, alt, altReq); altErr == nil {
-			d.updateHostRoute(req.HostName, alt)
-			return nil
-		} else {
-			triedErrs = append(triedErrs, altErr)
-		}
-	}
-	return classifyHostRouteFailure(req.HostName, len(activeURLs), triedErrs)
+	return err
 }
 
 // GetTopology fetches live cluster topology from the active Arbiter (falling back to Store).
@@ -321,9 +290,33 @@ func (d *Daemon) currentConfigHash() string {
 	return d.configHash
 }
 
+func doSingleflight[T any](ctx context.Context, g *singleflight.Group, key string, timeout time.Duration, fn func(context.Context) (T, error)) (T, error) {
+	if err := ctx.Err(); err != nil {
+		var zero T
+		return zero, err
+	}
+	ch := g.DoChan(key, func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		defer cancel()
+		return fn(sfCtx)
+	})
+	select {
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			var zero T
+			return zero, res.Err
+		}
+		v, _ := res.Val.(T)
+		return v, nil
+	}
+}
+
 func cachedArbiterGet[T any](
-	d *Daemon,
 	ctx context.Context,
+	d *Daemon,
 	sfPrefix string,
 	cacheHash *string,
 	cacheVal *T,
@@ -334,9 +327,6 @@ func cachedArbiterGet[T any](
 ) (T, error) {
 	if len(d.arbiterCandidates()) == 0 {
 		return emptyVal, nil
-	}
-	if ctx == nil {
-		ctx = context.Background() //nolint:contextcheck // defensive fallback for nil caller context
 	}
 	d.mu.RLock()
 	curHash := d.configHash
@@ -350,50 +340,38 @@ func cachedArbiterGet[T any](
 		return cloneFn(rawCached), nil
 	}
 
-	if err := ctx.Err(); err != nil {
-		var zero T
-		return zero, err
-	}
-
-	ch := d.sfGroup.DoChan(sfPrefix+curHash, func() (any, error) {
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		var val T
+	val, err := doSingleflight(ctx, &d.sfGroup, sfPrefix+curHash, 10*time.Second, func(sfCtx context.Context) (T, error) {
+		var fetched T
 		if err := d.withArbiter(sfCtx, func(arbURL string) error {
 			var err error
-			val, err = fetch(sfCtx, arbURL)
+			fetched, err = fetch(sfCtx, arbURL)
 			return err
 		}); err != nil {
-			return nil, err
+			var zero T
+			return zero, err
 		}
 		if curHash != "" {
 			d.mu.Lock()
 			if d.configHash == curHash {
 				*cacheHash = curHash
-				*cacheVal = cloneFn(val)
+				*cacheVal = cloneFn(fetched)
 			}
 			d.mu.Unlock()
 		}
-		return val, nil
+		return fetched, nil
 	})
-	select {
-	case <-ctx.Done():
+	if err != nil {
 		var zero T
-		return zero, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			var zero T
-			return zero, res.Err
-		}
-		return cloneFn(res.Val.(T)), nil
+		return zero, err
 	}
+	return cloneFn(val), nil
 }
 
 // GetEdges fetches compiled dependency edges from Arbiter, cached per configHash
 // with singleflight deduplication and a detached RPC context.
 func (d *Daemon) GetEdges(ctx context.Context) ([]graph.Edge, error) {
 	return cachedArbiterGet(
-		d, ctx, "edges:", &d.edgesCacheHash, &d.edgesCache,
+		ctx, d, "edges:", &d.edgesCacheHash, &d.edgesCache,
 		func(v []graph.Edge) bool { return v != nil },
 		slices.Clone[[]graph.Edge],
 		nil,
@@ -449,6 +427,36 @@ func (d *Daemon) ListConfigFiles(ctx context.Context) ([]domain.ConfigFileEntry,
 		return d.client.GetJSON(ctx, arbURL+"/rpc/files", &body)
 	}); err != nil {
 		return nil, err
+	}
+	return body.Files, nil
+}
+
+// ListConfigFilesWithContent fetches all editable .cfg files along with their contents
+// in a single bulk RPC (`GET /rpc/files?include_content=true`), gracefully falling back
+// to per-file GETs if an older Arbiter or test stub omits file contents.
+func (d *Daemon) ListConfigFilesWithContent(ctx context.Context) ([]domain.ConfigFileEntry, error) {
+	if len(d.arbiterCandidates()) == 0 {
+		return nil, fmt.Errorf("arbiter URL not configured")
+	}
+	var body rpc.ConfigFilesResponse
+	if err := d.withArbiter(ctx, func(arbURL string) error {
+		return d.client.GetJSON(ctx, arbURL+"/rpc/files?include_content=true", &body)
+	}); err != nil {
+		return nil, err
+	}
+	for i := range body.Files {
+		f := &body.Files[i]
+		// Real Arbiters populate SHA256 even for genuinely empty 0-byte files, so
+		// Content == "" with Size > 0 or missing SHA256 indicates an older peer.
+		if f.Content == "" && (f.Size > 0 || f.SHA256 == "") {
+			ef, err := d.GetConfigFile(ctx, f.Path)
+			if err != nil {
+				return nil, fmt.Errorf("read configuration file %s: %w", f.Path, err)
+			}
+			if ef != nil {
+				*f = *ef
+			}
+		}
 	}
 	return body.Files, nil
 }
@@ -703,18 +711,4 @@ func mergeArbiterURLs(existing []string, primary string, extras ...string) []str
 		add(u)
 	}
 	return out
-}
-
-func (d *Daemon) schedulerForHost(hostName string) (string, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	if u, ok := d.hostRoutes[hostName]; ok && u != "" {
-		return u, nil
-	}
-	for _, s := range d.schedulers {
-		if s.Active {
-			return s.BaseURL(), nil
-		}
-	}
-	return "", fmt.Errorf("no active scheduler available for host %q", hostName)
 }

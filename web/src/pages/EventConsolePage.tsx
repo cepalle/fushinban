@@ -4,30 +4,22 @@ import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Check, Inbox, Pin, RefreshCw, Search } from 'lucide-react';
-import { api } from '../api/client';
+import { api, getErrorMessage } from '../api/client';
 import { enterpriseApi, type ConsoleEvent } from '../api/enterprise';
 import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuthUser } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
-import { StateBadge } from '../components/StateBadge';
+import { ObjectFlagPills, StateBadge } from '../components/StateBadge';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
-import { runBounded, type BulkResult } from '../utils/bulkActions';
+import { formatBulkNotice, runBounded } from '../utils/bulkActions';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
-function formatBulkAckNotice(res: BulkResult): ToastNotice {
-  if (res.failed === 0) {
-    return { kind: 'success', message: `Acknowledged ${res.succeeded} event(s).` };
-  }
-  const sample = res.errors[0] ? ` (${res.errors[0]})` : '';
-  return {
-    kind: 'error',
-    message: `Bulk acknowledge: ${res.succeeded} succeeded, ${res.failed} failed${sample}`,
-  };
-}
+const getEventKey = (ev: ConsoleEvent) => ev.id;
 
 const EVENT_CONSOLE_FILTER_SCHEMA = {
   kind: { kind: 'string' },
@@ -46,14 +38,25 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [ackComment, setAckComment] = useState('Acknowledged from Event Console');
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
-  const filterResetKey = JSON.stringify([filters.kind, filters.state, debouncedQ, filters.unhandled]);
+  const filterResetKey = JSON.stringify([
+    filters.kind,
+    filters.state,
+    debouncedQ,
+    filters.unhandled,
+  ]);
   useEffect(() => {
     setSelected({});
   }, [filterResetKey]);
 
   const refetchInterval = useFallbackRefetchInterval(10_000);
   const query = useInfiniteQuery({
-    queryKey: [...queryKeys.eventConsole, filters.kind, filters.state, debouncedQ, filters.unhandled],
+    queryKey: [
+      ...queryKeys.eventConsole,
+      filters.kind,
+      filters.state,
+      debouncedQ,
+      filters.unhandled,
+    ],
     initialPageParam: '',
     queryFn: ({ pageParam }) =>
       enterpriseApi.events({
@@ -68,20 +71,36 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
     refetchInterval,
   });
 
-  const pages = useMemo(() => query.data?.pages ?? [], [query.data?.pages]);
-  const events = useMemo(() => {
-    const seen = new Set<string>();
-    const out: ConsoleEvent[] = [];
-    for (const page of pages) {
-      for (const ev of page.events) {
-        if (seen.has(ev.id)) continue;
-        seen.add(ev.id);
-        out.push(ev);
-      }
-    }
-    return out;
-  }, [pages]);
-  const pinnedProblems = pages[0]?.open_problems_count ?? 0;
+  const rawPages = useMemo(() => query.data?.pages ?? [], [query.data?.pages]);
+  const cursorPages = useMemo(
+    () =>
+      rawPages.map((p) => ({
+        items: p.events,
+        total: p.total,
+        next_cursor: p.next_cursor,
+      })),
+    [rawPages],
+  );
+
+  const {
+    items: events,
+    canLoadMore,
+    loadMoreError,
+    handleLoadMore,
+  } = useCursorPaginatedList({
+    pages: cursorPages,
+    getKey: getEventKey,
+    resetKey: filterResetKey,
+    defaultExpanded: true,
+    hasNextPage: query.hasNextPage,
+    isFetchingNextPage: query.isFetchingNextPage,
+    isFetchNextPageError: query.isFetchNextPageError,
+    error: query.error,
+    fallbackErrorMessage: 'Failed to load older events',
+    fetchNextPage: query.fetchNextPage,
+  });
+
+  const pinnedProblems = rawPages[0]?.open_problems_count ?? 0;
   const selectedProblems = events.filter((ev) => ev.kind === 'problem' && selected[ev.id]);
 
   const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
@@ -111,11 +130,11 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
     },
     onSuccess: (res) => {
       setSelected({});
-      setNotice(formatBulkAckNotice(res));
+      setNotice(formatBulkNotice('Bulk acknowledge', 'event(s)', res));
       void invalidateAfterCommand(qc);
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Bulk ack failed' });
+      setNotice({ kind: 'error', message: getErrorMessage(err, 'Bulk ack failed') });
     },
   });
 
@@ -131,7 +150,8 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
             Event Console
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Unified event tray pinning open root problems above paginated state transitions and notifications.
+            Unified event tray pinning open root problems above paginated state transitions and
+            notifications.
           </p>
         </div>
         <button
@@ -144,11 +164,14 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </button>
       </div>
 
-      {notice && <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />}
+      <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
 
       <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-3">
         <div className="relative flex-1 min-w-[200px]">
-          <Search className="pointer-events-none absolute left-2.5 top-2 h-4 w-4 text-slate-400" aria-hidden="true" />
+          <Search
+            className="pointer-events-none absolute left-2.5 top-2 h-4 w-4 text-slate-400"
+            aria-hidden="true"
+          />
           <input
             type="search"
             value={filters.q}
@@ -223,7 +246,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       <QueryStateGuard
         isLoading={query.isLoading}
-        isError={query.isError}
+        isError={query.isError && !query.data}
         error={query.error}
         hasData={Boolean(query.data)}
         loadingLabel="Loading event console…"
@@ -287,7 +310,9 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 font-mono uppercase text-[10px]">
                           <span className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-1.5 py-0.5">
-                            {ev.kind === 'problem' && <Pin className="h-2.5 w-2.5 text-rose-500" aria-hidden="true" />}
+                            {ev.kind === 'problem' && (
+                              <Pin className="h-2.5 w-2.5 text-rose-500" aria-hidden="true" />
+                            )}
                             {ev.kind.replace('_', ' ')}
                           </span>
                         </td>
@@ -295,18 +320,16 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                           <StateBadge state={ev.state} />
                         </td>
                         <td className="px-3 py-2.5 font-mono">
-                          <span className="font-semibold">{ev.host_name}</span>
-                          {ev.service_desc ? <span className="text-slate-500"> / {ev.service_desc}</span> : null}
-                          {ev.acknowledged ? (
-                            <span className="ml-2 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
-                              ACK
-                            </span>
-                          ) : null}
-                          {ev.in_downtime ? (
-                            <span className="ml-2 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-600 dark:text-sky-400">
-                              DT
-                            </span>
-                          ) : null}
+                          <div className="inline-flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold">{ev.host_name}</span>
+                            {ev.service_desc ? (
+                              <span className="text-slate-500">/ {ev.service_desc}</span>
+                            ) : null}
+                            <ObjectFlagPills
+                              acknowledged={ev.acknowledged}
+                              inDowntime={ev.in_downtime}
+                            />
+                          </div>
                         </td>
                         <td className="max-w-md truncate px-3 py-2.5 text-slate-600 dark:text-slate-300">
                           {ev.message || '—'}
@@ -325,12 +348,28 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
           </table>
         </div>
 
-        {query.hasNextPage && (
+        {loadMoreError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <span>{loadMoreError}</span>
+            <button
+              type="button"
+              onClick={handleLoadMore}
+              className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
+            >
+              <RefreshCw className="h-3 w-3" aria-hidden="true" /> Retry
+            </button>
+          </div>
+        )}
+
+        {canLoadMore && (
           <div className="flex justify-center">
             <button
               type="button"
               disabled={query.isFetchingNextPage}
-              onClick={() => void query.fetchNextPage()}
+              onClick={handleLoadMore}
               className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
             >
               {query.isFetchingNextPage ? 'Loading older events…' : 'Load older events'}

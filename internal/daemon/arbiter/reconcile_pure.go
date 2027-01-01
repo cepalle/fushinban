@@ -93,6 +93,25 @@ func (s *satState) needsPush(want pushedConfig) bool {
 	return s.healthy && (s.pushed == nil || *s.pushed != want || s.configHash != want.hash)
 }
 
+// resetSatelliteAssignment clears the pushed-config marker and scheduler epoch on a
+// satellite when a newly promoted Arbiter leader takes over.
+func resetSatelliteAssignment(prev satState) satState {
+	prev.pushed = nil
+	prev.epoch = 0
+	return prev
+}
+
+// applyPushSucceeded records that a satellite accepted a pushed configuration without
+// mutating prev.
+func applyPushSucceeded(prev satState, want pushedConfig, req rpc.PushConfigRequest) satState {
+	w := want
+	prev.pushed = &w
+	prev.configHash = req.ConfigHash
+	prev.info.Active = req.Active
+	prev.info.ConfigHash = req.ConfigHash
+	return prev
+}
+
 type failoverTransition struct {
 	demotedScheds          []string
 	promotedScheds         []string

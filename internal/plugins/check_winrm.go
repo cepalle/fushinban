@@ -9,7 +9,6 @@ import (
 	"crypto/tls"
 	"encoding/xml"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -185,8 +184,7 @@ func matchAny(patterns []string, name string) bool {
 
 func checkWinRM(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	const check, label = "check_winrm", "WINDOWS"
-	fs := flag.NewFlagSet(check, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet(check)
 	host := fs.String("H", "", "Windows hostname")
 	port := fs.Int("p", 0, "port (default 5986, or 5985 with --plain)")
 	plain := fs.Bool("plain", false, "use HTTP instead of HTTPS")
@@ -221,7 +219,7 @@ func checkWinRM(ctx context.Context, env PluginEnv, args []string) (int, string)
 	}
 	target := scheme + "://" + net.JoinHostPort(*host, strconv.Itoa(*port)) + "/wsman"
 	if _, err := env.Policy.ValidateURL(target); err != nil {
-		return probeResultf(3, "", "UNKNOWN - %s %v", check, sanitizeHTTPError(err))
+		return probeResultf(2, "", "%s CRITICAL - %s: %v", label, *host, sanitizeHTTPError(err))
 	}
 	client := newWinRMClient(env, target, strings.Trim(strings.ReplaceAll(*namespace, `\`, "/"), "/"), *user, *password, *auth, *insecure)
 	defer client.http.CloseIdleConnections()

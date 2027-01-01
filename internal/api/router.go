@@ -49,7 +49,12 @@ const (
 type Options struct {
 	Broker               BrokerBackend
 	ConfigFiles          ConfigFileBroker
+	BulkConfigFiles      BulkConfigFileBroker
+	DeleteConfigFileReq  DeleteConfigFileRequestBroker
+	SHAConfigFiles       SHAProtectedConfigFileBroker
+	DiscoveryRules       DiscoveryRuleProvider
 	Readiness            BrokerReadiness
+	DropMetrics          BrokerDropMetrics
 	Store                store.Store
 	AuthStore            store.AuthStore
 	Packs                *packs.Registry
@@ -77,16 +82,22 @@ type Options struct {
 
 // Server serves the REST API, SSE event stream, Livestatus endpoint, health checks, and Prometheus metrics.
 type Server struct {
-	commands       CommandRouter
-	topology       TopologyBroker
-	config         ConfigBroker
-	configFiles    ConfigFileBroker
-	discoveryRules DiscoveryRuleProvider
-	events         EventSubscriber
-	readyChecker   BrokerReadiness
+	commands            CommandRouter
+	topology            TopologyBroker
+	config              ConfigBroker
+	configFiles         ConfigFileBroker
+	bulkConfigFiles     BulkConfigFileBroker
+	deleteConfigFileReq DeleteConfigFileRequestBroker
+	shaConfigFiles      SHAProtectedConfigFileBroker
+	discoveryRules      DiscoveryRuleProvider
+	events              EventSubscriber
+	readyChecker        BrokerReadiness
+	dropMetrics         BrokerDropMetrics
 
 	store                store.Store
 	authStore            store.AuthStore
+	tokenVersionReader   TokenVersionReader
+	tokenVersionBumper   TokenVersionBumper
 	stateStore           store.StateStore
 	historyStore         store.HistoryStore
 	historyKeysetStore   store.HistoryKeysetStore
@@ -128,6 +139,7 @@ type Server struct {
 	discoverySem         chan struct{}
 	discoveryScanner     *discovery.Scanner
 	discoveryPolicy      netguard.Policy
+	collectorRegMu       sync.Mutex
 	collectorReg         *collectors.Registry
 	cors                 []string
 	trustedProxies       []netip.Prefix
@@ -143,6 +155,10 @@ type Server struct {
 	stateCache           stateSnapshotCache
 	configSnapMu         sync.RWMutex
 	configSnap           *configSnapshot
+	programIDMu          sync.RWMutex
+	programIDStarted     time.Time
+	programIDVersion     string
+	programIDExp         time.Time
 	httpMetrics          httpRequestMetrics
 	basicAuth            basicAuthCache
 	cgiConfig            cgiConfigFile
@@ -232,20 +248,7 @@ func (s *Server) getOverviewSingleflight(ctx context.Context) (store.OverviewSta
 	if s.stateStore == nil {
 		return store.OverviewStats{}, errors.New("state store not initialized")
 	}
-	ch := s.overviewSF.DoChan("overview", func() (any, error) {
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightQueryTimeout)
-		defer cancel()
-		return s.stateStore.GetOverview(sfCtx)
-	})
-	select {
-	case res := <-ch:
-		if res.Err != nil {
-			return store.OverviewStats{}, res.Err
-		}
-		return res.Val.(store.OverviewStats), nil
-	case <-ctx.Done():
-		return store.OverviewStats{}, ctx.Err()
-	}
+	return doSingleflight(ctx, &s.overviewSF, "overview", s.stateStore.GetOverview)
 }
 
 func NewServer(opts Options) *Server {
@@ -418,6 +421,12 @@ func NewServer(opts Options) *Server {
 		if ds, ok := authSt.(store.UserDelegationStore); ok {
 			s.delegationStore = ds
 		}
+		if tvr, ok := authSt.(TokenVersionReader); ok {
+			s.tokenVersionReader = tvr
+		}
+		if tvb, ok := authSt.(TokenVersionBumper); ok {
+			s.tokenVersionBumper = tvb
+		}
 	}
 
 	if !isNilInterface(opts.Broker) {
@@ -425,21 +434,50 @@ func NewServer(opts Options) *Server {
 		s.topology = opts.Broker
 		s.config = opts.Broker
 		s.events = opts.Broker
-		if cf, ok := any(opts.Broker).(ConfigFileBroker); ok {
+		if cf, ok := opts.Broker.(ConfigFileBroker); ok {
 			s.configFiles = cf
 		}
-		if dr, ok := any(opts.Broker).(DiscoveryRuleProvider); ok {
+		if dr, ok := opts.Broker.(DiscoveryRuleProvider); ok {
 			s.discoveryRules = dr
 		}
-		if rc, ok := any(opts.Broker).(BrokerReadiness); ok {
+		if rc, ok := opts.Broker.(BrokerReadiness); ok {
 			s.readyChecker = rc
+		}
+		if dm, ok := opts.Broker.(BrokerDropMetrics); ok {
+			s.dropMetrics = dm
 		}
 	}
 	if !isNilInterface(opts.ConfigFiles) {
 		s.configFiles = opts.ConfigFiles
 	}
+	if !isNilInterface(opts.DiscoveryRules) {
+		s.discoveryRules = opts.DiscoveryRules
+	}
 	if !isNilInterface(opts.Readiness) {
 		s.readyChecker = opts.Readiness
+	}
+	if !isNilInterface(opts.DropMetrics) {
+		s.dropMetrics = opts.DropMetrics
+	}
+	if s.configFiles != nil {
+		if delReq, ok := s.configFiles.(DeleteConfigFileRequestBroker); ok {
+			s.deleteConfigFileReq = delReq
+		}
+		if shaCF, ok := s.configFiles.(SHAProtectedConfigFileBroker); ok {
+			s.shaConfigFiles = shaCF
+		}
+		if bulkCF, ok := s.configFiles.(BulkConfigFileBroker); ok {
+			s.bulkConfigFiles = bulkCF
+		}
+	}
+	if !isNilInterface(opts.DeleteConfigFileReq) {
+		s.deleteConfigFileReq = opts.DeleteConfigFileReq
+	}
+	if !isNilInterface(opts.SHAConfigFiles) {
+		s.shaConfigFiles = opts.SHAConfigFiles
+	}
+	if !isNilInterface(opts.BulkConfigFiles) {
+		s.bulkConfigFiles = opts.BulkConfigFiles
 	}
 
 	s.oidc.isHTTPS = s.isHTTPSRequest
@@ -469,8 +507,11 @@ func (s *Server) Close() {
 	if s.oidc != nil {
 		s.oidc.Close()
 	}
-	if s.collectorReg != nil && s.collectorReg.HTTPClient != nil {
-		s.collectorReg.HTTPClient.CloseIdleConnections()
+	s.collectorRegMu.Lock()
+	reg := s.collectorReg
+	s.collectorRegMu.Unlock()
+	if reg != nil && reg.HTTPClient != nil {
+		reg.HTTPClient.CloseIdleConnections()
 	}
 }
 
@@ -919,7 +960,7 @@ func (s *Server) writeProcessMetrics(b *strings.Builder) {
 		fmt.Fprintf(b, "fushinban_sse_client_drops_total %d\n", s.sseHub.DroppedClients())
 	}
 
-	if dm, ok := s.events.(BrokerDropMetrics); ok {
+	if dm := s.dropMetrics; dm != nil {
 		b.WriteString("# HELP fushinban_eventbus_dropped_publish_total Total events dropped during EventBus publishing.\n# TYPE fushinban_eventbus_dropped_publish_total counter\n")
 		fmt.Fprintf(b, "fushinban_eventbus_dropped_publish_total %d\n", dm.DroppedPublish())
 		b.WriteString("# HELP fushinban_broker_dropped_dispatch_total Total broks dropped during module dispatch.\n# TYPE fushinban_broker_dropped_dispatch_total counter\n")

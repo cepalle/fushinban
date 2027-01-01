@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useMemo, useReducer, useRef } from 'react';
-import type { InfiniteData, InfiniteQueryObserverResult } from '@tanstack/react-query';
-import type { PaginatedResponse } from '../api/types';
+import { getErrorMessage } from '../api/client';
 import { assertNever } from '../utils/assertNever';
+
+export interface CursorPage<T> {
+  readonly items: readonly T[];
+  readonly total?: number;
+  readonly next_cursor?: string;
+}
 
 export interface PaginationState {
   readonly resetKey: string;
@@ -12,17 +17,20 @@ export interface PaginationState {
 }
 
 export type PaginationAction =
-  | { readonly type: 'reset'; readonly resetKey: string }
-  | { readonly type: 'set_page'; readonly resetKey: string; readonly pageIndex: number }
-  | { readonly type: 'prev_page'; readonly resetKey: string }
-  | { readonly type: 'expand'; readonly resetKey: string }
-  | { readonly type: 'collapse'; readonly resetKey: string };
+  | { readonly type: 'reset'; readonly resetKey: string; readonly defaultExpanded: boolean }
+  | { readonly type: 'set_page'; readonly resetKey: string; readonly pageIndex: number; readonly defaultExpanded: boolean }
+  | { readonly type: 'prev_page'; readonly resetKey: string; readonly defaultExpanded: boolean }
+  | { readonly type: 'expand'; readonly resetKey: string; readonly defaultExpanded: boolean }
+  | { readonly type: 'collapse'; readonly resetKey: string; readonly defaultExpanded: boolean };
 
-export function createInitialPaginationState(resetKey: string): PaginationState {
+export function createInitialPaginationState(
+  resetKey: string,
+  defaultExpanded = false,
+): PaginationState {
   return {
     resetKey,
     pageIndex: 0,
-    expandedView: false,
+    expandedView: defaultExpanded,
   };
 }
 
@@ -31,14 +39,20 @@ export function paginationReducer(
   action: PaginationAction,
 ): PaginationState {
   const effective =
-    state.resetKey === action.resetKey ? state : createInitialPaginationState(action.resetKey);
+    state.resetKey === action.resetKey
+      ? state
+      : createInitialPaginationState(action.resetKey, action.defaultExpanded);
 
   switch (action.type) {
     case 'reset':
-      if (state.resetKey === action.resetKey && state.pageIndex === 0 && !state.expandedView) {
+      if (
+        state.resetKey === action.resetKey &&
+        state.pageIndex === 0 &&
+        state.expandedView === action.defaultExpanded
+      ) {
         return state;
       }
-      return createInitialPaginationState(action.resetKey);
+      return createInitialPaginationState(action.resetKey, action.defaultExpanded);
 
     case 'set_page': {
       const nextIndex = Math.max(0, action.pageIndex);
@@ -93,25 +107,30 @@ export function paginationReducer(
 }
 
 export interface UseCursorPaginatedListOptions<T> {
-  pages: PaginatedResponse<T>[];
+  pages: readonly CursorPage<T>[];
   getKey: (item: T) => string;
   /**
    * Stable string key representing active query filters (pass debounced values,
    * not raw input text, so paging does not reset before debounce settles).
    */
   resetKey?: string;
+  /**
+   * When true, starts in accumulated (load-more) view rather than single-page mode.
+   */
+  defaultExpanded?: boolean;
   hasNextPage: boolean;
   isFetchingNextPage: boolean;
   isFetchNextPageError: boolean;
   error: unknown;
   fallbackErrorMessage: string;
-  fetchNextPage: () => Promise<InfiniteQueryObserverResult<InfiniteData<PaginatedResponse<T>>>>;
+  fetchNextPage: () => Promise<{ isError: boolean; data?: { pages: readonly unknown[] } }>;
 }
 
 export function useCursorPaginatedList<T>({
   pages,
   getKey,
   resetKey = '',
+  defaultExpanded = false,
   hasNextPage,
   isFetchingNextPage,
   isFetchNextPageError,
@@ -119,20 +138,24 @@ export function useCursorPaginatedList<T>({
   fallbackErrorMessage,
   fetchNextPage,
 }: UseCursorPaginatedListOptions<T>) {
-  const [state, dispatch] = useReducer(paginationReducer, resetKey, createInitialPaginationState);
+  const [state, dispatch] = useReducer(
+    paginationReducer,
+    { resetKey, defaultExpanded },
+    (init) => createInitialPaginationState(init.resetKey, init.defaultExpanded),
+  );
   const activeResetKeyRef = useRef(resetKey);
 
   // Derive active pagination values purely from resetKey so filter changes immediately
   // render page 0 without calling setState during render.
   const pageIndex = state.resetKey === resetKey ? state.pageIndex : 0;
-  const expandedView = state.resetKey === resetKey ? state.expandedView : false;
+  const expandedView = state.resetKey === resetKey ? state.expandedView : defaultExpanded;
 
   useEffect(() => {
     activeResetKeyRef.current = resetKey;
     if (state.resetKey !== resetKey) {
-      dispatch({ type: 'reset', resetKey });
+      dispatch({ type: 'reset', resetKey, defaultExpanded });
     }
-  }, [resetKey, state.resetKey]);
+  }, [resetKey, defaultExpanded, state.resetKey]);
 
   const items = useMemo(() => {
     if (pages.length === 0) return [];
@@ -149,24 +172,22 @@ export function useCursorPaginatedList<T>({
       }
       return out;
     }
-    return pages[pageIndex]?.items ?? pages[0]?.items ?? [];
+    return [...(pages[pageIndex]?.items ?? pages[0]?.items ?? [])];
   }, [pages, pageIndex, expandedView, getKey]);
 
   const total = pages[0]?.total ?? 0;
   const hasNext = expandedView ? hasNextPage : pageIndex < pages.length - 1 || hasNextPage;
   const loadMoreError = isFetchNextPageError
-    ? error instanceof Error
-      ? error.message
-      : fallbackErrorMessage
+    ? getErrorMessage(error, fallbackErrorMessage)
     : '';
 
   const handleNext = async () => {
     if (!hasNext || isFetchingNextPage) return;
     const capturedResetKey = resetKey;
     const nextIndex = pageIndex + 1;
-    dispatch({ type: 'collapse', resetKey: capturedResetKey });
+    dispatch({ type: 'collapse', resetKey: capturedResetKey, defaultExpanded });
     if (nextIndex < pages.length) {
-      dispatch({ type: 'set_page', resetKey: capturedResetKey, pageIndex: nextIndex });
+      dispatch({ type: 'set_page', resetKey: capturedResetKey, pageIndex: nextIndex, defaultExpanded });
       return;
     }
     const res = await fetchNextPage();
@@ -176,18 +197,18 @@ export function useCursorPaginatedList<T>({
       res.data &&
       nextIndex < res.data.pages.length
     ) {
-      dispatch({ type: 'set_page', resetKey: capturedResetKey, pageIndex: nextIndex });
+      dispatch({ type: 'set_page', resetKey: capturedResetKey, pageIndex: nextIndex, defaultExpanded });
     }
   };
 
   const handlePrev = () => {
     if (pageIndex <= 0) return;
-    dispatch({ type: 'prev_page', resetKey });
+    dispatch({ type: 'prev_page', resetKey, defaultExpanded });
   };
 
   const handleLoadMore = () => {
     if (!hasNextPage || isFetchingNextPage) return;
-    dispatch({ type: 'expand', resetKey });
+    dispatch({ type: 'expand', resetKey, defaultExpanded });
     void fetchNextPage();
   };
 

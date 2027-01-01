@@ -69,14 +69,16 @@ func (s *Store) applyInitialSyncWithRetry(ctx context.Context, p domain.InitialS
 		if err != nil {
 			return err
 		}
-		tx, err := s.pool.Begin(ctx)
+		var rawFK error
+		err = s.inTx(ctx, func(tx pgx.Tx) error {
+			txErr := applyInitialSyncPreparedTx(ctx, tx, s.crypto, p, epoch, brokSeq, sortedHosts, hostHot, sortedSvcs, svcHot)
+			if isLongOutputDictFKViolation(txErr) {
+				rawFK = txErr
+			}
+			return txErr
+		})
 		if err != nil {
-			return mapPGError(err)
-		}
-		err = applyInitialSyncPreparedTx(ctx, tx, s.crypto, p, epoch, brokSeq, sortedHosts, hostHot, sortedSvcs, svcHot)
-		if err != nil {
-			_ = tx.Rollback(ctx)
-			if isLongOutputDictFKViolation(err) {
+			if rawFK != nil {
 				missing, evictErr := s.evictMissingDicts(ctx, collectHotDictIDs(hostHot, svcHot))
 				if evictErr != nil {
 					return mapPGError(evictErr)
@@ -89,12 +91,9 @@ func (s *Store) applyInitialSyncWithRetry(ctx context.Context, p domain.InitialS
 				if attempt == 0 {
 					continue
 				}
-				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, err)
+				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, rawFK)
 			}
-			return mapPGError(err)
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return mapPGError(err)
+			return err
 		}
 		return nil
 	}
@@ -506,7 +505,7 @@ func (st *brokBatchState) recordPerfdataBrok(b domain.Brok, src string, seq int6
 		if pt.Time.IsZero() && !b.Timestamp.IsZero() {
 			pt.Time = b.Timestamp
 		}
-		if err := validatePerfdataPoint(pt); err != nil {
+		if err := store.ValidatePerfdataPoint(pt); err != nil {
 			return err
 		}
 		st.perfRows = append(st.perfRows, idempPerfPoint{
@@ -819,15 +818,11 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 			}
 		}
 
-		tx, err := s.pool.Begin(ctx)
-		if err != nil {
-			return mapPGError(err)
-		}
-
 		activeState := st
 		st = nil
 
-		txErr := func() error {
+		var rawFK error
+		txErr := s.inTx(ctx, func(tx pgx.Tx) error {
 			if ingestLeaseKey != "" {
 				if err := verifyLeaseForShareTx(ctx, tx, ingestLeaseKey, ingestLeaseEpoch); err != nil {
 					return err
@@ -859,14 +854,23 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 				seg := &activeState.segments[i]
 				if seg.initSync != nil {
 					if err := applyInitialSyncPreparedTx(ctx, tx, s.crypto, *seg.initSync, epoch, seg.initSeq, seg.initHosts, seg.initHostHot, seg.initSvcs, seg.initSvcHot); err != nil {
+						if isLongOutputDictFKViolation(err) {
+							rawFK = err
+						}
 						return err
 					}
 					continue
 				}
 				if err := flushBrokHostsPreparedTx(ctx, tx, seg.hosts, seg.hostHot); err != nil {
+					if isLongOutputDictFKViolation(err) {
+						rawFK = err
+					}
 					return err
 				}
 				if err := flushBrokServicesPreparedTx(ctx, tx, seg.svcs, seg.svcHot); err != nil {
+					if isLongOutputDictFKViolation(err) {
+						rawFK = err
+					}
 					return err
 				}
 				if len(seg.perfRows) > 0 {
@@ -890,11 +894,10 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 				}
 			}
 			return nil
-		}()
+		})
 
 		if txErr != nil {
-			_ = tx.Rollback(ctx)
-			if isLongOutputDictFKViolation(txErr) && activeState != nil {
+			if rawFK != nil && activeState != nil {
 				missing, evictErr := s.evictMissingDicts(ctx, activeState.allUsedDictIDs())
 				if evictErr != nil {
 					return mapPGError(evictErr)
@@ -907,16 +910,13 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 				if attempt == 0 {
 					continue
 				}
-				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, txErr)
+				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, rawFK)
 			}
 			if isPartitionMissingError(txErr) && attempt == 0 && len(allPerf) > 0 {
 				s.forgetPartitionDays(collectPerfdataUTCDays(allPerf))
 				continue
 			}
-			return mapPGError(txErr)
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return mapPGError(err)
+			return txErr
 		}
 		return nil
 	}
@@ -956,7 +956,7 @@ func insertCursorFencedPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPe
 		}
 		pts = append(pts, r.point)
 	}
-	if err := validatePerfdataPoints(pts); err != nil {
+	if err := store.ValidatePerfdataPoints(pts); err != nil {
 		return err
 	}
 	return insertPerfdataCopyTx(ctx, tx, pts)
@@ -1016,7 +1016,7 @@ func insertIdempPerfdataNoCursorTx(ctx context.Context, tx pgx.Tx, rows []idempP
 		}
 		rawPts[i] = r.point
 	}
-	if err := validatePerfdataPoints(rawPts); err != nil {
+	if err := store.ValidatePerfdataPoints(rawPts); err != nil {
 		return err
 	}
 	if !hasIdemp {
@@ -1193,7 +1193,7 @@ func (t *txBrokTarget) InsertPerfdata(ctx context.Context, points []domain.Perfd
 		if pt.Time.IsZero() && !t.brokTime.IsZero() {
 			pt.Time = t.brokTime
 		}
-		if err := validatePerfdataPoint(pt); err != nil {
+		if err := store.ValidatePerfdataPoint(pt); err != nil {
 			return err
 		}
 		rows[i] = idempPerfPoint{

@@ -4,8 +4,6 @@ package postgres
 
 import (
 	"context"
-	"fmt"
-	"math"
 	"sort"
 	"time"
 
@@ -16,69 +14,26 @@ import (
 	"github.com/cepalle/fushinban/internal/textenc"
 )
 
-func validateFiniteFloatPtr(field string, p *float64) error {
-	if p != nil && (math.IsNaN(*p) || math.IsInf(*p, 0)) {
-		return fmt.Errorf("%w: perfdata %s must be finite (got %v)", store.ErrValidation, field, *p)
-	}
-	return nil
-}
-
-func validatePerfdataPoint(p domain.PerfdataPoint) error {
-	if err := store.ValidatePerfdataTimestamp(p.Time); err != nil {
-		return err
-	}
-	if math.IsNaN(p.Value) || math.IsInf(p.Value, 0) {
-		return fmt.Errorf("%w: perfdata value must be finite (got %v)", store.ErrValidation, p.Value)
-	}
-	if err := validateFiniteFloatPtr("warn", p.Warn); err != nil {
-		return err
-	}
-	if err := validateFiniteFloatPtr("crit", p.Crit); err != nil {
-		return err
-	}
-	if err := validateFiniteFloatPtr("min", p.Min); err != nil {
-		return err
-	}
-	if err := validateFiniteFloatPtr("max", p.Max); err != nil {
-		return err
-	}
-	return nil
-}
-
-func validatePerfdataPoints(points []domain.PerfdataPoint) error {
-	for _, p := range points {
-		if err := validatePerfdataPoint(p); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (s *Store) InsertPerfdata(ctx context.Context, points []domain.PerfdataPoint) error {
 	if len(points) == 0 {
 		return nil
 	}
-	if err := validatePerfdataPoints(points); err != nil {
+	if err := store.ValidatePerfdataPoints(points); err != nil {
 		return err
 	}
 	for attempt := range 2 {
 		if err := s.ensurePerfdataPartitionsForPoints(ctx, points); err != nil {
 			return err
 		}
-		tx, err := s.pool.Begin(ctx)
+		err := s.inTx(ctx, func(tx pgx.Tx) error {
+			return insertPerfdataTx(ctx, tx, points)
+		})
 		if err != nil {
-			return mapPGError(err)
-		}
-		if err := insertPerfdataTx(ctx, tx, points); err != nil {
-			_ = tx.Rollback(ctx)
 			if isPartitionMissingError(err) && attempt == 0 {
 				s.forgetPartitionDays(collectPerfdataUTCDays(points))
 				continue
 			}
-			return mapPGError(err)
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return mapPGError(err)
+			return err
 		}
 		return nil
 	}
@@ -293,7 +248,7 @@ func (s *Store) QueryPerfdata(ctx context.Context, q store.PerfdataQuery) ([]dom
 	for rows.Next() {
 		var p domain.PerfdataPoint
 		if err := rows.Scan(&p.Time, &p.Value, &p.UOM, &p.Warn, &p.Crit, &p.Min, &p.Max); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		p.HostName = q.HostName
 		p.ServiceDesc = q.ServiceDesc
@@ -422,7 +377,7 @@ func (s *Store) queryPerfdataHourly(ctx context.Context, hostName, serviceDesc, 
 			maxVal float64
 		)
 		if err := rows.Scan(&p.Time, &p.Value, &p.UOM, &p.Warn, &p.Crit, &minVal, &maxVal); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		p.HostName = hostName
 		p.ServiceDesc = serviceDesc
@@ -457,7 +412,7 @@ func (s *Store) ListPerfdataMetrics(ctx context.Context, hostName, serviceDesc s
 	for rows.Next() {
 		var m string
 		if err := rows.Scan(&m); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		out = append(out, m)
 	}
@@ -572,12 +527,6 @@ func (s *Store) UpsertHourlyPerfdata(ctx context.Context, buckets []store.Hourly
 	if len(buckets) == 0 {
 		return nil
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return mapPGError(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
 	pg := textenc.SanitizeUTF8
 	const batchChunk = 500
 	ptsForCatalog := make([]domain.PerfdataPoint, len(buckets))
@@ -589,38 +538,37 @@ func (s *Store) UpsertHourlyPerfdata(ctx context.Context, buckets []store.Hourly
 			Metric:      b.Metric,
 		}
 	}
-	for start := 0; start < len(buckets); start += batchChunk {
-		end := min(start+batchChunk, len(buckets))
-		batch := &pgx.Batch{}
-		for i := start; i < end; i++ {
-			b := buckets[i]
-			batch.Queue(`
-				INSERT INTO perfdata_hourly (bucket, host_name, service_desc, metric, avg_val, min_val, max_val, samples, uom, warn, crit)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-				ON CONFLICT (bucket, host_name, service_desc, metric) DO UPDATE SET
-					avg_val = EXCLUDED.avg_val,
-					min_val = EXCLUDED.min_val,
-					max_val = EXCLUDED.max_val,
-					samples = EXCLUDED.samples,
-					uom = EXCLUDED.uom,
-					warn = EXCLUDED.warn,
-					crit = EXCLUDED.crit
-				WHERE EXCLUDED.samples >= perfdata_hourly.samples
-			`, b.Bucket.UTC().Truncate(time.Hour), pg(b.HostName), pg(b.ServiceDesc), pg(b.Metric), b.AvgVal, b.MinVal, b.MaxVal, max(b.Samples, 1), pg(b.UOM), b.Warn, b.Crit)
-		}
-		br := tx.SendBatch(ctx, batch)
-		for range end - start {
-			if _, execErr := br.Exec(); execErr != nil {
-				_ = br.Close()
-				return mapPGError(execErr)
+	return s.inTx(ctx, func(tx pgx.Tx) error {
+		for start := 0; start < len(buckets); start += batchChunk {
+			end := min(start+batchChunk, len(buckets))
+			batch := &pgx.Batch{}
+			for i := start; i < end; i++ {
+				b := buckets[i]
+				batch.Queue(`
+					INSERT INTO perfdata_hourly (bucket, host_name, service_desc, metric, avg_val, min_val, max_val, samples, uom, warn, crit)
+					VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+					ON CONFLICT (bucket, host_name, service_desc, metric) DO UPDATE SET
+						avg_val = EXCLUDED.avg_val,
+						min_val = EXCLUDED.min_val,
+						max_val = EXCLUDED.max_val,
+						samples = EXCLUDED.samples,
+						uom = EXCLUDED.uom,
+						warn = EXCLUDED.warn,
+						crit = EXCLUDED.crit
+					WHERE EXCLUDED.samples >= perfdata_hourly.samples
+				`, b.Bucket.UTC().Truncate(time.Hour), pg(b.HostName), pg(b.ServiceDesc), pg(b.Metric), b.AvgVal, b.MinVal, b.MaxVal, max(b.Samples, 1), pg(b.UOM), b.Warn, b.Crit)
+			}
+			br := tx.SendBatch(ctx, batch)
+			for range end - start {
+				if _, execErr := br.Exec(); execErr != nil {
+					_ = br.Close()
+					return execErr
+				}
+			}
+			if err := br.Close(); err != nil {
+				return err
 			}
 		}
-		if err := br.Close(); err != nil {
-			return mapPGError(err)
-		}
-	}
-	if err := upsertMetricCatalogTx(ctx, tx, ptsForCatalog, time.Now().UTC()); err != nil {
-		return mapPGError(err)
-	}
-	return mapPGError(tx.Commit(ctx))
+		return upsertMetricCatalogTx(ctx, tx, ptsForCatalog, time.Now().UTC())
+	})
 }

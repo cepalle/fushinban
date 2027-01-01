@@ -64,7 +64,7 @@ func (s *Server) cgiSettings(r *cgiRequest, changedOn ...string) (*nagfmt.State,
 	if state.Settings, err = snap.objectSettings(); err != nil {
 		return nil, err
 	}
-	if len(changedOn) > 0 {
+	if len(changedOn) > 0 && s.store != nil {
 		state.Overrides, err = s.store.ListObjectOverrides(r.Context(), changedOn)
 	}
 	return state, err
@@ -506,22 +506,44 @@ func (s *Server) cgiProgramStatus(r *cgiRequest) (nagjson.Object, error) {
 		settings.GlobalHostEventHandler = redactSecretString(settings.GlobalHostEventHandler)
 		settings.GlobalServiceEventHandler = redactSecretString(settings.GlobalServiceEventHandler)
 	}
-	started, version := s.programIdentity(r.Context())
+	started, version := r.programStart, r.programVersion
+	if started.IsZero() && version == "" {
+		started, version = s.programIdentity(r.Context())
+	}
 	status := nagjson.Program(&settings, started, version)
 	status["nagios_pid"] = os.Getpid()
 	return nagjson.Object{"programstatus": status}, nil
 }
 
-// programIdentity returns when the installation started, and its version.
+const programIdentityTTL = 5 * time.Second
+
+// programIdentity returns when the installation started, and its version,
+// cached briefly to avoid redundant ListDaemons queries on every CGI request.
 func (s *Server) programIdentity(ctx context.Context) (started time.Time, version string) {
-	var daemons []domain.DaemonInfo
-	if s.store != nil {
-		var err error
-		if daemons, err = s.store.ListDaemons(ctx); err != nil {
-			s.logger.Debug("list daemons failed", "err", err)
-		}
+	if s.store == nil {
+		return domain.ProgramIdentity(nil)
 	}
-	return domain.ProgramIdentity(daemons)
+	now := s.nowTime()
+	s.programIDMu.RLock()
+	if now.Before(s.programIDExp) {
+		st, ver := s.programIDStarted, s.programIDVersion
+		s.programIDMu.RUnlock()
+		return st, ver
+	}
+	s.programIDMu.RUnlock()
+
+	daemons, err := s.store.ListDaemons(ctx)
+	if err != nil {
+		s.logger.Debug("list daemons failed", "err", err)
+		return domain.ProgramIdentity(nil)
+	}
+	started, version = domain.ProgramIdentity(daemons)
+	s.programIDMu.Lock()
+	s.programIDStarted = started
+	s.programIDVersion = version
+	s.programIDExp = now.Add(programIdentityTTL)
+	s.programIDMu.Unlock()
+	return started, version
 }
 
 // cgiPerformance tells how the checks within reach perform.
@@ -547,7 +569,10 @@ func (s *Server) cgiPerformance(r *cgiRequest) (nagjson.Object, error) {
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	started, _ := s.programIdentity(r.Context())
+	started := r.programStart
+	if started.IsZero() {
+		started, _ = s.programIdentity(r.Context())
+	}
 	performance := nagjson.Performance(hosts, services, started, r.at)
 	// Nagios itself uses the name of the other query.
 	return nagjson.Object{"performancedata": performance, "programstatus": performance}, nil

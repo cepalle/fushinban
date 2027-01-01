@@ -237,7 +237,7 @@ type DeleteConfigFileRequest struct {
 }
 
 // NoFileSHA256 is the expected SHA-256 of a file that must not exist yet.
-const NoFileSHA256 = "none"
+const NoFileSHA256 = domain.NoFileSHA256
 
 // ConfigFileChange writes or deletes one .cfg file.
 type ConfigFileChange struct {

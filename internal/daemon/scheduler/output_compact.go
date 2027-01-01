@@ -167,6 +167,26 @@ func (d *Daemon) precomputeCheckResults(results []domain.CheckResult) []precompu
 	return out
 }
 
+func precomputeRetentionSidecar(outRaw, longRaw, hostHint string, sc domain.LongOutputSidecar) (precomputedResult, bool) {
+	if sc.Mode != domain.BrokLongOutputZstd || len(sc.Blob) == 0 || outputcodec.ValidateZstdFrame(sc.Blob, sc.DictID) != nil {
+		return precomputedResult{}, false
+	}
+	pre := precomputedResult{
+		outRaw:  outRaw,
+		longRaw: longRaw,
+		longSHA: sc.SHA256,
+		longStored: storedLongOutput{
+			sha256: sc.SHA256,
+			dictID: sc.DictID,
+			blob:   bytes.Clone(sc.Blob),
+		},
+	}
+	if len(outRaw) >= outputcodec.MinCompactOutputBytes {
+		pre.outCompact = outputcodec.CompactWithMin(outRaw, hostHint, outputcodec.MinCompactOutputBytes)
+	}
+	return pre, true
+}
+
 func (d *Daemon) precomputeRetentionOutputs(
 	hydrated *domain.RetentionSnapshot,
 	taken *takeover,
@@ -181,21 +201,7 @@ func (d *Daemon) precomputeRetentionOutputs(
 			for i := range hydrated.Hosts {
 				h := &hydrated.Hosts[i]
 				if hasHostSC {
-					sc := hydrated.HostLongSidecars[i]
-					if sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 && outputcodec.ValidateZstdFrame(sc.Blob, sc.DictID) == nil {
-						pre := precomputedResult{
-							outRaw:  h.Output,
-							longRaw: h.LongOutput,
-							longSHA: sc.SHA256,
-							longStored: storedLongOutput{
-								sha256: sc.SHA256,
-								dictID: sc.DictID,
-								blob:   bytes.Clone(sc.Blob),
-							},
-						}
-						if len(h.Output) >= outputcodec.MinCompactOutputBytes {
-							pre.outCompact = outputcodec.CompactWithMin(h.Output, h.Name, outputcodec.MinCompactOutputBytes)
-						}
+					if pre, ok := precomputeRetentionSidecar(h.Output, h.LongOutput, h.Name, hydrated.HostLongSidecars[i]); ok {
 						retHost[h.Name] = pre
 						continue
 					}
@@ -210,21 +216,7 @@ func (d *Daemon) precomputeRetentionOutputs(
 				s := &hydrated.Services[i]
 				k := s.Key()
 				if hasSvcSC {
-					sc := hydrated.ServiceLongSidecars[i]
-					if sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 && outputcodec.ValidateZstdFrame(sc.Blob, sc.DictID) == nil {
-						pre := precomputedResult{
-							outRaw:  s.Output,
-							longRaw: s.LongOutput,
-							longSHA: sc.SHA256,
-							longStored: storedLongOutput{
-								sha256: sc.SHA256,
-								dictID: sc.DictID,
-								blob:   bytes.Clone(sc.Blob),
-							},
-						}
-						if len(s.Output) >= outputcodec.MinCompactOutputBytes {
-							pre.outCompact = outputcodec.CompactWithMin(s.Output, s.HostName, outputcodec.MinCompactOutputBytes)
-						}
+					if pre, ok := precomputeRetentionSidecar(s.Output, s.LongOutput, s.HostName, hydrated.ServiceLongSidecars[i]); ok {
 						retSvc[k] = pre
 						continue
 					}
@@ -254,63 +246,62 @@ func (d *Daemon) precomputeRetentionOutputs(
 	return retHost, retSvc, takenHost, takenSvc
 }
 
+func buildOutputMetaMap[K comparable, C any](cfgMap map[K]C, longMap map[K]storedLongOutput, extract func(C) (checkCmd, realm string)) map[K]outputMeta {
+	meta := make(map[K]outputMeta, len(cfgMap))
+	for k, cfg := range cfgMap {
+		cmd, realm := extract(cfg)
+		m := outputMeta{checkCommand: cmd, realm: realm, dictID: -1}
+		if sl, ok := longMap[k]; ok {
+			m.sha256 = sl.sha256
+			if len(sl.blob) > 0 {
+				m.dictID = sl.dictID
+			}
+		}
+		meta[k] = m
+	}
+	return meta
+}
+
 func (d *Daemon) syncOutputMetaLocked(newHostCfg map[string]domain.Host, newSvcCfg map[domain.ServiceKey]domain.Service) {
 	d.outputMetaMu.Lock()
-	hostMeta := make(map[string]outputMeta, len(newHostCfg))
-	for name, cfg := range newHostCfg {
-		m := outputMeta{checkCommand: cfg.CheckCommand, realm: cfg.Realm, dictID: -1}
-		if sl, ok := d.hostLongOutputs[name]; ok {
-			m.sha256 = sl.sha256
-			if len(sl.blob) > 0 {
-				m.dictID = sl.dictID
-			}
-		}
-		hostMeta[name] = m
-	}
-	svcMeta := make(map[domain.ServiceKey]outputMeta, len(newSvcCfg))
-	for k, cfg := range newSvcCfg {
-		m := outputMeta{checkCommand: cfg.CheckCommand, realm: cfg.Realm, dictID: -1}
-		if sl, ok := d.svcLongOutputs[k]; ok {
-			m.sha256 = sl.sha256
-			if len(sl.blob) > 0 {
-				m.dictID = sl.dictID
-			}
-		}
-		svcMeta[k] = m
-	}
-	d.hostOutMeta = hostMeta
-	d.svcOutMeta = svcMeta
+	d.hostOutMeta = buildOutputMetaMap(newHostCfg, d.hostLongOutputs, func(c domain.Host) (string, string) {
+		return c.CheckCommand, c.Realm
+	})
+	d.svcOutMeta = buildOutputMetaMap(newSvcCfg, d.svcLongOutputs, func(c domain.Service) (string, string) {
+		return c.CheckCommand, c.Realm
+	})
 	d.outputMetaMu.Unlock()
+}
+
+func clearTypedOutputsLocked[K comparable](
+	outputs map[K]outputcodec.CompactText,
+	longOutputs map[K]storedLongOutput,
+	metaMu *sync.RWMutex,
+	outMeta map[K]outputMeta,
+	brokMu *sync.Mutex,
+	lastBrokLong map[K]lastBrokLongMeta,
+	key K,
+) {
+	delete(outputs, key)
+	delete(longOutputs, key)
+	metaMu.Lock()
+	if m, ok := outMeta[key]; ok {
+		m.sha256 = ""
+		m.dictID = -1
+		outMeta[key] = m
+	}
+	metaMu.Unlock()
+	brokMu.Lock()
+	delete(lastBrokLong, key)
+	brokMu.Unlock()
 }
 
 func (d *Daemon) clearHostOutputsLocked(name string) {
-	delete(d.hostOutputs, name)
-	delete(d.hostLongOutputs, name)
-	d.outputMetaMu.Lock()
-	if m, ok := d.hostOutMeta[name]; ok {
-		m.sha256 = ""
-		m.dictID = -1
-		d.hostOutMeta[name] = m
-	}
-	d.outputMetaMu.Unlock()
-	d.brokMetaMu.Lock()
-	delete(d.hostLastBrokLong, name)
-	d.brokMetaMu.Unlock()
+	clearTypedOutputsLocked(d.hostOutputs, d.hostLongOutputs, &d.outputMetaMu, d.hostOutMeta, &d.brokMetaMu, d.hostLastBrokLong, name)
 }
 
 func (d *Daemon) clearSvcOutputsLocked(key domain.ServiceKey) {
-	delete(d.svcOutputs, key)
-	delete(d.svcLongOutputs, key)
-	d.outputMetaMu.Lock()
-	if m, ok := d.svcOutMeta[key]; ok {
-		m.sha256 = ""
-		m.dictID = -1
-		d.svcOutMeta[key] = m
-	}
-	d.outputMetaMu.Unlock()
-	d.brokMetaMu.Lock()
-	delete(d.svcLastBrokLong, key)
-	d.brokMetaMu.Unlock()
+	clearTypedOutputsLocked(d.svcOutputs, d.svcLongOutputs, &d.outputMetaMu, d.svcOutMeta, &d.brokMetaMu, d.svcLastBrokLong, key)
 }
 
 func (d *Daemon) clearCompactedOutputsLocked() {
@@ -331,173 +322,90 @@ func (d *Daemon) clearLastBrokLongLocked() {
 	d.brokMetaMu.Unlock()
 }
 
-func (d *Daemon) storeHostOutputsLocked(name string, st *domain.HostStatus, pre *precomputedResult, outputMutated bool) {
-	if st == nil {
-		return
+func setTypedOutMeta[K comparable](metaMu *sync.RWMutex, outMeta map[K]outputMeta, key K, sha string, dictID int32) {
+	metaMu.Lock()
+	if m, ok := outMeta[key]; ok {
+		m.sha256 = sha
+		m.dictID = dictID
+		outMeta[key] = m
 	}
-	if pre == nil || outputMutated || st.Output != pre.outRaw {
-		delete(d.hostOutputs, name)
+	metaMu.Unlock()
+}
+
+func storeTypedOutputsLocked[K comparable](
+	outputs map[K]outputcodec.CompactText,
+	longOutputs map[K]storedLongOutput,
+	metaMu *sync.RWMutex,
+	outMeta map[K]outputMeta,
+	key K,
+	outField *string,
+	longField *string,
+	pre *precomputedResult,
+	outputMutated bool,
+) {
+	if pre == nil || outputMutated || *outField != pre.outRaw {
+		delete(outputs, key)
 	} else if pre.outCompact.IsCompacted() {
-		d.hostOutputs[name] = pre.outCompact
-		st.Output = ""
+		outputs[key] = pre.outCompact
+		*outField = ""
 	} else {
-		delete(d.hostOutputs, name)
+		delete(outputs, key)
 	}
 
-	if pre == nil || st.LongOutput != pre.longRaw {
-		if _, had := d.hostLongOutputs[name]; had {
-			delete(d.hostLongOutputs, name)
-			d.outputMetaMu.Lock()
-			if m, ok := d.hostOutMeta[name]; ok {
-				m.sha256 = ""
-				m.dictID = -1
-				d.hostOutMeta[name] = m
-			}
-			d.outputMetaMu.Unlock()
+	if pre == nil || *longField != pre.longRaw {
+		if _, had := longOutputs[key]; had {
+			delete(longOutputs, key)
+			setTypedOutMeta(metaMu, outMeta, key, "", -1)
 		}
 		return
 	}
 
 	if pre.reusedLong {
-		if cur, ok := d.hostLongOutputs[name]; ok && cur.sha256 == pre.longSHA && len(cur.blob) > 0 {
-			st.LongOutput = ""
+		if cur, ok := longOutputs[key]; ok && cur.sha256 == pre.longSHA && len(cur.blob) > 0 {
+			*longField = ""
 			return
 		}
 		// Concurrent change invalidated the reused blob; retain inline plaintext with its SHA.
-		d.hostLongOutputs[name] = storedLongOutput{sha256: pre.longSHA, origLen: len(st.LongOutput)}
-		d.outputMetaMu.Lock()
-		if m, ok := d.hostOutMeta[name]; ok {
-			m.sha256 = pre.longSHA
-			m.dictID = -1
-			d.hostOutMeta[name] = m
-		}
-		d.outputMetaMu.Unlock()
+		longOutputs[key] = storedLongOutput{sha256: pre.longSHA, origLen: len(*longField)}
+		setTypedOutMeta(metaMu, outMeta, key, pre.longSHA, -1)
 		return
 	}
 
 	if pre.longStored.isStored() {
-		d.hostLongOutputs[name] = pre.longStored
-		st.LongOutput = ""
+		longOutputs[key] = pre.longStored
+		*longField = ""
 		metaDictID := int32(-1)
 		if len(pre.longStored.blob) > 0 {
 			metaDictID = pre.longStored.dictID
 		}
-		d.outputMetaMu.Lock()
-		if m, ok := d.hostOutMeta[name]; ok {
-			m.sha256 = pre.longSHA
-			m.dictID = metaDictID
-			d.hostOutMeta[name] = m
-		}
-		d.outputMetaMu.Unlock()
+		setTypedOutMeta(metaMu, outMeta, key, pre.longSHA, metaDictID)
 		return
 	}
 
 	if pre.longSHA != "" {
-		d.hostLongOutputs[name] = storedLongOutput{sha256: pre.longSHA, origLen: len(st.LongOutput)}
-		d.outputMetaMu.Lock()
-		if m, ok := d.hostOutMeta[name]; ok {
-			m.sha256 = pre.longSHA
-			m.dictID = -1
-			d.hostOutMeta[name] = m
-		}
-		d.outputMetaMu.Unlock()
+		longOutputs[key] = storedLongOutput{sha256: pre.longSHA, origLen: len(*longField)}
+		setTypedOutMeta(metaMu, outMeta, key, pre.longSHA, -1)
 		return
 	}
 
-	if _, had := d.hostLongOutputs[name]; had {
-		delete(d.hostLongOutputs, name)
-		d.outputMetaMu.Lock()
-		if m, ok := d.hostOutMeta[name]; ok {
-			m.sha256 = ""
-			m.dictID = -1
-			d.hostOutMeta[name] = m
-		}
-		d.outputMetaMu.Unlock()
+	if _, had := longOutputs[key]; had {
+		delete(longOutputs, key)
+		setTypedOutMeta(metaMu, outMeta, key, "", -1)
 	}
+}
+
+func (d *Daemon) storeHostOutputsLocked(name string, st *domain.HostStatus, pre *precomputedResult, outputMutated bool) {
+	if st == nil {
+		return
+	}
+	storeTypedOutputsLocked(d.hostOutputs, d.hostLongOutputs, &d.outputMetaMu, d.hostOutMeta, name, &st.Output, &st.LongOutput, pre, outputMutated)
 }
 
 func (d *Daemon) storeSvcOutputsLocked(key domain.ServiceKey, st *domain.ServiceStatus, pre *precomputedResult, outputMutated bool) {
 	if st == nil {
 		return
 	}
-	if pre == nil || outputMutated || st.Output != pre.outRaw {
-		delete(d.svcOutputs, key)
-	} else if pre.outCompact.IsCompacted() {
-		d.svcOutputs[key] = pre.outCompact
-		st.Output = ""
-	} else {
-		delete(d.svcOutputs, key)
-	}
-
-	if pre == nil || st.LongOutput != pre.longRaw {
-		if _, had := d.svcLongOutputs[key]; had {
-			delete(d.svcLongOutputs, key)
-			d.outputMetaMu.Lock()
-			if m, ok := d.svcOutMeta[key]; ok {
-				m.sha256 = ""
-				m.dictID = -1
-				d.svcOutMeta[key] = m
-			}
-			d.outputMetaMu.Unlock()
-		}
-		return
-	}
-
-	if pre.reusedLong {
-		if cur, ok := d.svcLongOutputs[key]; ok && cur.sha256 == pre.longSHA && len(cur.blob) > 0 {
-			st.LongOutput = ""
-			return
-		}
-		d.svcLongOutputs[key] = storedLongOutput{sha256: pre.longSHA, origLen: len(st.LongOutput)}
-		d.outputMetaMu.Lock()
-		if m, ok := d.svcOutMeta[key]; ok {
-			m.sha256 = pre.longSHA
-			m.dictID = -1
-			d.svcOutMeta[key] = m
-		}
-		d.outputMetaMu.Unlock()
-		return
-	}
-
-	if pre.longStored.isStored() {
-		d.svcLongOutputs[key] = pre.longStored
-		st.LongOutput = ""
-		metaDictID := int32(-1)
-		if len(pre.longStored.blob) > 0 {
-			metaDictID = pre.longStored.dictID
-		}
-		d.outputMetaMu.Lock()
-		if m, ok := d.svcOutMeta[key]; ok {
-			m.sha256 = pre.longSHA
-			m.dictID = metaDictID
-			d.svcOutMeta[key] = m
-		}
-		d.outputMetaMu.Unlock()
-		return
-	}
-
-	if pre.longSHA != "" {
-		d.svcLongOutputs[key] = storedLongOutput{sha256: pre.longSHA, origLen: len(st.LongOutput)}
-		d.outputMetaMu.Lock()
-		if m, ok := d.svcOutMeta[key]; ok {
-			m.sha256 = pre.longSHA
-			m.dictID = -1
-			d.svcOutMeta[key] = m
-		}
-		d.outputMetaMu.Unlock()
-		return
-	}
-
-	if _, had := d.svcLongOutputs[key]; had {
-		delete(d.svcLongOutputs, key)
-		d.outputMetaMu.Lock()
-		if m, ok := d.svcOutMeta[key]; ok {
-			m.sha256 = ""
-			m.dictID = -1
-			d.svcOutMeta[key] = m
-		}
-		d.outputMetaMu.Unlock()
-	}
+	storeTypedOutputsLocked(d.svcOutputs, d.svcLongOutputs, &d.outputMetaMu, d.svcOutMeta, key, &st.Output, &st.LongOutput, pre, outputMutated)
 }
 
 func (d *Daemon) decodeStoredLong(s storedLongOutput) string {
@@ -523,49 +431,68 @@ func (d *Daemon) decodeStoredLong(s storedLongOutput) string {
 	return ""
 }
 
+func resolveCompactedOutput[K comparable](outputs map[K]outputcodec.CompactText, key K, inline string) string {
+	if inline != "" {
+		return inline
+	}
+	if c, ok := outputs[key]; ok && !c.IsEmpty() {
+		return c.String()
+	}
+	return ""
+}
+
 func (d *Daemon) hostOutputLocked(name string, st *domain.HostStatus) string {
 	if st == nil {
 		return ""
 	}
-	if st.Output != "" {
-		return st.Output
-	}
-	if c, ok := d.hostOutputs[name]; ok && !c.IsEmpty() {
-		return c.String()
-	}
-	return ""
+	return resolveCompactedOutput(d.hostOutputs, name, st.Output)
 }
 
 func (d *Daemon) svcOutputLocked(key domain.ServiceKey, st *domain.ServiceStatus) string {
 	if st == nil {
 		return ""
 	}
-	if st.Output != "" {
-		return st.Output
+	return resolveCompactedOutput(d.svcOutputs, key, st.Output)
+}
+
+func materializeTypedOutputs[K comparable](
+	d *Daemon,
+	outputs map[K]outputcodec.CompactText,
+	longOutputs map[K]storedLongOutput,
+	key K,
+	curOut, curLong string,
+	wantOut, wantLong bool,
+) (newOut string, setOut bool, newLong string, setLong bool) {
+	oc, hasOut := outputs[key]
+	sl, hasLong := longOutputs[key]
+	needOut := wantOut && hasOut && curOut == "" && !oc.IsEmpty()
+	needLong := wantLong && hasLong && curLong == "" && sl.isStored()
+	if !needOut && !needLong {
+		return "", false, "", false
 	}
-	if c, ok := d.svcOutputs[key]; ok && !c.IsEmpty() {
-		return c.String()
+	if needOut {
+		newOut = oc.String()
 	}
-	return ""
+	if needLong {
+		newLong = d.decodeStoredLong(sl)
+	}
+	return newOut, needOut, newLong, needLong
 }
 
 func (d *Daemon) materializedHostCopyLocked(st *domain.HostStatus, wantOut, wantLong bool) *domain.HostStatus {
 	if st == nil || (!wantOut && !wantLong) {
 		return st
 	}
-	oc, hasOut := d.hostOutputs[st.Name]
-	sl, hasLong := d.hostLongOutputs[st.Name]
-	needOut := wantOut && hasOut && st.Output == "" && !oc.IsEmpty()
-	needLong := wantLong && hasLong && st.LongOutput == "" && sl.isStored()
-	if !needOut && !needLong {
+	newOut, setOut, newLong, setLong := materializeTypedOutputs(d, d.hostOutputs, d.hostLongOutputs, st.Name, st.Output, st.LongOutput, wantOut, wantLong)
+	if !setOut && !setLong {
 		return st
 	}
 	cp := *st
-	if needOut {
-		cp.Output = oc.String()
+	if setOut {
+		cp.Output = newOut
 	}
-	if needLong {
-		cp.LongOutput = d.decodeStoredLong(sl)
+	if setLong {
+		cp.LongOutput = newLong
 	}
 	return &cp
 }
@@ -574,68 +501,40 @@ func (d *Daemon) materializedSvcCopyLocked(st *domain.ServiceStatus, wantOut, wa
 	if st == nil || (!wantOut && !wantLong) {
 		return st
 	}
-	key := st.Key()
-	oc, hasOut := d.svcOutputs[key]
-	sl, hasLong := d.svcLongOutputs[key]
-	needOut := wantOut && hasOut && st.Output == "" && !oc.IsEmpty()
-	needLong := wantLong && hasLong && st.LongOutput == "" && sl.isStored()
-	if !needOut && !needLong {
+	newOut, setOut, newLong, setLong := materializeTypedOutputs(d, d.svcOutputs, d.svcLongOutputs, st.Key(), st.Output, st.LongOutput, wantOut, wantLong)
+	if !setOut && !setLong {
 		return st
 	}
 	cp := *st
-	if needOut {
-		cp.Output = oc.String()
+	if setOut {
+		cp.Output = newOut
 	}
-	if needLong {
-		cp.LongOutput = d.decodeStoredLong(sl)
+	if setLong {
+		cp.LongOutput = newLong
 	}
 	return &cp
 }
 
+func pruneMapByConfig[K comparable, V any, C any](m map[K]V, cfg map[K]C) {
+	for k := range m {
+		if _, ok := cfg[k]; !ok {
+			delete(m, k)
+		}
+	}
+}
+
 func (d *Daemon) pruneCompactedOutputsLocked(newHostCfg map[string]domain.Host, newSvcCfg map[domain.ServiceKey]domain.Service) {
-	for name := range d.hostOutputs {
-		if _, ok := newHostCfg[name]; !ok {
-			delete(d.hostOutputs, name)
-		}
-	}
-	for name := range d.hostLongOutputs {
-		if _, ok := newHostCfg[name]; !ok {
-			delete(d.hostLongOutputs, name)
-		}
-	}
-	for key := range d.svcOutputs {
-		if _, ok := newSvcCfg[key]; !ok {
-			delete(d.svcOutputs, key)
-		}
-	}
-	for key := range d.svcLongOutputs {
-		if _, ok := newSvcCfg[key]; !ok {
-			delete(d.svcLongOutputs, key)
-		}
-	}
+	pruneMapByConfig(d.hostOutputs, newHostCfg)
+	pruneMapByConfig(d.hostLongOutputs, newHostCfg)
+	pruneMapByConfig(d.svcOutputs, newSvcCfg)
+	pruneMapByConfig(d.svcLongOutputs, newSvcCfg)
 	d.outputMetaMu.Lock()
-	for name := range d.hostOutMeta {
-		if _, ok := newHostCfg[name]; !ok {
-			delete(d.hostOutMeta, name)
-		}
-	}
-	for key := range d.svcOutMeta {
-		if _, ok := newSvcCfg[key]; !ok {
-			delete(d.svcOutMeta, key)
-		}
-	}
+	pruneMapByConfig(d.hostOutMeta, newHostCfg)
+	pruneMapByConfig(d.svcOutMeta, newSvcCfg)
 	d.outputMetaMu.Unlock()
 	d.brokMetaMu.Lock()
-	for name := range d.hostLastBrokLong {
-		if _, ok := newHostCfg[name]; !ok {
-			delete(d.hostLastBrokLong, name)
-		}
-	}
-	for key := range d.svcLastBrokLong {
-		if _, ok := newSvcCfg[key]; !ok {
-			delete(d.svcLastBrokLong, key)
-		}
-	}
+	pruneMapByConfig(d.hostLastBrokLong, newHostCfg)
+	pruneMapByConfig(d.svcLastBrokLong, newSvcCfg)
 	d.brokMetaMu.Unlock()
 }
 
@@ -692,15 +591,27 @@ func svcBrokSnapshot(s *domain.ServiceStatus) *domain.ServiceStatus {
 	return &cp
 }
 
-func (d *Daemon) prepareHostBrokLocked(st *domain.HostStatus, ts time.Time) pendingBrok {
-	clone := hostBrokSnapshot(st)
+func prepareTypedBrokLocked[K comparable](
+	d *Daemon,
+	brokType domain.BrokType,
+	objType domain.ObjectType,
+	hostName, svcDesc string,
+	key K,
+	payload any,
+	outField *string,
+	longField *string,
+	ts time.Time,
+	outputs map[K]outputcodec.CompactText,
+	longOutputs map[K]storedLongOutput,
+	lastBrokLong map[K]lastBrokLongMeta,
+	familyFn func() string,
+) pendingBrok {
 	pb := pendingBrok{
-		typ:     domain.BrokHostStatus,
+		typ:     brokType,
 		ts:      ts,
-		payload: clone,
+		payload: payload,
 	}
-	name := st.Name
-	if oc, ok := d.hostOutputs[name]; ok && clone.Output == "" && !oc.IsEmpty() {
+	if oc, ok := outputs[key]; ok && *outField == "" && !oc.IsEmpty() {
 		pb.outputCompact = oc
 		pb.outputHasCompact = true
 	}
@@ -708,17 +619,18 @@ func (d *Daemon) prepareHostBrokLocked(st *domain.HostStatus, ts time.Time) pend
 		return pb
 	}
 
-	sl, hasStored := d.hostLongOutputs[name]
-	if hasStored && clone.LongOutput == "" && sl.isStored() {
+	sl, hasStored := longOutputs[key]
+	if hasStored && *longField == "" && sl.isStored() {
 		if sl.sha256 != "" && len(sl.blob) > 0 {
 			meta := lastBrokLongMeta{sha256: sl.sha256, dictID: sl.dictID}
 			pb.hasCommitLongMeta = true
-			pb.commitObjType = domain.ObjectHost
-			pb.commitHost = name
+			pb.commitObjType = objType
+			pb.commitHost = hostName
+			pb.commitSvc = svcDesc
 			pb.commitLongMeta = meta
 
 			d.brokMetaMu.Lock()
-			prev, ok := d.hostLastBrokLong[name]
+			prev, ok := lastBrokLong[key]
 			d.brokMetaMu.Unlock()
 			if ok && prev == meta {
 				pb.longOutputMode = domain.BrokLongOutputUnchanged
@@ -735,137 +647,94 @@ func (d *Daemon) prepareHostBrokLocked(st *domain.HostStatus, ts time.Time) pend
 		pb.longOutputCompact = sl.compact
 		pb.longOutputHasCompact = sl.compact.IsCompacted()
 		pb.clearCommitLongMeta = true
-		pb.commitObjType = domain.ObjectHost
-		pb.commitHost = name
+		pb.commitObjType = objType
+		pb.commitHost = hostName
+		pb.commitSvc = svcDesc
 		return pb
 	}
 
-	if len(clone.LongOutput) >= outputcodec.MinCompressBytes {
-		sha := sl.sha256
-		if sha != "" {
-			cfg := d.hostCfg[name]
-			family := outputcodec.FamilyKeyForRealm(cfg.Realm, string(domain.ObjectHost), cfg.CheckCommand, "")
-			var activeDictID int32
-			if d.outputCodec != nil {
-				activeDictID = d.outputCodec.ActiveDictID(family)
-			}
-			meta := lastBrokLongMeta{sha256: sha, dictID: activeDictID}
-			plain := clone.LongOutput
-			clone.LongOutput = ""
-			pb.hasCommitLongMeta = true
-			pb.commitObjType = domain.ObjectHost
-			pb.commitHost = name
-			pb.commitLongMeta = meta
+	if len(*longField) >= outputcodec.MinCompressBytes && sl.sha256 != "" {
+		family := familyFn()
+		var activeDictID int32
+		if d.outputCodec != nil {
+			activeDictID = d.outputCodec.ActiveDictID(family)
+		}
+		meta := lastBrokLongMeta{sha256: sl.sha256, dictID: activeDictID}
+		plain := *longField
+		*longField = ""
+		pb.hasCommitLongMeta = true
+		pb.commitObjType = objType
+		pb.commitHost = hostName
+		pb.commitSvc = svcDesc
+		pb.commitLongMeta = meta
 
-			d.brokMetaMu.Lock()
-			prev, ok := d.hostLastBrokLong[name]
-			d.brokMetaMu.Unlock()
-			if ok && prev == meta {
-				pb.longOutputMode = domain.BrokLongOutputUnchanged
-				pb.longOutputSHA256 = sha
-				return pb
-			}
-			pb.longOutputMode = domain.BrokLongOutputZstd
-			pb.longOutputSHA256 = sha
-			pb.longOutputFamily = family
-			pb.longOutputPlain = plain
+		d.brokMetaMu.Lock()
+		prev, ok := lastBrokLong[key]
+		d.brokMetaMu.Unlock()
+		if ok && prev == meta {
+			pb.longOutputMode = domain.BrokLongOutputUnchanged
+			pb.longOutputSHA256 = sl.sha256
 			return pb
 		}
+		pb.longOutputMode = domain.BrokLongOutputZstd
+		pb.longOutputSHA256 = sl.sha256
+		pb.longOutputFamily = family
+		pb.longOutputPlain = plain
+		return pb
 	}
 	pb.clearCommitLongMeta = true
-	pb.commitObjType = domain.ObjectHost
-	pb.commitHost = name
+	pb.commitObjType = objType
+	pb.commitHost = hostName
+	pb.commitSvc = svcDesc
 	return pb
+}
+
+func (d *Daemon) prepareHostBrokLocked(st *domain.HostStatus, ts time.Time) pendingBrok {
+	clone := hostBrokSnapshot(st)
+	name := st.Name
+	return prepareTypedBrokLocked(
+		d,
+		domain.BrokHostStatus,
+		domain.ObjectHost,
+		name,
+		"",
+		name,
+		clone,
+		&clone.Output,
+		&clone.LongOutput,
+		ts,
+		d.hostOutputs,
+		d.hostLongOutputs,
+		d.hostLastBrokLong,
+		func() string {
+			cfg := d.hostCfg[name]
+			return outputcodec.FamilyKeyForRealm(cfg.Realm, string(domain.ObjectHost), cfg.CheckCommand, "")
+		},
+	)
 }
 
 func (d *Daemon) prepareServiceBrokLocked(st *domain.ServiceStatus, ts time.Time) pendingBrok {
 	clone := svcBrokSnapshot(st)
-	pb := pendingBrok{
-		typ:     domain.BrokServiceStatus,
-		ts:      ts,
-		payload: clone,
-	}
 	key := st.Key()
-	if oc, ok := d.svcOutputs[key]; ok && clone.Output == "" && !oc.IsEmpty() {
-		pb.outputCompact = oc
-		pb.outputHasCompact = true
-	}
-	if d.opts.DisableOutputMutualization {
-		return pb
-	}
-
-	sl, hasStored := d.svcLongOutputs[key]
-	if hasStored && clone.LongOutput == "" && sl.isStored() {
-		if sl.sha256 != "" && len(sl.blob) > 0 {
-			meta := lastBrokLongMeta{sha256: sl.sha256, dictID: sl.dictID}
-			pb.hasCommitLongMeta = true
-			pb.commitObjType = domain.ObjectService
-			pb.commitHost = key.HostName
-			pb.commitSvc = key.Description
-			pb.commitLongMeta = meta
-
-			d.brokMetaMu.Lock()
-			prev, ok := d.svcLastBrokLong[key]
-			d.brokMetaMu.Unlock()
-			if ok && prev == meta {
-				pb.longOutputMode = domain.BrokLongOutputUnchanged
-				pb.longOutputSHA256 = sl.sha256
-				return pb
-			}
-			pb.longOutputMode = domain.BrokLongOutputZstd
-			pb.longOutputSHA256 = sl.sha256
-			pb.longOutputDictID = sl.dictID
-			pb.longOutputBlob = sl.blob
-			pb.commitLongMeta.dictID = sl.dictID
-			return pb
-		}
-		pb.longOutputCompact = sl.compact
-		pb.longOutputHasCompact = sl.compact.IsCompacted()
-		pb.clearCommitLongMeta = true
-		pb.commitObjType = domain.ObjectService
-		pb.commitHost = key.HostName
-		pb.commitSvc = key.Description
-		return pb
-	}
-
-	if len(clone.LongOutput) >= outputcodec.MinCompressBytes {
-		sha := sl.sha256
-		if sha != "" {
+	return prepareTypedBrokLocked(
+		d,
+		domain.BrokServiceStatus,
+		domain.ObjectService,
+		key.HostName,
+		key.Description,
+		key,
+		clone,
+		&clone.Output,
+		&clone.LongOutput,
+		ts,
+		d.svcOutputs,
+		d.svcLongOutputs,
+		d.svcLastBrokLong,
+		func() string {
 			cfg := d.svcCfg[key]
-			family := outputcodec.FamilyKeyForRealm(cfg.Realm, string(domain.ObjectService), cfg.CheckCommand, key.Description)
-			var activeDictID int32
-			if d.outputCodec != nil {
-				activeDictID = d.outputCodec.ActiveDictID(family)
-			}
-			meta := lastBrokLongMeta{sha256: sha, dictID: activeDictID}
-			plain := clone.LongOutput
-			clone.LongOutput = ""
-			pb.hasCommitLongMeta = true
-			pb.commitObjType = domain.ObjectService
-			pb.commitHost = key.HostName
-			pb.commitSvc = key.Description
-			pb.commitLongMeta = meta
-
-			d.brokMetaMu.Lock()
-			prev, ok := d.svcLastBrokLong[key]
-			d.brokMetaMu.Unlock()
-			if ok && prev == meta {
-				pb.longOutputMode = domain.BrokLongOutputUnchanged
-				pb.longOutputSHA256 = sha
-				return pb
-			}
-			pb.longOutputMode = domain.BrokLongOutputZstd
-			pb.longOutputSHA256 = sha
-			pb.longOutputFamily = family
-			pb.longOutputPlain = plain
-			return pb
-		}
-	}
-	pb.clearCommitLongMeta = true
-	pb.commitObjType = domain.ObjectService
-	pb.commitHost = key.HostName
-	pb.commitSvc = key.Description
-	return pb
+			return outputcodec.FamilyKeyForRealm(cfg.Realm, string(domain.ObjectService), cfg.CheckCommand, key.Description)
+		},
+	)
 }
 
 func (d *Daemon) buildInitialSyncSnapshotLocked() *initialSyncJob {
@@ -1108,29 +977,7 @@ func marshalBrokJSON(v any) (json.RawMessage, error) {
 // materializeInitialSyncPayloadForLegacyBroker expands Zstd sidecars inline on p for Brokers
 // that do not advertise CapabilityOutputSidecar, avoiding an extra JSON marshal/unmarshal pass.
 func (d *Daemon) materializeInitialSyncPayloadForLegacyBroker(ctx context.Context, p *domain.InitialSyncPayload) {
-	if p == nil {
-		return
-	}
-	if len(p.HostLongSidecars) == len(p.Hosts) {
-		for idx, sc := range p.HostLongSidecars {
-			if sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 && d.outputCodec != nil {
-				if dec, err := d.outputCodec.Decode(ctx, sc.DictID, sc.Blob); err == nil {
-					p.Hosts[idx].LongOutput = dec
-				}
-			}
-		}
-		p.HostLongSidecars = nil
-	}
-	if len(p.ServiceLongSidecars) == len(p.Services) {
-		for idx, sc := range p.ServiceLongSidecars {
-			if sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 && d.outputCodec != nil {
-				if dec, err := d.outputCodec.Decode(ctx, sc.DictID, sc.Blob); err == nil {
-					p.Services[idx].LongOutput = dec
-				}
-			}
-		}
-		p.ServiceLongSidecars = nil
-	}
+	outputcodec.MaterializeInitialSync(ctx, d.outputCodec, p)
 }
 
 // materializeBrokBatchForLegacyBroker converts sidecar/unchanged broks into inline Payload.long_output
@@ -1149,30 +996,7 @@ func (d *Daemon) materializeBrokBatchForLegacyBroker(ctx context.Context, resp r
 			if err := json.Unmarshal(b.Payload, &p); err != nil {
 				continue
 			}
-			changed := false
-			if len(p.HostLongSidecars) == len(p.Hosts) {
-				for idx, sc := range p.HostLongSidecars {
-					if sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 && d.outputCodec != nil {
-						if dec, err := d.outputCodec.Decode(baseCtx, sc.DictID, sc.Blob); err == nil {
-							p.Hosts[idx].LongOutput = dec
-						}
-					}
-				}
-				p.HostLongSidecars = nil
-				changed = true
-			}
-			if len(p.ServiceLongSidecars) == len(p.Services) {
-				for idx, sc := range p.ServiceLongSidecars {
-					if sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 && d.outputCodec != nil {
-						if dec, err := d.outputCodec.Decode(baseCtx, sc.DictID, sc.Blob); err == nil {
-							p.Services[idx].LongOutput = dec
-						}
-					}
-				}
-				p.ServiceLongSidecars = nil
-				changed = true
-			}
-			if changed {
+			if outputcodec.MaterializeInitialSync(baseCtx, d.outputCodec, &p) {
 				if raw, err := json.Marshal(p); err == nil {
 					b.Payload = raw
 				}
@@ -1193,7 +1017,7 @@ func (d *Daemon) materializeBrokBatchForLegacyBroker(ctx context.Context, resp r
 			plain, ok = d.lookupLongOutputBySHA(b)
 		}
 		if ok {
-			b.Payload = patchPayloadLongOutput(b.Type, b.Payload, plain)
+			b.Payload, _ = outputcodec.PatchStatusLongOutput(b.Type, b.Payload, nil, nil, plain)
 		}
 		b.LongOutputMode = ""
 		b.LongOutputDictID = 0
@@ -1246,31 +1070,6 @@ func (d *Daemon) lookupLongOutputBySHA(b *domain.Brok) (string, bool) {
 	default:
 	}
 	return "", false
-}
-
-func patchPayloadLongOutput(typ domain.BrokType, raw json.RawMessage, longOut string) json.RawMessage {
-	switch typ {
-	case domain.BrokHostStatus:
-		var h domain.HostStatus
-		if err := json.Unmarshal(raw, &h); err != nil {
-			return raw
-		}
-		h.LongOutput = longOut
-		if out, err := json.Marshal(h); err == nil {
-			return out
-		}
-	case domain.BrokServiceStatus:
-		var s domain.ServiceStatus
-		if err := json.Unmarshal(raw, &s); err != nil {
-			return raw
-		}
-		s.LongOutput = longOut
-		if out, err := json.Marshal(s); err == nil {
-			return out
-		}
-	default:
-	}
-	return raw
 }
 
 // CompactedOutputPrivateBytes returns the estimated unshared memory used by compacted/compressed

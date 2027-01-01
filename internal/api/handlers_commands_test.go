@@ -51,3 +51,44 @@ func TestCommandOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestHandlePassive_ServiceScopeAndCGIStateInvalidation(t *testing.T) {
+	srv, _, br, tokens := setupContactScopeTestServer(t)
+
+	// Pre-populate cgiState cache so we can verify SubmitPassive invalidates it.
+	srv.cgiState.mu.Lock()
+	srv.cgiState.state = &domain.RetentionSnapshot{}
+	srv.cgiState.mu.Unlock()
+
+	// Alice is NOT a contact on host-b, but IS a contact on host-b/SHARED.
+	// Submitting a passive service check to host-b/SHARED must be allowed (ObjectService),
+	// whereas host-b/DB must be rejected (403).
+	recOK := doAuthedJSON(t, srv, http.MethodPost, "/api/v1/passive", tokens["alice_op"], map[string]any{
+		"host_name":    "host-b",
+		"service_desc": "SHARED",
+		"exit_code":    0,
+		"output":       "OK - shared check",
+	})
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for scoped service passive check, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+	if len(br.passive) != 1 || br.passive[0].HostName != "host-b" || br.passive[0].ServiceDesc != "SHARED" {
+		t.Fatalf("unexpected passive submission: %+v", br.passive)
+	}
+	srv.cgiState.mu.Lock()
+	cachedAfter := srv.cgiState.state
+	srv.cgiState.mu.Unlock()
+	if cachedAfter != nil {
+		t.Fatal("expected handlePassive to invalidate cgiState cache")
+	}
+
+	recDenied := doAuthedJSON(t, srv, http.MethodPost, "/api/v1/passive", tokens["alice_op"], map[string]any{
+		"host_name":    "host-b",
+		"service_desc": "DB",
+		"exit_code":    2,
+		"output":       "CRIT - unauthorized",
+	})
+	if recDenied.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for out-of-scope service passive check, got %d: %s", recDenied.Code, recDenied.Body.String())
+	}
+}

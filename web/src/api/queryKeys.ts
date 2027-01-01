@@ -58,6 +58,11 @@ export const queryKeys = {
   portalSla: ['portal-sla'] as const,
   slaCompliance: ['reports', 'sla-compliance'] as const,
   slaTrend: ['reports', 'sla-trend'] as const,
+  reportAvailability: ['reports', 'availability'] as const,
+  reportSummary: ['reports', 'summary'] as const,
+  reportHistogram: ['reports', 'histogram'] as const,
+  globalSearchHosts: ['global-search-hosts'] as const,
+  globalSearchServices: ['global-search-services'] as const,
 };
 
 export function invalidateAfterConfigChange(

@@ -36,13 +36,15 @@ type cgiQuery struct {
 type cgiRequest struct {
 	*http.Request
 
-	values  url.Values
-	format  nagjson.Format
-	page    nagjson.Page
-	details bool
-	scope   *catalog.Scope
-	role    string
-	at      time.Time
+	values         url.Values
+	format         nagjson.Format
+	page           nagjson.Page
+	details        bool
+	scope          *catalog.Scope
+	role           string
+	at             time.Time
+	programStart   time.Time
+	programVersion string
 }
 
 // get returns an option, or "" when it is not given.
@@ -112,8 +114,10 @@ func (s *Server) handleNagiosCGI(cgi *nagiosCGI) http.HandlerFunc {
 			writeProblemReq(w, r, http.StatusBadRequest, "invalid_form", "the form could not be read")
 			return
 		}
+		started, version := s.programIdentity(r.Context())
 		req := &cgiRequest{
-			Request: r, values: url.Values(values), scope: scopeOf(r), role: currentRole(r), at: time.Now().UTC(),
+			Request: r, values: url.Values(values), scope: scopeOf(r), role: currentRole(r), at: s.nowTime().UTC(),
+			programStart: started, programVersion: version,
 		}
 		data, err := cgi.answer(s, req) //nolint:contextcheck // the request holds it
 		outcome := &cgiError{status: http.StatusOK}
@@ -124,7 +128,6 @@ func (s *Server) handleNagiosCGI(cgi *nagiosCGI) http.HandlerFunc {
 		if data == nil {
 			data = nagjson.Object{}
 		}
-		started, _ := s.programIdentity(r.Context())
 		user := ""
 		if claims := currentClaims(r); claims != nil {
 			user = claims.Username

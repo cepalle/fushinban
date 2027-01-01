@@ -185,23 +185,126 @@ func (a *AllInOne) ReleaseSingletonLease(ctx context.Context) {
 	})
 }
 
-func isLoopbackBindAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+func acquireAllInOneSingletonLease(opts AllInOneOptions) (store.LeaseStore, string, time.Duration, error) {
+	ttl := opts.SingletonLeaseTTL
+	if ttl <= 0 {
+		ttl = defaultAllInOneLeaseTTL
+	}
+	_, isMemory := opts.Store.(*memory.Store)
+	if opts.Store == nil || isMemory {
+		return nil, "", ttl, nil
+	}
+	holder := "allinone-" + uuid.New().String()
+	leaseCtx, leaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	lease, acquired, err := opts.Store.AcquireOrRenewLease(leaseCtx, allInOneSingletonLeaseKey, holder, ttl)
+	leaseCancel()
 	if err != nil {
-		return false
+		return nil, "", ttl, fmt.Errorf("acquire all-in-one singleton lease %q: %w", allInOneSingletonLeaseKey, err)
 	}
-	host = strings.TrimSpace(host)
-	if host == "" || host == "0.0.0.0" || host == "::" || host == "*" {
-		return false
+	if !acquired {
+		return nil, "", ttl, fmt.Errorf("another all-in-one instance (%s) already holds singleton lease %q on this database; use distributed cluster mode for multi-replica deployments", lease.Holder, allInOneSingletonLeaseKey)
 	}
-	if strings.EqualFold(host, "localhost") {
-		return true
+	return opts.Store, holder, ttl, nil
+}
+
+func allocateAllInOneListeners(rpcBasePort int, livestatusAddr string) (listeners []net.Listener, ports []int, lsLn net.Listener, err error) {
+	listeners = make([]net.Listener, 6)
+	ports = make([]int, 6)
+	lc := &net.ListenConfig{}
+	for i := range 6 {
+		addr := "127.0.0.1:0"
+		if rpcBasePort > 0 {
+			addr = fmt.Sprintf("127.0.0.1:%d", rpcBasePort+i)
+		}
+		ln, lErr := lc.Listen(context.Background(), "tcp", addr)
+		if lErr != nil {
+			for _, open := range listeners {
+				if open != nil {
+					_ = open.Close()
+				}
+			}
+			return nil, nil, nil, fmt.Errorf("listen %s: %w", addr, lErr)
+		}
+		listeners[i] = ln
+		ports[i] = ln.Addr().(*net.TCPAddr).Port
 	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil {
-		return false
+	if livestatusAddr != "" {
+		ln, lErr := lc.Listen(context.Background(), "tcp", livestatusAddr)
+		if lErr != nil {
+			for _, open := range listeners {
+				_ = open.Close()
+			}
+			return nil, nil, nil, fmt.Errorf("listen livestatus %s: %w", livestatusAddr, lErr)
+		}
+		lsLn = ln
 	}
-	return ip.Unmap().IsLoopback()
+	return listeners, ports, lsLn, nil
+}
+
+func buildAllInOneRunners(opts AllInOneOptions) (*plugins.HybridRunner, *plugins.MultiNotifier) {
+	runnerOpts := []plugins.Option{plugins.WithAllowExternal(opts.AllowExternalPlugins)}
+	if opts.AllowedPluginDir != "" {
+		runnerOpts = append(runnerOpts, plugins.WithAllowedPluginDir(opts.AllowedPluginDir))
+	}
+	if opts.CredentialsDir != "" {
+		runnerOpts = append(runnerOpts, plugins.WithCredentialsDir(opts.CredentialsDir))
+	}
+	if opts.AllowLoopbackProbes {
+		p := netguard.MonitoringPolicy()
+		p.AllowLoopback = true
+		runnerOpts = append(runnerOpts, plugins.WithNetPolicy(p))
+	}
+	notifierOpts := []plugins.NotifierOption{plugins.WithNotifierAllowExternal(opts.AllowExternalPlugins)}
+	if opts.AllowedPluginDir != "" {
+		notifierOpts = append(notifierOpts, plugins.WithNotifierAllowedPluginDir(opts.AllowedPluginDir))
+	}
+	if opts.NotifierNetPolicy != nil {
+		notifierOpts = append(notifierOpts, plugins.WithNotifierNetPolicy(*opts.NotifierNetPolicy))
+	}
+	return plugins.NewHybridRunner(runnerOpts...), plugins.NewMultiNotifier(opts.Logger, notifierOpts...)
+}
+
+func buildAllInOneHTTPServers(handlers []http.Handler, serverTLS *tls.Config) []*http.Server {
+	servers := make([]*http.Server, len(handlers))
+	for i, h := range handlers {
+		var tlsCopy *tls.Config
+		if serverTLS != nil {
+			tlsCopy = serverTLS.Clone()
+		}
+		servers[i] = &http.Server{
+			Handler:           h,
+			TLSConfig:         tlsCopy,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       65 * time.Second,
+			WriteTimeout:      0,
+			IdleTimeout:       90 * time.Second,
+			MaxHeaderBytes:    1 << 20,
+		}
+	}
+	return servers
+}
+
+func buildAllInOneLivestatus(opts AllInOneOptions, brk *broker.Daemon, lsLn net.Listener) (tcpSrv, unixSrv *livestatus.TCPServer) {
+	if lsLn != nil {
+		tcpSrv = livestatus.NewTCPServer(livestatus.TCPServerOptions{
+			ListenAddr:      opts.LivestatusAddr,
+			Role:            opts.LivestatusRole,
+			Store:           brk.LivestatusStore(),
+			CommandExecutor: brk.LivestatusCommandExecutor(),
+			Logger:          opts.Logger,
+			AllowedCIDRs:    opts.LivestatusAllowedCIDRs,
+			TLSConfig:       opts.LivestatusTLSConfig,
+		})
+	}
+	if strings.TrimSpace(opts.LivestatusSocket) != "" {
+		unixSrv = livestatus.NewTCPServer(livestatus.TCPServerOptions{
+			Store:           brk.LivestatusStore(),
+			CommandExecutor: brk.LivestatusCommandExecutor(),
+			Logger:          opts.Logger,
+			Role:            "admin",
+		})
+	}
+	return tcpSrv, unixSrv
 }
 
 // NewAllInOne allocates listeners and wires all six daemons together, failing closed on any
@@ -217,42 +320,23 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		opts.StateDir = filepath.Join(opts.ConfigDir, formername.StateDir(opts.ConfigDir))
 	}
 
-	if strings.TrimSpace(opts.NSCAAddr) != "" && !isLoopbackBindAddr(opts.NSCAAddr) && opts.NSCATLSConfig == nil && !opts.NSCAAllowInsecure {
+	if strings.TrimSpace(opts.NSCAAddr) != "" && !netguard.IsLoopbackListenAddr(opts.NSCAAddr) && opts.NSCATLSConfig == nil && !opts.NSCAAllowInsecure {
 		return nil, fmt.Errorf("refusing to bind NSCA on non-loopback address %q without TLS (set NSCATLSConfig or explicit NSCAAllowInsecure)", opts.NSCAAddr)
 	}
 
 	// H5: When running all-in-one against a shared non-memory store (e.g. PostgreSQL),
 	// acquire the allinone:singleton DB lease BEFORE granting SingleInstance / SoleScheduler: true
 	// so accidental multi-replica deployments (replicas: 2) fail fast instead of sending duplicate alerts.
-	var (
-		singletonLeaseStore  store.LeaseStore
-		singletonLeaseHolder string
-		singletonLeaseTTL    = opts.SingletonLeaseTTL
-	)
-	if singletonLeaseTTL <= 0 {
-		singletonLeaseTTL = defaultAllInOneLeaseTTL
-	}
-	_, isMemory := opts.Store.(*memory.Store)
-	if opts.Store != nil && !isMemory {
-		holder := "allinone-" + uuid.New().String()
-		leaseCtx, leaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		lease, acquired, err := opts.Store.AcquireOrRenewLease(leaseCtx, allInOneSingletonLeaseKey, holder, singletonLeaseTTL)
-		leaseCancel()
-		if err != nil {
-			return nil, fmt.Errorf("acquire all-in-one singleton lease %q: %w", allInOneSingletonLeaseKey, err)
-		}
-		if !acquired {
-			return nil, fmt.Errorf("another all-in-one instance (%s) already holds singleton lease %q on this database; use distributed cluster mode for multi-replica deployments", lease.Holder, allInOneSingletonLeaseKey)
-		}
-		singletonLeaseStore = opts.Store
-		singletonLeaseHolder = holder
+	singletonLeaseStore, singletonLeaseHolder, singletonLeaseTTL, err := acquireAllInOneSingletonLease(opts)
+	if err != nil {
+		return nil, err
 	}
 
 	var (
 		serverTLS *tls.Config
 		scheme    = "http"
-		listeners = make([]net.Listener, 6)
-		ports     = make([]int, 6)
+		listeners []net.Listener
+		ports     []int
 		lsLn      net.Listener
 		runner    *plugins.HybridRunner
 		notifier  *plugins.MultiNotifier
@@ -287,7 +371,6 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	}
 
 	if opts.TLS.Enabled() {
-		var err error
 		serverTLS, err = opts.TLS.ServerTLSConfig()
 		if err != nil {
 			cleanup()
@@ -296,28 +379,10 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		scheme = "https"
 	}
 
-	lc := &net.ListenConfig{}
-	for i := range 6 {
-		addr := "127.0.0.1:0"
-		if opts.RPCBasePort > 0 {
-			addr = fmt.Sprintf("127.0.0.1:%d", opts.RPCBasePort+i)
-		}
-		ln, err := lc.Listen(context.Background(), "tcp", addr)
-		if err != nil {
-			cleanup()
-			return nil, fmt.Errorf("listen %s: %w", addr, err)
-		}
-		listeners[i] = ln
-		ports[i] = ln.Addr().(*net.TCPAddr).Port
-	}
-
-	if opts.LivestatusAddr != "" {
-		ln, err := lc.Listen(context.Background(), "tcp", opts.LivestatusAddr)
-		if err != nil {
-			cleanup()
-			return nil, fmt.Errorf("listen livestatus %s: %w", opts.LivestatusAddr, err)
-		}
-		lsLn = ln
+	listeners, ports, lsLn, err = allocateAllInOneListeners(opts.RPCBasePort, opts.LivestatusAddr)
+	if err != nil {
+		cleanup()
+		return nil, err
 	}
 
 	sats := []domain.SatelliteConfig{
@@ -352,27 +417,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		return nil, err
 	}
 
-	runnerOpts := []plugins.Option{plugins.WithAllowExternal(opts.AllowExternalPlugins)}
-	if opts.AllowedPluginDir != "" {
-		runnerOpts = append(runnerOpts, plugins.WithAllowedPluginDir(opts.AllowedPluginDir))
-	}
-	if opts.CredentialsDir != "" {
-		runnerOpts = append(runnerOpts, plugins.WithCredentialsDir(opts.CredentialsDir))
-	}
-	if opts.AllowLoopbackProbes {
-		p := netguard.MonitoringPolicy()
-		p.AllowLoopback = true
-		runnerOpts = append(runnerOpts, plugins.WithNetPolicy(p))
-	}
-	notifierOpts := []plugins.NotifierOption{plugins.WithNotifierAllowExternal(opts.AllowExternalPlugins)}
-	if opts.AllowedPluginDir != "" {
-		notifierOpts = append(notifierOpts, plugins.WithNotifierAllowedPluginDir(opts.AllowedPluginDir))
-	}
-	if opts.NotifierNetPolicy != nil {
-		notifierOpts = append(notifierOpts, plugins.WithNotifierNetPolicy(*opts.NotifierNetPolicy))
-	}
-	runner = plugins.NewHybridRunner(runnerOpts...)
-	notifier = plugins.NewMultiNotifier(opts.Logger, notifierOpts...)
+	runner, notifier = buildAllInOneRunners(opts)
 
 	outbox := opts.Outbox
 	if outbox == nil && opts.Store != nil {
@@ -497,52 +542,15 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		return nil, err
 	}
 
-	handlers := []http.Handler{
+	servers := buildAllInOneHTTPServers([]http.Handler{
 		arb.Handler(),
 		sched.Handler(),
 		poll.Handler(),
 		react.Handler(),
 		brk.Handler(),
 		recv.Handler(),
-	}
-	servers := make([]*http.Server, 6)
-	for i, h := range handlers {
-		var tlsCopy *tls.Config
-		if serverTLS != nil {
-			tlsCopy = serverTLS.Clone()
-		}
-		servers[i] = &http.Server{
-			Handler:           h,
-			TLSConfig:         tlsCopy,
-			ReadHeaderTimeout: 5 * time.Second,
-			ReadTimeout:       65 * time.Second,
-			WriteTimeout:      0,
-			IdleTimeout:       90 * time.Second,
-			MaxHeaderBytes:    1 << 20,
-		}
-	}
-
-	var lsSrv *livestatus.TCPServer
-	if lsLn != nil {
-		lsSrv = livestatus.NewTCPServer(livestatus.TCPServerOptions{
-			ListenAddr:      opts.LivestatusAddr,
-			Role:            opts.LivestatusRole,
-			Store:           brk.LivestatusStore(),
-			CommandExecutor: brk.LivestatusCommandExecutor(),
-			Logger:          opts.Logger,
-			AllowedCIDRs:    opts.LivestatusAllowedCIDRs,
-			TLSConfig:       opts.LivestatusTLSConfig,
-		})
-	}
-	var lsUnixSrv *livestatus.TCPServer
-	if strings.TrimSpace(opts.LivestatusSocket) != "" {
-		lsUnixSrv = livestatus.NewTCPServer(livestatus.TCPServerOptions{
-			Store:           brk.LivestatusStore(),
-			CommandExecutor: brk.LivestatusCommandExecutor(),
-			Logger:          opts.Logger,
-			Role:            "admin",
-		})
-	}
+	}, serverTLS)
+	lsSrv, lsUnixSrv := buildAllInOneLivestatus(opts, brk, lsLn)
 
 	return &AllInOne{
 		Arbiter:              arb,

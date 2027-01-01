@@ -301,6 +301,19 @@ var inertGlobals = map[string]string{ //nolint:gosec // names of settings, not c
 	"statsd_pattern":                             "metrics are at /metrics, for Prometheus",
 }
 
+// SupportedGlobalDirectives returns a copy of the main-file global directives
+// actively used by Fushinban at runtime.
+func SupportedGlobalDirectives() map[string]bool {
+	return maps.Clone(usedGlobals)
+}
+
+// IsKnownNagiosGlobalDirective reports whether key is a recognized standard
+// Nagios/Shinken main-configuration directive.
+func IsKnownNagiosGlobalDirective(key string) bool {
+	lk := strings.ToLower(strings.TrimSpace(key))
+	return usedGlobals[lk] || quietGlobals[lk]
+}
+
 // checkGlobalDirectives reports the directives of the main file that change nothing.
 func checkGlobalDirectives(settings map[string]string) []ValidationIssue {
 	warn := func(format string, args ...any) ValidationIssue {

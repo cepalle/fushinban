@@ -111,7 +111,7 @@ func TestArbiter_BackgroundLeaseRenewalKeepsLeaseAliveDuringSlowPush(t *testing.
 			case <-timer.C:
 			}
 			// Verify the leader lease was kept alive throughout the slow ApplyConfig!
-			if lease, err := st.GetLease(context.Background(), arbiterLeaderLeaseKey); err == nil && lease.Holder == "arbiter-1" && lease.Epoch == 1 {
+			if lease, err := st.GetLease(context.Background(), arbiterLeaderLeaseKey); err == nil && strings.HasPrefix(lease.Holder, "arbiter-1:") && lease.Epoch == 1 {
 				leaseOK.Store(true)
 			}
 			pushCount.Add(1)

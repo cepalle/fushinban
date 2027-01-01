@@ -290,6 +290,14 @@ async function parseJsonBody(resp: Response, path: string): Promise<unknown> {
   }
 }
 
+export function getErrorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
+export async function requestVoid(path: string, init: RequestInit = {}): Promise<void> {
+  await performFetch(path, init);
+}
+
 export async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   const resp = await performFetch(path, init);
   if (resp.status === 204) {

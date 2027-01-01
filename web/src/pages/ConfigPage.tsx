@@ -5,7 +5,7 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { RefreshCw } from 'lucide-react';
-import { api } from '../api/client';
+import { api, getErrorMessage } from '../api/client';
 import { invalidateAfterConfigChange, queryKeys } from '../api/queryKeys';
 import type { AuthUser } from '../api/types';
 import { ConfigFileEditor } from '../components/ConfigFileEditor';
@@ -15,7 +15,9 @@ import { ObjectBrowser } from '../components/config/ObjectBrowser';
 import { ObjectFormEditor } from '../components/config/ObjectFormEditor';
 import { DraftWorkbench } from '../components/config/DraftWorkbench';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { assertNever } from '../utils/assertNever';
+import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 type ConfigSection = 'editor' | 'forms' | 'drafts' | 'validator' | 'migration' | 'objects';
 
@@ -45,6 +47,7 @@ function parseInitialSection(raw: string | null): ConfigSection {
 
 export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
+  const [dateFormat] = useDateFormat();
   const [searchParams] = useSearchParams();
   const [activeSection, setActiveSection] = useState<ConfigSection>(() =>
     parseInitialSection(searchParams.get('section')),
@@ -56,21 +59,19 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     queryFn: api.configObjects,
     enabled: activeSection === 'objects',
   });
-  const [reloadMsg, setReloadMsg] = useState('');
-  const [reloadError, setReloadError] = useState('');
+  const [reloadNotice, setReloadNotice] = useState<ToastNotice | null>(null);
 
   const reloadMutation = useMutation({
     mutationFn: api.reloadConfig,
     onSuccess: (res) => {
-      setReloadError('');
-      setReloadMsg(
-        res.message || (res.config_hash ? `Reloaded (${res.config_hash})` : 'Reloaded'),
-      );
+      setReloadNotice({
+        kind: 'success',
+        message: res.message || (res.config_hash ? `Reloaded (${res.config_hash})` : 'Reloaded'),
+      });
       void invalidateAfterConfigChange(qc, { includePacks: true, includeRuntime: true });
     },
     onError: (err) => {
-      setReloadMsg('');
-      setReloadError(err instanceof Error ? err.message : 'Reload failed');
+      setReloadNotice({ kind: 'error', message: getErrorMessage(err, 'Reload failed') });
     },
   });
 
@@ -87,7 +88,7 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           {cfg?.hash && (
             <div className="mt-1 font-mono text-[11px] text-slate-500 dark:text-slate-400">
               hash={cfg.hash} · source={cfg.source || '—'}
-              {cfg.loaded_at ? ` · loaded ${new Date(cfg.loaded_at).toLocaleString()}` : ''}
+              {cfg.loaded_at ? ` · loaded ${formatNagiosDate(cfg.loaded_at, dateFormat)}` : ''}
             </div>
           )}
         </div>
@@ -96,8 +97,7 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             type="button"
             disabled={reloadMutation.isPending}
             onClick={() => {
-              setReloadMsg('');
-              setReloadError('');
+              setReloadNotice(null);
               reloadMutation.mutate();
             }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
@@ -111,23 +111,7 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         )}
       </div>
 
-      {reloadMsg && (
-        <div
-          role="status"
-          className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 font-mono text-xs text-sky-700 dark:text-sky-300"
-        >
-          {reloadMsg}
-        </div>
-      )}
-
-      {reloadError && (
-        <div
-          role="alert"
-          className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 font-mono text-xs text-rose-700 dark:text-rose-300"
-        >
-          {reloadError}
-        </div>
-      )}
+      <ToastBanner notice={reloadNotice} onDismiss={() => setReloadNotice(null)} />
 
       <div
         role="tablist"

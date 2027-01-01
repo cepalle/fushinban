@@ -4,6 +4,8 @@ package collectors
 
 import (
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 
 	"github.com/cepalle/fushinban/internal/config"
@@ -40,22 +42,18 @@ func resolveWinRMEndpoint(req HostAnalyzeRequest) string {
 	} else if port <= 0 {
 		port = 5985
 	}
-	return fmt.Sprintf("%s://%s:%d/wsman", scheme, endpoint, port)
+	host := endpoint
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return fmt.Sprintf("%s://%s/wsman", scheme, net.JoinHostPort(host, strconv.Itoa(port)))
 }
 
-// buildHostAnalysisResult turns raw SNMP/WinRM probe outputs into a structured
-// HostAnalysisResult including OS classification, suggested templates/packs,
-// and rendered Nagios/Shinken configuration.
-func buildHostAnalysisResult(in hostAnalysisProbe) HostAnalysisResult {
-	addr := strings.TrimSpace(in.Address)
-	hostName := sanitizeCfgIdent(firstNonEmpty(in.HostName, addr))
-	proto := strings.ToLower(strings.TrimSpace(in.Protocol))
-	if proto == "" {
-		proto = "snmp"
-	}
-
-	res := HostAnalysisResult{
-		HostName:           hostName,
+// emptyHostAnalysisResult builds a baseline HostAnalysisResult with non-nil
+// slices so error and success paths share consistent initialization.
+func emptyHostAnalysisResult(hostName, addr, proto string) HostAnalysisResult {
+	return HostAnalysisResult{
+		HostName:           sanitizeCfgIdent(firstNonEmpty(hostName, addr)),
 		Address:            addr,
 		Protocol:           proto,
 		DiscoveredDisks:    []string{},
@@ -64,6 +62,19 @@ func buildHostAnalysisResult(in hostAnalysisProbe) HostAnalysisResult {
 		SuggestedTemplates: []string{},
 		SuggestedPacks:     []string{},
 	}
+}
+
+// buildHostAnalysisResult turns raw SNMP/WinRM probe outputs into a structured
+// HostAnalysisResult including OS classification, suggested templates/packs,
+// and rendered Nagios/Shinken configuration.
+func buildHostAnalysisResult(in hostAnalysisProbe) HostAnalysisResult {
+	addr := strings.TrimSpace(in.Address)
+	proto := strings.ToLower(strings.TrimSpace(in.Protocol))
+	if proto == "" {
+		proto = "snmp"
+	}
+
+	res := emptyHostAnalysisResult(in.HostName, addr, proto)
 
 	switch proto {
 	case "snmp":

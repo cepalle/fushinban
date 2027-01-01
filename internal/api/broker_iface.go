@@ -52,6 +52,12 @@ type DeleteConfigFileRequestBroker interface {
 	DeleteConfigFileWithRequest(ctx context.Context, req rpc.DeleteConfigFileRequest) error
 }
 
+// BulkConfigFileBroker is an optional extension of ConfigFileBroker returning
+// config file entries together with their contents in a single RPC round-trip.
+type BulkConfigFileBroker interface {
+	ListConfigFilesWithContent(ctx context.Context) ([]domain.ConfigFileEntry, error)
+}
+
 // StructuredConfigError is an optional error interface allowing broker/arbiter
 // clients to surface HTTP status codes and structured validation issues cleanly.
 type StructuredConfigError interface {

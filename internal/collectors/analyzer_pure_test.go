@@ -40,6 +40,9 @@ func TestResolveWinRMEndpoint(t *testing.T) {
 		{name: "default_http", req: HostAnalyzeRequest{Address: "10.0.0.5"}, want: "http://10.0.0.5:5985/wsman"},
 		{name: "default_https", req: HostAnalyzeRequest{Address: "10.0.0.5", UseHTTPS: true}, want: "https://10.0.0.5:5986/wsman"},
 		{name: "custom_port", req: HostAnalyzeRequest{Address: "10.0.0.5", UseHTTPS: true, Port: 8443}, want: "https://10.0.0.5:8443/wsman"},
+		{name: "ipv6_bare_http", req: HostAnalyzeRequest{Address: "::1"}, want: "http://[::1]:5985/wsman"},
+		{name: "ipv6_bare_https", req: HostAnalyzeRequest{Address: "2001:db8::1", UseHTTPS: true}, want: "https://[2001:db8::1]:5986/wsman"},
+		{name: "ipv6_bracketed", req: HostAnalyzeRequest{Address: "[::1]", Port: 5985}, want: "http://[::1]:5985/wsman"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

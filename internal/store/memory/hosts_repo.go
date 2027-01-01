@@ -432,24 +432,6 @@ func (s *Store) GetHostsByNames(ctx context.Context, names []string, omitLongOut
 	return out, nil
 }
 
-func parseSubgraphRef(ref string) (hostName, svcDesc string, isSvc bool) {
-	trimmed := strings.TrimSpace(ref)
-	if after, ok := strings.CutPrefix(trimmed, "host:"); ok {
-		return after, "", false
-	}
-	if after, ok := strings.CutPrefix(trimmed, "service:"); ok {
-		trimmed = after
-		if slash := strings.IndexByte(trimmed, '/'); slash >= 0 {
-			return trimmed[:slash], trimmed[slash+1:], true
-		}
-		return trimmed, "", false
-	}
-	if slash := strings.IndexByte(trimmed, '/'); slash >= 0 {
-		return trimmed[:slash], trimmed[slash+1:], true
-	}
-	return trimmed, "", false
-}
-
 func (s *Store) ListImpactSubgraph(ctx context.Context, root string, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, nil, err
@@ -629,7 +611,7 @@ func (s *Store) listRootedImpactSubgraphLocked(root string, maxNodes int) ([]dom
 	var svcFrontier []domain.ServiceKey
 
 	enqueueRef := func(ref string) {
-		h, d, isSvc := parseSubgraphRef(ref)
+		h, d, isSvc := store.ParseSubgraphRef(ref)
 		if h == "" {
 			return
 		}

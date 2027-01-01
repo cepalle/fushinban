@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
 )
 
 const (
@@ -92,12 +93,13 @@ func (m *influxModule) Init(_ context.Context, cfg map[string]any) error {
 	if m.measurement == "" {
 		m.measurement = defaultInfluxMeasurement
 	}
-	m.client = &http.Client{
-		Timeout:   max(timeout, time.Second),
-		Transport: http.DefaultTransport.(*http.Transport).Clone(),
-		// A redirection would carry the token elsewhere.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	effectiveTimeout := max(timeout, time.Second)
+	// Disable redirects: a redirection would carry the auth token elsewhere.
+	policy, err := moduleNetPolicy(cfg, effectiveTimeout, true)
+	if err != nil {
+		return fmt.Errorf("influxdb module network policy: %w", err)
 	}
+	m.client = netguard.NewHTTPClient(policy, effectiveTimeout, false)
 	m.out = newMetricsExporter(m.Name(), m.write)
 	return nil
 }

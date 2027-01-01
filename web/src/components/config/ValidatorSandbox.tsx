@@ -3,9 +3,10 @@
 import type React from 'react';
 import { useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { CheckCircle2, Play, XCircle } from 'lucide-react';
-import { api } from '../../api/client';
+import { Play } from 'lucide-react';
+import { api, getErrorMessage } from '../../api/client';
 import type { ValidationResult } from '../../api/types';
+import { ValidationResultPanel } from './ValidationResultPanel';
 
 const SAMPLE_CFG = `define timeperiod {
     timeperiod_name 24x7
@@ -74,9 +75,7 @@ export const ValidatorSandbox: React.FC = () => {
             role="alert"
             className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
           >
-            {validateMutation.error instanceof Error
-              ? validateMutation.error.message
-              : 'Validation request failed'}
+            {getErrorMessage(validateMutation.error, 'Validation request failed')}
           </div>
         )}
         {!valResult ? (
@@ -85,42 +84,7 @@ export const ValidatorSandbox: React.FC = () => {
             check_command bp_rule!syntax.
           </div>
         ) : (
-          <div className="space-y-3">
-            <div
-              className={`flex items-center gap-2 rounded-xl border px-4 py-3 text-sm font-semibold ${
-                valResult.valid
-                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                  : 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
-              }`}
-            >
-              {valResult.valid ? (
-                <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
-              ) : (
-                <XCircle className="h-5 w-5" aria-hidden="true" />
-              )}
-              {valResult.valid
-                ? valResult.hash
-                  ? `Valid configuration · SHA-256 ${valResult.hash}`
-                  : 'Valid configuration'
-                : `${valResult.errors?.length ?? 0} error(s) found`}
-            </div>
-            {valResult.errors?.map((e, i) => (
-              <div
-                key={i}
-                className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-700 dark:text-rose-300"
-              >
-                [{e.object}]{e.line ? ` line ${e.line}` : ''}: {e.message}
-              </div>
-            ))}
-            {valResult.warnings?.map((w, i) => (
-              <div
-                key={i}
-                className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 font-mono text-xs text-amber-700 dark:text-amber-300"
-              >
-                WARNING [{w.object}]: {w.message}
-              </div>
-            ))}
-          </div>
+          <ValidationResultPanel result={valResult} />
         )}
       </div>
     </div>

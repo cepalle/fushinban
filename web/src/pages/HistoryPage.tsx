@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight, Download } from 'lucide-react';
 import { api } from '../api/client';
+import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuditEntry, AuthUser, NotificationLogEntry, StateHistoryEntry } from '../api/types';
 import { StateBadge, StateTypePill } from '../components/StateBadge';
@@ -94,7 +95,14 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const currentEntry = cursorStack[pageIndex] ?? { cursor: '', offset: 0 };
 
   const { data, isLoading, isError, error, isFetching, refetch } = useQuery({
-    queryKey: ['history', effectiveTab, debouncedQ, PAGE_SIZE, currentEntry.cursor, currentEntry.offset],
+    queryKey: [
+      ...queryKeys.history,
+      effectiveTab,
+      debouncedQ,
+      PAGE_SIZE,
+      currentEntry.cursor,
+      currentEntry.offset,
+    ],
     queryFn: () =>
       api.historyPage(effectiveTab, debouncedQ, PAGE_SIZE, {
         cursor: currentEntry.cursor || undefined,

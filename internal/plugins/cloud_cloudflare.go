@@ -6,9 +6,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -25,8 +23,7 @@ const (
 var cloudflareZoneStates = map[string]int{"active": 0, "pending": 1, "initializing": 1, "moved": 1}
 
 func checkCloudflare(ctx context.Context, env PluginEnv, args []string) (int, string) {
-	fs := flag.NewFlagSet("check_cloudflare", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet("check_cloudflare")
 	mode := fs.String("mode", "status", "status|api|token|zone|pool")
 	tokenFlag := fs.String("api-token", "", "Cloudflare API token (env CLOUDFLARE_API_TOKEN)")
 	zoneID := fs.String("zone-id", "", "Cloudflare Zone ID")
@@ -57,8 +54,8 @@ func checkCloudflare(ctx context.Context, env PluginEnv, args []string) (int, st
 	if apiToken == "" {
 		return 3, "UNKNOWN - check_cloudflare requires --api-token or CLOUDFLARE_API_TOKEN"
 	}
-	if fromEnv && custom != "" && !strings.EqualFold(custom, cloudflareAPIURL) {
-		return 3, "UNKNOWN - check_cloudflare refuses custom --endpoint when using ambient environment credentials"
+	if guardErr := checkCustomEndpointCredGuard("check_cloudflare", fromEnv, custom != "" && !strings.EqualFold(custom, cloudflareAPIURL), "--endpoint"); guardErr != nil {
+		return probeResultf(3, "", "UNKNOWN - %v", guardErr)
 	}
 	hdrs := map[string]string{"Authorization": "Bearer " + apiToken, "Accept": "application/json"}
 	api.headers = func(string) map[string]string { return hdrs }

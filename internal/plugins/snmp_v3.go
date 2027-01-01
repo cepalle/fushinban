@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/cepalle/fushinban/internal/wire/ber"
 )
 
 const (
@@ -333,85 +335,69 @@ func encodeScopedPDU(ctxEngineID []byte, ctxName string, pduTag byte, reqID int3
 func encodeScopedPDUMulti(ctxEngineID []byte, ctxName string, pduTag byte, reqID int32, errStatus, errIndex int64, oids []string, valTLV []byte) ([]byte, error) {
 	var vbItems []byte
 	for _, oid := range oids {
-		oidTLV, err := encodeBEROID(oid)
+		oidTLV, err := ber.EncodeOID(oid)
 		if err != nil {
 			return nil, err
 		}
 		v := valTLV
 		if v == nil {
-			v = encodeBERTLV(asn1Null, nil)
+			v = ber.EncodeTLV(ber.TagNull, nil)
 		}
-		varBind := encodeBERTLV(asn1Sequence, append(oidTLV, v...))
+		varBind := ber.EncodeTLV(ber.TagSequence, append(oidTLV, v...))
 		vbItems = append(vbItems, varBind...)
 	}
-	vbList := encodeBERTLV(asn1Sequence, vbItems)
+	vbList := ber.EncodeTLV(ber.TagSequence, vbItems)
 	var pduBody []byte
-	pduBody = append(pduBody, encodeBERInt(int64(reqID))...)
-	pduBody = append(pduBody, encodeBERInt(errStatus)...)
-	pduBody = append(pduBody, encodeBERInt(errIndex)...)
+	pduBody = append(pduBody, ber.EncodeInt(int64(reqID))...)
+	pduBody = append(pduBody, ber.EncodeInt(errStatus)...)
+	pduBody = append(pduBody, ber.EncodeInt(errIndex)...)
 	pduBody = append(pduBody, vbList...)
-	pdu := encodeBERTLV(pduTag, pduBody)
+	pdu := ber.EncodeTLV(pduTag, pduBody)
 
 	var spBody []byte
-	spBody = append(spBody, encodeBERTLV(asn1OctetString, ctxEngineID)...)
-	spBody = append(spBody, encodeBERTLV(asn1OctetString, []byte(ctxName))...)
+	spBody = append(spBody, ber.EncodeTLV(ber.TagOctetString, ctxEngineID)...)
+	spBody = append(spBody, ber.EncodeTLV(ber.TagOctetString, []byte(ctxName))...)
 	spBody = append(spBody, pdu...)
-	return encodeBERTLV(asn1Sequence, spBody), nil
+	return ber.EncodeTLV(ber.TagSequence, spBody), nil
 }
 
 func encodeUSMSecurityParams(u snmpUSMParams) []byte {
 	var body []byte
-	body = append(body, encodeBERTLV(asn1OctetString, u.EngineID)...)
-	body = append(body, encodeBERInt(u.EngineBoots)...)
-	body = append(body, encodeBERInt(u.EngineTime)...)
-	body = append(body, encodeBERTLV(asn1OctetString, []byte(u.UserName))...)
-	body = append(body, encodeBERTLV(asn1OctetString, u.AuthParams)...)
-	body = append(body, encodeBERTLV(asn1OctetString, u.PrivParams)...)
-	return encodeBERTLV(asn1Sequence, body)
+	body = append(body, ber.EncodeTLV(ber.TagOctetString, u.EngineID)...)
+	body = append(body, ber.EncodeInt(u.EngineBoots)...)
+	body = append(body, ber.EncodeInt(u.EngineTime)...)
+	body = append(body, ber.EncodeTLV(ber.TagOctetString, []byte(u.UserName))...)
+	body = append(body, ber.EncodeTLV(ber.TagOctetString, u.AuthParams)...)
+	body = append(body, ber.EncodeTLV(ber.TagOctetString, u.PrivParams)...)
+	return ber.EncodeTLV(ber.TagSequence, body)
 }
 
 func encodeSNMPv3Raw(msgID int32, flags byte, usm snmpUSMParams, msgData []byte) []byte {
 	var gBody []byte
-	gBody = append(gBody, encodeBERInt(int64(msgID))...)
-	gBody = append(gBody, encodeBERInt(snmpMaxMessageSize)...)
-	gBody = append(gBody, encodeBERTLV(asn1OctetString, []byte{flags})...)
-	gBody = append(gBody, encodeBERInt(snmpUSMSecurityMod)...)
-	global := encodeBERTLV(asn1Sequence, gBody)
+	gBody = append(gBody, ber.EncodeInt(int64(msgID))...)
+	gBody = append(gBody, ber.EncodeInt(snmpMaxMessageSize)...)
+	gBody = append(gBody, ber.EncodeTLV(ber.TagOctetString, []byte{flags})...)
+	gBody = append(gBody, ber.EncodeInt(snmpUSMSecurityMod)...)
+	global := ber.EncodeTLV(ber.TagSequence, gBody)
 
-	secParams := encodeBERTLV(asn1OctetString, encodeUSMSecurityParams(usm))
+	secParams := ber.EncodeTLV(ber.TagOctetString, encodeUSMSecurityParams(usm))
 
 	var msgBody []byte
-	msgBody = append(msgBody, encodeBERInt(snmpVersion3)...)
+	msgBody = append(msgBody, ber.EncodeInt(snmpVersion3)...)
 	msgBody = append(msgBody, global...)
 	msgBody = append(msgBody, secParams...)
 	msgBody = append(msgBody, msgData...)
-	return encodeBERTLV(asn1Sequence, msgBody)
+	return ber.EncodeTLV(ber.TagSequence, msgBody)
 }
 
 func berValueSpan(data []byte) (tag byte, start, end int, err error) {
-	if len(data) < 2 {
-		return 0, 0, 0, errors.New("truncated BER TLV")
+	tag, val, rest, err := ber.DecodeTLV(data)
+	if err != nil {
+		return 0, 0, 0, err
 	}
-	tag = data[0]
-	lb := data[1]
-	pos := 2
-	var length int
-	if lb&0x80 == 0 {
-		length = int(lb)
-	} else {
-		n := int(lb & 0x7f)
-		if n == 0 || n > 4 || pos+n > len(data) {
-			return 0, 0, 0, errors.New("invalid BER length")
-		}
-		for _, oct := range data[pos : pos+n] {
-			length = (length << 8) | int(oct)
-		}
-		pos += n
-	}
-	if length < 0 || pos+length > len(data) {
-		return 0, 0, 0, errors.New("BER length out of bounds")
-	}
-	return tag, pos, pos + length, nil
+	end = len(data) - len(rest)
+	start = end - len(val)
+	return tag, start, end, nil
 }
 
 // findUSMAuthParamOffset locates the value byte range [start:end] of
@@ -515,42 +501,42 @@ func verifySNMPv3Message(msg []byte, authKul []byte, authProto string) error {
 
 func decodeUSMSecurityParams(data []byte) (snmpUSMParams, error) {
 	var u snmpUSMParams
-	body, _, err := expectTLV(data, asn1Sequence, "USM sequence")
+	body, _, err := ber.ExpectTLV(data, ber.TagSequence, "USM sequence")
 	if err != nil {
 		return u, err
 	}
-	eid, rest, err := expectTLV(body, asn1OctetString, "msgAuthoritativeEngineID")
+	eid, rest, err := ber.ExpectTLV(body, ber.TagOctetString, "msgAuthoritativeEngineID")
 	if err != nil {
 		return u, err
 	}
 	u.EngineID = append([]byte(nil), eid...)
-	bootsB, rest, err := expectTLV(rest, asn1Integer, "msgAuthoritativeEngineBoots")
+	bootsB, rest, err := ber.ExpectTLV(rest, ber.TagInteger, "msgAuthoritativeEngineBoots")
 	if err != nil {
 		return u, err
 	}
-	u.EngineBoots, err = decodeBERInt(bootsB)
+	u.EngineBoots, err = ber.DecodeInt(bootsB)
 	if err != nil {
 		return u, err
 	}
-	timeB, rest, err := expectTLV(rest, asn1Integer, "msgAuthoritativeEngineTime")
+	timeB, rest, err := ber.ExpectTLV(rest, ber.TagInteger, "msgAuthoritativeEngineTime")
 	if err != nil {
 		return u, err
 	}
-	u.EngineTime, err = decodeBERInt(timeB)
+	u.EngineTime, err = ber.DecodeInt(timeB)
 	if err != nil {
 		return u, err
 	}
-	userB, rest, err := expectTLV(rest, asn1OctetString, "msgUserName")
+	userB, rest, err := ber.ExpectTLV(rest, ber.TagOctetString, "msgUserName")
 	if err != nil {
 		return u, err
 	}
 	u.UserName = string(userB)
-	authB, rest, err := expectTLV(rest, asn1OctetString, "msgAuthenticationParameters")
+	authB, rest, err := ber.ExpectTLV(rest, ber.TagOctetString, "msgAuthenticationParameters")
 	if err != nil {
 		return u, err
 	}
 	u.AuthParams = append([]byte(nil), authB...)
-	privB, _, err := expectTLV(rest, asn1OctetString, "msgPrivacyParameters")
+	privB, _, err := ber.ExpectTLV(rest, ber.TagOctetString, "msgPrivacyParameters")
 	if err != nil {
 		return u, err
 	}
@@ -560,52 +546,52 @@ func decodeUSMSecurityParams(data []byte) (snmpUSMParams, error) {
 
 func decodeSNMPv3Packet(raw []byte, v3 snmpV3Config, verifyAuth bool) (snmpV3Packet, error) {
 	var pkt snmpV3Packet
-	msgBody, _, err := expectTLV(raw, asn1Sequence, "outer SNMPv3 SEQUENCE")
+	msgBody, _, err := ber.ExpectTLV(raw, ber.TagSequence, "outer SNMPv3 SEQUENCE")
 	if err != nil {
 		return pkt, err
 	}
-	verB, rest, err := expectTLV(msgBody, asn1Integer, "msgVersion")
+	verB, rest, err := ber.ExpectTLV(msgBody, ber.TagInteger, "msgVersion")
 	if err != nil {
 		return pkt, err
 	}
-	ver, err := decodeBERInt(verB)
+	ver, err := ber.DecodeInt(verB)
 	if err != nil || ver != snmpVersion3 {
 		return pkt, fmt.Errorf("unexpected SNMP version %d (want 3)", ver)
 	}
-	gBody, rest, err := expectTLV(rest, asn1Sequence, "msgGlobalData")
+	gBody, rest, err := ber.ExpectTLV(rest, ber.TagSequence, "msgGlobalData")
 	if err != nil {
 		return pkt, err
 	}
-	midB, gRest, err := expectTLV(gBody, asn1Integer, "msgID")
+	midB, gRest, err := ber.ExpectTLV(gBody, ber.TagInteger, "msgID")
 	if err != nil {
 		return pkt, err
 	}
-	pkt.MsgID, err = decodeBERInt(midB)
+	pkt.MsgID, err = ber.DecodeInt(midB)
 	if err != nil {
 		return pkt, err
 	}
-	msB, gRest, err := expectTLV(gRest, asn1Integer, "msgMaxSize")
+	msB, gRest, err := ber.ExpectTLV(gRest, ber.TagInteger, "msgMaxSize")
 	if err != nil {
 		return pkt, err
 	}
-	pkt.MsgMaxSize, err = decodeBERInt(msB)
+	pkt.MsgMaxSize, err = ber.DecodeInt(msB)
 	if err != nil {
 		return pkt, err
 	}
-	flB, gRest, err := expectTLV(gRest, asn1OctetString, "msgFlags")
+	flB, gRest, err := ber.ExpectTLV(gRest, ber.TagOctetString, "msgFlags")
 	if err != nil || len(flB) != 1 {
 		return pkt, errors.New("invalid SNMPv3 msgFlags")
 	}
 	pkt.MsgFlags = flB[0]
-	smB, _, err := expectTLV(gRest, asn1Integer, "msgSecurityModel")
+	smB, _, err := ber.ExpectTLV(gRest, ber.TagInteger, "msgSecurityModel")
 	if err != nil {
 		return pkt, err
 	}
-	pkt.SecurityModel, err = decodeBERInt(smB)
+	pkt.SecurityModel, err = ber.DecodeInt(smB)
 	if err != nil || pkt.SecurityModel != snmpUSMSecurityMod {
 		return pkt, fmt.Errorf("unsupported SNMPv3 security model %d", pkt.SecurityModel)
 	}
-	secB, rest, err := expectTLV(rest, asn1OctetString, "msgSecurityParameters")
+	secB, rest, err := ber.ExpectTLV(rest, ber.TagOctetString, "msgSecurityParameters")
 	if err != nil {
 		return pkt, err
 	}
@@ -627,13 +613,13 @@ func decodeSNMPv3Packet(raw []byte, v3 snmpV3Config, verifyAuth bool) (snmpV3Pac
 		}
 	}
 
-	dataTag, dataVal, _, err := decodeBERTLV(rest)
+	dataTag, dataVal, _, err := ber.DecodeTLV(rest)
 	if err != nil {
 		return pkt, fmt.Errorf("invalid SNMPv3 msgData: %w", err)
 	}
 	var scopedBytes []byte
 	switch dataTag {
-	case asn1OctetString:
+	case ber.TagOctetString:
 		if v3.SecLevel != "authPriv" || pkt.MsgFlags&snmpFlagPriv == 0 {
 			return pkt, errors.New("unexpected encrypted SNMPv3 msgData")
 		}
@@ -645,7 +631,7 @@ func decodeSNMPv3Packet(raw []byte, v3 snmpV3Config, verifyAuth bool) (snmpV3Pac
 		if err != nil {
 			return pkt, err
 		}
-	case asn1Sequence:
+	case ber.TagSequence:
 		if verifyAuth && v3.SecLevel == "authPriv" {
 			return pkt, errors.New("SNMPv3 agent responded without privacy encryption")
 		}
@@ -654,22 +640,22 @@ func decodeSNMPv3Packet(raw []byte, v3 snmpV3Config, verifyAuth bool) (snmpV3Pac
 		return pkt, fmt.Errorf("unexpected SNMPv3 msgData tag 0x%02x", dataTag)
 	}
 
-	spBody, _, err := expectTLV(scopedBytes, asn1Sequence, "ScopedPDU")
+	spBody, _, err := ber.ExpectTLV(scopedBytes, ber.TagSequence, "ScopedPDU")
 	if err != nil {
 		return pkt, err
 	}
-	ceid, spRest, err := expectTLV(spBody, asn1OctetString, "contextEngineID")
+	ceid, spRest, err := ber.ExpectTLV(spBody, ber.TagOctetString, "contextEngineID")
 	if err != nil {
 		return pkt, err
 	}
 	pkt.ContextEngineID = append([]byte(nil), ceid...)
-	cn, spRest, err := expectTLV(spRest, asn1OctetString, "contextName")
+	cn, spRest, err := ber.ExpectTLV(spRest, ber.TagOctetString, "contextName")
 	if err != nil {
 		return pkt, err
 	}
 	pkt.ContextName = string(cn)
 
-	pduTag, pduBody, _, err := decodeBERTLV(spRest)
+	pduTag, pduBody, _, err := ber.DecodeTLV(spRest)
 	if err != nil {
 		return pkt, fmt.Errorf("invalid SNMPv3 PDU: %w", err)
 	}
@@ -682,86 +668,65 @@ func decodeSNMPv3Packet(raw []byte, v3 snmpV3Config, verifyAuth bool) (snmpV3Pac
 		return pkt, fmt.Errorf("unexpected SNMPv3 PDU tag 0x%02x", pduTag)
 	}
 
-	reqIDB, pduRest, err := expectTLV(pduBody, asn1Integer, "request-id")
+	reqIDB, pduRest, err := ber.ExpectTLV(pduBody, ber.TagInteger, "request-id")
 	if err != nil {
 		return pkt, err
 	}
-	pkt.RequestID, err = decodeBERInt(reqIDB)
+	pkt.RequestID, err = ber.DecodeInt(reqIDB)
 	if err != nil {
 		return pkt, err
 	}
-	esB, pduRest, err := expectTLV(pduRest, asn1Integer, "error-status")
+	esB, pduRest, err := ber.ExpectTLV(pduRest, ber.TagInteger, "error-status")
 	if err != nil {
 		return pkt, err
 	}
-	pkt.ErrorStatus, err = decodeBERInt(esB)
+	pkt.ErrorStatus, err = ber.DecodeInt(esB)
 	if err != nil {
 		return pkt, err
 	}
-	eiB, pduRest, err := expectTLV(pduRest, asn1Integer, "error-index")
+	eiB, pduRest, err := ber.ExpectTLV(pduRest, ber.TagInteger, "error-index")
 	if err != nil {
 		return pkt, err
 	}
-	pkt.ErrorIndex, err = decodeBERInt(eiB)
+	pkt.ErrorIndex, err = ber.DecodeInt(eiB)
 	if err != nil {
 		return pkt, err
 	}
-	vbList, _, err := expectTLV(pduRest, asn1Sequence, "varbind list")
+	vbList, _, err := ber.ExpectTLV(pduRest, ber.TagSequence, "varbind list")
 	if err != nil {
 		return pkt, err
 	}
-	for len(vbList) > 0 {
-		if len(pkt.VarBinds) >= snmpMaxVarBinds {
-			return pkt, fmt.Errorf("SNMPv3 response exceeds max varbind count (%d)", snmpMaxVarBinds)
-		}
-		var vbBody []byte
-		vbBody, vbList, err = expectTLV(vbList, asn1Sequence, "varbind")
-		if err != nil {
-			return pkt, err
-		}
-		oidB, valRest, err := expectTLV(vbBody, asn1ObjectID, "varbind OID")
-		if err != nil {
-			return pkt, err
-		}
-		oidStr, err := decodeBEROID(oidB)
-		if err != nil {
-			return pkt, err
-		}
-		valTag, valBytes, _, err := decodeBERTLV(valRest)
-		if err != nil {
-			return pkt, err
-		}
-		sv, err := decodeSNMPValue(valTag, valBytes)
-		if err != nil {
-			return pkt, err
-		}
-		pkt.VarBinds = append(pkt.VarBinds, snmpVarBind{OID: oidStr, Value: sv})
+	pkt.VarBinds, err = ber.DecodeVarBindList(vbList, snmpMaxVarBinds)
+	if err != nil {
+		return pkt, err
 	}
 	return pkt, nil
 }
 
-func sendSNMPv3Exchange(ctx context.Context, conn net.Conn, buf []byte, packet []byte, wantMsgID int32, v3 snmpV3Config, verifyAuth bool) (snmpV3Packet, error) {
-	if _, err := conn.Write(packet); err != nil {
-		return snmpV3Packet{}, err
-	}
-	for range snmpMaxReadPackets {
-		if ctx.Err() != nil {
-			return snmpV3Packet{}, ctx.Err()
-		}
-		n, err := conn.Read(buf)
-		if err != nil {
-			return snmpV3Packet{}, err
-		}
-		resp, decErr := decodeSNMPv3Packet(buf[:n], v3, verifyAuth)
+func sendSNMPv3Exchange(
+	ctx context.Context,
+	env PluginEnv,
+	conn net.Conn,
+	buf []byte,
+	addr string,
+	packet []byte,
+	retries int,
+	overallDeadline time.Time,
+	hasCtxDeadline bool,
+	wantMsgID int32,
+	v3 snmpV3Config,
+	verifyAuth bool,
+) (snmpV3Packet, error) {
+	return udpExchangeWithRetries(ctx, env, conn, buf, addr, packet, retries, overallDeadline, hasCtxDeadline, func(raw []byte) (snmpV3Packet, udpPacketOutcome, error) {
+		resp, decErr := decodeSNMPv3Packet(raw, v3, verifyAuth)
 		if decErr != nil {
-			return snmpV3Packet{}, decErr
+			return snmpV3Packet{}, udpPacketFatal, decErr
 		}
 		if resp.MsgID != int64(wantMsgID) {
-			continue
+			return snmpV3Packet{}, udpPacketIgnore, nil
 		}
-		return resp, nil
-	}
-	return snmpV3Packet{}, errors.New("exceeded max mismatched SNMPv3 UDP packets")
+		return resp, udpPacketAccept, nil
+	})
 }
 
 func runSNMPv3Get(ctx context.Context, env PluginEnv, cfg snmpCheckConfig) (snmpResponse, error) {
@@ -772,11 +737,7 @@ func runSNMPv3Get(ctx context.Context, env PluginEnv, cfg snmpCheckConfig) (snmp
 	}
 	defer func() { _ = conn.Close() }()
 
-	deadline := time.Now().Add(snmpDefaultTotalDelay)
-	if dl, ok := ctx.Deadline(); ok {
-		deadline = dl
-	}
-	_ = conn.SetDeadline(deadline)
+	overallDeadline, hasCtxDeadline := snmpOverallDeadline(ctx)
 
 	bufPtr := snmpBufPool.Get().(*[65535]byte)
 	defer snmpBufPool.Put(bufPtr)
@@ -792,7 +753,7 @@ func runSNMPv3Get(ctx context.Context, env PluginEnv, cfg snmpCheckConfig) (snmp
 		return snmpResponse{}, err
 	}
 	discMsg := encodeSNMPv3Raw(discID, snmpFlagReportable, snmpUSMParams{}, discPDU)
-	discResp, err := sendSNMPv3Exchange(ctx, conn, buf, discMsg, discID, cfg.v3, false)
+	discResp, err := sendSNMPv3Exchange(ctx, env, conn, buf, addr, discMsg, cfg.retries, overallDeadline, hasCtxDeadline, discID, cfg.v3, false)
 	if err != nil {
 		return snmpResponse{}, fmt.Errorf("SNMPv3 engine discovery failed: %w", err)
 	}
@@ -844,7 +805,7 @@ func runSNMPv3Get(ctx context.Context, env PluginEnv, cfg snmpCheckConfig) (snmp
 			return snmpResponse{}, err
 		}
 		usm.PrivParams = pp
-		msgData = encodeBERTLV(asn1OctetString, ct)
+		msgData = ber.EncodeTLV(ber.TagOctetString, ct)
 	}
 
 	reqMsg := encodeSNMPv3Raw(reqID, flags, usm, msgData)
@@ -854,7 +815,7 @@ func runSNMPv3Get(ctx context.Context, env PluginEnv, cfg snmpCheckConfig) (snmp
 		}
 	}
 
-	resp, err := sendSNMPv3Exchange(ctx, conn, buf, reqMsg, reqID, cfg.v3, true)
+	resp, err := sendSNMPv3Exchange(ctx, env, conn, buf, addr, reqMsg, cfg.retries, overallDeadline, hasCtxDeadline, reqID, cfg.v3, true)
 	if err != nil {
 		return snmpResponse{}, err
 	}

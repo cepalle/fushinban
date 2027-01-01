@@ -17,6 +17,7 @@ import (
 
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/outputcodec"
 	"github.com/cepalle/fushinban/internal/store"
 )
 
@@ -515,32 +516,18 @@ func (d *Daemon) materializeBroksForModules(ctx context.Context, broks []domain.
 		}
 	}
 
+	var codec *outputcodec.Codec
+	if codecProvider != nil {
+		codec = codecProvider.OutputCodec()
+	}
+
 	// Pass 2: hydrate each brok using decoded Zstd sidecars or the batched lookup maps.
 	out := make([]domain.Brok, len(broks))
 	for i, b := range broks {
 		cp := b.Clone()
 		if cp.Type == domain.BrokInitialSync {
 			var p domain.InitialSyncPayload
-			if err := json.Unmarshal(cp.Payload, &p); err == nil && (len(p.HostLongSidecars) > 0 || len(p.ServiceLongSidecars) > 0) {
-				if codecProvider != nil && codecProvider.OutputCodec() != nil {
-					codec := codecProvider.OutputCodec()
-					for idx, sc := range p.HostLongSidecars {
-						if idx < len(p.Hosts) && sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 {
-							if plain, derr := codec.Decode(ctx, sc.DictID, sc.Blob); derr == nil {
-								p.Hosts[idx].LongOutput = plain
-							}
-						}
-					}
-					for idx, sc := range p.ServiceLongSidecars {
-						if idx < len(p.Services) && sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 {
-							if plain, derr := codec.Decode(ctx, sc.DictID, sc.Blob); derr == nil {
-								p.Services[idx].LongOutput = plain
-							}
-						}
-					}
-				}
-				p.HostLongSidecars = nil
-				p.ServiceLongSidecars = nil
+			if err := json.Unmarshal(cp.Payload, &p); err == nil && outputcodec.MaterializeInitialSync(ctx, codec, &p) {
 				if raw, merr := json.Marshal(p); merr == nil {
 					cp.Payload = raw
 				}
@@ -556,8 +543,8 @@ func (d *Daemon) materializeBroksForModules(ctx context.Context, broks []domain.
 		var ok bool
 		decodedHost := decodedHosts[i]
 		decodedSvc := decodedSvcs[i]
-		if cp.LongOutputMode == domain.BrokLongOutputZstd && len(cp.LongOutputBlob) > 0 && codecProvider != nil && codecProvider.OutputCodec() != nil {
-			if dec, derr := codecProvider.OutputCodec().Decode(ctx, cp.LongOutputDictID, cp.LongOutputBlob); derr == nil {
+		if cp.LongOutputMode == domain.BrokLongOutputZstd && len(cp.LongOutputBlob) > 0 && codec != nil {
+			if dec, derr := codec.Decode(ctx, cp.LongOutputDictID, cp.LongOutputBlob); derr == nil {
 				plain = dec
 				ok = true
 			}
@@ -581,35 +568,7 @@ func (d *Daemon) materializeBroksForModules(ctx context.Context, broks []domain.
 			}
 		}
 		if ok {
-			switch cp.Type {
-			case domain.BrokHostStatus:
-				if decodedHost == nil {
-					var h domain.HostStatus
-					if err := json.Unmarshal(cp.Payload, &h); err == nil {
-						decodedHost = &h
-					}
-				}
-				if decodedHost != nil {
-					decodedHost.LongOutput = plain
-					if raw, merr := json.Marshal(decodedHost); merr == nil {
-						cp.Payload = raw
-					}
-				}
-			case domain.BrokServiceStatus:
-				if decodedSvc == nil {
-					var s domain.ServiceStatus
-					if err := json.Unmarshal(cp.Payload, &s); err == nil {
-						decodedSvc = &s
-					}
-				}
-				if decodedSvc != nil {
-					decodedSvc.LongOutput = plain
-					if raw, merr := json.Marshal(decodedSvc); merr == nil {
-						cp.Payload = raw
-					}
-				}
-			default:
-			}
+			cp.Payload, _ = outputcodec.PatchStatusLongOutput(cp.Type, cp.Payload, decodedHost, decodedSvc, plain)
 		}
 		cp.LongOutputMode = ""
 		cp.LongOutputDictID = 0

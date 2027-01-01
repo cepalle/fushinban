@@ -461,9 +461,13 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 
 	var mainBuf strings.Builder
 	fmt.Fprintf(&mainBuf, "# Fushinban configuration (auto-migrated from %s)\n", report.SourceFormat)
+	supportedGlobals := config.SupportedGlobalDirectives()
+	// Migrated configs normalize numeric intervals into explicit durations (e.g. 5m, 60s),
+	// so legacy interval_length is intentionally omitted from the generated shinken.cfg.
+	delete(supportedGlobals, "interval_length")
 	var globalKeys []string
 	for k, v := range raw.GlobalSettings {
-		if supportedRuntimeGlobalDirectives[k] && strings.TrimSpace(v) != "" {
+		if supportedGlobals[k] && strings.TrimSpace(v) != "" {
 			globalKeys = append(globalKeys, k)
 		}
 	}
@@ -557,74 +561,6 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 		report.ObjectCounts = valRes.Counts
 	}
 	return report
-}
-
-var supportedRuntimeGlobalDirectives = map[string]bool{
-	"enable_notifications":                        true,
-	"enable_event_handlers":                       true,
-	"enable_flap_detection":                       true,
-	"execute_host_checks":                         true,
-	"execute_service_checks":                      true,
-	"accept_passive_host_checks":                  true,
-	"accept_passive_service_checks":               true,
-	"check_host_freshness":                        true,
-	"check_service_freshness":                     true,
-	"host_freshness_check_interval":               true,
-	"service_freshness_check_interval":            true,
-	"additional_freshness_latency":                true,
-	"process_performance_data":                    true,
-	"obsess_over_hosts":                           true,
-	"obsess_over_services":                        true,
-	"host_check_timeout":                          true,
-	"service_check_timeout":                       true,
-	"service_check_timeout_state":                 true,
-	"notification_timeout":                        true,
-	"event_handler_timeout":                       true,
-	"cached_host_check_horizon":                   true,
-	"host_down_disable_service_checks":            true,
-	"service_skip_check_dependency_status":        true,
-	"service_skip_check_parent_status":            true,
-	"service_skip_check_host_down_status":         true,
-	"host_skip_check_dependency_status":           true,
-	"allow_empty_hostgroup_assignment":            true,
-	"soft_state_dependencies":                     true,
-	"auto_reschedule_checks":                      true,
-	"auto_rescheduling_interval":                  true,
-	"auto_rescheduling_window":                    true,
-	"enable_predictive_host_dependency_checks":    true,
-	"enable_predictive_service_dependency_checks": true,
-	"max_concurrent_checks":                       true,
-	"max_check_result_file_age":                   true,
-	"use_retained_program_state":                  true,
-	"use_retained_scheduling_info":                true,
-	"retained_host_attribute_mask":                true,
-	"retained_service_attribute_mask":             true,
-	"illegal_object_name_chars":                   true,
-	"illegal_macro_output_chars":                  true,
-	"use_regexp_matching":                         true,
-	"use_true_regexp_matching":                    true,
-	"enable_environment_macros":                   true,
-	"keep_unknown_macros":                         true,
-	"use_timezone":                                true,
-	"date_format":                                 true,
-	"admin_email":                                 true,
-	"admin_pager":                                 true,
-	"passive_host_checks_are_soft":                true,
-	"translate_passive_host_checks":               true,
-	"global_host_event_handler":                   true,
-	"global_service_event_handler":                true,
-	"ocsp_command":                                true,
-	"ochp_command":                                true,
-	"log_rotation_method":                         true,
-	"log_notifications":                           true,
-	"log_service_retries":                         true,
-	"log_host_retries":                            true,
-	"log_event_handlers":                          true,
-	"log_initial_states":                          true,
-	"log_external_commands":                       true,
-	"log_passive_checks":                          true,
-	"log_long_plugin_output":                      true,
-	"escape_html_tags":                            true,
 }
 
 func canonicalOutputOrder(buckets map[string][]string) []string {

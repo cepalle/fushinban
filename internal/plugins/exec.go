@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cepalle/fushinban/internal/formername"
+	"github.com/cepalle/fushinban/internal/fsutil"
 )
 
 const (
@@ -360,41 +361,16 @@ func confineToDir(allowedDir, cmdName string) (string, error) {
 		return "", fmt.Errorf("invalid command path %q", cmdName)
 	}
 
-	absDir, err := filepath.Abs(allowedDir)
+	evalDir, rel, err := fsutil.ResolveConfinedPath(allowedDir, cmdName, "command")
 	if err != nil {
-		return "", fmt.Errorf("invalid allowed plugin dir: %w", err)
-	}
-	evalDir, err := filepath.EvalSymlinks(absDir)
-	if err != nil {
-		return "", fmt.Errorf("invalid allowed plugin dir %q: %w", allowedDir, err)
+		if strings.Contains(err.Error(), "escapes allowed root") {
+			return "", fmt.Errorf("command path %q escapes allowed directory", cmdName)
+		}
+		return "", err
 	}
 
-	candidate := cmdName
-	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(absDir, candidate)
-	}
-	absCand, err := filepath.Abs(candidate)
-	if err != nil {
-		return "", fmt.Errorf("invalid command path %q: %w", cmdName, err)
-	}
-	if !isWithinDir(absDir, absCand) && !isWithinDir(evalDir, absCand) {
-		return "", fmt.Errorf("command path %q escapes allowed directory", cmdName)
-	}
-
-	// Fail closed: EvalSymlinks MUST succeed; never fall back to returning absCand.
-	evalCand, err := filepath.EvalSymlinks(absCand)
-	if err != nil {
-		return "", fmt.Errorf("command path %q cannot be resolved inside allowed directory: %w", cmdName, err)
-	}
-	if !isWithinDir(evalDir, evalCand) {
-		return "", fmt.Errorf("command path %q escapes allowed directory via symlink", cmdName)
-	}
-
-	// Kernel-level root confinement check via Go 1.24+ os.OpenRoot.
-	rel, err := filepath.Rel(evalDir, evalCand)
-	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("command path %q escapes allowed directory", cmdName)
-	}
+	// Kernel-level root confinement check via Go 1.24+ os.OpenRoot rejects
+	// symlinks escaping allowedDir and dangling symlinks atomically.
 	root, err := os.OpenRoot(evalDir)
 	if err != nil {
 		return "", fmt.Errorf("open allowed plugin root %q: %w", allowedDir, err)
@@ -409,25 +385,14 @@ func confineToDir(allowedDir, cmdName string) (string, error) {
 		return "", fmt.Errorf("command path %q is not a regular file", cmdName)
 	}
 
-	return evalCand, nil
-}
-
-func isWithinDir(baseDir, targetPath string) bool {
-	b := filepath.Clean(baseDir)
-	t := filepath.Clean(targetPath)
-	if runtime.GOOS == "windows" {
-		b = strings.ToLower(b)
-		t = strings.ToLower(t)
-	}
-	rel, err := filepath.Rel(b, t)
+	// Fail closed: resolve final canonical path and re-verify confinement inside evalDir.
+	evalCand, err := filepath.EvalSymlinks(filepath.Join(evalDir, rel))
 	if err != nil {
-		return false
+		return "", fmt.Errorf("command path %q cannot be resolved inside allowed directory: %w", cmdName, err)
 	}
-	if rel == "." || rel == ".." || filepath.IsAbs(rel) {
-		return false
+	if _, _, err := fsutil.ResolveConfinedPath(evalDir, evalCand, "command"); err != nil {
+		return "", fmt.Errorf("command path %q escapes allowed directory via symlink", cmdName)
 	}
-	if strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return false
-	}
-	return true
+
+	return evalCand, nil
 }

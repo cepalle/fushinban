@@ -7,9 +7,7 @@ import (
 	"context"
 	"crypto/sha1" // #nosec G505 -- OVHcloud API v1 protocol requires SHA-1 request signature
 	"encoding/hex"
-	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"path"
@@ -86,36 +84,32 @@ func ovhTimestamp(ctx context.Context, env PluginEnv, insecure bool, baseURL str
 	}
 
 	sfKey := baseURL + ":" + strconv.FormatBool(insecure)
-	ch := cache.ovhClockSF.DoChan(sfKey, func() (any, error) {
+	ts, err := singleflightDo(ctx, &cache.ovhClockSF, sfKey, func(sfCtx context.Context) (int64, error) {
 		reqNow := env.clockOrReal().Now().UTC()
 		if delta, ok := cache.ovhClocks.get(baseURL, reqNow); ok {
 			return reqNow.Unix() + delta, nil
 		}
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cloudTokenRefreshTimeout)
-		defer cancel()
-		code, _, body, _, err := doCloudRequest(sfCtx, env, insecure, http.MethodGet, baseURL+"/auth/time", map[string]string{
+		code, _, body, _, reqErr := doCloudRequest(sfCtx, env, insecure, http.MethodGet, baseURL+"/auth/time", map[string]string{
 			"Accept": "application/json",
 		}, nil)
-		if err != nil || code != http.StatusOK {
-			return reqNow.Unix(), nil
+		if reqErr != nil {
+			return 0, reqErr
+		}
+		if code != http.StatusOK {
+			return 0, fmt.Errorf("ovh /auth/time HTTP %d", code)
 		}
 		serverUnix, pErr := strconv.ParseInt(strings.TrimSpace(string(body)), 10, 64)
 		if pErr != nil {
-			return reqNow.Unix(), nil
+			return 0, pErr
 		}
 		delta := serverUnix - reqNow.Unix()
 		cache.ovhClocks.set(baseURL, delta, reqNow.Add(ovhClockCacheTTL))
 		return serverUnix, nil
 	})
-	select {
-	case res := <-ch:
-		if ts, ok := res.Val.(int64); ok {
-			return ts
-		}
-		return now.Unix()
-	case <-ctx.Done():
+	if err != nil {
 		return now.Unix()
 	}
+	return ts
 }
 
 func ovhStatusURL(page string) (string, error) {
@@ -126,9 +120,142 @@ func ovhStatusURL(page string) (string, error) {
 	return "https://" + p + ".status-ovhcloud.com/api/v2/summary.json", nil
 }
 
+type ovhCredentials struct {
+	bearer      string
+	appKey      string
+	appSecret   string
+	consumerKey string
+}
+
+func resolveOVHCredentials(bearerFlag, appKeyFlag, appSecretFlag, consumerKeyFlag, endpointFlag string) (ovhCredentials, error) {
+	var (
+		creds   ovhCredentials
+		fromEnv bool
+	)
+	if explicitBearer := strings.TrimSpace(bearerFlag); explicitBearer != "" {
+		creds.bearer = explicitBearer
+	} else {
+		hasExplicitApp := strings.TrimSpace(appKeyFlag) != "" || strings.TrimSpace(appSecretFlag) != "" || strings.TrimSpace(consumerKeyFlag) != ""
+		if !hasExplicitApp {
+			creds.bearer, fromEnv = envFallbackWithSource("", "OVH_BEARER_TOKEN")
+		}
+		if creds.bearer == "" {
+			var akEnv, asEnv, ckEnv bool
+			creds.appKey, akEnv = envFallbackWithSource(appKeyFlag, "OVH_APPLICATION_KEY")
+			creds.appSecret, asEnv = envFallbackWithSource(appSecretFlag, "OVH_APPLICATION_SECRET")
+			creds.consumerKey, ckEnv = envFallbackWithSource(consumerKeyFlag, "OVH_CONSUMER_KEY")
+			fromEnv = akEnv || asEnv || ckEnv
+		}
+	}
+	if creds.bearer == "" && (creds.appKey == "" || creds.appSecret == "" || creds.consumerKey == "") {
+		return ovhCredentials{}, fmt.Errorf("check_ovh requires --app-key/--app-secret/--consumer-key or --bearer-token (or the OVH_* environment variables)")
+	}
+	if err := checkCustomEndpointCredGuard("check_ovh", fromEnv, isCustomOVHEndpoint(endpointFlag), "--endpoint"); err != nil {
+		return ovhCredentials{}, err
+	}
+	return creds, nil
+}
+
+// checkOVHResource checks Public Cloud / VPS resources that return a name, region, and status.
+func checkOVHResource(ctx context.Context, api cloudAPI, baseURL, what, apiPath string, states map[string]int) (int, string) {
+	var out struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Status      string `json:"status"`
+		State       string `json:"state"`
+		Region      string `json:"region"`
+	}
+	elapsedMs, fail := api.getJSON(ctx, what, baseURL+apiPath, &out)
+	if fail != nil {
+		return fail.code, fail.output
+	}
+	name, state := cmp.Or(out.Name, out.Description, path.Base(apiPath)), cmp.Or(out.Status, out.State)
+	sev := stateSeverity(states, state)
+	text := fmt.Sprintf("%s %s status=%s", what, name, state)
+	if out.Region != "" {
+		text += fmt.Sprintf(" (%s)", out.Region)
+	}
+	return probeResultf(sev, timePerf(elapsedMs), "OVH %s - %s", severityWord(sev), text)
+}
+
+func checkOVHMe(ctx context.Context, api cloudAPI, baseURL string) (int, string) {
+	var out struct {
+		Nichandle  string `json:"nichandle"`
+		Subsidiary string `json:"ovhSubsidiary"`
+	}
+	elapsedMs, fail := api.getJSON(ctx, "/me", baseURL+"/me", &out)
+	if fail != nil {
+		return fail.code, fail.output
+	}
+	return probeResultf(0, timePerf(elapsedMs), "OVH OK - /me nichandle=%s subsidiary=%s (%.1fms)", out.Nichandle, out.Subsidiary, elapsedMs)
+}
+
+func checkOVHDedicated(ctx context.Context, api cloudAPI, baseURL, server string) (int, string) {
+	if strings.TrimSpace(server) == "" {
+		return 3, "UNKNOWN - check_ovh --mode dedicated requires --server"
+	}
+	var out struct {
+		Name       string `json:"name"`
+		State      string `json:"state"`
+		PowerState string `json:"powerState"`
+	}
+	elapsedMs, fail := api.getJSON(ctx, "dedicated", baseURL+"/dedicated/server/"+url.PathEscape(server), &out)
+	if fail != nil {
+		return fail.code, fail.output
+	}
+	// The other states are error, hacked and hackedBlocked.
+	sev := 0
+	if !strings.EqualFold(out.State, "ok") || strings.EqualFold(out.PowerState, "poweroff") {
+		sev = 2
+	}
+	text := fmt.Sprintf("dedicated %s state=%s", out.Name, out.State)
+	if out.PowerState != "" {
+		text += " power=" + out.PowerState
+	}
+	return probeResultf(sev, timePerf(elapsedMs), "OVH %s - %s", severityWord(sev), text)
+}
+
+func checkOVHDomain(ctx context.Context, env PluginEnv, api cloudAPI, baseURL, domain, warnRaw, critRaw string) (int, string) {
+	if strings.TrimSpace(domain) == "" {
+		return 3, "UNKNOWN - check_ovh --mode domain requires --domain"
+	}
+	warnDays, err := strconv.ParseFloat(strings.TrimSpace(warnRaw), 64)
+	if err != nil {
+		return probeResultf(3, "", "UNKNOWN - check_ovh -w expects a number of days: %v", err)
+	}
+	critDays, err := strconv.ParseFloat(strings.TrimSpace(critRaw), 64)
+	if err != nil {
+		return probeResultf(3, "", "UNKNOWN - check_ovh -c expects a number of days: %v", err)
+	}
+	var out struct {
+		Status     string `json:"status"`
+		Expiration string `json:"expiration"`
+	}
+	elapsedMs, fail := api.getJSON(ctx, "domain", baseURL+"/domain/"+url.PathEscape(domain)+"/serviceInfos", &out)
+	if fail != nil {
+		return fail.code, fail.output
+	}
+	expTime, err := time.Parse(time.DateOnly, strings.TrimSpace(out.Expiration))
+	if err != nil {
+		expTime, err = time.Parse(time.RFC3339, strings.TrimSpace(out.Expiration))
+	}
+	if err != nil {
+		return probeResultf(3, timePerf(elapsedMs), "OVH UNKNOWN - domain %s unparseable expiration %q", domain, out.Expiration)
+	}
+	daysLeft := expTime.Sub(env.clockOrReal().Now().UTC()).Hours() / 24.0
+	perf := fmt.Sprintf("days_left=%.1f;%.0f;%.0f;0 %s", daysLeft, warnDays, critDays, timePerf(elapsedMs))
+	sev := stateSeverity(ovhDomainStates, out.Status)
+	switch {
+	case daysLeft <= critDays:
+		sev = 2
+	case daysLeft <= warnDays:
+		sev = max(sev, 1)
+	}
+	return probeResultf(sev, perf, "OVH %s - domain %s status=%s expires in %.1f days (%s)", severityWord(sev), domain, out.Status, daysLeft, out.Expiration)
+}
+
 func checkOVH(ctx context.Context, env PluginEnv, args []string) (int, string) {
-	fs := flag.NewFlagSet("check_ovh", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet("check_ovh")
 	mode := fs.String("mode", "status", "status|api|me|instance|dbaas|kube|dedicated|vps|domain")
 	endpointFlag := fs.String("endpoint", "ovh-eu", "ovh-eu|ovh-ca|ovh-us or custom base URL")
 	page := fs.String("page", "public-cloud", "status page for --mode status ("+strings.Join(ovhStatusPages, "|")+")")
@@ -169,167 +296,53 @@ func checkOVH(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		return api.reachable(ctx, baseURL+"/auth/time", "", "")
 	}
 
-	var (
-		bearer, appKey, appSecret, consumerKey string
-		fromEnv                                bool
-	)
-	if explicitBearer := strings.TrimSpace(*bearerFlag); explicitBearer != "" {
-		bearer = explicitBearer
-	} else {
-		hasExplicitApp := strings.TrimSpace(*appKeyFlag) != "" || strings.TrimSpace(*appSecretFlag) != "" || strings.TrimSpace(*consumerKeyFlag) != ""
-		if !hasExplicitApp {
-			bearer, fromEnv = envFallbackWithSource("", "OVH_BEARER_TOKEN")
-		}
-		if bearer == "" {
-			var akEnv, asEnv, ckEnv bool
-			appKey, akEnv = envFallbackWithSource(*appKeyFlag, "OVH_APPLICATION_KEY")
-			appSecret, asEnv = envFallbackWithSource(*appSecretFlag, "OVH_APPLICATION_SECRET")
-			consumerKey, ckEnv = envFallbackWithSource(*consumerKeyFlag, "OVH_CONSUMER_KEY")
-			fromEnv = akEnv || asEnv || ckEnv
-		}
-	}
-	if bearer == "" && (appKey == "" || appSecret == "" || consumerKey == "") {
-		return 3, "UNKNOWN - check_ovh requires --app-key/--app-secret/--consumer-key or --bearer-token (or the OVH_* environment variables)"
-	}
-	if fromEnv && isCustomOVHEndpoint(*endpointFlag) {
-		return 3, "UNKNOWN - check_ovh refuses custom --endpoint when using ambient environment credentials"
+	creds, err := resolveOVHCredentials(*bearerFlag, *appKeyFlag, *appSecretFlag, *consumerKeyFlag, *endpointFlag)
+	if err != nil {
+		return probeResultf(3, "", "UNKNOWN - %v", err)
 	}
 	api.identity = m == "me"
 	api.headers = func(rawURL string) map[string]string {
 		hdrs := map[string]string{"Accept": "application/json"}
-		if bearer != "" {
-			hdrs["Authorization"] = "Bearer " + bearer
+		if creds.bearer != "" {
+			hdrs["Authorization"] = "Bearer " + creds.bearer
 			return hdrs
 		}
 		ts := ovhTimestamp(ctx, env, *insecure, baseURL)
-		hdrs["X-Ovh-Application"] = appKey
-		hdrs["X-Ovh-Consumer"] = consumerKey
+		hdrs["X-Ovh-Application"] = creds.appKey
+		hdrs["X-Ovh-Consumer"] = creds.consumerKey
 		hdrs["X-Ovh-Timestamp"] = strconv.FormatInt(ts, 10)
-		hdrs["X-Ovh-Signature"] = ovhSignature(appSecret, consumerKey, http.MethodGet, rawURL, "", ts)
+		hdrs["X-Ovh-Signature"] = ovhSignature(creds.appSecret, creds.consumerKey, http.MethodGet, rawURL, "", ts)
 		return hdrs
-	}
-
-	// Public Cloud resources share the same answer: a name, a region and a status.
-	resource := func(what, apiPath string, states map[string]int) (int, string) {
-		var out struct {
-			Name        string `json:"name"`
-			Description string `json:"description"`
-			Status      string `json:"status"`
-			State       string `json:"state"`
-			Region      string `json:"region"`
-		}
-		elapsedMs, fail := api.getJSON(ctx, what, baseURL+apiPath, &out)
-		if fail != nil {
-			return fail.code, fail.output
-		}
-		name, state := cmp.Or(out.Name, out.Description, path.Base(apiPath)), cmp.Or(out.Status, out.State)
-		sev := stateSeverity(states, state)
-		text := fmt.Sprintf("%s %s status=%s", what, name, state)
-		if out.Region != "" {
-			text += fmt.Sprintf(" (%s)", out.Region)
-		}
-		return probeResultf(sev, timePerf(elapsedMs), "OVH %s - %s", severityWord(sev), text)
 	}
 
 	switch m {
 	case "me":
-		var out struct {
-			Nichandle  string `json:"nichandle"`
-			Subsidiary string `json:"ovhSubsidiary"`
-		}
-		elapsedMs, fail := api.getJSON(ctx, "/me", baseURL+"/me", &out)
-		if fail != nil {
-			return fail.code, fail.output
-		}
-		return probeResultf(0, timePerf(elapsedMs), "OVH OK - /me nichandle=%s subsidiary=%s (%.1fms)", out.Nichandle, out.Subsidiary, elapsedMs)
-
+		return checkOVHMe(ctx, api, baseURL)
 	case "instance":
 		if strings.TrimSpace(*project) == "" || strings.TrimSpace(*instanceID) == "" {
 			return 3, "UNKNOWN - check_ovh --mode instance requires --project and --instance-id"
 		}
-		return resource("instance", fmt.Sprintf("/cloud/project/%s/instance/%s", url.PathEscape(*project), url.PathEscape(*instanceID)), ovhInstanceStates)
-
+		return checkOVHResource(ctx, api, baseURL, "instance", fmt.Sprintf("/cloud/project/%s/instance/%s", url.PathEscape(*project), url.PathEscape(*instanceID)), ovhInstanceStates)
 	case "dbaas":
 		if strings.TrimSpace(*project) == "" || strings.TrimSpace(*serviceID) == "" {
 			return 3, "UNKNOWN - check_ovh --mode dbaas requires --project and --service-id"
 		}
-		return resource("dbaas", fmt.Sprintf("/cloud/project/%s/database/%s/%s",
+		return checkOVHResource(ctx, api, baseURL, "dbaas", fmt.Sprintf("/cloud/project/%s/database/%s/%s",
 			url.PathEscape(*project), url.PathEscape(*engine), url.PathEscape(*serviceID)), ovhDatabaseStates)
-
 	case "kube":
 		if strings.TrimSpace(*project) == "" || strings.TrimSpace(*clusterID) == "" {
 			return 3, "UNKNOWN - check_ovh --mode kube requires --project and --cluster-id"
 		}
-		return resource("kube", fmt.Sprintf("/cloud/project/%s/kube/%s", url.PathEscape(*project), url.PathEscape(*clusterID)), ovhKubeStates)
-
+		return checkOVHResource(ctx, api, baseURL, "kube", fmt.Sprintf("/cloud/project/%s/kube/%s", url.PathEscape(*project), url.PathEscape(*clusterID)), ovhKubeStates)
 	case "vps":
 		if strings.TrimSpace(*vps) == "" {
 			return 3, "UNKNOWN - check_ovh --mode vps requires --vps"
 		}
-		return resource("vps", "/vps/"+url.PathEscape(*vps), ovhVPSStates)
-
+		return checkOVHResource(ctx, api, baseURL, "vps", "/vps/"+url.PathEscape(*vps), ovhVPSStates)
 	case "dedicated":
-		if strings.TrimSpace(*server) == "" {
-			return 3, "UNKNOWN - check_ovh --mode dedicated requires --server"
-		}
-		var out struct {
-			Name       string `json:"name"`
-			State      string `json:"state"`
-			PowerState string `json:"powerState"`
-		}
-		elapsedMs, fail := api.getJSON(ctx, "dedicated", baseURL+"/dedicated/server/"+url.PathEscape(*server), &out)
-		if fail != nil {
-			return fail.code, fail.output
-		}
-		// The other states are error, hacked and hackedBlocked.
-		sev := 0
-		if !strings.EqualFold(out.State, "ok") || strings.EqualFold(out.PowerState, "poweroff") {
-			sev = 2
-		}
-		text := fmt.Sprintf("dedicated %s state=%s", out.Name, out.State)
-		if out.PowerState != "" {
-			text += " power=" + out.PowerState
-		}
-		return probeResultf(sev, timePerf(elapsedMs), "OVH %s - %s", severityWord(sev), text)
-
+		return checkOVHDedicated(ctx, api, baseURL, *server)
 	case "domain":
-		if strings.TrimSpace(*domain) == "" {
-			return 3, "UNKNOWN - check_ovh --mode domain requires --domain"
-		}
-		warnDays, err := strconv.ParseFloat(strings.TrimSpace(*warnRaw), 64)
-		if err != nil {
-			return probeResultf(3, "", "UNKNOWN - check_ovh -w expects a number of days: %v", err)
-		}
-		critDays, err := strconv.ParseFloat(strings.TrimSpace(*critRaw), 64)
-		if err != nil {
-			return probeResultf(3, "", "UNKNOWN - check_ovh -c expects a number of days: %v", err)
-		}
-		var out struct {
-			Status     string `json:"status"`
-			Expiration string `json:"expiration"`
-		}
-		elapsedMs, fail := api.getJSON(ctx, "domain", baseURL+"/domain/"+url.PathEscape(*domain)+"/serviceInfos", &out)
-		if fail != nil {
-			return fail.code, fail.output
-		}
-		expTime, err := time.Parse(time.DateOnly, strings.TrimSpace(out.Expiration))
-		if err != nil {
-			expTime, err = time.Parse(time.RFC3339, strings.TrimSpace(out.Expiration))
-		}
-		if err != nil {
-			return probeResultf(3, timePerf(elapsedMs), "OVH UNKNOWN - domain %s unparseable expiration %q", *domain, out.Expiration)
-		}
-		daysLeft := expTime.Sub(env.clockOrReal().Now().UTC()).Hours() / 24.0
-		perf := fmt.Sprintf("days_left=%.1f;%.0f;%.0f;0 %s", daysLeft, warnDays, critDays, timePerf(elapsedMs))
-		sev := stateSeverity(ovhDomainStates, out.Status)
-		switch {
-		case daysLeft <= critDays:
-			sev = 2
-		case daysLeft <= warnDays:
-			sev = max(sev, 1)
-		}
-		return probeResultf(sev, perf, "OVH %s - domain %s status=%s expires in %.1f days (%s)", severityWord(sev), *domain, out.Status, daysLeft, out.Expiration)
-
+		return checkOVHDomain(ctx, env, api, baseURL, *domain, *warnRaw, *critRaw)
 	default:
 		return probeResultf(3, "", "UNKNOWN - check_ovh unsupported mode %q (status|api|me|instance|dbaas|kube|dedicated|vps|domain)", *mode)
 	}

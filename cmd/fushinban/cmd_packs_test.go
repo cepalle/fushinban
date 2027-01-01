@@ -4,10 +4,13 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestPacksSearchInfoUninstall(t *testing.T) {
@@ -82,5 +85,29 @@ func TestNewFlagsParse(t *testing.T) {
 	}
 	if !nf.LegacyStaticXORIV {
 		t.Fatal("expected LegacyStaticXORIV=true")
+	}
+}
+
+func TestPacksUninstallMissingReturnsNotFound(t *testing.T) {
+	cfgDir := t.TempDir()
+	var out, errBuf bytes.Buffer
+	err := run([]string{"packs", "uninstall", "--config-dir", cfgDir, "redis"}, &out, &errBuf)
+	if !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected domain.ErrNotFound for missing pack, got %v", err)
+	}
+}
+
+func TestSNMPTrapUsersFileBounded(t *testing.T) {
+	oversized := filepath.Join(t.TempDir(), "snmptrapd.conf")
+	if err := os.WriteFile(oversized, bytes.Repeat([]byte("#\n"), (maxSNMPTrapUsersFileBytes/2)+16), 0o600); err != nil {
+		t.Fatalf("write oversized users file: %v", err)
+	}
+	cfg := &snmpTrapFlags{
+		Addr:      "127.0.0.1:0",
+		UsersFile: oversized,
+	}
+	_, err := cfg.prepare()
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected size-cap error for oversized --snmp-trap-users-file, got %v", err)
 	}
 }

@@ -18,10 +18,14 @@ import (
 	"github.com/cepalle/fushinban/internal/config"
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/formername"
+	"github.com/cepalle/fushinban/internal/fsutil"
 	"github.com/cepalle/fushinban/internal/store"
 )
 
-const keptBackups = 20
+const (
+	keptBackups             = 20
+	maxAgreedStateFileBytes = 16 << 20
+)
 
 // configSync keeps the .cfg files on disk in step with the database, which other Arbiters and
 // the web editor write to. It remembers, across restarts, the version of each file both sides
@@ -42,7 +46,21 @@ type configSync struct {
 
 func newConfigSync(dir, satellitesFile string, excluded canonicalExclusions, load func(string) (*config.CompiledConfig, config.ValidationResult, error), clk clock.Clock, logger *slog.Logger) *configSync {
 	s := &configSync{dir: dir, stateDir: formername.StateDir(dir), satellitesFile: satellitesFile, excluded: excluded, load: load, clk: clk, logger: logger}
-	raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(s.agreedFile()))) // #nosec G304 -- fixed name in the configuration directory
+	var (
+		raw []byte
+		err error
+	)
+	if root, openRootErr := os.OpenRoot(dir); openRootErr == nil {
+		defer func() { _ = root.Close() }()
+		if f, openErr := root.Open(filepath.FromSlash(s.agreedFile())); openErr == nil {
+			raw, err = fsutil.ReadBounded(f, maxAgreedStateFileBytes, s.agreedFile())
+			_ = f.Close()
+		} else {
+			err = openErr
+		}
+	} else {
+		err = openRootErr
+	}
 	if err == nil {
 		err = json.Unmarshal(raw, &s.agreed)
 	}

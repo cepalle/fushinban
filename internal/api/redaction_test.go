@@ -30,3 +30,34 @@ func TestViewersDoNotSeeTheArgumentsOfNotificationCommands(t *testing.T) {
 		t.Errorf("stream: %v", got)
 	}
 }
+
+func TestRedactTreeConsistentAcrossStreamAndConfig(t *testing.T) {
+	sample := func() map[string]any {
+		return map[string]any{
+			"user_macros": map[string]any{"$USER1$": "super-secret-macro"},
+			"args":        []any{"--password", "s3cret-flag-val", "--host", "db01"},
+			"custom_vars": map[string]any{"_TOKEN": "tok-123", "_ENV": "prod"},
+		}
+	}
+	for name, fn := range map[string]func(string, any) any{
+		"stream_viewer":   redactStreamValue,
+		"stream_operator": redactStreamValueForOperator,
+		"config_clone":    redactConfigValue,
+		"config_inplace":  redactConfigValueInPlace,
+	} {
+		out := fn("", sample())
+		raw, err := json.Marshal(out)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", name, err)
+		}
+		text := string(raw)
+		for _, secret := range []string{"super-secret-macro", "s3cret-flag-val", "tok-123"} {
+			if strings.Contains(text, secret) {
+				t.Errorf("%s leaked %q in %s", name, secret, text)
+			}
+		}
+		if !strings.Contains(text, "db01") || !strings.Contains(text, "prod") {
+			t.Errorf("%s over-redacted non-secret values: %s", name, text)
+		}
+	}
+}

@@ -59,9 +59,6 @@ func appendStateHistoryExec(ctx context.Context, execFn execFunc, box *cryptobox
 		return err
 	}
 	_, err = execFn(ctx, sql, args...)
-	if brokSource != nil {
-		return err
-	}
 	return mapPGError(err)
 }
 
@@ -127,20 +124,20 @@ func (s *Store) EachStateChange(ctx context.Context, f store.HistoryFilter, fn f
 	}
 	rows, err := s.pool.Query(ctx, sql+" ORDER BY occurred_at, id", args...)
 	if err != nil {
-		return err
+		return mapPGError(err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		e, err := scanStateHistory(rows)
 		if err != nil {
-			return err
+			return mapPGError(err)
 		}
 		e.Output = s.crypto.DecryptOrPlaceholder(e.Output, "state_history|"+e.HostName+"|"+e.ServiceDesc+"|output")
 		if err := fn(&e); err != nil {
 			return err
 		}
 	}
-	return rows.Err()
+	return mapPGError(rows.Err())
 }
 
 // LastStateChanges implements store.HistoryStore. It looks each object up in the index on
@@ -149,7 +146,7 @@ func (s *Store) LastStateChanges(ctx context.Context, f store.HistoryFilter, bef
 	conds, args := buildStateHistoryWhere(f)
 	args = append(args, before.UTC())
 	conds = append(conds, "host_name = o.host", "service_desc = o.service", fmt.Sprintf("occurred_at < $%d", len(args)))
-	return queryRows(ctx, s.pool, scanStateHistory, `
+	out, err := queryRows(ctx, s.pool, scanStateHistory, `
 		SELECT `+stateHistoryColumns+`
 		FROM (
 			SELECT name AS host, '' AS service FROM host_states
@@ -161,6 +158,7 @@ func (s *Store) LastStateChanges(ctx context.Context, f store.HistoryFilter, bef
 			ORDER BY occurred_at DESC, id DESC LIMIT 1
 		) last
 		ORDER BY host_name, service_desc`, args...)
+	return out, mapPGError(err)
 }
 
 // historyTable reads one of the tables of history, latest entry first.
@@ -177,7 +175,8 @@ func (h historyTable[T]) read(ctx context.Context, q rowQuerier, conds []string,
 		sql += " WHERE " + strings.Join(conds, " AND ")
 	}
 	sql, args = appendLimit(sql+" ORDER BY occurred_at DESC, id DESC", args, limit, offset)
-	return queryRows(ctx, q, h.scan, sql, args...)
+	out, err := queryRows(ctx, q, h.scan, sql, args...)
+	return out, mapPGError(err)
 }
 
 func (h historyTable[T]) list(ctx context.Context, q rowQuerier, f store.HistoryFilter) ([]T, error) {
@@ -266,9 +265,6 @@ func notificationInsertSQLAndArgs(entry store.NotificationLogEntry, brokSource *
 func appendNotificationExec(ctx context.Context, execFn execFunc, entry store.NotificationLogEntry, brokSource *string, epoch, brokSeq int64, itemIdx int) error {
 	sql, args := notificationInsertSQLAndArgs(entry, brokSource, epoch, brokSeq, itemIdx)
 	_, err := execFn(ctx, sql, args...)
-	if brokSource != nil {
-		return err
-	}
 	return mapPGError(err)
 }
 

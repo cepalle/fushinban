@@ -883,64 +883,48 @@ func atomicWriteFile(target string, data []byte, perm os.FileMode) error {
 	return fsutil.WriteFileAtomic(target, data, perm)
 }
 
+type receiverHostRouteTable struct{ d *Daemon }
+
+func (t receiverHostRouteTable) Lookup(hostName string) string {
+	snap := t.d.routes.Load()
+	if snap == nil {
+		return ""
+	}
+	if u, ok := snap.overrides[hostName]; ok {
+		return u
+	}
+	return snap.hostRoutes[hostName]
+}
+
+func (t receiverHostRouteTable) ActiveURLs() []string        { return t.d.activeSchedulerURLs() }
+func (t receiverHostRouteTable) Evict(hostName, url string)  { t.d.evictHostRoute(hostName, url) }
+func (t receiverHostRouteTable) Update(hostName, url string) { t.d.updateHostRoute(hostName, url) }
+
 // SubmitPassive routes a passive check to the Scheduler owning req.HostName.
-// On HTTP 421, 503, or 409, alternate active Schedulers are probed (evicting
-// the stale cached host route on 421) so checks are never silently lost.
+// On retryable routing, epoch, gateway, or transport errors, alternate active Schedulers
+// are probed (evicting the stale cached host route on 421) so checks are never silently lost.
 func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest) error {
-	url, err := d.routeHost(req.HostName)
+	if req.LeaderEpoch == 0 {
+		req.LeaderEpoch = d.leaderEpoch.Load()
+	}
+	attempt := 0
+	err := satellite.RouteToHost(ctx, receiverHostRouteTable{d}, req.HostName, false, func(callCtx context.Context, targetURL string) error {
+		if callCtx.Err() != nil {
+			return callCtx.Err()
+		}
+		sendReq := req
+		if sendReq.SchedulerEpoch == 0 || attempt > 0 {
+			sendReq.SchedulerEpoch = d.schedEpochForURL(targetURL)
+		}
+		attempt++
+		return d.client.SubmitPassive(callCtx, targetURL, sendReq)
+	})
 	if err != nil {
 		d.errors.Add(1)
 		return err
 	}
-	if req.LeaderEpoch == 0 {
-		req.LeaderEpoch = d.leaderEpoch.Load()
-	}
-	if req.SchedulerEpoch == 0 {
-		req.SchedulerEpoch = d.schedEpochForURL(url)
-	}
-	err = d.client.SubmitPassive(ctx, url, req)
-	if err == nil {
-		d.received.Add(1)
-		return nil
-	}
-	if !isRetryableRouteErr(err) || ctx.Err() != nil {
-		d.errors.Add(1)
-		return err
-	}
-
-	if isMisdirectedErr(err) {
-		d.evictHostRoute(req.HostName, url)
-	}
-	lastErr := err
-	var transientErr error
-	if isTransientRouteErr(err) {
-		transientErr = err
-	}
-	for _, alt := range d.activeSchedulerURLs() {
-		if ctx.Err() != nil {
-			break
-		}
-		if alt == "" || alt == url {
-			continue
-		}
-		altReq := req
-		altReq.SchedulerEpoch = d.schedEpochForURL(alt)
-		if altErr := d.client.SubmitPassive(ctx, alt, altReq); altErr == nil {
-			d.updateHostRoute(req.HostName, alt)
-			d.received.Add(1)
-			return nil
-		} else {
-			lastErr = altErr
-			if transientErr == nil && isTransientRouteErr(altErr) {
-				transientErr = altErr
-			}
-		}
-	}
-	d.errors.Add(1)
-	if transientErr != nil {
-		return transientErr
-	}
-	return lastErr
+	d.received.Add(1)
+	return nil
 }
 
 func (d *Daemon) sendCommandWithEpochs(ctx context.Context, targetURL string, cmd domain.ExternalCommand, leaderEpoch, schedEpoch int64) error {
@@ -981,7 +965,7 @@ func (d *Daemon) sendToArbiter(ctx context.Context, cmd domain.ExternalCommand) 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err = d.client.SendCommand(ctx, url, cmd); err == nil || !isRetryableRouteErr(err) || ctx.Err() != nil {
+		if err = d.client.SendCommand(ctx, url, cmd); err == nil || !satellite.IsRetryableRouteErr(err) || ctx.Err() != nil {
 			return err
 		}
 	}
@@ -1022,56 +1006,26 @@ func (d *Daemon) forwardCommand(ctx context.Context, cmd domain.ExternalCommand,
 		return err
 	}
 
-	url, err := d.routeHost(cmd.HostName)
+	attempt := 0
+	err := satellite.RouteToHost(ctx, receiverHostRouteTable{d}, cmd.HostName, false, func(callCtx context.Context, targetURL string) error {
+		if callCtx.Err() != nil {
+			return callCtx.Err()
+		}
+		se := schedEpoch
+		if attempt > 0 {
+			se = 0
+		}
+		attempt++
+		return d.sendCommandWithEpochs(callCtx, targetURL, cmd, leaderEpoch, se)
+	})
 	if err != nil {
 		d.errors.Add(1)
 		return err
 	}
-	err = d.sendCommandWithEpochs(ctx, url, cmd, leaderEpoch, schedEpoch)
-	if err == nil {
-		if cmd.Kind == domain.CmdPassiveCheckResult {
-			d.received.Add(1)
-		}
-		return nil
+	if cmd.Kind == domain.CmdPassiveCheckResult {
+		d.received.Add(1)
 	}
-	if !isRetryableRouteErr(err) || ctx.Err() != nil {
-		d.errors.Add(1)
-		return err
-	}
-
-	if isMisdirectedErr(err) {
-		d.evictHostRoute(cmd.HostName, url)
-	}
-	lastErr := err
-	var transientErr error
-	if isTransientRouteErr(err) {
-		transientErr = err
-	}
-	for _, alt := range d.activeSchedulerURLs() {
-		if ctx.Err() != nil {
-			break
-		}
-		if alt == "" || alt == url {
-			continue
-		}
-		if altErr := d.sendCommandWithEpochs(ctx, alt, cmd, leaderEpoch, 0); altErr == nil {
-			d.updateHostRoute(cmd.HostName, alt)
-			if cmd.Kind == domain.CmdPassiveCheckResult {
-				d.received.Add(1)
-			}
-			return nil
-		} else {
-			lastErr = altErr
-			if transientErr == nil && isTransientRouteErr(altErr) {
-				transientErr = altErr
-			}
-		}
-	}
-	d.errors.Add(1)
-	if transientErr != nil {
-		return transientErr
-	}
-	return lastErr
+	return nil
 }
 
 func (d *Daemon) schedEpochForURL(schedURL string) int64 {
@@ -1159,14 +1113,7 @@ func (d *Daemon) Info() domain.DaemonInfo {
 }
 
 func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
-	info := d.Info()
-	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
-		Info:           info,
-		ConfigHash:     info.ConfigHash,
-		Stats:          info.Stats,
-		LeaderEpoch:    d.leaderEpoch.Load(),
-		SchedulerEpoch: d.schedulerEpoch.Load(),
-	})
+	satellite.WritePing(w, d.Info(), d.leaderEpoch.Load(), d.schedulerEpoch.Load())
 }
 
 func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {

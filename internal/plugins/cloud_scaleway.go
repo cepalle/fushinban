@@ -5,9 +5,7 @@ package plugins
 import (
 	"cmp"
 	"context"
-	"flag"
 	"fmt"
-	"io"
 	"net/url"
 	"strings"
 )
@@ -34,8 +32,7 @@ var (
 )
 
 func checkScaleway(ctx context.Context, env PluginEnv, args []string) (int, string) {
-	fs := flag.NewFlagSet("check_scaleway", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet("check_scaleway")
 	mode := fs.String("mode", "status", "status|api|instance|rdb|kapsule")
 	secretKeyFlag := fs.String("secret-key", "", "Scaleway secret key (env SCW_SECRET_KEY)")
 	zone := fs.String("zone", "fr-par-1", "Scaleway zone")
@@ -64,8 +61,8 @@ func checkScaleway(ctx context.Context, env PluginEnv, args []string) (int, stri
 	if secretKey == "" {
 		return 3, "UNKNOWN - check_scaleway requires --secret-key or SCW_SECRET_KEY"
 	}
-	if fromEnv && custom != "" && !strings.EqualFold(custom, scalewayAPIURL) {
-		return 3, "UNKNOWN - check_scaleway refuses custom --endpoint when using ambient environment credentials"
+	if guardErr := checkCustomEndpointCredGuard("check_scaleway", fromEnv, custom != "" && !strings.EqualFold(custom, scalewayAPIURL), "--endpoint"); guardErr != nil {
+		return probeResultf(3, "", "UNKNOWN - %v", guardErr)
 	}
 	api.headers = func(string) map[string]string {
 		return map[string]string{"X-Auth-Token": secretKey, "Accept": "application/json"}

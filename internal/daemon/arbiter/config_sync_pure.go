@@ -25,10 +25,24 @@ type configSyncPlan struct {
 	unknownLocal []string
 }
 
+// mainFileNames are the names of the main file, the first one found being used.
+var mainFileNames = []string{"shinken.cfg", "nagios.cfg"}
+
+// isMainConfigFile reports whether relPath matches a protected main config file name
+// (shinken.cfg or nagios.cfg), case-insensitively.
+func isMainConfigFile(relPath string) bool {
+	for _, name := range mainFileNames {
+		if strings.EqualFold(relPath, name) {
+			return true
+		}
+	}
+	return false
+}
+
 // isChangedOnDiskOnly reports whether the database still has the version both sides agreed on,
 // or still ignores the file, so that the difference comes from the disk.
 func isChangedOnDiskOnly(file, inDB string, isLocal, isCanonical bool, agreed map[string]string) bool {
-	if agreed == nil || (!isLocal && strings.EqualFold(file, "shinken.cfg")) {
+	if agreed == nil || (!isLocal && isMainConfigFile(file)) {
 		return false
 	}
 	last, synced := agreed[file]
@@ -149,8 +163,8 @@ func validateBatchFileChanges(changes []rpc.ConfigFileChange, excluded canonical
 		if isExcludedCanonicalPath(ch.Path, excluded) {
 			return fmt.Errorf("%w: %s is excluded from canonical config management", errInvalidConfigPath, ch.Path)
 		}
-		if ch.Delete && strings.EqualFold(ch.Path, "shinken.cfg") {
-			return fmt.Errorf("%w: cannot delete shinken.cfg", errInvalidConfigPath)
+		if ch.Delete && isMainConfigFile(ch.Path) {
+			return fmt.Errorf("%w: cannot delete %s", errInvalidConfigPath, ch.Path)
 		}
 		key := ch.Path
 		if caseInsensitive {

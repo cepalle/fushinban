@@ -14,6 +14,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -237,6 +238,53 @@ func TestCheckVMware(t *testing.T) {
 	}
 }
 
+func TestCheckVMware_SingleflightColdLogin(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	gate := make(chan struct{})
+	var logins atomic.Int32
+	fake := &fakeVSphere{objects: map[string]string{
+		"HostSystem": vsphereObject("HostSystem", "host-1", "name", "esx1.lan", "runtime.connectionState", "connected", "runtime.inMaintenanceMode", "false", "summary.overallStatus", "green"),
+	}}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		if m := soapMethod.FindStringSubmatch(body); len(m) == 2 && m[1] == "Login" {
+			if logins.Add(1) == 1 {
+				<-gate
+			}
+		}
+		r.Body = io.NopCloser(strings.NewReader(body))
+		fake.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	r := NewHybridRunner(WithNetPolicy(netguard.Policy{AllowLoopback: true}), WithClock(clock.NewFake(now)))
+	hostname, port := hostPort(t, srv.URL)
+	cmd := fmt.Sprintf("builtin://check_vmware -H %s -p %s -U mon --password p<w -k --mode host", hostname, port)
+
+	var wg sync.WaitGroup
+	errs := make(chan string, 6)
+	for range 6 {
+		wg.Go(func() {
+			res := r.Execute(context.Background(), domain.CheckRequest{CommandLine: cmd})
+			if res.ExitCode != 0 {
+				errs <- fmt.Sprintf("exit=%d out=%q", res.ExitCode, res.Output)
+			}
+		})
+	}
+	// Let goroutines queue on singleflight, then release the single Login call.
+	time.Sleep(50 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Errorf("concurrent check_vmware failed: %s", e)
+	}
+	if got := logins.Load(); got != 1 {
+		t.Fatalf("expected singleflight to coalesce 6 cold logins into 1, got %d", got)
+	}
+}
+
 // TestCheckVMware_Live runs against vcsim, the simulator of the vSphere API published by VMware.
 func TestCheckVMware_Live(t *testing.T) {
 	addr := os.Getenv("FUSHINBAN_TEST_VSPHERE_URL")
@@ -404,7 +452,7 @@ func TestCheckWinRM(t *testing.T) {
 	runInfraCases(t, NewHybridRunner(), "builtin://check_winrm", []infraCase{
 		{"-U a", 3, "requires -H"},
 		{"-H w -U a --auth kerberos", 3, "unsupported --auth"},
-		{"-H 127.0.0.1 -U a", 3, "blocked"},
+		{"-H 127.0.0.1 -U a", 2, "blocked"},
 	})
 }
 

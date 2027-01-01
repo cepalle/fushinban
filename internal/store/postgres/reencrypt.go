@@ -193,9 +193,10 @@ func (s *Store) reencryptColumn(ctx context.Context, c encryptedColumn) (updated
 	read := func(query string, args ...any) ([]encryptedRow, error) {
 		rows, err := s.pool.Query(ctx, query, args...)
 		if err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
-		return pgx.CollectRows(rows, scan)
+		out, err := pgx.CollectRows(rows, scan)
+		return out, mapPGError(err)
 	}
 
 	batch, err := read(first)
@@ -305,7 +306,7 @@ func (s *Store) reencryptRow(ctx context.Context, c encryptedColumn, keyType str
 			c.table, c.column, valueType, c.key, keyType, c.column, valueType), row.key, sealed, row.value)
 	}
 	if err != nil {
-		return false, err
+		return false, mapPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return false, errValueChanged

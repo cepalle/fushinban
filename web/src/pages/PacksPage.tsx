@@ -15,10 +15,11 @@ import {
   Tag,
   X,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, getErrorMessage } from '../api/client';
 import { invalidateAfterConfigChange, queryKeys } from '../api/queryKeys';
 import type { AuthUser, InstallPackResponse, PackManifest } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { ToastBanner } from '../components/ToastBanner';
 
 const categoryStyles: Record<string, string> = {
   web: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300',
@@ -107,7 +108,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       setBanner(res);
       await invalidateAfterConfigChange(qc, { includePacks: true, includeRevisions: false });
     } catch (err) {
-      setInstallError(err instanceof Error ? err.message : `Failed to install pack ${packName}`);
+      setInstallError(getErrorMessage(err, `Failed to install pack ${packName}`));
     } finally {
       setInstallingPack(null);
     }
@@ -166,14 +167,10 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
       )}
 
-      {installError && (
-        <div
-          role="alert"
-          className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300"
-        >
-          {installError}
-        </div>
-      )}
+      <ToastBanner
+        notice={installError ? { kind: 'error', message: installError } : null}
+        onDismiss={() => setInstallError('')}
+      />
 
       {/* Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-3">

@@ -77,17 +77,8 @@ type Daemon struct {
 	replay    replayProgress // only for DrainSpoolOnce
 	startedAt time.Time
 
-	mu             sync.RWMutex
-	active         bool
-	configured     bool
-	configHash     string
-	configGen      uint64
-	schedulers     []rpc.PeerEndpoint
-	leaderEpoch    atomic.Int64
-	schedulerEpoch atomic.Int64
-	flusher        atomic.Pointer[schedulerResultHub]
-	pruneMu        sync.Mutex
-	prunedGen      uint64
+	peers   satellite.PeerState
+	flusher atomic.Pointer[schedulerResultHub]
 
 	executed atomic.Int64
 	inFlight atomic.Int64
@@ -159,13 +150,12 @@ func New(opts Options) (*Daemon, error) {
 }
 
 func (d *Daemon) Handler() http.Handler {
-	mux := http.NewServeMux()
-	arbiterOnly := []string{string(domain.RoleArbiter)}
-
-	rpc.RegisterHealthEndpoints(mux, nil)
-	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
-	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
-	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
+	pingHandler := rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing))
+	configHandler := rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, string(domain.RoleArbiter))(http.HandlerFunc(d.handlePushConfig))
+	mux := satellite.NewWorkerMux(pingHandler.ServeHTTP, configHandler.ServeHTTP, func(m *http.ServeMux) {
+		rpc.RegisterHealthEndpoints(m, nil)
+		m.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
+	})
 	return rpc.RequestIDMiddleware(mux)
 }
 
@@ -179,17 +169,7 @@ type schedulerResultHub struct {
 }
 
 func newSchedulerResultHub(d *Daemon, runCtx, flushCtx context.Context, queueCap int) *schedulerResultHub {
-	d.mu.RLock()
-	configured := d.configured
-	activeURLs := make(map[string]bool, len(d.schedulers))
-	if d.active {
-		for _, s := range d.schedulers {
-			if s.Active {
-				activeURLs[s.BaseURL()] = true
-			}
-		}
-	}
-	d.mu.RUnlock()
+	configured, activeURLs := d.peers.ConfiguredActiveURLs()
 
 	hub := satellite.NewResultHub(satellite.ResultHubConfig[domain.CheckResult]{
 		RunCtx:         runCtx,
@@ -492,11 +472,7 @@ func (d *Daemon) runCheck(execCtx context.Context, req domain.CheckRequest) doma
 }
 
 func (d *Daemon) activePollTargets() []string {
-	d.mu.RLock()
-	active := d.active
-	scheds := append([]rpc.PeerEndpoint(nil), d.schedulers...)
-	d.mu.RUnlock()
-	return satellite.ActivePollTargets(active, scheds, d.opts.Realm)
+	return d.peers.ActivePollTargets(d.opts.Realm)
 }
 
 func (d *Daemon) leaseFrom(ctx context.Context, schedURL string, most int) []job {
@@ -528,8 +504,7 @@ func (d *Daemon) leaseFrom(ctx context.Context, schedURL string, most int) []job
 }
 
 func (d *Daemon) Info() domain.DaemonInfo {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
+	active, configHash := d.peers.Snapshot()
 	execCount := d.executed.Load()
 	var avgMs float64
 	if execCount > 0 {
@@ -542,9 +517,9 @@ func (d *Daemon) Info() domain.DaemonInfo {
 		Realm:         d.opts.Realm,
 		Address:       d.opts.Address,
 		Port:          d.opts.Port,
-		Active:        d.active,
+		Active:        active,
 		Healthy:       true,
-		ConfigHash:    d.configHash,
+		ConfigHash:    configHash,
 		Version:       d.opts.Version,
 		LastHeartbeat: d.clk.Now(),
 		StartedAt:     d.startedAt,
@@ -562,59 +537,22 @@ func (d *Daemon) Info() domain.DaemonInfo {
 }
 
 func (d *Daemon) epochsForSchedulerURL(schedURL string) (leaderEpoch, schedEpoch int64) {
-	leaderEpoch = d.leaderEpoch.Load()
-	d.mu.RLock()
-	leaderEpoch, schedEpoch = satellite.EpochsForSchedulerURL(leaderEpoch, d.schedulers, schedURL)
-	d.mu.RUnlock()
-	return leaderEpoch, schedEpoch
+	return d.peers.EpochsForSchedulerURL(schedURL)
 }
 
 func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
-	info := d.Info()
-	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
-		Info:           info,
-		ConfigHash:     info.ConfigHash,
-		Stats:          info.Stats,
-		LeaderEpoch:    d.leaderEpoch.Load(),
-		SchedulerEpoch: d.schedulerEpoch.Load(),
-	})
+	satellite.WritePing(w, d.Info(), d.peers.LeaderEpoch(), d.peers.SchedulerEpoch())
 }
 
 func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
-	var req rpc.PushConfigRequest
-	if err := rpc.DecodeConfig(w, r, &req); err != nil {
-		satellite.WriteDecodeError(w, err)
-		return
-	}
-	if !d.ApplyConfig(req) {
-		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
-		return
-	}
-	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	satellite.HandlePushConfig(w, r, d.ApplyConfig)
 }
 
 // ApplyConfig applies a pushed or pulled PushConfigRequest with leader-epoch monotonicity.
 func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) bool {
-	maxSchedEpoch, activeURLs := satellite.ExtractActiveSchedulerTargets(req)
-
-	d.mu.Lock()
-	curLeader := d.leaderEpoch.Load()
-	if (curLeader > 0 && req.LeaderEpoch <= 0) || req.LeaderEpoch < curLeader {
-		d.mu.Unlock()
-		return false
-	}
-	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
-	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
-	d.active = req.Active
-	d.configured = true
-	d.configHash = req.ConfigHash
-	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
-	d.configGen++
-	gen := d.configGen
-	hub := d.flusher.Load()
-	d.mu.Unlock()
-	if hub != nil {
-		satellite.PruneIfLatest(&d.pruneMu, &d.prunedGen, gen, hub.prune, activeURLs)
-	}
-	return true
+	return d.peers.ApplyConfig(req, func(activeURLs map[string]bool) {
+		if hub := d.flusher.Load(); hub != nil {
+			hub.prune(activeURLs)
+		}
+	})
 }

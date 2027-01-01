@@ -2,7 +2,8 @@
 
 import type React from 'react';
 import { useMemo, useState } from 'react';
-import { type StateHistoryEntry } from '../../api/types';
+import type { StateHistoryEntry } from '../../api/types';
+import { buildStateHistoryTimeline } from '../../utils/chartGeometry';
 import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
 import { StateBadge, StateTypePill } from '../StateBadge';
 
@@ -11,50 +12,6 @@ interface Props {
   emptyLabel: string;
   history: StateHistoryEntry[];
   maxHeightClass?: string;
-}
-
-interface TimelineSegment {
-  id: number | string;
-  startMs: number;
-  endMs: number;
-  widthPct: number;
-  xPct: number;
-  color: string;
-  stateLabel: string;
-  stateTypeLabel: string;
-  output: string;
-  durationLabel: string;
-}
-
-function segmentColor(state: string): string {
-  switch (state.toUpperCase()) {
-    case 'OK':
-    case 'UP':
-      return '#10b981'; // emerald-500
-    case 'WARNING':
-      return '#f59e0b'; // amber-500
-    case 'CRITICAL':
-    case 'DOWN':
-      return '#f43f5e'; // rose-500
-    case 'UNREACHABLE':
-      return '#f97316'; // orange-500
-    case 'UNKNOWN':
-      return '#8b5cf6'; // violet-500
-    default:
-      return '#64748b'; // slate-500 (PENDING)
-  }
-}
-
-function formatDurationMs(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return '<1s';
-  const totalSec = Math.floor(ms / 1000);
-  if (totalSec < 60) return `${Math.max(1, totalSec)}s`;
-  const days = Math.floor(totalSec / 86_400);
-  const hours = Math.floor((totalSec % 86_400) / 3600);
-  const mins = Math.floor((totalSec % 3600) / 60);
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${mins}m`;
-  return `${mins}m`;
 }
 
 export const StateHistoryCard: React.FC<Props> = ({
@@ -66,49 +23,7 @@ export const StateHistoryCard: React.FC<Props> = ({
   const [dateFormat] = useDateFormat();
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
-  const timeline = useMemo<{ segments: TimelineSegment[]; startMs: number; endMs: number }>(() => {
-    if (history.length === 0) return { segments: [], startMs: 0, endMs: 0 };
-    const sorted = history
-      .map((entry) => ({ entry, ts: new Date(entry.occurred_at).getTime() }))
-      .filter((x) => Number.isFinite(x.ts))
-      .sort((a, b) => a.ts - b.ts);
-    if (sorted.length === 0) return { segments: [], startMs: 0, endMs: 0 };
-
-    const first = sorted[0];
-    const last = sorted[sorted.length - 1];
-    if (!first || !last) return { segments: [], startMs: 0, endMs: 0 };
-
-    const startMs = first.ts;
-    const rawSpan = Math.max(0, last.ts - startMs);
-    const tailPad = rawSpan > 0 ? Math.max(60_000, Math.round(rawSpan * 0.08)) : 60_000;
-    const endMs = last.ts + tailPad;
-    const totalSpan = Math.max(1, endMs - startMs);
-
-    const segments: TimelineSegment[] = sorted.map((item, idx) => {
-      const next = sorted[idx + 1];
-      const segStart = item.ts;
-      const segEnd = next ? next.ts : endMs;
-      const durMs = Math.max(0, segEnd - segStart);
-      const xPct = ((segStart - startMs) / totalSpan) * 100;
-      const widthPct = Math.max(0.5, ((segEnd - segStart) / totalSpan) * 100);
-      const stateLabel = item.entry.state.toUpperCase();
-      return {
-        id: item.entry.id,
-        startMs: segStart,
-        endMs: segEnd,
-        xPct,
-        widthPct: Math.min(100 - xPct, widthPct),
-        color: segmentColor(stateLabel),
-        stateLabel,
-        stateTypeLabel: item.entry.state_type === 1 ? 'HARD' : 'SOFT',
-        output: item.entry.output,
-        durationLabel: formatDurationMs(durMs),
-      };
-    });
-
-    return { segments, startMs, endMs };
-  }, [history]);
-
+  const timeline = useMemo(() => buildStateHistoryTimeline(history), [history]);
   const hovered = hoveredIdx !== null ? timeline.segments[hoveredIdx] : undefined;
 
   return (

@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/netguard"
+	"github.com/cepalle/fushinban/internal/wire/ber"
 )
 
 func TestLot5_VMwareSyncLifecycle_CreateDisappearAndErrorSafety(t *testing.T) {
@@ -196,30 +198,91 @@ func TestLot5_HostAnalyzer_WinRMAndSNMP(t *testing.T) {
 		t.Fatalf("unexpected WinRM analysis: %+v", winRes)
 	}
 
-	// 2. Mock SNMPv2c UDP responder returning Linux sysDescr.
+	// 2. Mock SNMPv2c UDP responder echoing request-id & community and serving multi-OID varbinds.
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = pc.Close() }()
+	var snmpMu sync.Mutex
+	var seenPeers []string
+	var seenReqIDs []int64
+	oidValues := map[string]string{
+		"1.3.6.1.2.1.1.1.0":        "Linux app-edge 6.8.0 Ubuntu",
+		"1.3.6.1.2.1.1.5.0":        "app-edge-sysname",
+		"1.3.6.1.2.1.25.2.3.1.3.1": "/",
+		"1.3.6.1.2.1.2.2.1.2.1":    "eth0",
+	}
 	go func() {
-		buf := make([]byte, 2048)
+		buf := make([]byte, 4096)
 		for {
 			n, addr, rErr := pc.ReadFrom(buf)
 			if rErr != nil || n == 0 {
 				return
 			}
-			// Build minimal SNMPv2c GetResponse with sysDescr OCTET STRING.
-			oidBytes, _ := encodeOID("1.3.6.1.2.1.1.1.0")
-			vb := berWrap(0x30, append(oidBytes, berOctet("Linux app-edge 6.8.0 Ubuntu")...))
-			vbList := berWrap(0x30, vb)
-			pduBody := berInt(42)
-			pduBody = append(pduBody, berInt(0)...)
-			pduBody = append(pduBody, berInt(0)...)
-			pduBody = append(pduBody, vbList...)
-			msgBody := append(berInt(1), berOctet("public")...)
-			msgBody = append(msgBody, berWrap(0xA2, pduBody)...)
-			_, _ = pc.WriteTo(berWrap(0x30, msgBody), addr)
+			msgBody, _, err := ber.ExpectTLV(buf[:n], ber.TagSequence, "msg")
+			if err != nil {
+				continue
+			}
+			_, rest, err := ber.ExpectTLV(msgBody, ber.TagInteger, "ver")
+			if err != nil {
+				continue
+			}
+			commBytes, rest, err := ber.ExpectTLV(rest, ber.TagOctetString, "comm")
+			if err != nil {
+				continue
+			}
+			pduBody, _, err := ber.ExpectTLV(rest, ber.PDUGetRequest, "pdu")
+			if err != nil {
+				continue
+			}
+			reqIDBytes, pduRest, err := ber.ExpectTLV(pduBody, ber.TagInteger, "reqid")
+			if err != nil {
+				continue
+			}
+			reqID, err := ber.DecodeInt(reqIDBytes)
+			if err != nil {
+				continue
+			}
+			_, pduRest, _ = ber.ExpectTLV(pduRest, ber.TagInteger, "err")
+			_, pduRest, _ = ber.ExpectTLV(pduRest, ber.TagInteger, "erridx")
+			vbListBytes, _, err := ber.ExpectTLV(pduRest, ber.TagSequence, "vblist")
+			if err != nil {
+				continue
+			}
+			vbs, err := ber.DecodeVarBindList(vbListBytes, ber.MaxVarBinds)
+			if err != nil {
+				continue
+			}
+			snmpMu.Lock()
+			seenPeers = append(seenPeers, addr.String())
+			seenReqIDs = append(seenReqIDs, reqID)
+			snmpMu.Unlock()
+
+			// First send a stray packet with wrong request-id to verify validation ignores it.
+			var vbOut []byte
+			for _, vb := range vbs {
+				oidB, _ := ber.EncodeOID(vb.OID)
+				var valTLV []byte
+				if s, ok := oidValues[vb.OID]; ok {
+					valTLV = berOctet(s)
+				} else {
+					valTLV = ber.EncodeTLV(ber.TagNoSuchInstance, nil)
+				}
+				vbOut = append(vbOut, ber.EncodeTLV(ber.TagSequence, append(oidB, valTLV...))...)
+			}
+			vbList := ber.EncodeTLV(ber.TagSequence, vbOut)
+			buildResp := func(id int64, comm string) []byte {
+				rb := append(ber.EncodeInt(id), ber.EncodeInt(0)...)
+				rb = append(rb, ber.EncodeInt(0)...)
+				rb = append(rb, vbList...)
+				mb := append(ber.EncodeInt(ber.SNMPVersion2c), berOctet(comm)...)
+				mb = append(mb, ber.EncodeTLV(ber.PDUGetResponse, rb)...)
+				return ber.EncodeTLV(ber.TagSequence, mb)
+			}
+			_, _ = pc.WriteTo(buildResp(reqID+999, string(commBytes)), addr)
+			_, _ = pc.WriteTo(buildResp(reqID, "wrong-comm"), addr)
+			_, _ = pc.WriteTo(buildResp(reqID, string(commBytes)), addr)
 		}
 	}()
 	udpAddr := pc.LocalAddr().(*net.UDPAddr)
@@ -235,5 +298,24 @@ func TestLot5_HostAnalyzer_WinRMAndSNMP(t *testing.T) {
 	}
 	if snmpRes.DetectedOS != "Linux" || !strings.Contains(snmpRes.GeneratedCfg, "pack-linux-host") {
 		t.Fatalf("unexpected SNMP analysis: %+v", snmpRes)
+	}
+	if len(snmpRes.DiscoveredDisks) != 1 || snmpRes.DiscoveredDisks[0] != "/" || len(snmpRes.Interfaces) != 1 || snmpRes.Interfaces[0] != "eth0" {
+		t.Fatalf("expected multi-OID storage/interface discovery, got %+v", snmpRes)
+	}
+	// All SNMP exchanges in one AnalyzeHost call should share one client UDP socket and vary reqID.
+	snmpMu.Lock()
+	peers := append([]string(nil), seenPeers...)
+	reqIDs := append([]int64(nil), seenReqIDs...)
+	snmpMu.Unlock()
+	if len(peers) < 4 {
+		t.Fatalf("expected >=4 SNMP exchanges, got %d", len(peers))
+	}
+	for i := 1; i < len(peers); i++ {
+		if peers[i] != peers[0] {
+			t.Fatalf("expected single reused UDP socket, got peers %v", peers)
+		}
+		if reqIDs[i] == reqIDs[i-1] {
+			t.Fatalf("expected varying SNMP request IDs, got %v", reqIDs)
+		}
 	}
 }

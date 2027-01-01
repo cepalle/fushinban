@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,13 +17,6 @@ import (
 	"github.com/cepalle/fushinban/internal/graph"
 	"github.com/cepalle/fushinban/internal/nagfmt"
 	"github.com/cepalle/fushinban/internal/store"
-)
-
-const (
-	defaultImpactMaxNodes = 500
-	maxImpactMaxNodes     = 1000
-	defaultImpactRadius   = 2
-	maxImpactRadius       = 10
 )
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
@@ -42,246 +34,14 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, topo)
 }
 
-type impactNodeDTO struct {
-	ID                      string `json:"id"`
-	ObjectType              string `json:"object_type"`
-	HostName                string `json:"host_name"`
-	ServiceDesc             string `json:"service_desc,omitempty"`
-	Label                   string `json:"label"`
-	State                   string `json:"state"`
-	IsProblem               bool   `json:"is_problem"`
-	IsImpact                bool   `json:"is_impact"`
-	IsBPRule                bool   `json:"is_bp_rule"`
-	BusinessImpact          int    `json:"business_impact"`
-	EffectiveBusinessImpact int    `json:"effective_business_impact"`
-	Realm                   string `json:"realm"`
-}
-
-type impactEdgeDTO struct {
-	From string `json:"from"`
-	To   string `json:"to"`
-	Kind string `json:"kind"`
-}
-
-func impactEdgeNodeID(obj, host, svc string) string {
-	if obj == "service" {
-		return "service:" + host + "/" + svc
-	}
-	return "host:" + host
-}
-
 func parseImpactGraphParams(r *http.Request) (rootParam string, radius, maxNodes int, errMsg string) {
 	q := r.URL.Query()
-	rootParam = strings.TrimSpace(q.Get("root"))
-
-	radius = defaultImpactRadius
-	if rawR := strings.TrimSpace(q.Get("radius")); rawR != "" {
-		parsed, err := strconv.Atoi(rawR)
-		if err != nil || parsed < 0 {
-			return "", 0, 0, "radius must be a non-negative integer"
-		}
-		if parsed > maxImpactRadius {
-			parsed = maxImpactRadius
-		}
-		radius = parsed
-	}
-
-	maxNodes = defaultImpactMaxNodes
-	if rawMax := strings.TrimSpace(q.Get("max_nodes")); rawMax != "" {
-		parsed, err := strconv.Atoi(rawMax)
-		if err != nil || parsed <= 0 {
-			return "", 0, 0, "max_nodes must be a positive integer"
-		}
-		if parsed > maxImpactMaxNodes {
-			parsed = maxImpactMaxNodes
-		}
-		maxNodes = parsed
-	}
-	return rootParam, radius, maxNodes, ""
-}
-
-func buildImpactNodeDTOs(hosts []domain.HostStatus, services []domain.ServiceStatus) ([]impactNodeDTO, map[string]int) {
-	nodes := make([]impactNodeDTO, 0, len(hosts)+len(services))
-	nodeIndex := make(map[string]int, len(hosts)+len(services))
-	for _, h := range hosts {
-		id := "host:" + h.Name
-		nodeIndex[id] = len(nodes)
-		nodes = append(nodes, impactNodeDTO{
-			ID:                      id,
-			ObjectType:              "host",
-			HostName:                h.Name,
-			Label:                   h.Name,
-			State:                   h.State.String(),
-			IsProblem:               h.IsProblem,
-			IsImpact:                h.IsImpact,
-			BusinessImpact:          int(h.BusinessImpact),
-			EffectiveBusinessImpact: int(h.EffectiveBusinessImpact),
-			Realm:                   h.Realm,
-		})
-	}
-	for _, svc := range services {
-		id := "service:" + svc.HostName + "/" + svc.Description
-		nodeIndex[id] = len(nodes)
-		nodes = append(nodes, impactNodeDTO{
-			ID:                      id,
-			ObjectType:              "service",
-			HostName:                svc.HostName,
-			ServiceDesc:             svc.Description,
-			Label:                   svc.Description,
-			State:                   svc.State.String(),
-			IsProblem:               svc.IsProblem,
-			IsImpact:                svc.IsImpact,
-			IsBPRule:                svc.BPRule != "",
-			BusinessImpact:          int(svc.BusinessImpact),
-			EffectiveBusinessImpact: int(svc.EffectiveBusinessImpact),
-			Realm:                   svc.Realm,
-		})
-	}
-	return nodes, nodeIndex
-}
-
-func buildImpactAdjacency(edges []graph.Edge) map[string][]string {
-	adj := make(map[string][]string, len(edges))
-	for _, e := range edges {
-		from := impactEdgeNodeID(string(e.From.ObjectType), e.From.HostName, e.From.ServiceDesc)
-		to := impactEdgeNodeID(string(e.To.ObjectType), e.To.HostName, e.To.ServiceDesc)
-		adj[from] = append(adj[from], to)
-		adj[to] = append(adj[to], from)
-	}
-	return adj
-}
-
-func filterGraphEdgesByNodes(edges []graph.Edge, kept []impactNodeDTO) []impactEdgeDTO {
-	if len(edges) == 0 || len(kept) == 0 {
-		return []impactEdgeDTO{}
-	}
-	type svcKey struct {
-		host string
-		svc  string
-	}
-	keptHosts := make(map[string]struct{}, len(kept))
-	keptSvcs := make(map[svcKey]struct{})
-	for _, n := range kept {
-		if n.ObjectType == "service" {
-			keptSvcs[svcKey{host: n.HostName, svc: n.ServiceDesc}] = struct{}{}
-		} else {
-			keptHosts[n.HostName] = struct{}{}
-		}
-	}
-	hasNode := func(n graph.GraphNodeID) bool {
-		if string(n.ObjectType) == "service" {
-			_, ok := keptSvcs[svcKey{host: n.HostName, svc: n.ServiceDesc}]
-			return ok
-		}
-		_, ok := keptHosts[n.HostName]
-		return ok
-	}
-	filtered := make([]impactEdgeDTO, 0)
-	for _, e := range edges {
-		if !hasNode(e.From) || !hasNode(e.To) {
-			continue
-		}
-		filtered = append(filtered, impactEdgeDTO{
-			From: impactEdgeNodeID(string(e.From.ObjectType), e.From.HostName, e.From.ServiceDesc),
-			To:   impactEdgeNodeID(string(e.To.ObjectType), e.To.HostName, e.To.ServiceDesc),
-			Kind: e.Kind,
-		})
-	}
-	return filtered
-}
-
-func resolveImpactRootID(rootParam string, nodeIndex map[string]int) (string, bool) {
-	if _, ok := nodeIndex[rootParam]; ok {
-		return rootParam, true
-	}
-	if _, ok := nodeIndex["host:"+rootParam]; ok {
-		return "host:" + rootParam, true
-	}
-	if _, ok := nodeIndex["service:"+rootParam]; ok {
-		return "service:" + rootParam, true
-	}
-	return "", false
-}
-
-func selectRootedImpactSubgraph(
-	rootParam string,
-	radius, maxNodes int,
-	nodes []impactNodeDTO,
-	nodeIndex map[string]int,
-	adj map[string][]string,
-) ([]impactNodeDTO, bool) {
-	rootID, ok := resolveImpactRootID(rootParam, nodeIndex)
-	if !ok {
-		return []impactNodeDTO{}, false
-	}
-	type bfsItem struct {
-		id    string
-		depth int
-	}
-	visited := map[string]bool{rootID: true}
-	queue := []bfsItem{{id: rootID, depth: 0}}
-	kept := make([]impactNodeDTO, 0, min(maxNodes, len(nodes)))
-	truncated := false
-
-	for len(queue) > 0 && len(kept) < maxNodes {
-		cur := queue[0]
-		queue = queue[1:]
-		if idx, exists := nodeIndex[cur.id]; exists {
-			kept = append(kept, nodes[idx])
-		}
-		if cur.depth >= radius {
-			continue
-		}
-		for _, nb := range adj[cur.id] {
-			if visited[nb] {
-				continue
-			}
-			visited[nb] = true
-			if len(kept)+len(queue) >= maxNodes {
-				truncated = true
-				continue
-			}
-			queue = append(queue, bfsItem{id: nb, depth: cur.depth + 1})
-		}
-	}
-	if len(queue) > 0 && len(kept) >= maxNodes {
-		truncated = true
-	}
-	return kept, truncated
-}
-
-func truncateUnrootedImpactGraph(maxNodes int, nodes []impactNodeDTO) []impactNodeDTO {
-	// Prioritize active problems and impacted nodes when truncating large graphs.
-	kept := make([]impactNodeDTO, 0, maxNodes)
-	for _, n := range nodes {
-		if (n.IsProblem || n.IsImpact) && len(kept) < maxNodes {
-			kept = append(kept, n)
-		}
-	}
-	if len(kept) < maxNodes {
-		for _, n := range nodes {
-			if !n.IsProblem && !n.IsImpact && len(kept) < maxNodes {
-				kept = append(kept, n)
-			}
-		}
-	}
-	return kept
+	return parseImpactGraphQueryParams(q.Get("root"), q.Get("radius"), q.Get("max_nodes"))
 }
 
 type impactGraphPayload struct {
 	body       []byte
 	totalNodes int
-}
-
-func impactGraphRoleBucket(role string) string {
-	switch role {
-	case "admin":
-		return "admin"
-	case "operator":
-		return "operator"
-	default:
-		return "viewer"
-	}
 }
 
 func (s *Server) computeImpactGraph(ctx context.Context, reqID, rootParam string, radius, maxNodes int, scope *catalog.Scope) (impactGraphPayload, error) {
@@ -376,23 +136,11 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 		rootParam, strconv.Itoa(radius), strconv.Itoa(maxNodes),
 	}, "\x00")
 	reqID := RequestIDFromContext(r.Context())
-	sfBaseCtx := context.WithoutCancel(r.Context())
-	ch := s.impactGraphSF.DoChan(sfKey, func() (any, error) {
-		sfCtx, cancel := context.WithTimeout(sfBaseCtx, singleflightQueryTimeout)
-		defer cancel()
+	payload, err := doSingleflight(r.Context(), &s.impactGraphSF, sfKey, func(sfCtx context.Context) (impactGraphPayload, error) {
 		return s.computeImpactGraph(sfCtx, reqID, rootParam, radius, maxNodes, scope)
 	})
-
-	var payload impactGraphPayload
-	select {
-	case res := <-ch:
-		if res.Err != nil {
-			s.writeInternalError(w, r, "impact graph query failed", res.Err)
-			return
-		}
-		payload = res.Val.(impactGraphPayload)
-	case <-r.Context().Done():
-		s.writeInternalError(w, r, "impact graph request cancelled", r.Context().Err())
+	if err != nil {
+		s.writeInternalError(w, r, "impact graph query failed", err)
 		return
 	}
 
@@ -418,57 +166,7 @@ func (s *Server) expandRootedSubgraphFromEdges(
 	for _, svc := range services {
 		haveSvc[svc.HostName+"/"+svc.Description] = true
 	}
-	rootID := rootParam
-	if _, ok := adj[rootID]; !ok {
-		switch {
-		case haveHost[rootParam]:
-			rootID = "host:" + rootParam
-		case haveSvc[rootParam]:
-			rootID = "service:" + rootParam
-		case len(adj["host:"+rootParam]) > 0:
-			rootID = "host:" + rootParam
-		case len(adj["service:"+rootParam]) > 0:
-			rootID = "service:" + rootParam
-		}
-	}
-	type bfsItem struct {
-		id    string
-		depth int
-	}
-	visited := map[string]bool{rootID: true}
-	queue := []bfsItem{{id: rootID, depth: 0}}
-	pendingHosts := make(map[string]bool)
-	pendingSvcs := make(map[string]bool)
-	var missingHostNames []string
-	var missingSvcKeys []domain.ServiceKey
-	remaining := maxNodes - (len(hosts) + len(services))
-
-	for len(queue) > 0 && remaining > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if name, ok := strings.CutPrefix(cur.id, "host:"); ok {
-			if !haveHost[name] && !pendingHosts[name] {
-				pendingHosts[name] = true
-				missingHostNames = append(missingHostNames, name)
-				remaining--
-			}
-		} else if rest, ok := strings.CutPrefix(cur.id, "service:"); ok {
-			if host, desc, ok := strings.Cut(rest, "/"); ok && !haveSvc[rest] && !pendingSvcs[rest] {
-				pendingSvcs[rest] = true
-				missingSvcKeys = append(missingSvcKeys, domain.ServiceKey{HostName: host, Description: desc})
-				remaining--
-			}
-		}
-		if cur.depth >= radius || remaining <= 0 {
-			continue
-		}
-		for _, nb := range adj[cur.id] {
-			if !visited[nb] {
-				visited[nb] = true
-				queue = append(queue, bfsItem{id: nb, depth: cur.depth + 1})
-			}
-		}
-	}
+	missingHostNames, missingSvcKeys := planImpactGraphExpansion(rootParam, radius, maxNodes, adj, haveHost, haveSvc)
 
 	if len(missingHostNames) > 0 {
 		fetched, err := s.store.GetHostsByNames(ctx, missingHostNames, true)
@@ -496,16 +194,6 @@ func (s *Server) expandRootedSubgraphFromEdges(
 		}
 	}
 	return hosts, services, nil
-}
-
-func contactNames(c *catalog.Catalog) []string {
-	contacts := c.Contacts()
-	names := make([]string, 0, len(contacts))
-	for i := range contacts {
-		names = append(names, contacts[i].Name)
-	}
-	slices.Sort(names)
-	return names
 }
 
 // configSnapshot caches a compiled Arbiter config snapshot keyed by config hash, as JSON. The
@@ -597,10 +285,7 @@ func (s *Server) getConfigSnapshot(ctx context.Context) (*configSnapshot, error)
 		}
 	}
 
-	ch := s.configSF.DoChan("config:"+configHash, func() (any, error) {
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightQueryTimeout)
-		defer cancel()
-
+	return doSingleflight(ctx, &s.configSF, "config:"+configHash, func(sfCtx context.Context) (*configSnapshot, error) {
 		if configHash != "" {
 			s.configSnapMu.RLock()
 			snap := s.configSnap
@@ -625,16 +310,6 @@ func (s *Server) getConfigSnapshot(ctx context.Context) (*configSnapshot, error)
 		}
 		return snap, nil
 	})
-
-	select {
-	case res := <-ch:
-		if res.Err != nil {
-			return nil, res.Err
-		}
-		return res.Val.(*configSnapshot), nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 }
 
 func (s *Server) handleListConfigContacts(w http.ResponseWriter, r *http.Request) {

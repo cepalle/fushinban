@@ -5,6 +5,8 @@ package collectors
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -13,7 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cepalle/fushinban/internal/fsutil"
 	"github.com/cepalle/fushinban/internal/netguard"
+	"github.com/cepalle/fushinban/internal/wire/ber"
 )
 
 // HostAnalyzeRequest describes a targeted single-host inspection via WinRM or SNMP.
@@ -69,32 +73,30 @@ func AnalyzeHost(ctx context.Context, req HostAnalyzeRequest, client *http.Clien
 			port = 161
 		}
 		comm := firstNonEmpty(req.Community, "public")
-		sysDescr, err := snmpGetString(ctx, policy, addr, port, comm, "1.3.6.1.2.1.1.1.0")
+		sess, err := openSNMPv2Session(ctx, policy, addr, port, comm)
 		if err != nil {
-			return HostAnalysisResult{
-				HostName:           sanitizeCfgIdent(firstNonEmpty(req.HostName, addr)),
-				Address:            addr,
-				Protocol:           proto,
-				DiscoveredDisks:    []string{},
-				DiscoveredServices: []string{},
-				Interfaces:         []string{},
-				SuggestedTemplates: []string{},
-				SuggestedPacks:     []string{},
-			}, fmt.Errorf("SNMPv2c query failed on %s:%d: %w", addr, port, err)
+			return emptyHostAnalysisResult(req.HostName, addr, proto), fmt.Errorf("SNMPv2c query failed on %s:%d: %w", addr, port, err)
+		}
+		defer sess.Close()
+
+		sysDescr, err := sess.getString(ctx, "1.3.6.1.2.1.1.1.0")
+		if err != nil {
+			return emptyHostAnalysisResult(req.HostName, addr, proto), fmt.Errorf("SNMPv2c query failed on %s:%d: %w", addr, port, err)
 		}
 		probe.SysDescr = sysDescr
-		if sysName, err := snmpGetString(ctx, policy, addr, port, comm, "1.3.6.1.2.1.1.5.0"); err == nil && sysName != "" {
+		if sysName, err := sess.getString(ctx, "1.3.6.1.2.1.1.5.0"); err == nil && sysName != "" {
 			probe.SysName = sysName
 		}
-		// Walk a bounded number of hrStorageDescr & ifDescr entries if exposed.
+		// Walk a bounded number of hrStorageDescr & ifDescr entries on the same UDP socket,
+		// preferring multi-OID GET with per-OID fallback for older/strict agents.
+		storageOIDs := make([]string, 0, 8)
+		ifaceOIDs := make([]string, 0, 8)
 		for idx := 1; idx <= 8; idx++ {
-			if d, err := snmpGetString(ctx, policy, addr, port, comm, fmt.Sprintf("1.3.6.1.2.1.25.2.3.1.3.%d", idx)); err == nil && d != "" {
-				probe.StorageDescrs = append(probe.StorageDescrs, d)
-			}
-			if ifn, err := snmpGetString(ctx, policy, addr, port, comm, fmt.Sprintf("1.3.6.1.2.1.2.2.1.2.%d", idx)); err == nil && ifn != "" {
-				probe.Interfaces = append(probe.Interfaces, ifn)
-			}
+			storageOIDs = append(storageOIDs, fmt.Sprintf("1.3.6.1.2.1.25.2.3.1.3.%d", idx))
+			ifaceOIDs = append(ifaceOIDs, fmt.Sprintf("1.3.6.1.2.1.2.2.1.2.%d", idx))
 		}
+		probe.StorageDescrs = sess.getStringsWithFallback(ctx, storageOIDs)
+		probe.Interfaces = sess.getStringsWithFallback(ctx, ifaceOIDs)
 
 	case "winrm":
 		if client == nil {
@@ -105,16 +107,7 @@ func AnalyzeHost(ctx context.Context, req HostAnalyzeRequest, client *http.Clien
 		endpoint := resolveWinRMEndpoint(req)
 		osRows, err := queryWinRMWQL(ctx, client, endpoint, req.Username, req.Password, "SELECT Caption FROM Win32_OperatingSystem")
 		if err != nil {
-			return HostAnalysisResult{
-				HostName:           sanitizeCfgIdent(firstNonEmpty(req.HostName, addr)),
-				Address:            addr,
-				Protocol:           proto,
-				DiscoveredDisks:    []string{},
-				DiscoveredServices: []string{},
-				Interfaces:         []string{},
-				SuggestedTemplates: []string{},
-				SuggestedPacks:     []string{},
-			}, fmt.Errorf("winrm os query failed: %w", err)
+			return emptyHostAnalysisResult(req.HostName, addr, proto), fmt.Errorf("winrm os query failed: %w", err)
 		}
 		if len(osRows) > 0 && osRows[0]["Caption"] != "" {
 			probe.OSCaption = osRows[0]["Caption"]
@@ -135,16 +128,7 @@ func AnalyzeHost(ctx context.Context, req HostAnalyzeRequest, client *http.Clien
 		}
 
 	default:
-		return HostAnalysisResult{
-			HostName:           sanitizeCfgIdent(firstNonEmpty(req.HostName, addr)),
-			Address:            addr,
-			Protocol:           proto,
-			DiscoveredDisks:    []string{},
-			DiscoveredServices: []string{},
-			Interfaces:         []string{},
-			SuggestedTemplates: []string{},
-			SuggestedPacks:     []string{},
-		}, fmt.Errorf("unsupported host analyzer protocol %q (use snmp or winrm)", proto)
+		return emptyHostAnalysisResult(req.HostName, addr, proto), fmt.Errorf("unsupported host analyzer protocol %q (use snmp or winrm)", proto)
 	}
 
 	return buildHostAnalysisResult(probe), nil
@@ -166,23 +150,36 @@ func queryWinRMWQL(ctx context.Context, client *http.Client, endpoint, user, pas
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxCollectorErrorSnippetBytes)) //nolint:errcheck // best-effort drain before returning HTTP status error
+		return nil, fmt.Errorf("winrm HTTP %d", resp.StatusCode)
+	}
+	body, err := fsutil.ReadBounded(resp.Body, 4<<20, "winrm response")
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("winrm HTTP %d", resp.StatusCode)
 	}
 	return parseWinRMItemsXML(body), nil
 }
 
-// Lightweight SNMPv2c UDP GET for a single string OID (e.g. sysDescr 1.3.6.1.2.1.1.1.0),
-// validating the target IP/resolved host against policy via netguard.SafeDialer.
-func snmpGetString(ctx context.Context, policy netguard.Policy, host string, port int, community, oid string) (string, error) {
-	pkt, err := buildSNMPv2GetPacket(community, oid, 42)
-	if err != nil {
-		return "", err
+type snmpv2Session struct {
+	conn      net.Conn
+	community string
+	nextReqID int32
+}
+
+func randomSNMPReqID() int32 {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 1
 	}
+	id := int32(binary.BigEndian.Uint32(b[:]) & 0x7fffffff)
+	if id <= 0 {
+		return 1
+	}
+	return id
+}
+
+func openSNMPv2Session(ctx context.Context, policy netguard.Policy, host string, port int, community string) (*snmpv2Session, error) {
 	pol := policy
 	if pol.DialTimeout <= 0 || pol.DialTimeout > 1500*time.Millisecond {
 		pol.DialTimeout = 1500 * time.Millisecond
@@ -190,28 +187,120 @@ func snmpGetString(ctx context.Context, policy netguard.Policy, host string, por
 	sd := netguard.NewSafeDialer(pol)
 	conn, err := sd.DialContext(ctx, "udp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	defer func() { _ = conn.Close() }()
+	return &snmpv2Session{
+		conn:      conn,
+		community: community,
+		nextReqID: randomSNMPReqID(),
+	}, nil
+}
+
+func (s *snmpv2Session) Close() {
+	if s != nil && s.conn != nil {
+		_ = s.conn.Close()
+	}
+}
+
+func (s *snmpv2Session) allocReqID() int32 {
+	id := s.nextReqID
+	if id <= 0 || id == 0x7fffffff {
+		s.nextReqID = 1
+	} else {
+		s.nextReqID = id + 1
+	}
+	return id
+}
+
+func (s *snmpv2Session) getMulti(ctx context.Context, oids []string) (map[string]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	reqID := s.allocReqID()
+	pkt, err := ber.EncodeSNMPGetRequestMulti(ber.SNMPVersion2c, s.community, reqID, oids)
+	if err != nil {
+		return nil, err
+	}
 	deadline := time.Now().Add(2 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	_ = conn.SetDeadline(deadline)
-	if _, err := conn.Write(pkt); err != nil {
-		return "", err
-	}
-	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if err != nil || n == 0 {
-		if err == nil {
-			err = io.ErrUnexpectedEOF
+	_ = s.conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = s.conn.SetDeadline(time.Now()) })
+	defer stop()
+
+	if _, err := s.conn.Write(pkt); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
+		return nil, err
+	}
+	buf := make([]byte, 8192)
+	for {
+		n, err := s.conn.Read(buf)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, err
+		}
+		if n == 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		vals, matched, vErr := validateSNMPv2StringResponse(buf[:n], s.community, reqID)
+		if !matched {
+			continue
+		}
+		if vErr != nil {
+			return nil, vErr
+		}
+		return vals, nil
+	}
+}
+
+func (s *snmpv2Session) getString(ctx context.Context, oid string) (string, error) {
+	vals, err := s.getMulti(ctx, []string{oid})
+	if err != nil {
 		return "", err
 	}
-	val, ok := parseSNMPv2FirstString(buf[:n])
-	if !ok {
-		return "", fmt.Errorf("unexpected SNMPv2c response")
+	key := strings.TrimPrefix(oid, ".")
+	if v, ok := vals[key]; ok {
+		return v, nil
 	}
-	return val, nil
+	return "", fmt.Errorf("unexpected SNMPv2c response: OID %s missing or non-string", oid)
+}
+
+func (s *snmpv2Session) getStringsWithFallback(ctx context.Context, oids []string) []string {
+	if len(oids) == 0 {
+		return nil
+	}
+	var out []string
+	if vals, err := s.getMulti(ctx, oids); err == nil {
+		for _, oid := range oids {
+			if v := vals[strings.TrimPrefix(oid, ".")]; v != "" {
+				out = append(out, v)
+			}
+		}
+		return out
+	}
+	for _, oid := range oids {
+		if ctx.Err() != nil {
+			break
+		}
+		if v, err := s.getString(ctx, oid); err == nil && v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// Lightweight SNMPv2c UDP GET for a single string OID (e.g. sysDescr 1.3.6.1.2.1.1.1.0),
+// validating the target IP/resolved host against policy via netguard.SafeDialer.
+func snmpGetString(ctx context.Context, policy netguard.Policy, host string, port int, community, oid string) (string, error) {
+	sess, err := openSNMPv2Session(ctx, policy, host, port, community)
+	if err != nil {
+		return "", err
+	}
+	defer sess.Close()
+	return sess.getString(ctx, oid)
 }

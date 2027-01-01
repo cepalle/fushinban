@@ -4,10 +4,8 @@ package memory
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/cepalle/fushinban/internal/store"
@@ -64,12 +62,9 @@ func (s *Store) SaveSavedView(ctx context.Context, v store.SavedView) (*store.Sa
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
-	v.ID = strings.TrimSpace(v.ID)
-	v.Name = strings.TrimSpace(v.Name)
-	v.Kind = strings.TrimSpace(v.Kind)
-	v.Owner = strings.TrimSpace(v.Owner)
-	if v.ID == "" || v.Name == "" || v.Owner == "" || !store.ValidateSavedViewKind(v.Kind) {
-		return nil, fmt.Errorf("%w: saved view requires id, name, owner, and valid kind", store.ErrValidation)
+	v, err := store.ValidateSavedView(v)
+	if err != nil {
+		return nil, err
 	}
 	s.opsMu.Lock()
 	defer s.opsMu.Unlock()

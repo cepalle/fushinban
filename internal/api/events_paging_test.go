@@ -82,3 +82,39 @@ func TestEventConsole_PagesLoseNothing(t *testing.T) {
 		}
 	}
 }
+
+func TestEventConsole_TimeRangeValidationAndRelativeFrom(t *testing.T) {
+	st := memory.New()
+	defer st.Close()
+	fixedNow := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	srv := NewServer(Options{Broker: &stubEnterpriseBroker{}, Store: st, JWTSecret: "0123456789abcdef0123456789abcdef"})
+	srv.nowFunc = func() time.Time { return fixedNow }
+	defer srv.Close()
+
+	admin, err := st.CreateUser(t.Context(), store.User{Username: "admin", Role: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := srv.Auth().IssueToken(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// to < from must return 400 invalid_time_range.
+	reqBad := httptest.NewRequest(http.MethodGet, "/api/v1/events?from=2026-06-15T11:00:00Z&to=2026-06-15T10:00:00Z", nil)
+	reqBad.Header.Set("Authorization", "Bearer "+token)
+	wBad := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wBad, reqBad)
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for to < from, got %d: %s", wBad.Code, wBad.Body.String())
+	}
+
+	// Relative 'from' is anchored to 'to' (so from=1h&to=2h queries [now-3h, now-2h] without failing to < from).
+	reqRel := httptest.NewRequest(http.MethodGet, "/api/v1/events?from=1h&to=2h", nil)
+	reqRel.Header.Set("Authorization", "Bearer "+token)
+	wRel := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wRel, reqRel)
+	if wRel.Code != http.StatusOK {
+		t.Fatalf("expected 200 for from=1h&to=2h (from relative to to), got %d: %s", wRel.Code, wRel.Body.String())
+	}
+}

@@ -71,28 +71,8 @@ func (d *Daemon) RunDueCollectorsOnce(ctx context.Context, now time.Time, reg *c
 	if len(parsed.Sources) == 0 {
 		return nil
 	}
-	if reg == nil {
-		reg = collectors.NewDefaultRegistry(d.opts.DiscoveryPolicy)
-		defer reg.Close()
-	}
 
-	// The whole configuration, or nothing: a source would propose the hosts of a file that could not
-	// be read a second time.
-	entries, err := d.ListConfigFiles(ctx)
-	if err != nil {
-		return fmt.Errorf("list configuration files: %w", err)
-	}
-	files := make(map[string]string, len(entries))
-	for _, f := range entries {
-		ef, gErr := d.GetConfigFile(ctx, f.Path)
-		if gErr != nil {
-			return fmt.Errorf("read configuration file %s: %w", f.Path, gErr)
-		}
-		if ef != nil {
-			files[f.Path] = ef.Content
-		}
-	}
-
+	// Check which sources are due FIRST before fetching any config files from Arbiter.
 	lastCompleted := make(map[string]time.Time, len(parsed.Sources))
 	for _, src := range parsed.Sources {
 		if !src.Enabled {
@@ -102,8 +82,28 @@ func (d *Daemon) RunDueCollectorsOnce(ctx context.Context, now time.Time, reg *c
 			lastCompleted[src.Name] = prevRuns[0].CompletedAt
 		}
 	}
+	due := selectDueCollectorSources(parsed.Sources, lastCompleted, now)
+	if len(due) == 0 {
+		return nil
+	}
 
-	for _, src := range selectDueCollectorSources(parsed.Sources, lastCompleted, now) {
+	if reg == nil {
+		reg = collectors.NewDefaultRegistry(d.opts.DiscoveryPolicy)
+		defer reg.Close()
+	}
+
+	// The whole configuration, or nothing: a source would propose the hosts of a file that could not
+	// be read a second time. Fetch all config files in one bulk RPC (with graceful fallback).
+	entries, err := d.ListConfigFilesWithContent(ctx)
+	if err != nil {
+		return fmt.Errorf("list configuration files: %w", err)
+	}
+	files := make(map[string]string, len(entries))
+	for _, f := range entries {
+		files[f.Path] = f.Content
+	}
+
+	for _, src := range due {
 		col, fErr := reg.For(src.SourceType)
 		if fErr != nil {
 			continue

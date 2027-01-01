@@ -50,6 +50,97 @@ func prepareOperations(p *domain.InitialSyncPayload) error {
 	return nil
 }
 
+func (s *Store) prepareInitialSyncPreps(ctx context.Context, p domain.InitialSyncPayload) (hostPreps, svcPreps []preparedOutput, err error) {
+	hostPreps = make([]preparedOutput, len(p.Hosts))
+	hasHSC := len(p.HostLongSidecars) == len(p.Hosts)
+	for i, h := range p.Hosts {
+		if !hasHSC || p.HostLongSidecars[i].Mode == "" {
+			hostPreps[i] = s.prepareHostOutput(h)
+			continue
+		}
+		sc := p.HostLongSidecars[i]
+		if sc.Mode != domain.BrokLongOutputZstd {
+			return nil, nil, fmt.Errorf("%w: unsupported host initial sync sidecar mode %q for %s", store.ErrValidation, sc.Mode, h.Name)
+		}
+		if err := s.validateSidecar(ctx, outputcodec.FamilyKeyForRealm(h.Realm, string(domain.ObjectHost), h.CheckCommand, ""), sc.DictID, sc.Blob); err != nil {
+			return nil, nil, err
+		}
+		hostPreps[i] = s.prepareHostOutputWithSidecar(h, false, sc.SHA256, sc.DictID, sc.Blob)
+	}
+	svcPreps = make([]preparedOutput, len(p.Services))
+	hasSSC := len(p.ServiceLongSidecars) == len(p.Services)
+	for i, svc := range p.Services {
+		if !hasSSC || p.ServiceLongSidecars[i].Mode == "" {
+			svcPreps[i] = s.prepareServiceOutput(svc)
+			continue
+		}
+		sc := p.ServiceLongSidecars[i]
+		if sc.Mode != domain.BrokLongOutputZstd {
+			return nil, nil, fmt.Errorf("%w: unsupported service initial sync sidecar mode %q for %s/%s", store.ErrValidation, sc.Mode, svc.HostName, svc.Description)
+		}
+		if err := s.validateSidecar(ctx, outputcodec.FamilyKeyForRealm(svc.Realm, string(domain.ObjectService), svc.CheckCommand, svc.Description), sc.DictID, sc.Blob); err != nil {
+			return nil, nil, err
+		}
+		svcPreps[i] = s.prepareServiceOutputWithSidecar(svc, false, sc.SHA256, sc.DictID, sc.Blob)
+	}
+	return hostPreps, svcPreps, nil
+}
+
+func (s *Store) decodeLongOutputSidecar(
+	ctx context.Context,
+	b domain.Brok,
+	familyKey string,
+	longOut *string,
+	preparePlain func() preparedOutput,
+	prepareSidecar func(unchanged bool, sha string, dictID int32, blob []byte) preparedOutput,
+) (prep preparedOutput, trainFamily, trainPlain string, err error) {
+	switch b.LongOutputMode {
+	case "":
+		prep = preparePlain()
+		if *longOut != "" && len(*longOut) >= outputcodec.MinCompressBytes && s.outputCodec != nil && s.outputCodec.NeedsSample(familyKey) {
+			trainFamily = familyKey
+			trainPlain = *longOut
+		}
+		return prep, trainFamily, trainPlain, nil
+	case domain.BrokLongOutputZstd:
+		if s.outputCodec == nil {
+			return preparedOutput{}, "", "", errors.New("output codec not initialized")
+		}
+		if err := s.validateSidecar(ctx, familyKey, b.LongOutputDictID, b.LongOutputBlob); err != nil {
+			return preparedOutput{}, "", "", err
+		}
+		sha := b.LongOutputSHA256
+		dictID := b.LongOutputDictID
+		blob := b.LongOutputBlob
+		if dictID == 0 && (sha == "" || s.outputCodec.NeedsSample(familyKey) || s.outputCodec.ActiveDictID(familyKey) > 0) {
+			plain, err := s.outputCodec.Decode(ctx, 0, blob)
+			if err != nil {
+				return preparedOutput{}, "", "", fmt.Errorf("%w: decode standalone zstd long_output: %w", store.ErrValidation, err)
+			}
+			if sha == "" {
+				sha = outputcodec.SHA256Hex(plain)
+			}
+			trainFamily = familyKey
+			trainPlain = plain
+			if s.outputCodec.ActiveDictID(familyKey) > 0 {
+				if reID, reBlob, ok := s.outputCodec.Encode(familyKey, plain); ok && reID > 0 {
+					dictID = reID
+					blob = reBlob
+				}
+			}
+		}
+		return prepareSidecar(false, sha, dictID, blob), trainFamily, trainPlain, nil
+	case domain.BrokLongOutputUnchanged:
+		if b.LongOutputSHA256 == "" {
+			return preparedOutput{}, "", "", fmt.Errorf("%w: unchanged long_output missing sha256", store.ErrValidation)
+		}
+		*longOut = ""
+		return prepareSidecar(true, b.LongOutputSHA256, 0, nil), "", "", nil
+	default:
+		return preparedOutput{}, "", "", fmt.Errorf("%w: unsupported long_output_mode %q", store.ErrValidation, b.LongOutputMode)
+	}
+}
+
 func (s *Store) ApplyInitialSync(ctx context.Context, p domain.InitialSyncPayload) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
@@ -81,45 +172,9 @@ func (s *Store) ApplyInitialSync(ctx context.Context, p domain.InitialSyncPayloa
 	}
 
 	for attempt := range 2 {
-		hostPreps := make([]preparedOutput, len(p.Hosts))
-		hasHSC := len(p.HostLongSidecars) == len(p.Hosts)
-		for i, h := range p.Hosts {
-			if hasHSC {
-				sc := p.HostLongSidecars[i]
-				switch sc.Mode {
-				case "":
-					hostPreps[i] = s.prepareHostOutput(h)
-				case domain.BrokLongOutputZstd:
-					if err := s.validateSidecar(ctx, outputcodec.FamilyKeyForRealm(h.Realm, string(domain.ObjectHost), h.CheckCommand, ""), sc.DictID, sc.Blob); err != nil {
-						return err
-					}
-					hostPreps[i] = s.prepareHostOutputWithSidecar(h, false, sc.SHA256, sc.DictID, sc.Blob)
-				default:
-					return fmt.Errorf("%w: unsupported host initial sync sidecar mode %q for %s", store.ErrValidation, sc.Mode, h.Name)
-				}
-			} else {
-				hostPreps[i] = s.prepareHostOutput(h)
-			}
-		}
-		svcPreps := make([]preparedOutput, len(p.Services))
-		hasSSC := len(p.ServiceLongSidecars) == len(p.Services)
-		for i, svc := range p.Services {
-			if hasSSC {
-				sc := p.ServiceLongSidecars[i]
-				switch sc.Mode {
-				case "":
-					svcPreps[i] = s.prepareServiceOutput(svc)
-				case domain.BrokLongOutputZstd:
-					if err := s.validateSidecar(ctx, outputcodec.FamilyKeyForRealm(svc.Realm, string(domain.ObjectService), svc.CheckCommand, svc.Description), sc.DictID, sc.Blob); err != nil {
-						return err
-					}
-					svcPreps[i] = s.prepareServiceOutputWithSidecar(svc, false, sc.SHA256, sc.DictID, sc.Blob)
-				default:
-					return fmt.Errorf("%w: unsupported service initial sync sidecar mode %q for %s/%s", store.ErrValidation, sc.Mode, svc.HostName, svc.Description)
-				}
-			} else {
-				svcPreps[i] = s.prepareServiceOutput(svc)
-			}
+		hostPreps, svcPreps, err := s.prepareInitialSyncPreps(ctx, p)
+		if err != nil {
+			return err
 		}
 
 		// Canonical lock order: stateMu -> dictMu -> opsMu.
@@ -145,7 +200,7 @@ func (s *Store) ApplyInitialSync(ctx context.Context, p domain.InitialSyncPayloa
 			return fmt.Errorf("%w: dictionary %d pruned", store.ErrLongOutputDesync, missing[0])
 		}
 		s.opsMu.Lock()
-		err := s.applyInitialSyncWithPrepsLocked(p, hostPreps, svcPreps, 0, 0)
+		err = s.applyInitialSyncWithPrepsLocked(p, hostPreps, svcPreps, 0, 0)
 		s.opsMu.Unlock()
 		s.dictMu.RUnlock()
 		s.stateMu.Unlock()
@@ -605,47 +660,9 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 		if err := prepareOperations(&d.initialSync); err != nil {
 			return d, err
 		}
-		d.initHostPreps = make([]preparedOutput, len(d.initialSync.Hosts))
-		hasHSC := len(d.initialSync.HostLongSidecars) == len(d.initialSync.Hosts)
-		for i, h := range d.initialSync.Hosts {
-			if hasHSC {
-				sc := d.initialSync.HostLongSidecars[i]
-				switch sc.Mode {
-				case "":
-					d.initHostPreps[i] = s.prepareHostOutput(h)
-				case domain.BrokLongOutputZstd:
-					if err := s.validateSidecar(ctx, outputcodec.FamilyKeyForRealm(h.Realm, string(domain.ObjectHost), h.CheckCommand, ""), sc.DictID, sc.Blob); err != nil {
-						return d, err
-					}
-					d.initHostPreps[i] = s.prepareHostOutputWithSidecar(h, false, sc.SHA256, sc.DictID, sc.Blob)
-				default:
-					return d, fmt.Errorf("%w: unsupported initial sync host sidecar mode %q", store.ErrValidation, sc.Mode)
-				}
-			} else {
-				d.initHostPreps[i] = s.prepareHostOutput(h)
-			}
-		}
-		d.initSvcPreps = make([]preparedOutput, len(d.initialSync.Services))
-		hasSSC := len(d.initialSync.ServiceLongSidecars) == len(d.initialSync.Services)
-		for i, svc := range d.initialSync.Services {
-			if hasSSC {
-				sc := d.initialSync.ServiceLongSidecars[i]
-				switch sc.Mode {
-				case "":
-					d.initSvcPreps[i] = s.prepareServiceOutput(svc)
-				case domain.BrokLongOutputZstd:
-					if err := s.validateSidecar(ctx, outputcodec.FamilyKeyForRealm(svc.Realm, string(domain.ObjectService), svc.CheckCommand, svc.Description), sc.DictID, sc.Blob); err != nil {
-						return d, err
-					}
-					d.initSvcPreps[i] = s.prepareServiceOutputWithSidecar(svc, false, sc.SHA256, sc.DictID, sc.Blob)
-				default:
-					return d, fmt.Errorf("%w: unsupported initial sync service sidecar mode %q", store.ErrValidation, sc.Mode)
-				}
-			} else {
-				d.initSvcPreps[i] = s.prepareServiceOutput(svc)
-			}
-		}
-		return d, nil
+		var err error
+		d.initHostPreps, d.initSvcPreps, err = s.prepareInitialSyncPreps(ctx, d.initialSync)
+		return d, err
 	case domain.BrokContactDowntime:
 		if err := json.Unmarshal(b.Payload, &d.contactDT); err != nil {
 			return d, err
@@ -662,49 +679,15 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 			return d, err
 		}
 		familyKey := outputcodec.FamilyKeyForRealm(d.host.Realm, string(domain.ObjectHost), d.host.CheckCommand, "")
-		switch b.LongOutputMode {
-		case "":
-			d.hostPrep = s.prepareHostOutput(d.host)
-			if d.host.LongOutput != "" && len(d.host.LongOutput) >= outputcodec.MinCompressBytes && s.outputCodec != nil && s.outputCodec.NeedsSample(familyKey) {
-				d.trainFamily = familyKey
-				d.trainPlain = d.host.LongOutput
-			}
-		case domain.BrokLongOutputZstd:
-			if s.outputCodec == nil {
-				return d, errors.New("output codec not initialized")
-			}
-			if err := s.validateSidecar(ctx, familyKey, b.LongOutputDictID, b.LongOutputBlob); err != nil {
-				return d, err
-			}
-			sha := b.LongOutputSHA256
-			if b.LongOutputDictID == 0 && (sha == "" || s.outputCodec.NeedsSample(familyKey) || s.outputCodec.ActiveDictID(familyKey) > 0) {
-				plain, err := s.outputCodec.Decode(ctx, 0, b.LongOutputBlob)
-				if err != nil {
-					return d, fmt.Errorf("%w: decode standalone zstd long_output: %w", store.ErrValidation, err)
-				}
-				if sha == "" {
-					sha = outputcodec.SHA256Hex(plain)
-				}
-				d.trainFamily = familyKey
-				d.trainPlain = plain
-				if s.outputCodec.ActiveDictID(familyKey) > 0 {
-					if reID, reBlob, ok := s.outputCodec.Encode(familyKey, plain); ok && reID > 0 {
-						d.hostPrep = s.prepareHostOutputWithSidecar(d.host, false, sha, reID, reBlob)
-						return d, nil
-					}
-				}
-			}
-			d.hostPrep = s.prepareHostOutputWithSidecar(d.host, false, sha, b.LongOutputDictID, b.LongOutputBlob)
-		case domain.BrokLongOutputUnchanged:
-			if b.LongOutputSHA256 == "" {
-				return d, fmt.Errorf("%w: unchanged long_output missing sha256", store.ErrValidation)
-			}
-			d.host.LongOutput = ""
-			d.hostPrep = s.prepareHostOutputWithSidecar(d.host, true, b.LongOutputSHA256, 0, nil)
-		default:
-			return d, fmt.Errorf("%w: unsupported long_output_mode %q", store.ErrValidation, b.LongOutputMode)
-		}
-		return d, nil
+		var err error
+		d.hostPrep, d.trainFamily, d.trainPlain, err = s.decodeLongOutputSidecar(
+			ctx, b, familyKey, &d.host.LongOutput,
+			func() preparedOutput { return s.prepareHostOutput(d.host) },
+			func(unchanged bool, sha string, dictID int32, blob []byte) preparedOutput {
+				return s.prepareHostOutputWithSidecar(d.host, unchanged, sha, dictID, blob)
+			},
+		)
+		return d, err
 	case domain.BrokServiceStatus:
 		if err := json.Unmarshal(b.Payload, &d.service); err != nil {
 			return d, err
@@ -713,49 +696,15 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 			return d, err
 		}
 		familyKey := outputcodec.FamilyKeyForRealm(d.service.Realm, string(domain.ObjectService), d.service.CheckCommand, d.service.Description)
-		switch b.LongOutputMode {
-		case "":
-			d.svcPrep = s.prepareServiceOutput(d.service)
-			if d.service.LongOutput != "" && len(d.service.LongOutput) >= outputcodec.MinCompressBytes && s.outputCodec != nil && s.outputCodec.NeedsSample(familyKey) {
-				d.trainFamily = familyKey
-				d.trainPlain = d.service.LongOutput
-			}
-		case domain.BrokLongOutputZstd:
-			if s.outputCodec == nil {
-				return d, errors.New("output codec not initialized")
-			}
-			if err := s.validateSidecar(ctx, familyKey, b.LongOutputDictID, b.LongOutputBlob); err != nil {
-				return d, err
-			}
-			sha := b.LongOutputSHA256
-			if b.LongOutputDictID == 0 && (sha == "" || s.outputCodec.NeedsSample(familyKey) || s.outputCodec.ActiveDictID(familyKey) > 0) {
-				plain, err := s.outputCodec.Decode(ctx, 0, b.LongOutputBlob)
-				if err != nil {
-					return d, fmt.Errorf("%w: decode standalone zstd long_output: %w", store.ErrValidation, err)
-				}
-				if sha == "" {
-					sha = outputcodec.SHA256Hex(plain)
-				}
-				d.trainFamily = familyKey
-				d.trainPlain = plain
-				if s.outputCodec.ActiveDictID(familyKey) > 0 {
-					if reID, reBlob, ok := s.outputCodec.Encode(familyKey, plain); ok && reID > 0 {
-						d.svcPrep = s.prepareServiceOutputWithSidecar(d.service, false, sha, reID, reBlob)
-						return d, nil
-					}
-				}
-			}
-			d.svcPrep = s.prepareServiceOutputWithSidecar(d.service, false, sha, b.LongOutputDictID, b.LongOutputBlob)
-		case domain.BrokLongOutputUnchanged:
-			if b.LongOutputSHA256 == "" {
-				return d, fmt.Errorf("%w: unchanged long_output missing sha256", store.ErrValidation)
-			}
-			d.service.LongOutput = ""
-			d.svcPrep = s.prepareServiceOutputWithSidecar(d.service, true, b.LongOutputSHA256, 0, nil)
-		default:
-			return d, fmt.Errorf("%w: unsupported long_output_mode %q", store.ErrValidation, b.LongOutputMode)
-		}
-		return d, nil
+		var err error
+		d.svcPrep, d.trainFamily, d.trainPlain, err = s.decodeLongOutputSidecar(
+			ctx, b, familyKey, &d.service.LongOutput,
+			func() preparedOutput { return s.prepareServiceOutput(d.service) },
+			func(unchanged bool, sha string, dictID int32, blob []byte) preparedOutput {
+				return s.prepareServiceOutputWithSidecar(d.service, unchanged, sha, dictID, blob)
+			},
+		)
+		return d, err
 	case domain.BrokStateHistory:
 		return d, json.Unmarshal(b.Payload, &d.history)
 	case domain.BrokPerfdata:
@@ -766,7 +715,7 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 			if d.perfdata.Points[i].Time.IsZero() && !b.Timestamp.IsZero() {
 				d.perfdata.Points[i].Time = b.Timestamp
 			}
-			if err := validatePerfdataPoint(d.perfdata.Points[i]); err != nil {
+			if err := store.ValidatePerfdataPoint(d.perfdata.Points[i]); err != nil {
 				return d, err
 			}
 		}

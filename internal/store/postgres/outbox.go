@@ -53,7 +53,7 @@ func (s *Store) TakeOverAlerts(ctx context.Context, owner domain.AlertOwner, kno
 	// Hosts are locked in name order, like in lockHostTermsTx, so the two never deadlock.
 	names := sortedUnique(slices.Collect(maps.Keys(known)))
 	out := domain.AlertTakeover{Terms: make(map[string]int64, len(names))}
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			INSERT INTO alert_owners (host_name, owner_id, leader_epoch, scheduler_epoch, updated_at)
 			SELECT h.name, $2, $3, $4, NOW()
@@ -103,7 +103,7 @@ func (s *Store) TakeOverAlerts(ctx context.Context, owner domain.AlertOwner, kno
 		return err
 	})
 	if err != nil {
-		return domain.AlertTakeover{}, mapPGError(err)
+		return domain.AlertTakeover{}, err
 	}
 	return out, nil
 }
@@ -252,7 +252,7 @@ func (s *Store) EnqueueOutbox(ctx context.Context, ownerID string, entry store.O
 	if err := queueOutboxInsert(batch, entry); err != nil {
 		return err
 	}
-	return mapPGError(pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return s.inTx(ctx, func(tx pgx.Tx) error {
 		terms, err := lockHostTermsTx(ctx, tx, ownerID, []store.OutboxEntry{entry})
 		if err != nil {
 			return err
@@ -261,7 +261,7 @@ func (s *Store) EnqueueOutbox(ctx context.Context, ownerID string, entry store.O
 			return store.ErrNotOwner
 		}
 		return tx.SendBatch(ctx, batch).Close()
-	}))
+	})
 }
 
 func (s *Store) ClaimOutboxDispatch(ctx context.Context, ownerID string, entries []store.OutboxEntry) (domain.OutboxClaims, error) {
@@ -270,7 +270,7 @@ func (s *Store) ClaimOutboxDispatch(ctx context.Context, ownerID string, entries
 	}
 	now := time.Now().UTC()
 	var claims domain.OutboxClaims
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
 		terms, err := lockHostTermsTx(ctx, tx, ownerID, entries)
 		if err != nil {
 			return err
@@ -319,7 +319,7 @@ func (s *Store) ClaimOutboxDispatch(ctx context.Context, ownerID string, entries
 		return err
 	})
 	if err != nil {
-		return domain.OutboxClaims{}, mapPGError(err)
+		return domain.OutboxClaims{}, err
 	}
 	return claims, nil
 }
@@ -368,11 +368,12 @@ const pendingOutboxSQL = `
 `
 
 func (s *Store) LoadPendingOutboxForHosts(ctx context.Context, hostNames []string, limit int) ([]store.OutboxEntry, error) {
-	return queryOutbox(ctx, s.pool, pendingOutboxSQL, hostNames, clampOutboxLimit(limit))
+	out, err := queryOutbox(ctx, s.pool, pendingOutboxSQL, hostNames, clampOutboxLimit(limit))
+	return out, mapPGError(err)
 }
 
 func (s *Store) ExpireForeignDispatches(ctx context.Context, ownerID string, hostNames []string, olderThan time.Duration) ([]store.OutboxEntry, error) {
-	return queryOutbox(ctx, s.pool, `
+	out, err := queryOutbox(ctx, s.pool, `
 		UPDATE notification_outbox
 		SET status = 'unconfirmed', last_error = $4, updated_at = NOW()
 		WHERE status = 'dispatched' AND dispatched_by <> $2
@@ -380,6 +381,7 @@ func (s *Store) ExpireForeignDispatches(ctx context.Context, ownerID string, hos
 		  AND dispatched_at <= NOW() - $3::interval
 		RETURNING `+outboxColumns+`
 	`, hostNames, ownerID, olderThan, store.OutboxOwnerLostReason)
+	return out, mapPGError(err)
 }
 
 type outboxQuerier interface {

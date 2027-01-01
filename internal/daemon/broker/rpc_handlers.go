@@ -37,17 +37,10 @@ func (d *Daemon) Handler() http.Handler {
 }
 
 func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
-	info := d.Info()
 	d.mu.RLock()
 	maxSchedEpoch := d.maxSchedulerEpochLocked()
 	d.mu.RUnlock()
-	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
-		Info:           info,
-		ConfigHash:     info.ConfigHash,
-		Stats:          info.Stats,
-		LeaderEpoch:    d.leaderEpoch.Load(),
-		SchedulerEpoch: maxSchedEpoch,
-	})
+	satellite.WritePing(w, d.Info(), d.leaderEpoch.Load(), maxSchedEpoch)
 }
 
 func rejectStaleEpoch(w http.ResponseWriter, curLeader, reqLeader, curSched, reqSched int64) bool {
@@ -139,7 +132,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 func (d *Daemon) handleRetention(w http.ResponseWriter, r *http.Request) {
 	var req rpc.RetentionRequest
 	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeBodyLimit()); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		satellite.WriteDecodeError(w, err)
 		return
 	}
 	var curSchedEpoch int64

@@ -131,38 +131,35 @@ func (s *Store) EnsureMinFencingEpochs(ctx context.Context, minLeaderEpoch, minS
 	if minLeaderEpoch <= 0 && minSchedulerEpoch <= 0 {
 		return nil
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return mapPGError(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if minLeaderEpoch > 0 {
-		for _, key := range []string{"arbiter:leader", "__copy_epoch_floor__"} {
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO ha_leases (lease_key, holder, epoch, expires_at, updated_at)
-				VALUES ($1, 'db-copy', $2, NOW() - INTERVAL '1 second', NOW())
-				ON CONFLICT (lease_key) DO UPDATE SET
-					epoch = GREATEST(ha_leases.epoch, EXCLUDED.epoch),
-					updated_at = NOW()
-				WHERE ha_leases.epoch < EXCLUDED.epoch
-			`, key, minLeaderEpoch); err != nil {
-				return mapPGError(err)
+	return s.inTx(ctx, func(tx pgx.Tx) error {
+		if minLeaderEpoch > 0 {
+			for _, key := range []string{"arbiter:leader", "__copy_epoch_floor__"} {
+				if _, err := tx.Exec(ctx, `
+					INSERT INTO ha_leases (lease_key, holder, epoch, expires_at, updated_at)
+					VALUES ($1, 'db-copy', $2, NOW() - INTERVAL '1 second', NOW())
+					ON CONFLICT (lease_key) DO UPDATE SET
+						epoch = GREATEST(ha_leases.epoch, EXCLUDED.epoch),
+						updated_at = NOW()
+					WHERE ha_leases.epoch < EXCLUDED.epoch
+				`, key, minLeaderEpoch); err != nil {
+					return err
+				}
 			}
 		}
-	}
-	if minSchedulerEpoch > 0 {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO brok_cursors (scheduler_name, scheduler_epoch, last_seq, updated_at)
-			VALUES ('__copy_epoch_floor__', $1, 0, NOW())
-			ON CONFLICT (scheduler_name) DO UPDATE SET
-				scheduler_epoch = GREATEST(brok_cursors.scheduler_epoch, EXCLUDED.scheduler_epoch),
-				updated_at = NOW()
-			WHERE brok_cursors.scheduler_epoch < EXCLUDED.scheduler_epoch
-		`, minSchedulerEpoch); err != nil {
-			return mapPGError(err)
+		if minSchedulerEpoch > 0 {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO brok_cursors (scheduler_name, scheduler_epoch, last_seq, updated_at)
+				VALUES ('__copy_epoch_floor__', $1, 0, NOW())
+				ON CONFLICT (scheduler_name) DO UPDATE SET
+					scheduler_epoch = GREATEST(brok_cursors.scheduler_epoch, EXCLUDED.scheduler_epoch),
+					updated_at = NOW()
+				WHERE brok_cursors.scheduler_epoch < EXCLUDED.scheduler_epoch
+			`, minSchedulerEpoch); err != nil {
+				return err
+			}
 		}
-	}
-	return mapPGError(tx.Commit(ctx))
+		return nil
+	})
 }
 
 // --- BrokCursorStore ---
@@ -187,13 +184,14 @@ func (s *Store) SaveBrokCursor(ctx context.Context, cursor store.BrokCursor) err
 	if strings.TrimSpace(cursor.SchedulerName) == "" {
 		return store.ErrValidation
 	}
-	updated := cursor.UpdatedAt
-	if updated.IsZero() {
-		updated = time.Now().UTC()
+	var updated *time.Time
+	if !cursor.UpdatedAt.IsZero() {
+		t := cursor.UpdatedAt.UTC()
+		updated = &t
 	}
 	tag, err := s.pool.Exec(ctx, `
 		INSERT INTO brok_cursors (scheduler_name, scheduler_epoch, last_seq, updated_at)
-		VALUES ($1, $2, $3, $4)
+		VALUES ($1, $2, $3, COALESCE($4::timestamptz, NOW()))
 		ON CONFLICT (scheduler_name) DO UPDATE SET
 			scheduler_epoch = EXCLUDED.scheduler_epoch,
 			last_seq = CASE
@@ -225,14 +223,14 @@ func (s *Store) ListCanonicalConfigFiles(ctx context.Context) ([]store.Canonical
 		ORDER BY path ASC
 	`)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	defer rows.Close()
 	var out []store.CanonicalConfigFile
 	for rows.Next() {
 		var f store.CanonicalConfigFile
 		if err := rows.Scan(&f.Path, &f.Content, &f.SHA256, &f.Version, &f.UpdatedBy, &f.UpdatedAt); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		dec, err := s.crypto.DecryptWithAAD(f.Content, canonicalContentAAD(f.Path))
 		if err != nil {
@@ -241,7 +239,7 @@ func (s *Store) ListCanonicalConfigFiles(ctx context.Context) ([]store.Canonical
 		f.Content = dec
 		out = append(out, f)
 	}
-	return out, rows.Err()
+	return out, mapPGError(rows.Err())
 }
 
 func (s *Store) GetCanonicalConfigFile(ctx context.Context, path string) (*store.CanonicalConfigFile, error) {
@@ -256,7 +254,7 @@ func (s *Store) GetCanonicalConfigFile(ctx context.Context, path string) (*store
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	dec, err := s.crypto.DecryptWithAAD(f.Content, canonicalContentAAD(f.Path))
 	if err != nil {
@@ -286,56 +284,54 @@ func (s *Store) PutCanonicalConfigFileFenced(ctx context.Context, file store.Can
 	if err != nil {
 		return nil, err
 	}
-	updatedAt := file.UpdatedAt
-	if updatedAt.IsZero() {
-		updatedAt = time.Now().UTC()
-	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if leaseKey != "" {
-		if err := verifyLeaseForShareTx(ctx, tx, leaseKey, leaderEpoch); err != nil {
-			return nil, err
-		}
+	var updatedAt *time.Time
+	if !file.UpdatedAt.IsZero() {
+		t := file.UpdatedAt.UTC()
+		updatedAt = &t
 	}
 
 	var out store.CanonicalConfigFile
-	if expectedSHA256 != "" {
-		err = tx.QueryRow(ctx, `
-			UPDATE canonical_config_files
-			SET content = $2,
-			    sha256 = $3,
-			    version = version + 1,
-			    updated_by = $4,
-			    updated_at = $5,
-			    leader_epoch = $7
-			WHERE path = $1 AND sha256 = $6 AND (leader_epoch <= $7 OR leader_epoch = 0)
-			RETURNING path, content, sha256, version, updated_by, updated_at
-		`, pg(path), encContent, sum, pg(file.UpdatedBy), updatedAt, expectedSHA256, leaderEpoch).Scan(
-			&out.Path, &out.Content, &out.SHA256, &out.Version, &out.UpdatedBy, &out.UpdatedAt,
-		)
-		if errors.Is(err, pgx.ErrNoRows) {
-			var actualEpoch int64
-			qErr := tx.QueryRow(ctx,
-				"SELECT leader_epoch FROM canonical_config_files WHERE path = $1",
-				pg(path),
-			).Scan(&actualEpoch)
-			if qErr != nil && !errors.Is(qErr, pgx.ErrNoRows) {
-				return nil, qErr
+	err = s.inTx(ctx, func(tx pgx.Tx) error {
+		if leaseKey != "" {
+			if err := verifyLeaseForShareTx(ctx, tx, leaseKey, leaderEpoch); err != nil {
+				return err
 			}
-			if qErr == nil && actualEpoch > 0 && actualEpoch > leaderEpoch {
-				return nil, store.ErrStaleEpoch
-			}
-			return nil, store.ErrConflict
 		}
-	} else {
-		err = tx.QueryRow(ctx, `
+
+		if expectedSHA256 != "" {
+			err := tx.QueryRow(ctx, `
+				UPDATE canonical_config_files
+				SET content = $2,
+				    sha256 = $3,
+				    version = version + 1,
+				    updated_by = $4,
+				    updated_at = COALESCE($5::timestamptz, NOW()),
+				    leader_epoch = $7
+				WHERE path = $1 AND sha256 = $6 AND (leader_epoch <= $7 OR leader_epoch = 0)
+				RETURNING path, content, sha256, version, updated_by, updated_at
+			`, pg(path), encContent, sum, pg(file.UpdatedBy), updatedAt, expectedSHA256, leaderEpoch).Scan(
+				&out.Path, &out.Content, &out.SHA256, &out.Version, &out.UpdatedBy, &out.UpdatedAt,
+			)
+			if errors.Is(err, pgx.ErrNoRows) {
+				var actualEpoch int64
+				qErr := tx.QueryRow(ctx,
+					"SELECT leader_epoch FROM canonical_config_files WHERE path = $1",
+					pg(path),
+				).Scan(&actualEpoch)
+				if qErr != nil && !errors.Is(qErr, pgx.ErrNoRows) {
+					return qErr
+				}
+				if qErr == nil && actualEpoch > 0 && actualEpoch > leaderEpoch {
+					return store.ErrStaleEpoch
+				}
+				return store.ErrConflict
+			}
+			return err
+		}
+
+		err := tx.QueryRow(ctx, `
 			INSERT INTO canonical_config_files (path, content, sha256, version, updated_by, updated_at, leader_epoch)
-			VALUES ($1, $2, $3, 1, $4, $5, $6)
+			VALUES ($1, $2, $3, 1, $4, COALESCE($5::timestamptz, NOW()), $6)
 			ON CONFLICT (path) DO UPDATE SET
 				content = EXCLUDED.content,
 				sha256 = EXCLUDED.sha256,
@@ -349,14 +345,12 @@ func (s *Store) PutCanonicalConfigFileFenced(ctx context.Context, file store.Can
 			&out.Path, &out.Content, &out.SHA256, &out.Version, &out.UpdatedBy, &out.UpdatedAt,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, store.ErrStaleEpoch
+			return store.ErrStaleEpoch
 		}
-	}
+		return err
+	})
 	if err != nil {
-		return nil, mapPGError(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, mapPGError(err)
+		return nil, err
 	}
 	out.Content = content
 	return &out, nil
@@ -368,59 +362,55 @@ func (s *Store) DeleteCanonicalConfigFile(ctx context.Context, path string) erro
 
 func (s *Store) DeleteCanonicalConfigFileFenced(ctx context.Context, path, expectedSHA256, leaseKey string, leaderEpoch int64) error {
 	p := textenc.SanitizeUTF8(strings.TrimSpace(path))
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if leaseKey != "" {
-		if err := verifyLeaseForShareTx(ctx, tx, leaseKey, leaderEpoch); err != nil {
-			return err
-		}
-	}
-
-	if expectedSHA256 != "" {
-		var (
-			actualSHA   string
-			actualEpoch int64
-		)
-		err := tx.QueryRow(ctx, "SELECT sha256, leader_epoch FROM canonical_config_files WHERE path = $1 FOR UPDATE", p).Scan(&actualSHA, &actualEpoch)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return store.ErrNotFound
+	return s.inTx(ctx, func(tx pgx.Tx) error {
+		if leaseKey != "" {
+			if err := verifyLeaseForShareTx(ctx, tx, leaseKey, leaderEpoch); err != nil {
+				return err
 			}
+		}
+
+		if expectedSHA256 != "" {
+			var (
+				actualSHA   string
+				actualEpoch int64
+			)
+			err := tx.QueryRow(ctx, "SELECT sha256, leader_epoch FROM canonical_config_files WHERE path = $1 FOR UPDATE", p).Scan(&actualSHA, &actualEpoch)
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return store.ErrNotFound
+				}
+				return err
+			}
+			if actualEpoch > 0 && actualEpoch > leaderEpoch {
+				return store.ErrStaleEpoch
+			}
+			if actualSHA != expectedSHA256 {
+				return store.ErrConflict
+			}
+		}
+
+		tag, err := tx.Exec(ctx,
+			"DELETE FROM canonical_config_files WHERE path = $1 AND (leader_epoch <= $2 OR leader_epoch = 0)",
+			p, leaderEpoch,
+		)
+		if err != nil {
 			return err
 		}
-		if actualEpoch > 0 && actualEpoch > leaderEpoch {
-			return store.ErrStaleEpoch
+		if tag.RowsAffected() == 0 {
+			if expectedSHA256 != "" {
+				return store.ErrStaleEpoch
+			}
+			var exists bool
+			if qErr := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM canonical_config_files WHERE path = $1)", p).Scan(&exists); qErr != nil {
+				return qErr
+			}
+			if exists {
+				return store.ErrStaleEpoch
+			}
+			return store.ErrNotFound
 		}
-		if actualSHA != expectedSHA256 {
-			return store.ErrConflict
-		}
-	}
-
-	tag, err := tx.Exec(ctx,
-		"DELETE FROM canonical_config_files WHERE path = $1 AND (leader_epoch <= $2 OR leader_epoch = 0)",
-		p, leaderEpoch,
-	)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		if expectedSHA256 != "" {
-			return store.ErrStaleEpoch
-		}
-		var exists bool
-		if qErr := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM canonical_config_files WHERE path = $1)", p).Scan(&exists); qErr != nil {
-			return qErr
-		}
-		if exists {
-			return store.ErrStaleEpoch
-		}
-		return store.ErrNotFound
-	}
-	return mapPGError(tx.Commit(ctx))
+		return nil
+	})
 }
 
 // SeedCanonicalConfigFiles atomically seeds canonical_config_files only when the table is
@@ -430,208 +420,197 @@ func (s *Store) SeedCanonicalConfigFiles(ctx context.Context, files []store.Cano
 		return false, nil
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	seeded := false
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", canonicalSeedAdvisoryLockID); err != nil {
+			return err
+		}
 
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", canonicalSeedAdvisoryLockID); err != nil {
-		return false, err
-	}
+		var exists bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM canonical_config_files LIMIT 1)").Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
 
-	var exists bool
-	if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM canonical_config_files LIMIT 1)").Scan(&exists); err != nil {
-		return false, err
-	}
-	if exists {
-		return false, nil
-	}
+		sorted := make([]store.CanonicalConfigFile, len(files))
+		copy(sorted, files)
+		sort.SliceStable(sorted, func(i, j int) bool { return strings.TrimSpace(sorted[i].Path) < strings.TrimSpace(sorted[j].Path) })
 
-	sorted := make([]store.CanonicalConfigFile, len(files))
-	copy(sorted, files)
-	sort.SliceStable(sorted, func(i, j int) bool { return strings.TrimSpace(sorted[i].Path) < strings.TrimSpace(sorted[j].Path) })
-
-	pg := textenc.SanitizeUTF8
-	now := time.Now().UTC()
-	batch := &pgx.Batch{}
-	inserted := 0
-	for _, f := range sorted {
-		p := strings.TrimSpace(f.Path)
-		if p == "" {
-			return false, store.ErrValidation
+		pg := textenc.SanitizeUTF8
+		batch := &pgx.Batch{}
+		inserted := 0
+		for _, f := range sorted {
+			p := strings.TrimSpace(f.Path)
+			if p == "" {
+				return store.ErrValidation
+			}
+			content := pg(f.Content)
+			sum := f.SHA256
+			if sum == "" {
+				h := sha256.Sum256([]byte(content))
+				sum = hex.EncodeToString(h[:])
+			}
+			encContent, err := s.crypto.EncryptWithAAD(content, canonicalContentAAD(pg(p)))
+			if err != nil {
+				return err
+			}
+			var ts *time.Time
+			if !f.UpdatedAt.IsZero() {
+				t := f.UpdatedAt.UTC()
+				ts = &t
+			}
+			batch.Queue(`
+				INSERT INTO canonical_config_files (path, content, sha256, version, updated_by, updated_at, leader_epoch)
+				VALUES ($1, $2, $3, 1, $4, COALESCE($5::timestamptz, NOW()), 0)
+				ON CONFLICT (path) DO NOTHING
+			`, pg(p), encContent, sum, pg(f.UpdatedBy), ts)
+			inserted++
 		}
-		content := pg(f.Content)
-		sum := f.SHA256
-		if sum == "" {
-			h := sha256.Sum256([]byte(content))
-			sum = hex.EncodeToString(h[:])
+		br := tx.SendBatch(ctx, batch)
+		for range inserted {
+			if _, err := br.Exec(); err != nil {
+				_ = br.Close()
+				return err
+			}
 		}
-		encContent, err := s.crypto.EncryptWithAAD(content, canonicalContentAAD(pg(p)))
-		if err != nil {
-			return false, err
+		if err := br.Close(); err != nil {
+			return err
 		}
-		ts := f.UpdatedAt
-		if ts.IsZero() {
-			ts = now
-		}
-		batch.Queue(`
-			INSERT INTO canonical_config_files (path, content, sha256, version, updated_by, updated_at, leader_epoch)
-			VALUES ($1, $2, $3, 1, $4, $5, 0)
-			ON CONFLICT (path) DO NOTHING
-		`, pg(p), encContent, sum, pg(f.UpdatedBy), ts)
-		inserted++
-	}
-	br := tx.SendBatch(ctx, batch)
-	for range inserted {
-		if _, err := br.Exec(); err != nil {
-			_ = br.Close()
-			return false, err
-		}
-	}
-	if err := br.Close(); err != nil {
-		return false, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return false, err
-	}
-	return true, nil
+		seeded = true
+		return nil
+	})
+	return seeded, err
 }
 
 // ApplyCanonicalConfigBatchFenced implements store.CanonicalConfigBatchStore atomically in one transaction.
 func (s *Store) ApplyCanonicalConfigBatchFenced(ctx context.Context, leaseKey string, leaseEpoch int64, puts []domain.ConfigFileEntry, deletes []string) error {
 	pg := textenc.SanitizeUTF8
-	now := time.Now().UTC()
+	sanitizedPuts := make([]domain.ConfigFileEntry, len(puts))
+	for i, p := range puts {
+		p.Path = pg(p.Path)
+		p.Content = pg(p.Content)
+		sanitizedPuts[i] = p
+	}
+	sanitizedDeletes := make([]string, len(deletes))
+	for i, d := range deletes {
+		sanitizedDeletes[i] = pg(d)
+	}
+	prepared, cleanDeletes, err := store.PrepareCanonicalConfigBatch(sanitizedPuts, sanitizedDeletes, time.Time{})
+	if err != nil {
+		return err
+	}
 
 	type preparedPut struct {
 		path      string
-		content   string
 		enc       string
 		sha       string
-		updatedAt time.Time
+		updatedAt *time.Time
 	}
-	cleanPuts := make([]preparedPut, len(puts))
-	allPathsSet := make(map[string]struct{}, len(puts)+len(deletes))
-	for i, p := range puts {
-		path := pg(strings.TrimSpace(p.Path))
-		if path == "" {
-			return store.ErrValidation
-		}
-		content := pg(p.Content)
-		sum := p.SHA256
-		if sum == "" {
-			h := sha256.Sum256([]byte(content))
-			sum = hex.EncodeToString(h[:])
-		}
-		encContent, err := s.crypto.EncryptWithAAD(content, canonicalContentAAD(path))
+	cleanPuts := make([]preparedPut, len(prepared))
+	allPathsSet := make(map[string]struct{}, len(prepared)+len(cleanDeletes))
+	for i, p := range prepared {
+		encContent, err := s.crypto.EncryptWithAAD(p.Content, canonicalContentAAD(p.Path))
 		if err != nil {
 			return err
 		}
-		ts := p.UpdatedAt
-		if ts.IsZero() {
-			ts = now
+		var ts *time.Time
+		if !p.UpdatedAt.IsZero() {
+			t := p.UpdatedAt.UTC()
+			ts = &t
 		}
-		cleanPuts[i] = preparedPut{path: path, content: content, enc: encContent, sha: sum, updatedAt: ts}
-		allPathsSet[path] = struct{}{}
+		cleanPuts[i] = preparedPut{path: p.Path, enc: encContent, sha: p.SHA256, updatedAt: ts}
+		allPathsSet[p.Path] = struct{}{}
 	}
-	cleanDeletes := make([]string, len(deletes))
-	for i, d := range deletes {
-		path := pg(strings.TrimSpace(d))
-		if path == "" {
-			return store.ErrValidation
-		}
-		cleanDeletes[i] = path
+	for _, path := range cleanDeletes {
 		allPathsSet[path] = struct{}{}
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return mapPGError(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if leaseKey != "" {
-		if err := verifyLeaseForShareTx(ctx, tx, leaseKey, leaseEpoch); err != nil {
-			return err
-		}
-	}
-
-	if len(allPathsSet) > 0 {
-		allPaths := make([]string, 0, len(allPathsSet))
-		for p := range allPathsSet {
-			allPaths = append(allPaths, p)
-		}
-		sort.Strings(allPaths)
-
-		rows, err := tx.Query(ctx, `
-			SELECT path, leader_epoch
-			FROM canonical_config_files
-			WHERE path = ANY($1::text[])
-			ORDER BY path ASC
-			FOR UPDATE
-		`, allPaths)
-		if err != nil {
-			return mapPGError(err)
-		}
-		for rows.Next() {
-			var (
-				path        string
-				actualEpoch int64
-			)
-			if err := rows.Scan(&path, &actualEpoch); err != nil {
-				rows.Close()
-				return mapPGError(err)
-			}
-			if actualEpoch > 0 && actualEpoch > leaseEpoch {
-				rows.Close()
-				return store.ErrStaleEpoch
+	return s.inTx(ctx, func(tx pgx.Tx) error {
+		if leaseKey != "" {
+			if err := verifyLeaseForShareTx(ctx, tx, leaseKey, leaseEpoch); err != nil {
+				return err
 			}
 		}
-		if err := rows.Err(); err != nil {
+
+		if len(allPathsSet) > 0 {
+			allPaths := make([]string, 0, len(allPathsSet))
+			for p := range allPathsSet {
+				allPaths = append(allPaths, p)
+			}
+			sort.Strings(allPaths)
+
+			rows, err := tx.Query(ctx, `
+				SELECT path, leader_epoch
+				FROM canonical_config_files
+				WHERE path = ANY($1::text[])
+				ORDER BY path ASC
+				FOR UPDATE
+			`, allPaths)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var (
+					path        string
+					actualEpoch int64
+				)
+				if err := rows.Scan(&path, &actualEpoch); err != nil {
+					rows.Close()
+					return err
+				}
+				if actualEpoch > 0 && actualEpoch > leaseEpoch {
+					rows.Close()
+					return store.ErrStaleEpoch
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
 			rows.Close()
-			return mapPGError(err)
 		}
-		rows.Close()
-	}
 
-	if len(cleanDeletes) > 0 {
-		if _, err := tx.Exec(ctx, `
-			DELETE FROM canonical_config_files
-			WHERE path = ANY($1::text[]) AND (leader_epoch <= $2 OR leader_epoch = 0)
-		`, cleanDeletes, leaseEpoch); err != nil {
-			return mapPGError(err)
-		}
-	}
-	if len(cleanPuts) > 0 {
-		batch := &pgx.Batch{}
-		for _, p := range cleanPuts {
-			batch.Queue(`
-				INSERT INTO canonical_config_files (path, content, sha256, version, updated_by, updated_at, leader_epoch)
-				VALUES ($1, $2, $3, 1, '', $4, $5)
-				ON CONFLICT (path) DO UPDATE SET
-					content = EXCLUDED.content,
-					sha256 = EXCLUDED.sha256,
-					version = canonical_config_files.version + 1,
-					updated_at = EXCLUDED.updated_at,
-					leader_epoch = EXCLUDED.leader_epoch
-				WHERE canonical_config_files.leader_epoch <= EXCLUDED.leader_epoch OR canonical_config_files.leader_epoch = 0
-			`, p.path, p.enc, p.sha, p.updatedAt, leaseEpoch)
-		}
-		br := tx.SendBatch(ctx, batch)
-		for range cleanPuts {
-			tag, execErr := br.Exec()
-			if execErr != nil {
-				_ = br.Close()
-				return mapPGError(execErr)
-			}
-			if tag.RowsAffected() == 0 {
-				_ = br.Close()
-				return store.ErrStaleEpoch
+		if len(cleanDeletes) > 0 {
+			if _, err := tx.Exec(ctx, `
+				DELETE FROM canonical_config_files
+				WHERE path = ANY($1::text[]) AND (leader_epoch <= $2 OR leader_epoch = 0)
+			`, cleanDeletes, leaseEpoch); err != nil {
+				return err
 			}
 		}
-		if err := br.Close(); err != nil {
-			return mapPGError(err)
+		if len(cleanPuts) > 0 {
+			batch := &pgx.Batch{}
+			for _, p := range cleanPuts {
+				batch.Queue(`
+					INSERT INTO canonical_config_files (path, content, sha256, version, updated_by, updated_at, leader_epoch)
+					VALUES ($1, $2, $3, 1, '', COALESCE($4::timestamptz, NOW()), $5)
+					ON CONFLICT (path) DO UPDATE SET
+						content = EXCLUDED.content,
+						sha256 = EXCLUDED.sha256,
+						version = canonical_config_files.version + 1,
+						updated_at = EXCLUDED.updated_at,
+						leader_epoch = EXCLUDED.leader_epoch
+					WHERE canonical_config_files.leader_epoch <= EXCLUDED.leader_epoch OR canonical_config_files.leader_epoch = 0
+				`, p.path, p.enc, p.sha, p.updatedAt, leaseEpoch)
+			}
+			br := tx.SendBatch(ctx, batch)
+			for range cleanPuts {
+				tag, execErr := br.Exec()
+				if execErr != nil {
+					_ = br.Close()
+					return execErr
+				}
+				if tag.RowsAffected() == 0 {
+					_ = br.Close()
+					return store.ErrStaleEpoch
+				}
+			}
+			if err := br.Close(); err != nil {
+				return err
+			}
 		}
-	}
-	return mapPGError(tx.Commit(ctx))
+		return nil
+	})
 }

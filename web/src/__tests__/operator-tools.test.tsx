@@ -11,6 +11,7 @@ import type { AuthUser, ConfigObjectsResponse, DiscoveryRun } from '../api/types
 import { ObjectBrowser } from '../components/config/ObjectBrowser';
 import { HostsPage } from '../pages/HostsPage';
 import { ServicesPage } from '../pages/ServicesPage';
+import { BulkActionModal } from '../components/BulkActionModal';
 import { CommandModal } from '../components/CommandModals';
 import { RuntimeControlsStrip } from '../components/ObjectAnnotations';
 import { PerfdataPanel } from '../components/detail/PerfdataPanel';
@@ -419,6 +420,54 @@ describe('CommandModal & RuntimeControlsStrip extended controls', () => {
     await waitFor(() => {
       expect(rawSpy).toHaveBeenCalledWith(expect.stringMatching(/DISABLE_SVC_FLAP_DETECTION;web-01;HTTP$/));
     });
+  });
+
+  it('resets BulkActionModal state cleanly when closed and reopened', () => {
+    const onClose = vi.fn();
+    const onSubmitAck = vi.fn();
+    const onSubmitDowntime = vi.fn();
+
+    const { rerender } = renderWithProviders(
+      <BulkActionModal
+        kind="ack"
+        count={2}
+        objectLabel="host(s)"
+        busy={false}
+        onClose={onClose}
+        onSubmitAck={onSubmitAck}
+        onSubmitDowntime={onSubmitDowntime}
+      />,
+    );
+
+    const noteInput = screen.getByLabelText('Note');
+    fireEvent.change(noteInput, { target: { value: 'Stale note from previous bulk op' } });
+    expect(noteInput).toHaveValue('Stale note from previous bulk op');
+
+    rerender(
+      <BulkActionModal
+        kind={null}
+        count={2}
+        objectLabel="host(s)"
+        busy={false}
+        onClose={onClose}
+        onSubmitAck={onSubmitAck}
+        onSubmitDowntime={onSubmitDowntime}
+      />,
+    );
+
+    rerender(
+      <BulkActionModal
+        kind="ack"
+        count={3}
+        objectLabel="host(s)"
+        busy={false}
+        onClose={onClose}
+        onSubmitAck={onSubmitAck}
+        onSubmitDowntime={onSubmitDowntime}
+      />,
+    );
+
+    expect(screen.getByLabelText('Note')).toHaveValue('');
   });
 });
 

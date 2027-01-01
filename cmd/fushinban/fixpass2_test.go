@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cepalle/fushinban/internal/fsutil"
 	"github.com/cepalle/fushinban/internal/nsca"
 )
 
@@ -48,11 +49,11 @@ func TestFixPass2_OIDCAllowFlagsParseAndOverrideEnv(t *testing.T) {
 func TestFixPass2_WriteFileAtomic(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "pack.cfg")
-	if err := writeFileAtomic(target, []byte("first"), 0o600); err != nil {
-		t.Fatalf("first writeFileAtomic: %v", err)
+	if err := fsutil.WriteFileAtomic(target, []byte("first"), 0o600); err != nil {
+		t.Fatalf("first WriteFileAtomic: %v", err)
 	}
-	if err := writeFileAtomic(target, []byte("second"), 0o600); err != nil {
-		t.Fatalf("overwrite writeFileAtomic: %v", err)
+	if err := fsutil.WriteFileAtomic(target, []byte("second"), 0o600); err != nil {
+		t.Fatalf("overwrite WriteFileAtomic: %v", err)
 	}
 	got, err := os.ReadFile(target)
 	if err != nil {

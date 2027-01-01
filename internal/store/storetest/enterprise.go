@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -176,7 +177,31 @@ func testSavedViewsAndDelegation(t *testing.T, st FullStore) {
 		t.Fatalf("expected ErrNotFound after draft delete, got %v", err)
 	}
 
-	// 5. CollectorRuns persistence & filtering.
+	// Verify ListConfigDrafts respects store.MaxConfigDraftListRows (200) across all backends.
+	const totalCapDrafts = store.MaxConfigDraftListRows + 5
+	for i := range totalCapDrafts {
+		id := fmt.Sprintf("cap-draft-%03d", i)
+		if _, err := st.SaveConfigDraft(ctx, store.ConfigDraft{
+			ID:     id,
+			Title:  "Cap Test " + id,
+			Author: "cap-author",
+			Status: "draft",
+		}); err != nil {
+			t.Fatalf("SaveConfigDraft(%s): %v", id, err)
+		}
+	}
+	cappedDrafts, err := st.ListConfigDrafts(ctx, "cap-author", "draft")
+	if err != nil {
+		t.Fatalf("ListConfigDrafts cap check: %v", err)
+	}
+	if len(cappedDrafts) != store.MaxConfigDraftListRows {
+		t.Fatalf("ListConfigDrafts cap = %d, want %d", len(cappedDrafts), store.MaxConfigDraftListRows)
+	}
+	for i := range totalCapDrafts {
+		_ = st.DeleteConfigDraft(ctx, fmt.Sprintf("cap-draft-%03d", i))
+	}
+
+	// 5. CollectorRuns persistence, filtering, and deterministic id DESC tie-breaking.
 	t0 := time.Date(2027, 4, 3, 10, 0, 0, 0, time.UTC)
 	if err := st.SaveCollectorRun(ctx, store.CollectorRun{
 		ID: "crun-1", SourceName: "vcenter-prod", SourceType: "vmware", Status: "ok",
@@ -188,5 +213,26 @@ func testSavedViewsAndDelegation(t *testing.T, st FullStore) {
 	runs, err := st.ListCollectorRuns(ctx, "vcenter-prod", 10)
 	if err != nil || len(runs) != 1 || runs[0].AssetsSeen != 42 {
 		t.Fatalf("ListCollectorRuns: got=%+v err=%v", runs, err)
+	}
+
+	tTie := time.Date(2027, 4, 3, 12, 0, 0, 0, time.UTC)
+	for _, id := range []string{"crun-tie-a", "crun-tie-c", "crun-tie-b"} {
+		if err := st.SaveCollectorRun(ctx, store.CollectorRun{
+			ID:          id,
+			SourceName:  "tie-source",
+			SourceType:  "nmap",
+			Status:      "ok",
+			StartedAt:   tTie,
+			CompletedAt: tTie.Add(time.Second),
+		}); err != nil {
+			t.Fatalf("SaveCollectorRun(%s): %v", id, err)
+		}
+	}
+	tieRuns, err := st.ListCollectorRuns(ctx, "tie-source", 10)
+	if err != nil {
+		t.Fatalf("ListCollectorRuns tie-break: %v", err)
+	}
+	if len(tieRuns) != 3 || tieRuns[0].ID != "crun-tie-c" || tieRuns[1].ID != "crun-tie-b" || tieRuns[2].ID != "crun-tie-a" {
+		t.Fatalf("ListCollectorRuns tie-break order = %+v, want [crun-tie-c, crun-tie-b, crun-tie-a]", tieRuns)
 	}
 }

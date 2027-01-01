@@ -2,292 +2,37 @@
 
 import type React from 'react';
 import { useEffect, useReducer } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
 import {
   ArrowDown,
   ArrowUp,
   GripVertical,
-  Maximize2,
-  Minimize2,
   Plus,
   Save,
   Trash2,
 } from 'lucide-react';
-import { api } from '../../api/client';
-import {
-  enterpriseApi,
-  type PortalWidgetConfig,
-  type SavedView,
-} from '../../api/enterprise';
-import { queryKeys } from '../../api/queryKeys';
-import { useFallbackRefetchInterval } from '../../api/sse';
-import { useWallMode } from '../../hooks/useWallMode';
+import { getErrorMessage } from '../../api/client';
+import type { PortalWidgetConfig, SavedView } from '../../api/enterprise';
 import { assertNever } from '../../utils/assertNever';
-import { StateBadge } from '../StateBadge';
+import { ToastBanner } from '../ToastBanner';
+import { WallModeButton } from '../WallModeButton';
 import {
   createInitialPortalBuilderModel,
   updatePortalBuilder,
   type PortalBuilderMsg,
 } from './portalBuilderMachine';
 import {
-  SERIES_COLORS,
   WIDGET_CATALOG,
-  computeMultiSeriesGeometry,
   formatBatchTargetsInput,
-  parseBatchTargets,
   parsePortalWidgetType,
   parseWeatherGroupBy,
 } from './portalWidgets';
-
-const CountersWidget: React.FC = () => {
-  const refetchInterval = useFallbackRefetchInterval(15_000);
-  const q = useQuery({ queryKey: queryKeys.overview, queryFn: () => api.overview(), refetchInterval });
-  if (!q.data) return <div className="text-xs text-slate-400">Loading KPIs…</div>;
-  const o = q.data;
-  const hostsUp = o.hosts_by_state.UP ?? 0;
-  const servicesOk = o.services_by_state.OK ?? 0;
-  const servicesWarn = o.services_by_state.WARNING ?? 0;
-  return (
-    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 font-mono">
-      <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 p-3">
-        <div className="text-[10px] uppercase text-emerald-600 dark:text-emerald-400">Hosts UP</div>
-        <div className="mt-1 text-xl font-bold">{hostsUp}/{o.total_hosts}</div>
-      </div>
-      <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 p-3">
-        <div className="text-[10px] uppercase text-emerald-600 dark:text-emerald-400">Services OK</div>
-        <div className="mt-1 text-xl font-bold">{servicesOk}/{o.total_services}</div>
-      </div>
-      <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 p-3">
-        <div className="text-[10px] uppercase text-amber-600 dark:text-amber-400">Warnings</div>
-        <div className="mt-1 text-xl font-bold">{servicesWarn}</div>
-      </div>
-      <div className="rounded-xl bg-rose-500/10 border border-rose-500/25 p-3">
-        <div className="text-[10px] uppercase text-rose-600 dark:text-rose-400">Root Problems</div>
-        <div className="mt-1 text-xl font-bold">{o.root_problems}</div>
-      </div>
-    </div>
-  );
-};
-
-const WeatherWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
-  const groupBy = parseWeatherGroupBy(config.group_by);
-  const refetchInterval = useFallbackRefetchInterval(20_000);
-  const q = useQuery({
-    queryKey: [...queryKeys.portalWeather, groupBy],
-    queryFn: () => enterpriseApi.weather(groupBy),
-    refetchInterval,
-  });
-  const tiles = q.data?.tiles ?? [];
-  if (q.isLoading) return <div className="text-xs text-slate-400">Loading weather…</div>;
-  if (tiles.length === 0) return <div className="text-xs text-slate-500">No tiles available.</div>;
-  return (
-    <div className="grid gap-2 sm:grid-cols-2">
-      {tiles.slice(0, 6).map((t) => (
-        <div
-          key={t.key}
-          className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs"
-        >
-          <div className="min-w-0">
-            <div className="truncate font-semibold">{t.key}</div>
-            <div className="font-mono text-[10px] uppercase text-slate-500">
-              {t.weather.replace('_', ' ')} · {t.root_problems} root
-            </div>
-          </div>
-          <span className="font-mono font-bold tabular-nums">{t.health_pct.toFixed(0)}%</span>
-        </div>
-      ))}
-    </div>
-  );
-};
-
-const ProblemsWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
-  const limit = typeof config.limit === 'number' && config.limit > 0 ? config.limit : 8;
-  const refetchInterval = useFallbackRefetchInterval(15_000);
-  const q = useQuery({
-    queryKey: [...queryKeys.portalProblems, limit],
-    queryFn: () => api.problemsPage({ limit }),
-    refetchInterval,
-  });
-  const items = q.data?.items ?? [];
-  if (q.isLoading) return <div className="text-xs text-slate-400">Loading root problems…</div>;
-  if (items.length === 0) {
-    return (
-      <div className="text-xs text-emerald-600 dark:text-emerald-400">
-        All clear — no open root problems.
-      </div>
-    );
-  }
-  return (
-    <ul className="space-y-1.5 text-xs">
-      {items.map((p) => (
-        <li
-          key={`${p.object_type}:${p.host_name}:${p.service_desc ?? ''}`}
-          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1.5"
-        >
-          <div className="min-w-0 truncate font-mono">
-            <Link to={`/hosts/${encodeURIComponent(p.host_name)}`} className="font-semibold hover:underline">
-              {p.host_name}
-            </Link>
-            {p.service_desc ? <span className="text-slate-500"> / {p.service_desc}</span> : null}
-          </div>
-          <StateBadge state={p.state} />
-        </li>
-      ))}
-    </ul>
-  );
-};
-
-const EventsWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
-  const limit = typeof config.limit === 'number' && config.limit > 0 ? config.limit : 10;
-  const unhandled = Boolean(config.unhandled);
-  const kind = typeof config.kind === 'string' ? config.kind : undefined;
-  const refetchInterval = useFallbackRefetchInterval(15_000);
-  const q = useQuery({
-    queryKey: [...queryKeys.portalEvents, limit, unhandled, kind ?? ''],
-    queryFn: () => enterpriseApi.events({ limit, unhandled: unhandled || undefined, kind: kind || undefined }),
-    refetchInterval,
-  });
-  const events = q.data?.events ?? [];
-  if (q.isLoading) return <div className="text-xs text-slate-400">Loading events…</div>;
-  if (events.length === 0) return <div className="text-xs text-slate-500">No recent events.</div>;
-  return (
-    <ul className="space-y-1.5 text-xs">
-      {events.slice(0, limit).map((ev) => (
-        <li key={ev.id} className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800/70 pb-1 last:border-0">
-          <div className="min-w-0 truncate font-mono">
-            <span className="font-semibold">{ev.host_name}</span>
-            {ev.service_desc ? <span className="text-slate-500">/{ev.service_desc}</span> : null}
-            <span className="ml-2 font-sans text-slate-500">{ev.message}</span>
-          </div>
-          <StateBadge state={ev.state} />
-        </li>
-      ))}
-    </ul>
-  );
-};
-
-const MultiPerfdataWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
-  const targets = parseBatchTargets(config.targets);
-  const from = typeof config.from === 'string' && config.from ? config.from : '1h';
-  const refetchInterval = useFallbackRefetchInterval(30_000, 60_000);
-  const q = useQuery({
-    queryKey: [...queryKeys.portalPerfdataBatch, from, JSON.stringify(targets)],
-    queryFn: () => enterpriseApi.perfdataBatch({ from, points: 120, targets }),
-    enabled: targets.length > 0,
-    refetchInterval,
-  });
-
-  if (targets.length === 0) {
-    return (
-      <div className="text-xs text-slate-500">
-        Configure targets as <code className="font-mono">host/service/metric</code> (one per line) to compare multiple objects on one chart.
-      </div>
-    );
-  }
-  if (q.isLoading) return <div className="text-xs text-slate-400">Loading multi-object metrics…</div>;
-  if (q.isError) return <div className="text-xs text-rose-500">Unable to load perfdata batch.</div>;
-
-  const series = q.data?.series ?? [];
-  const geometry = computeMultiSeriesGeometry(series);
-  if (geometry === null) {
-    return <div className="text-xs text-slate-500">No perfdata samples recorded in window ({from}).</div>;
-  }
-
-  return (
-    <div className="space-y-2">
-      <svg
-        viewBox="0 0 420 130"
-        role="img"
-        aria-label="Multi-object performance chart"
-        className="h-36 w-full"
-        data-testid="multi-perfdata-svg"
-      >
-        {geometry.polylines.map((line) => (
-          <polyline
-            key={line.key}
-            fill="none"
-            stroke={line.color}
-            strokeWidth={2}
-            points={line.points}
-          />
-        ))}
-      </svg>
-      <div className="flex flex-wrap gap-3 text-[11px] font-mono text-slate-500">
-        {series.map((s, idx) => (
-          <span key={s.label} className="inline-flex items-center gap-1.5">
-            <span
-              className="h-2 w-2 rounded-full"
-              style={{ backgroundColor: SERIES_COLORS[idx % SERIES_COLORS.length] }}
-            />
-            {s.label}
-          </span>
-        ))}
-      </div>
-    </div>
-  );
-};
-
-const SLASummaryWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
-  const win = typeof config.window === 'string' ? config.window : '';
-  const refetchInterval = useFallbackRefetchInterval(60_000);
-  const q = useQuery({
-    queryKey: [...queryKeys.portalSla, win],
-    queryFn: () => enterpriseApi.slaCompliance({ window: win || undefined }),
-    refetchInterval,
-  });
-  if (q.isLoading) return <div className="text-xs text-slate-400">Evaluating SLAs…</div>;
-  if (!q.data) return <div className="text-xs text-slate-500">SLA data unavailable.</div>;
-  const { summary, items } = q.data;
-  return (
-    <div className="space-y-2.5 text-xs">
-      <div className="grid grid-cols-3 gap-2 font-mono text-center">
-        <div className="rounded-lg bg-emerald-500/10 py-1.5 text-emerald-600 dark:text-emerald-400">
-          <div className="font-bold">{summary.met}</div>
-          <div className="text-[10px]">Met</div>
-        </div>
-        <div className="rounded-lg bg-amber-500/10 py-1.5 text-amber-600 dark:text-amber-400">
-          <div className="font-bold">{summary.warning}</div>
-          <div className="text-[10px]">At Risk</div>
-        </div>
-        <div className="rounded-lg bg-rose-500/10 py-1.5 text-rose-600 dark:text-rose-400">
-          <div className="font-bold">{summary.breached}</div>
-          <div className="text-[10px]">Breached</div>
-        </div>
-      </div>
-      {items.slice(0, 4).map((it) => (
-        <div key={`${it.host_name}:${it.service_desc ?? ''}`} className="flex items-center justify-between font-mono">
-          <span className="truncate">{it.host_name}{it.service_desc ? ` / ${it.service_desc}` : ''}</span>
-          <span className={it.status === 'breached' ? 'text-rose-500 font-bold' : 'text-emerald-500'}>
-            {it.actual_pct.toFixed(2)}% / {it.target_pct.toFixed(2)}%
-          </span>
-        </div>
-      ))}
-    </div>
-  );
-};
-
-const MarkdownNoteWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
-  const text = typeof config.text === 'string' ? config.text : '';
-  const lines = text.split(/\r?\n/);
-  return (
-    <div className="space-y-1 text-xs text-slate-600 dark:text-slate-300">
-      {lines.map((line, i) => {
-        const trimmed = line.trim();
-        if (!trimmed) return <div key={i} className="h-1.5" />;
-        if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
-          return (
-            <div key={i} className="flex gap-1.5">
-              <span className="text-sky-500">•</span>
-              <span>{trimmed.slice(2)}</span>
-            </div>
-          );
-        }
-        return <p key={i}>{trimmed}</p>;
-      })}
-    </div>
-  );
-};
+import { CountersWidget } from './widgets/CountersWidget';
+import { EventsWidget } from './widgets/EventsWidget';
+import { MarkdownNoteWidget } from './widgets/MarkdownNoteWidget';
+import { MultiPerfdataWidget } from './widgets/MultiPerfdataWidget';
+import { ProblemsWidget } from './widgets/ProblemsWidget';
+import { SLASummaryWidget } from './widgets/SLASummaryWidget';
+import { WeatherWidget } from './widgets/WeatherWidget';
 
 function renderWidgetBody(w: PortalWidgetConfig): React.ReactNode {
   switch (w.type) {
@@ -388,7 +133,6 @@ export const PortalDashboard: React.FC<{
   onSaveLayout: (widgets: PortalWidgetConfig[]) => Promise<void>;
   saving?: boolean;
 }> = ({ view, canEdit, onSaveLayout, saving }) => {
-  const { wallMode, toggleWallMode } = useWallMode();
   const [model, dispatch] = useReducer(
     updatePortalBuilder,
     view,
@@ -407,7 +151,7 @@ export const PortalDashboard: React.FC<{
     } catch (err) {
       dispatch({
         type: 'save_failed',
-        message: err instanceof Error ? err.message : 'Failed to save portal layout',
+        message: getErrorMessage(err, 'Failed to save portal layout'),
       });
     }
   };
@@ -423,19 +167,7 @@ export const PortalDashboard: React.FC<{
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            aria-pressed={wallMode}
-            onClick={toggleWallMode}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-          >
-            {wallMode ? (
-              <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            {wallMode ? 'Exit Wall Mode' : 'Wall Mode'}
-          </button>
+          <WallModeButton />
           {canEdit && (
             <>
               <button
@@ -461,21 +193,10 @@ export const PortalDashboard: React.FC<{
         </div>
       </div>
 
-      {model.saveError && (
-        <div
-          role="alert"
-          className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
-        >
-          <span>{model.saveError}</span>
-          <button
-            type="button"
-            onClick={() => dispatch({ type: 'dismiss_save_error' })}
-            className="rounded px-2 py-0.5 text-[11px] font-semibold hover:bg-rose-500/20"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
+      <ToastBanner
+        notice={model.saveError ? { kind: 'error', message: model.saveError } : null}
+        onDismiss={() => dispatch({ type: 'dismiss_save_error' })}
+      />
 
       {model.editing && canEdit && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/35 bg-sky-500/10 p-3 text-xs">

@@ -67,13 +67,6 @@ func (s *Store) updateAlerts(ctx context.Context, fn func(u *unit, now time.Time
 	})
 }
 
-// canTakeOver tells whether next is more recent than the owner in place. The same process may
-// always take over again.
-func canTakeOver(next, current domain.AlertOwner) bool {
-	return cmp.Or(cmp.Compare(next.LeaderEpoch, current.LeaderEpoch), cmp.Compare(next.SchedulerEpoch, current.SchedulerEpoch)) > 0 ||
-		next == current
-}
-
 // TakeOverAlerts implements store.NotificationOutboxStore.
 func (s *Store) TakeOverAlerts(ctx context.Context, owner domain.AlertOwner, known map[string]int64) (domain.AlertTakeover, error) {
 	if strings.TrimSpace(owner.ID) == "" {
@@ -95,7 +88,7 @@ func (s *Store) TakeOverAlerts(ctx context.Context, owner domain.AlertOwner, kno
 			if err != nil {
 				return err
 			}
-			if exists && !canTakeOver(owner, current.Owner) {
+			if exists && !store.AlertOwnerCanTakeOver(owner, current.Owner) {
 				return store.ErrStaleEpoch
 			}
 			next := ownerDoc{Host: h, Owner: owner, Term: current.Term}
@@ -136,18 +129,19 @@ func owns(ctx context.Context, u *unit, ownerID, host string, term int64) (bool,
 
 // EnqueueOutbox implements store.NotificationOutboxStore.
 func (s *Store) EnqueueOutbox(ctx context.Context, ownerID string, entry store.OutboxEntry) error {
-	if err := store.NormalizeOutboxEntry(&entry, time.Now().UTC()); err != nil {
-		return err
-	}
-	return s.updateAlerts(ctx, func(u *unit, _ time.Time) error {
-		owned, err := owns(ctx, u, ownerID, entry.Request.HostName, entry.HostTerm)
+	return s.updateAlerts(ctx, func(u *unit, now time.Time) error {
+		e := entry
+		if err := store.NormalizeOutboxEntry(&e, now); err != nil {
+			return err
+		}
+		owned, err := owns(ctx, u, ownerID, e.Request.HostName, e.HostTerm)
 		if err != nil {
 			return err
 		}
 		if !owned {
 			return store.ErrNotOwner
 		}
-		return recordAlert(ctx, u, entry)
+		return recordAlert(ctx, u, e)
 	})
 }
 
@@ -192,18 +186,23 @@ func (s *Store) ClaimOutboxDispatch(ctx context.Context, ownerID string, entries
 		return domain.OutboxClaims{}, ctx.Err()
 	}
 	attempts := make([]int, len(entries))
-	entries = slices.Clone(entries)
 	for i := range entries {
-		e := &entries[i]
-		attempts[i] = e.Attempts
-		e.Attempts--
-		e.Status = domain.OutboxPending
-		if err := store.NormalizeOutboxEntry(e, time.Now().UTC()); err != nil || attempts[i] < 1 {
+		attempts[i] = entries[i].Attempts
+		if attempts[i] < 1 {
 			return domain.OutboxClaims{}, store.ErrValidation
 		}
 	}
 	var claims domain.OutboxClaims
 	err := s.updateAlerts(ctx, func(u *unit, now time.Time) error {
+		batch := slices.Clone(entries)
+		for i := range batch {
+			e := &batch[i]
+			e.Attempts = attempts[i] - 1
+			e.Status = domain.OutboxPending
+			if err := store.NormalizeOutboxEntry(e, now); err != nil {
+				return store.ErrValidation
+			}
+		}
 		claims = domain.OutboxClaims{}
 		for _, read := range []struct {
 			table Table
@@ -213,11 +212,11 @@ func (s *Store) ClaimOutboxDispatch(ctx context.Context, ownerID string, entries
 			{outboxTable, func(e store.OutboxEntry) string { return e.ID }},
 			{outboxKeyTable, func(e store.OutboxEntry) string { return e.IdempotencyKey }},
 		} {
-			if err := u.load(ctx, read.table, ownerKeys(entries, read.name)...); err != nil {
+			if err := u.load(ctx, read.table, ownerKeys(batch, read.name)...); err != nil {
 				return err
 			}
 		}
-		for i, e := range entries {
+		for i, e := range batch {
 			owned, err := owns(ctx, u, ownerID, e.Request.HostName, e.HostTerm)
 			if err != nil {
 				return err
@@ -310,20 +309,12 @@ func (s *Store) MarkOutboxUnconfirmed(ctx context.Context, id, reason string) er
 	})
 }
 
-func hostSet(names []string) map[string]bool {
-	set := make(map[string]bool, len(names))
-	for _, n := range names {
-		set[n] = true
-	}
-	return set
-}
-
 // LoadPendingOutboxForHosts implements store.NotificationOutboxStore.
 func (s *Store) LoadPendingOutboxForHosts(ctx context.Context, hostNames []string, limit int) ([]store.OutboxEntry, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	return pendingAlerts(ctx, s.eng, hostSet(hostNames), min(limit, 1000))
+	return pendingAlerts(ctx, s.eng, store.HostSet(hostNames), min(limit, 1000))
 }
 
 // pendingAlerts returns the oldest alerts to send of some hosts.
@@ -372,7 +363,7 @@ func latestAlertStates(ctx context.Context, r Reader, hosts map[string]bool) ([]
 
 // ExpireForeignDispatches implements store.NotificationOutboxStore.
 func (s *Store) ExpireForeignDispatches(ctx context.Context, ownerID string, hostNames []string, olderThan time.Duration) ([]store.OutboxEntry, error) {
-	hosts := hostSet(hostNames)
+	hosts := store.HostSet(hostNames)
 	foreign := func(r Reader) (docs []outboxDoc, err error) {
 		err = each(ctx, r, outboxTable, Range{Group: dispatchedGroup}, func(doc Doc) (bool, error) {
 			d, err := decode[outboxDoc](outboxTable, doc.Body)

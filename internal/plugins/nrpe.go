@@ -8,7 +8,6 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
-	"flag"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -253,8 +252,7 @@ func runNRPEv2(ctx context.Context, env PluginEnv, targetHost, addr, payload str
 }
 
 func checkNRPE(ctx context.Context, env PluginEnv, args []string) (int, string) {
-	fs := flag.NewFlagSet("check_nrpe", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet("check_nrpe")
 	host := fs.String("H", "", "NRPE target host")
 	port := fs.Int("p", nrpeDefaultPort, "NRPE TCP port")
 	command := fs.String("c", nrpeDefaultCommand, "NRPE command name")

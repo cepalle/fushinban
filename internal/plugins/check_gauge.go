@@ -70,6 +70,13 @@ func severityRank(code int) int {
 	}
 }
 
+func worseSeverity(cur, next int) int {
+	if severityRank(next) > severityRank(cur) {
+		return next
+	}
+	return cur
+}
+
 func (r *gaugeReport) result() (int, string) {
 	if r.err != nil {
 		return probeResultf(3, "", "UNKNOWN - %s %v", r.check, r.err)

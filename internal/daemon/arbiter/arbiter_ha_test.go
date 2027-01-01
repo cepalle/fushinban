@@ -690,7 +690,7 @@ define host {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("save extra/h3.cfg failed: %d %s", rec.Code, rec.Body.String())
 	}
-	_ = st.ReleaseLease(ctx, arbiterLeaderLeaseKey, "arbiter-1")
+	_ = st.ReleaseLease(ctx, arbiterLeaderLeaseKey, arb1.leaseHolder())
 
 	arb2.Reconcile(ctx)
 	if !arb2.Active() {
@@ -712,13 +712,13 @@ define host {
 		t.Fatalf("expected extra/h3.cfg deleted from canonical store, got err=%v", err)
 	}
 
-	_ = st.ReleaseLease(ctx, arbiterLeaderLeaseKey, "arbiter-2")
+	_ = st.ReleaseLease(ctx, arbiterLeaderLeaseKey, arb2.leaseHolder())
 	arb1.Reconcile(ctx) // steps down? No, lease was released so arb1 acquires!
 	// Ensure arb1 knew it wasn't active before takeover by simulating brief loss first.
-	_ = st.ReleaseLease(ctx, arbiterLeaderLeaseKey, "arbiter-1")
+	_ = st.ReleaseLease(ctx, arbiterLeaderLeaseKey, arb1.leaseHolder())
 	arb2.Reconcile(ctx)
 	arb1.Reconcile(ctx) // arb1 steps down because arb2 holds lease
-	_ = st.ReleaseLease(ctx, arbiterLeaderLeaseKey, "arbiter-2")
+	_ = st.ReleaseLease(ctx, arbiterLeaderLeaseKey, arb2.leaseHolder())
 	arb1.Reconcile(ctx) // arb1 acquires lease -> syncs canonical store -> prunes extra/h3.cfg!
 	if !arb1.Active() {
 		t.Fatal("expected arb1 active after re-acquiring lease")

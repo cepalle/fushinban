@@ -1,104 +1,78 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useRef, useState } from 'react';
+import { useEffect, useReducer, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRightLeft,
-  CheckCircle2,
   Download,
   FileUp,
   Sparkles,
   Upload,
   X,
-  XCircle,
 } from 'lucide-react';
-import { api } from '../api/client';
-import type { AuthUser, MigrationReport } from '../api/types';
-
-const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
-
-const LEGACY_SAMPLE_CFG = `# Legacy Shinken 2.x / Nagios 3.4 Client Configuration Sample
-interval_length=60
-
-define module {
-    module_name livestatus
-    module_type livestatus
-    port        50000
-}
-
-define command {
-    command_name legacy_check_ping
-    command_line /usr/lib/nagios/plugins/check_ping -H $HOSTADDRESS$ -w 200,20% -c 500,60% -p 3
-}
-
-define command {
-    command_name legacy_check_http
-    command_line /usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ -p $ARG1$ -u $ARG2$ -t 10
-}
-
-define host {
-    name                  legacy-linux-tpl
-    check_command         legacy_check_ping
-    normal_check_interval 2
-    retry_check_interval  1
-    max_check_attempts    3
-    check_period          24x7
-    notification_period   24x7
-    process_perf_data     1
-    register              0
-}
-
-define host {
-    use       legacy-linux-tpl
-    host_name legacy-app-01
-    alias     Migrated Legacy App 01
-    address   127.0.0.1
-    criticity 4
-}
-
-# Attached via host template name (Shinken 2.x Pack idiom)
-define service {
-    host_name             legacy-linux-tpl
-    service_description   Legacy Health API
-    check_command         legacy_check_http!8090!/healthz
-    normal_check_interval 1
-    retry_check_interval  1
-    max_check_attempts    3
-    check_period          24x7
-    notification_period   24x7
-}
-
-# Classic Shinken 2.x bp_rule inside check_command
-define service {
-    host_name           legacy-app-01
-    service_description Legacy App SLA
-    check_command       bp_rule!legacy-app-01,Legacy Health API
-    check_period        24x7
-    notification_period 24x7
-}`;
+import { api, getErrorMessage } from '../api/client';
+import { invalidateAfterConfigChange } from '../api/queryKeys';
+import type { AuthUser } from '../api/types';
+import { downloadTextFile } from '../utils/bulkActions';
+import { ToastBanner } from './ToastBanner';
+import { ValidationResultPanel } from './config/ValidationResultPanel';
+import {
+  MAX_UPLOAD_BYTES,
+  createInitialLegacyImporterModel,
+  updateLegacyImporter,
+} from './legacyImporterMachine';
 
 export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [content, setContent] = useState(LEGACY_SAMPLE_CFG);
-  const [uploadedFiles, setUploadedFiles] = useState<Record<string, string>>({});
-  const [convertPlugins, setConvertPlugins] = useState(true);
-  const [targetPath, setTargetPath] = useState('packs/imported-legacy.cfg');
-  const [report, setReport] = useState<MigrationReport | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [errorMsg, setErrorMsg] = useState('');
-  const [successMsg, setSuccessMsg] = useState('');
+  const [model, dispatch] = useReducer(
+    updateLegacyImporter,
+    undefined,
+    createInitialLegacyImporterModel,
+  );
 
-  const uploadedNames = Object.keys(uploadedFiles).sort();
+  const uploadedNames = Object.keys(model.uploadedFiles).sort();
+  const busy = model.op.kind === 'running';
+
+  useEffect(() => {
+    if (model.op.kind !== 'running') return;
+    const { epoch, payload } = model.op;
+    let cancelled = false;
+
+    void api
+      .migrateConfig(payload)
+      .then((response) => {
+        if (response.applied) {
+          void invalidateAfterConfigChange(qc, { includeRuntime: true });
+        }
+        if (cancelled) return;
+        dispatch({ type: 'convert_succeeded', epoch, response });
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        dispatch({
+          type: 'convert_failed',
+          epoch,
+          message: getErrorMessage(err, 'Migration failed'),
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [model.op, qc]);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
     if (!fileList || fileList.length === 0) return;
     const encoder = new TextEncoder();
-    const next: Record<string, string> = { ...uploadedFiles };
-    let totalBytes = Object.values(next).reduce((sum, txt) => sum + encoder.encode(txt).byteLength, 0);
+    const next: Record<string, string> = { ...model.uploadedFiles };
+    let totalBytes = Object.values(next).reduce(
+      (sum, txt) => sum + encoder.encode(txt).byteLength,
+      0,
+    );
     const errors: string[] = [];
 
     for (const file of Array.from(fileList)) {
@@ -121,77 +95,23 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
         totalBytes += byteLen;
       } catch (err) {
         errors.push(
-          `${file.name}: failed to read file (${err instanceof Error ? err.message : 'read error'})`,
+          `${file.name}: failed to read file (${getErrorMessage(err, 'read error')})`,
         );
       }
     }
 
-    setUploadedFiles(next);
-    setErrorMsg(errors.join('; '));
-    setSuccessMsg('');
+    dispatch({ type: 'files_uploaded', files: next, errorMessage: errors.join('; ') });
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
   };
 
-  const removeUploadedFile = (name: string) => {
-    setUploadedFiles((prev) =>
-      Object.fromEntries(Object.entries(prev).filter(([k]) => k !== name)),
-    );
-  };
-
-  const runConvert = async (apply: boolean) => {
-    setBusy(true);
-    setErrorMsg('');
-    setSuccessMsg('');
-    try {
-      const payload =
-        uploadedNames.length > 0
-          ? {
-              files: uploadedFiles,
-              convert_plugins: convertPlugins,
-              apply,
-              target_path: targetPath.trim() || 'packs/imported-legacy.cfg',
-            }
-          : {
-              filename: 'legacy.cfg',
-              content,
-              convert_plugins: convertPlugins,
-              apply,
-              target_path: targetPath.trim() || 'packs/imported-legacy.cfg',
-            };
-      const res = await api.migrateConfig(payload);
-      setReport(res.report);
-      if (res.applied) {
-        const destPath = res.path || targetPath.trim() || 'packs/imported-legacy.cfg';
-        setSuccessMsg(
-          `Imported converted configuration into ${destPath} & hot-reloaded Arbiter${res.config_hash ? ` (hash ${res.config_hash})` : ''}.`,
-        );
-        void qc.invalidateQueries({ queryKey: ['config'] });
-        void qc.invalidateQueries({ queryKey: ['config-files'] });
-        void qc.invalidateQueries({ queryKey: ['config-revisions'] });
-        void qc.invalidateQueries({ queryKey: ['topology'] });
-        void qc.invalidateQueries({ queryKey: ['overview'] });
-        void qc.invalidateQueries({ queryKey: ['hosts'] });
-        void qc.invalidateQueries({ queryKey: ['services'] });
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Migration failed');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const downloadConverted = () => {
-    if (!report?.combined_cfg) return;
-    const blob = new Blob([report.combined_cfg], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'fushinban-migrated.cfg';
-    a.click();
-    URL.revokeObjectURL(url);
+    if (!model.report?.combined_cfg) return;
+    downloadTextFile('fushinban-migrated.cfg', model.report.combined_cfg, 'text/plain;charset=utf-8');
   };
+
+  const report = model.report;
 
   return (
     <section
@@ -201,11 +121,18 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
-            <ArrowRightLeft className="h-4 w-4 text-indigo-500" />
-            <h2 className="text-base font-semibold">Legacy Shinken 2.x / Nagios Auto-Converter &amp; Importer</h2>
+            <ArrowRightLeft className="h-4 w-4 text-indigo-500" aria-hidden="true" />
+            <h2 className="text-base font-semibold">
+              Legacy Shinken 2.x / Nagios Auto-Converter &amp; Importer
+            </h2>
           </div>
           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            Drop existing client <code className="font-mono">.cfg</code> files (Shinken 2.x or Nagios 3/4): Fushinban supports them natively and auto-converts <code className="font-mono">interval_length</code>, <code className="font-mono">criticity</code>, host-template services, <code className="font-mono">duplicate_foreach</code>, legacy modules, and standard Nagios plugins into pure-Go <code className="font-mono">builtin://</code> checks.
+            Drop existing client <code className="font-mono">.cfg</code> files (Shinken 2.x or
+            Nagios 3/4): Fushinban supports them natively and auto-converts{' '}
+            <code className="font-mono">interval_length</code>,{' '}
+            <code className="font-mono">criticity</code>, host-template services,{' '}
+            <code className="font-mono">duplicate_foreach</code>, legacy modules, and standard
+            Nagios plugins into pure-Go <code className="font-mono">builtin://</code> checks.
           </p>
         </div>
 
@@ -226,19 +153,14 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
             onClick={() => fileInputRef.current?.click()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            <FileUp className="h-3.5 w-3.5" /> Upload .cfg Files
+            <FileUp className="h-3.5 w-3.5" aria-hidden="true" /> Upload .cfg Files
           </button>
           <button
             type="button"
-            onClick={() => {
-              setUploadedFiles({});
-              setContent(LEGACY_SAMPLE_CFG);
-              setErrorMsg('');
-              setSuccessMsg('');
-            }}
+            onClick={() => dispatch({ type: 'load_sample' })}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            <Sparkles className="h-3.5 w-3.5" /> Load Shinken 2.x Sample
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" /> Load Shinken 2.x Sample
           </button>
         </div>
       </div>
@@ -257,10 +179,10 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
               <button
                 type="button"
                 aria-label={`Remove ${name}`}
-                onClick={() => removeUploadedFile(name)}
+                onClick={() => dispatch({ type: 'remove_uploaded_file', name })}
                 className="text-slate-400 hover:text-rose-500"
               >
-                <X className="h-3 w-3" />
+                <X className="h-3 w-3" aria-hidden="true" />
               </button>
             </span>
           ))}
@@ -276,8 +198,8 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
             <textarea
               rows={13}
               aria-label="Legacy configuration input"
-              value={content}
-              onChange={(e) => setContent(e.target.value)}
+              value={model.content}
+              onChange={(e) => dispatch({ type: 'set_content', value: e.target.value })}
               disabled={uploadedNames.length > 0}
               placeholder="Paste legacy Nagios/Shinken .cfg or upload multiple .cfg files above..."
               className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-200 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
@@ -288,22 +210,23 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
             <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
               <input
                 type="checkbox"
-                checked={convertPlugins}
-                onChange={(e) => setConvertPlugins(e.target.checked)}
+                checked={model.convertPlugins}
+                onChange={(e) =>
+                  dispatch({ type: 'set_convert_plugins', value: e.target.checked })
+                }
                 className="rounded border-slate-600 text-indigo-600 focus:ring-indigo-500"
               />
-              Auto-convert standard Nagios plugins to pure-Go <code className="font-mono">builtin://</code>
+              Auto-convert standard Nagios plugins to pure-Go{' '}
+              <code className="font-mono">builtin://</code>
             </label>
 
             <button
               type="button"
-              disabled={busy || (uploadedNames.length === 0 && !content.trim())}
-              onClick={() => {
-                void runConvert(false);
-              }}
+              disabled={busy || (uploadedNames.length === 0 && !model.content.trim())}
+              onClick={() => dispatch({ type: 'request_convert', apply: false })}
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
             >
-              <ArrowRightLeft className="h-3.5 w-3.5" /> Analyze &amp; Convert
+              <ArrowRightLeft className="h-3.5 w-3.5" aria-hidden="true" /> Analyze &amp; Convert
             </button>
           </div>
         </div>
@@ -319,28 +242,20 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
                 onClick={downloadConverted}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
               >
-                <Download className="h-3 w-3" /> Download .cfg
+                <Download className="h-3 w-3" aria-hidden="true" /> Download .cfg
               </button>
             )}
           </div>
 
-          {errorMsg && (
-            <div
-              role="alert"
-              className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-700 dark:text-rose-300"
-            >
-              {errorMsg}
-            </div>
-          )}
-          {successMsg && (
-            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 font-mono text-xs text-emerald-700 dark:text-emerald-300">
-              {successMsg}
-            </div>
-          )}
+          <ToastBanner
+            notice={model.notice}
+            onDismiss={() => dispatch({ type: 'dismiss_notice' })}
+          />
 
           {!report ? (
             <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 py-16 text-center text-xs text-slate-500">
-              Click <strong>Analyze &amp; Convert</strong> to inspect automatic directives, module mappings, and pure-Go plugin rewrites.
+              Click <strong>Analyze &amp; Convert</strong> to inspect automatic directives, module
+              mappings, and pure-Go plugin rewrites.
             </div>
           ) : (
             <div className="space-y-3">
@@ -348,29 +263,18 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
                 <span className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold uppercase text-indigo-700 dark:text-indigo-300">
                   Source: {report.source_format}
                 </span>
-                <span
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${
-                    report.validation.valid
-                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                      : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                  }`}
-                >
-                  {report.validation.valid ? <CheckCircle2 className="h-3.5 w-3.5" /> : <XCircle className="h-3.5 w-3.5" />}
-                  {report.validation.valid
-                    ? report.validation.hash
-                      ? `Valid · ${report.validation.hash}`
-                      : 'Valid'
-                    : `${report.validation.errors?.length ?? 0} error(s)`}
-                </span>
                 <span className="rounded-md bg-slate-200 dark:bg-slate-800 px-2 py-0.5 font-mono text-[11px]">
                   {report.conversions.length} conversions
                 </span>
                 {report.warnings.length > 0 && (
                   <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] text-amber-700 dark:text-amber-300">
-                    <AlertTriangle className="h-3 w-3" /> {report.warnings.length} warning(s)
+                    <AlertTriangle className="h-3 w-3" aria-hidden="true" />{' '}
+                    {report.warnings.length} warning(s)
                   </span>
                 )}
               </div>
+
+              <ValidationResultPanel result={report.validation} validLabel="Valid" compact />
 
               {report.conversions.length > 0 && (
                 <div className="max-h-36 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800 text-[11px]">
@@ -380,7 +284,9 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
                         <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-indigo-700 dark:text-indigo-300">
                           {c.category}
                         </span>
-                        <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">{c.object}</span>
+                        <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
+                          {c.object}
+                        </span>
                       </div>
                       <div className="text-slate-600 dark:text-slate-400">{c.message}</div>
                       {c.after && (
@@ -417,20 +323,18 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <input
                     aria-label="Import target path"
-                    value={targetPath}
-                    onChange={(e) => setTargetPath(e.target.value)}
+                    value={model.targetPath}
+                    onChange={(e) => dispatch({ type: 'set_target_path', value: e.target.value })}
                     placeholder="packs/imported-legacy.cfg"
                     className="flex-1 min-w-[200px] rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 font-mono text-xs focus:border-emerald-500 focus:outline-none"
                   />
                   <button
                     type="button"
                     disabled={busy || !report.validation.valid}
-                    onClick={() => {
-                      void runConvert(true);
-                    }}
+                    onClick={() => dispatch({ type: 'request_convert', apply: true })}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
                   >
-                    <Upload className="h-3.5 w-3.5" /> Import into Live Arbiter
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" /> Import into Live Arbiter
                   </button>
                 </div>
               )}

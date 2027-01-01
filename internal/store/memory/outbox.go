@@ -17,26 +17,6 @@ type outboxDispatch struct {
 	at time.Time
 }
 
-func hostSet(names []string) map[string]bool {
-	set := make(map[string]bool, len(names))
-	for _, n := range names {
-		set[n] = true
-	}
-	return set
-}
-
-// ownerCanTakeOver enforces strict epoch monotonicity across distinct owners while
-// allowing idempotent re-takeover by the same owner_id at equal epochs.
-func ownerCanTakeOver(next, cur domain.AlertOwner) bool {
-	if next.LeaderEpoch != cur.LeaderEpoch {
-		return next.LeaderEpoch > cur.LeaderEpoch
-	}
-	if next.SchedulerEpoch != cur.SchedulerEpoch {
-		return next.SchedulerEpoch > cur.SchedulerEpoch
-	}
-	return next.ID == cur.ID
-}
-
 // ownsHostLocked reports whether ownerID may still send an alert decided during term.
 func (s *Store) ownsHostLocked(ownerID, host string, term int64) bool {
 	return term == 0 || (s.alertOwners[host].ID == ownerID && s.alertTerms[host] == term)
@@ -52,7 +32,7 @@ func (s *Store) TakeOverAlerts(ctx context.Context, owner domain.AlertOwner, kno
 	s.outboxMu.Lock()
 	defer s.outboxMu.Unlock()
 	for h := range known {
-		if cur, ok := s.alertOwners[h]; ok && !ownerCanTakeOver(owner, cur) {
+		if cur, ok := s.alertOwners[h]; ok && !store.AlertOwnerCanTakeOver(owner, cur) {
 			return domain.AlertTakeover{}, store.ErrStaleEpoch
 		}
 	}
@@ -308,7 +288,7 @@ func (s *Store) LoadPendingOutboxForHosts(ctx context.Context, hostNames []strin
 	}
 	s.outboxMu.RLock()
 	defer s.outboxMu.RUnlock()
-	return s.pendingOutboxLocked(hostSet(hostNames), clampOutboxLimit(limit)), nil
+	return s.pendingOutboxLocked(store.HostSet(hostNames), clampOutboxLimit(limit)), nil
 }
 
 func (s *Store) pendingOutboxLocked(hosts map[string]bool, limit int) []store.OutboxEntry {
@@ -346,7 +326,7 @@ func (s *Store) ExpireForeignDispatches(ctx context.Context, ownerID string, hos
 		return nil, err
 	}
 	now := time.Now().UTC()
-	wanted := hostSet(hostNames)
+	wanted := store.HostSet(hostNames)
 	s.outboxMu.Lock()
 	defer s.outboxMu.Unlock()
 	var out []store.OutboxEntry

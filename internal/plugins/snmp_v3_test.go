@@ -8,7 +8,9 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
 )
@@ -209,4 +211,115 @@ func TestCheckSNMPv3_USMModesAndRejections(t *testing.T) {
 			t.Fatalf("expected CRITICAL on wrong priv passphrase, got %+v", res)
 		}
 	})
+}
+
+func TestCheckSNMPv3_RetriesOnDroppedPacket(t *testing.T) {
+	engineID := []byte{0x80, 0x00, 0x1f, 0x88, 0x80, 0x11, 0x22, 0x33, 0x44}
+	const oid = "1.3.6.1.2.1.1.1.0"
+	v3 := snmpV3Config{
+		User:      "retryuser",
+		SecLevel:  "authPriv",
+		AuthProto: "SHA256",
+		AuthPass:  "retry-auth-pass",
+		PrivProto: "AES",
+		PrivPass:  "retry-priv-pass",
+	}
+
+	startFlaky := func(dropDiscovery, dropGet int32) (host, port string, discSeen, getSeen *atomic.Int32, stop func()) {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		const boots int64 = 3
+		const etime int64 = 999
+		discSeen = &atomic.Int32{}
+		getSeen = &atomic.Int32{}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			buf := make([]byte, 4096)
+			for {
+				n, addr, err := pc.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				raw := append([]byte(nil), buf[:n]...)
+				req, err := decodeSNMPv3Packet(raw, v3, false)
+				if err != nil {
+					continue
+				}
+				if len(req.USM.EngineID) == 0 {
+					if discSeen.Add(1) <= dropDiscovery {
+						continue // drop packet
+					}
+					repPDU, err := encodeScopedPDU(engineID, "", snmpPDUReport, int32(req.RequestID), 0, 0, "1.3.6.1.6.3.15.1.1.4.0", encodeBERInt(1))
+					if err != nil {
+						continue
+					}
+					rep := encodeSNMPv3Raw(int32(req.MsgID), 0x00, snmpUSMParams{EngineID: engineID, EngineBoots: boots, EngineTime: etime}, repPDU)
+					_, _ = pc.WriteTo(rep, addr)
+					continue
+				}
+				if getSeen.Add(1) <= dropGet {
+					continue // drop packet
+				}
+				respPlain, err := encodeScopedPDU(req.ContextEngineID, req.ContextName, snmpPDUGetResponse, int32(req.RequestID), 0, 0, oid, encodeBERTLV(asn1OctetString, []byte("RETRIED-OK")))
+				if err != nil {
+					continue
+				}
+				authKul, macLen, _ := snmpDeriveLocalizedKey(v3.AuthPass, engineID, v3.AuthProto)
+				privKul, _, _ := snmpDeriveLocalizedKey(v3.PrivPass, engineID, v3.AuthProto)
+				ct, pp, _ := snmpEncryptScopedPDU(v3.PrivProto, privKul, boots, etime, respPlain)
+				usm := snmpUSMParams{
+					EngineID:    engineID,
+					EngineBoots: boots,
+					EngineTime:  etime,
+					UserName:    v3.User,
+					AuthParams:  make([]byte, macLen),
+					PrivParams:  pp,
+				}
+				respMsg := encodeSNMPv3Raw(int32(req.MsgID), snmpFlagAuth|snmpFlagPriv, usm, encodeBERTLV(asn1OctetString, ct))
+				_ = signSNMPv3Message(respMsg, authKul, v3.AuthProto)
+				_, _ = pc.WriteTo(respMsg, addr)
+			}
+		}()
+		h, p, _ := net.SplitHostPort(pc.LocalAddr().String())
+		return h, p, discSeen, getSeen, func() {
+			_ = pc.Close()
+			<-done
+		}
+	}
+
+	r := loopbackRunner()
+
+	// Drop first discovery packet AND first GET packet -> succeeds with -r 2.
+	h, p, discSeen, getSeen, stop := startFlaky(1, 1)
+	defer stop()
+	res := r.Execute(context.Background(), domain.CheckRequest{
+		CommandArgs: []string{
+			"builtin://check_snmp", "-P", "3", "-H", h, "-p", p, "-o", oid, "-r", "2",
+			"-U", v3.User, "-L", v3.SecLevel, "-a", v3.AuthProto, "-A", v3.AuthPass, "-x", v3.PrivProto, "-X", v3.PrivPass,
+		},
+		Timeout: 2 * time.Second,
+	})
+	if res.ExitCode != 0 || !strings.Contains(res.Output, "RETRIED-OK") {
+		t.Fatalf("expected SNMPv3 retry to recover from dropped discovery+GET packets, got %+v (disc=%d get=%d)", res, discSeen.Load(), getSeen.Load())
+	}
+	if discSeen.Load() < 2 || getSeen.Load() < 2 {
+		t.Fatalf("expected >=2 discovery and >=2 GET attempts, got disc=%d get=%d", discSeen.Load(), getSeen.Load())
+	}
+
+	// With -r 0, dropping the first GET packet must fail rather than retrying.
+	h2, p2, _, getSeen2, stop2 := startFlaky(0, 1)
+	defer stop2()
+	resNoRetry := r.Execute(context.Background(), domain.CheckRequest{
+		CommandArgs: []string{
+			"builtin://check_snmp", "-P", "3", "-H", h2, "-p", p2, "-o", oid, "-r", "0",
+			"-U", v3.User, "-L", v3.SecLevel, "-a", v3.AuthProto, "-A", v3.AuthPass, "-x", v3.PrivProto, "-X", v3.PrivPass,
+		},
+		Timeout: 300 * time.Millisecond,
+	})
+	if resNoRetry.ExitCode != 2 || getSeen2.Load() != 1 {
+		t.Fatalf("expected -r 0 to send exactly 1 GET and fail CRITICAL, got %+v getSeen=%d", resNoRetry, getSeen2.Load())
+	}
 }
