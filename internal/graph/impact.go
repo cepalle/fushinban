@@ -662,6 +662,8 @@ func (g *DependencyGraph) ParentsOf(hostName string) []string {
 type AnalysisResult struct {
 	ChangedHosts    []string
 	ChangedServices []domain.ServiceKey
+	// ReachabilityChanged lists the hosts of ChangedHosts that went from DOWN to UNREACHABLE, or back.
+	ReachabilityChanged []string
 }
 
 // Analyze updates IsProblem, IsImpact, SourceProblems, Impacts, EffectiveBusinessImpact,
@@ -1313,6 +1315,9 @@ func diffTouchedNodes(
 			!slices.Equal(prev.impacts, h.Impacts) {
 			res.ChangedHosts = append(res.ChangedHosts, name)
 		}
+		if prev.state != h.State {
+			res.ReachabilityChanged = append(res.ReachabilityChanged, name)
+		}
 	}
 	for k, prev := range touchedSvcs {
 		s := services[k]
@@ -1323,6 +1328,7 @@ func diffTouchedNodes(
 		}
 	}
 	slices.Sort(res.ChangedHosts)
+	slices.Sort(res.ReachabilityChanged)
 	slices.SortFunc(res.ChangedServices, func(a, b domain.ServiceKey) int {
 		if c := cmp.Compare(a.HostName, b.HostName); c != 0 {
 			return c

@@ -49,7 +49,7 @@ func TestScheduler_DemoteFullStandbyClearsCatalogAnnotationsAndWarnings(t *testi
 		NotificationWays: []domain.NotificationWay{{Name: "email", HostNotificationCommands: []string{"notify"}}},
 		Triggers:         []domain.Trigger{{Name: "tr1", Condition: "exit_code == 0", Action: domain.TriggerActionAddMetric, Target: "m", Value: "1", Enabled: true}},
 		Hosts: []domain.Host{
-			{Name: "h1", Address: "10.0.0.1", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, Realm: "All"},
+			{Name: "h1", Address: "10.0.0.1", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, Realm: "All"},
 			{Name: "h2", Address: "10.0.0.2", Parents: []string{"h1"}, CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, Realm: "All"},
 		},
 		Services: []domain.Service{
@@ -87,6 +87,11 @@ func TestScheduler_DemoteFullStandbyClearsCatalogAnnotationsAndWarnings(t *testi
 	if err := s.ExecuteCommand(domain.ExternalCommand{
 		Kind: domain.CmdScheduleContactDowntime, ContactName: "oncall",
 		Author: "ops", Comment: "pto", StartTime: &now, EndTime: &end,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdPassiveCheckResult, ObjectType: domain.ObjectHost, HostName: "h1", ExitCode: 1, Output: "DOWN",
 	}); err != nil {
 		t.Fatal(err)
 	}

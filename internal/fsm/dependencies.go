@@ -33,6 +33,22 @@ func (ctx EvalContext) depSvcState(s *domain.ServiceStatus) domain.ServiceState 
 	return s.State
 }
 
+// allHostParentsDown reports whether every parent is known and has a problem: the host behind them
+// is UNREACHABLE, not DOWN. A parent that is not known may live on another Scheduler.
+// It follows the rule of graph.updateHostReachability.
+func (ctx EvalContext) allHostParentsDown(parents []string) bool {
+	if len(parents) == 0 {
+		return false
+	}
+	for _, name := range parents {
+		ps := ctx.HostStates[name]
+		if ps == nil || !ctx.depHostState(ps).IsProblem() {
+			return false
+		}
+	}
+	return true
+}
+
 // IsServiceParentSuppressed reports whether all configured Nagios 4.0 service
 // parents for (hostName, serviceDesc) are present and in a problem state.
 func (ctx EvalContext) IsServiceParentSuppressed(hostName, serviceDesc string) bool {
