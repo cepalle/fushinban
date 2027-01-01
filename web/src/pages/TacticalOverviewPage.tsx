@@ -180,12 +180,10 @@ export const TacticalOverviewPage: React.FC = () => {
                 primary={`${ov.daemons_healthy} / ${ov.daemons_total}`}
                 subtitle="healthy"
                 icon={<Cpu className="h-5 w-5 text-indigo-400" aria-hidden="true" />}
-                pills={[
-                  {
-                    label: 'Arbiter · Sched · Poll · React · Broker · Recv',
-                    cls: 'text-slate-500 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
-                  },
-                ]}
+                pills={['Arbiter', 'Sched', 'Poll', 'React', 'Broker', 'Recv'].map((role) => ({
+                  label: role,
+                  cls: 'text-slate-500 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
+                }))}
               />
             </div>
 

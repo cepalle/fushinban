@@ -97,6 +97,13 @@ func TestApplyDraftTransition(t *testing.T) {
 			},
 		},
 		{
+			name:       "cannot submit empty draft",
+			existing:   store.ConfigDraft{ID: "d1", Author: "weblead", Status: "draft", Changes: []store.ConfigDraftChange{{Path: "   "}}},
+			op:         draftOp{Kind: draftOpSubmit},
+			actor:      owner,
+			wantStatus: statusBadRequest, wantCode: "empty_draft",
+		},
+		{
 			name:       "cannot submit already pending_review draft",
 			existing:   store.ConfigDraft{ID: "d1", Author: "weblead", Status: "pending_review"},
 			op:         draftOp{Kind: draftOpSubmit},

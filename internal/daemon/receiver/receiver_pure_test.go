@@ -327,6 +327,38 @@ func TestClassifyCommandErrorAndValidation(t *testing.T) {
 	}
 }
 
+func TestReceiverRPCErrorStatus(t *testing.T) {
+	httpErr := func(code int) error {
+		return &rpc.HTTPError{StatusCode: code, Body: http.StatusText(code)}
+	}
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"nil -> 200", nil, http.StatusOK},
+		{"ErrValidation -> 400", domain.ErrValidation, http.StatusBadRequest},
+		{"ErrProcessFileSource -> 400", domain.ErrProcessFileSource, http.StatusBadRequest},
+		{"ErrNotFound -> 404", domain.ErrNotFound, http.StatusNotFound},
+		{"ErrConflict -> 409", domain.ErrConflict, http.StatusConflict},
+		{"downstream 400 preserved", httpErr(http.StatusBadRequest), http.StatusBadRequest},
+		{"downstream 404 preserved", httpErr(http.StatusNotFound), http.StatusNotFound},
+		{"downstream 409 preserved", httpErr(http.StatusConflict), http.StatusConflict},
+		{"downstream 421 preserved", httpErr(http.StatusMisdirectedRequest), http.StatusMisdirectedRequest},
+		{"downstream 422 preserved", httpErr(http.StatusUnprocessableEntity), http.StatusUnprocessableEntity},
+		{"downstream 503 preserved", httpErr(http.StatusServiceUnavailable), http.StatusServiceUnavailable},
+		{"downstream 500 -> 502", httpErr(http.StatusInternalServerError), http.StatusBadGateway},
+		{"transport error -> 502", errors.New("connection refused"), http.StatusBadGateway},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := receiverRPCErrorStatus(tc.err); got != tc.want {
+				t.Fatalf("receiverRPCErrorStatus(%v) = %d, want %d", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDaemon_ConcurrentRoutingSnapshotReadsAndCOWMutations(t *testing.T) {
 	d, err := New(Options{
 		Name:   "recv-cow-race",

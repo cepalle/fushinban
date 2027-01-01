@@ -90,6 +90,9 @@ func applyDraftTransition(existing store.ConfigDraft, op draftOp, actor draftAct
 		if existing.Status != "draft" {
 			return store.ConfigDraft{}, statusConflict, "invalid_state", "only drafts in 'draft' state can be submitted for approval"
 		}
+		if len(normalizeDraftChanges(existing.Changes)) == 0 {
+			return store.ConfigDraft{}, statusBadRequest, "empty_draft", "draft has no staged changes"
+		}
 		next.Status = "pending_review"
 		return next, 0, "", ""
 
