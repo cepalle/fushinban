@@ -392,18 +392,12 @@ func ApplyHostCheck(
 	status.ActiveModulations = activeMods
 
 	newState := domain.HostStateFromExitCode(res.ExitCode)
-	if res.Passive && ctx.TranslatePassiveHostChecks && newState == domain.HostDown && len(cfg.Parents) > 0 && ctx.HostStates != nil {
-		allDown := true
-		for _, p := range cfg.Parents {
-			ps := ctx.HostStates[p]
-			if ps == nil || !ps.State.IsProblem() {
-				allDown = false
-				break
-			}
-		}
-		if allDown {
-			newState = domain.HostUnreachable
-		}
+	// A check only knows that the host does not answer. Behind dead parents that is UNREACHABLE,
+	// and a host already UNREACHABLE stays so: reading DOWN at each check would be a new problem
+	// each time, with its log entry, its event handler and the end of its acknowledgement.
+	if newState == domain.HostDown && (!res.Passive || ctx.TranslatePassiveHostChecks || status.State == domain.HostUnreachable) &&
+		ctx.allHostParentsDown(cfg.Parents) {
+		newState = domain.HostUnreachable
 	}
 	maxAttempts := max(cfg.MaxCheckAttempts, 1)
 

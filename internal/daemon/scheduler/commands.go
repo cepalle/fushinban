@@ -149,6 +149,10 @@ func (d *Daemon) runObjectCommandLocked(cmd *domain.ExternalCommand, key checkKe
 		return d.delayNotificationsLocked(key, cmd, fx)
 
 	case domain.CmdAcknowledge:
+		// As with Nagios: acknowledging nothing would silence the next problem before anyone saw it.
+		if !st.problem {
+			return fmt.Errorf("%w: %s has no problem to acknowledge", domain.ErrValidation, key)
+		}
 		d.acknowledgeLocked(cmd, key, st, fx)
 	case domain.CmdRemoveAck:
 		d.dropAcksLocked(key, allAcks, fx)

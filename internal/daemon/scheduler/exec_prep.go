@@ -92,7 +92,7 @@ func (d *Daemon) finalizeCheckPipelineLocked(fx *effects) {
 			changed = append(changed, fx.outcomes[i].key)
 		}
 	}
-	affected, promoted := d.analyzeImpactLocked(changed, fx.now)
+	affected, promoted := d.analyzeImpactLocked(changed, fx)
 	for _, host := range d.releasePendingParentHeldLocked(fx.now) {
 		key := hostCheckKey(host)
 		if !slices.Contains(promoted, key) {
@@ -166,8 +166,9 @@ func (d *Daemon) publishStatusesLocked(keys []checkKey, fx *effects) {
 
 // analyzeImpactLocked works out again which problems are consequences of others, after objects
 // changed. It returns the other objects affected and, among them, those whose problem has to be
-// announced now that nothing else explains it.
-func (d *Daemon) analyzeImpactLocked(changed []checkKey, now time.Time) (affected, promoted []checkKey) {
+// announced now that nothing else explains it. Hosts that went from DOWN to UNREACHABLE, or back,
+// without a check of their own are logged here.
+func (d *Daemon) analyzeImpactLocked(changed []checkKey, fx *effects) (affected, promoted []checkKey) {
 	if len(changed) == 0 || d.depGraph == nil {
 		return nil, nil
 	}
@@ -182,7 +183,10 @@ func (d *Daemon) analyzeImpactLocked(changed []checkKey, now time.Time) (affecte
 			svcs = append(svcs, key.service())
 		}
 	}
-	res := graph.AnalyzeAffected(d.depGraph, d.hosts, d.svcs, d.periods, now, hosts, svcs, d.dirtyGraphHosts, d.dirtyGraphSvcs)
+	res := graph.AnalyzeAffected(d.depGraph, d.hosts, d.svcs, d.periods, fx.now, hosts, svcs, d.dirtyGraphHosts, d.dirtyGraphSvcs)
+	for _, name := range res.ReachabilityChanged {
+		d.logReachabilityLocked(hostCheckKey(name), fx)
+	}
 	for _, name := range res.ChangedHosts {
 		affected = append(affected, hostCheckKey(name))
 	}
@@ -202,6 +206,23 @@ func (d *Daemon) analyzeImpactLocked(changed []checkKey, now time.Time) (affecte
 		}
 	}
 	return affected, promoted
+}
+
+// logReachabilityLocked logs that the state of a host changed because of its parents.
+func (d *Daemon) logReachabilityLocked(key checkKey, fx *effects) {
+	h := d.hosts[key.hostName]
+	if h == nil {
+		return
+	}
+	fx.publish(domain.BrokStateHistory, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectHost,
+		HostName:   key.hostName,
+		State:      h.State.String(),
+		StateType:  h.StateType,
+		Attempt:    h.Attempt,
+		Output:     d.outputLocked(key),
+		OccurredAt: fx.now,
+	})
 }
 
 // evaluateResultLocked runs the state machine of an object on a result, then draws what follows
@@ -518,7 +539,7 @@ func (d *Daemon) refreshBIModulationsLocked(fx *effects) {
 			changed = append(changed, serviceCheckKey(k))
 		}
 	}
-	affected, _ := d.analyzeImpactLocked(changed, fx.now)
+	affected, _ := d.analyzeImpactLocked(changed, fx)
 	d.publishStatusesLocked(append(changed, affected...), fx)
 }
 
