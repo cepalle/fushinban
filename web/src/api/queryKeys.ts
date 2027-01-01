@@ -30,6 +30,7 @@ export const queryKeys = {
   acknowledgements: ['acknowledgements'] as const,
   config: ['config'] as const,
   configContacts: ['config-contacts'] as const,
+  filterValues: ['filter-values'] as const,
   configFiles: ['config-files'] as const,
   configRevisions: (filterPath?: string) =>
     filterPath !== undefined
@@ -72,6 +73,7 @@ export function invalidateAfterConfigChange(
   const tasks: Promise<void>[] = [
     qc.invalidateQueries({ queryKey: queryKeys.configFiles }),
     qc.invalidateQueries({ queryKey: queryKeys.config }),
+    qc.invalidateQueries({ queryKey: queryKeys.filterValues }),
     qc.invalidateQueries({ queryKey: queryKeys.topology }),
     qc.invalidateQueries({ queryKey: queryKeys.configDrafts }),
     qc.invalidateQueries({ queryKey: queryKeys.configObjectSchema }),

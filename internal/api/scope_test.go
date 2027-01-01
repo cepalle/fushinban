@@ -53,9 +53,14 @@ func newContactScopeBroker() *contactScopeBroker {
 				{Name: "24x7", Alias: "Always"},
 			},
 			"hosts": []domain.Host{
-				{Name: "host-a", Contacts: []string{"alice"}},
+				{Name: "host-a", Realm: "Europe", Contacts: []string{"alice"}},
 				{Name: "host-a-grp", ContactGroups: []string{"team-a"}},
-				{Name: "host-b", Contacts: []string{"bob"}},
+				{Name: "host-b", Realm: "US", Contacts: []string{"bob"}},
+				{Name: "host-c", Realm: "Asia"},
+			},
+			"host_groups": []domain.HostGroup{
+				{Name: "group-b", Members: []string{"host-b"}},
+				{Name: "group-a", Members: []string{"host-a"}},
 			},
 			"services": []domain.Service{
 				{HostName: "host-a", Description: "HTTP", Contacts: []string{"alice"}},
@@ -305,6 +310,15 @@ func TestContactScope_VisibilityAndBackwardsCompat(t *testing.T) {
 	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/config/contacts", tokens["alice_viewer"], nil)
 	if strings.Contains(rec.Body.String(), "bob") || !strings.Contains(rec.Body.String(), "alice") {
 		t.Fatalf("config contacts not scoped properly: %s", rec.Body.String())
+	}
+
+	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/config/filter-values", tokens["alice_viewer"], nil)
+	if want := `{"realms":["Europe","US"],"host_groups":["group-a"],"service_groups":[]}`; rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != want {
+		t.Fatalf("filter values not scoped properly: %d %s, want %s", rec.Code, rec.Body.String(), want)
+	}
+	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/config/filter-values", tokens["op_global"], nil)
+	if want := `{"realms":["Asia","Europe","US"],"host_groups":["group-a","group-b"],"service_groups":[]}`; strings.TrimSpace(rec.Body.String()) != want {
+		t.Fatalf("filter values: %d %s, want %s", rec.Code, rec.Body.String(), want)
 	}
 
 	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/impact-graph", tokens["alice_viewer"], nil)

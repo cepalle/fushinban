@@ -49,6 +49,7 @@ export const RESYNC_QUERY_KEYS: readonly (readonly string[])[] = [
   queryKeys.acknowledgements,
   queryKeys.contactDowntimes,
   queryKeys.config,
+  queryKeys.filterValues,
   queryKeys.perfdata(),
   queryKeys.weather,
   queryKeys.eventConsole,

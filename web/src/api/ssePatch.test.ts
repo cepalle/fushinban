@@ -318,6 +318,7 @@ describe('computeInvalidationKeys', () => {
 
     expect(computeInvalidationKeys(mk('config_snapshot'))).toEqual([
       [...queryKeys.config],
+      [...queryKeys.filterValues],
       [...queryKeys.topology],
       [...queryKeys.impactGraph],
       [...queryKeys.weather],

@@ -1207,6 +1207,12 @@ export const HistogramReportSchema = z.looseObject({
 });
 
 export const StringArraySchema = z.array(z.string());
+
+export const ConfigFilterValuesSchema = z.looseObject({
+  realms: z.array(z.string()),
+  host_groups: z.array(z.string()),
+  service_groups: z.array(z.string()),
+});
 export const AuthUserListSchema = z.array(AuthUserSchema);
 export const DiscoveryRunListSchema = z.array(DiscoveryRunSchema);
 export const HostStatusListSchema = z.array(HostStatusSchema);
@@ -1734,6 +1740,7 @@ type _SchemaTypeAlignment = [
   _AssertAssignable<z.output<typeof SourceSyncOutcomeSchema>, SourceSyncOutcome>,
   _AssertAssignable<z.output<typeof SourceSyncOutcomeSchema>, _OpenAPISchemas['SyncOutcome']>,
   _AssertAssignable<z.output<typeof HostAnalysisResultSchema>, HostAnalysisResult>,
+  _AssertAssignable<z.output<typeof ConfigFilterValuesSchema>, _OpenAPISchemas['ConfigFilterValues']>,
   _AssertAssignable<
     z.output<typeof HostAnalysisResultSchema>,
     _OpenAPISchemas['HostAnalysisResult']

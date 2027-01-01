@@ -18,11 +18,13 @@ import {
 } from '../components/StateBadge';
 import { CommandModal, type ModalKind } from '../components/CommandModals';
 import { currentAckOf } from '../components/commands/commandModalMachine';
+import { FilterCombobox } from '../components/FilterCombobox';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { WallModeButton } from '../components/WallModeButton';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
+import { useFilterValues } from '../hooks/useFilterValues';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
@@ -40,6 +42,7 @@ const PROBLEMS_FILTER_SCHEMA = {
 export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const { filters, setFilter, resetFilters } = useUrlSyncedFilters(PROBLEMS_FILTER_SCHEMA);
+  const filterValues = useFilterValues();
   const q = useDebouncedValue(filters.q.trim(), 250);
   const realm = useDebouncedValue(filters.realm.trim(), 250);
   const filtered = q !== '' || realm !== '';
@@ -177,13 +180,13 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent py-1.5 pl-8 pr-3 text-xs"
           />
         </div>
-        <input
-          type="text"
+        <FilterCombobox
+          label="Filter problems by realm"
+          placeholder="Realm…"
           value={filters.realm}
-          onChange={(e) => setFilter('realm', e.target.value)}
-          aria-label="Filter problems by realm"
-          placeholder="Realm filter…"
-          className="w-40 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs"
+          options={filterValues.realms}
+          onChange={(value) => setFilter('realm', value)}
+          className="w-40"
         />
       </div>
 

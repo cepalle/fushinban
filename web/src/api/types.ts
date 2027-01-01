@@ -138,6 +138,7 @@ export type ReloadResponse = Schemas['ReloadResponse'];
 
 export type ConfigFileEntry = Schemas['ConfigFileEntry'];
 
+export type ConfigFilterValues = Schemas['ConfigFilterValues'];
 export type ConfigFilesResponse = Schemas['ConfigFilesResponse'];
 
 export type SaveConfigFileRequest = Schemas['SaveConfigFileRequest'];

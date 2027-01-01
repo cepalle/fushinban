@@ -1848,6 +1848,32 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /api/v1/config/filter-values:
+    get:
+      tags:
+        - Config
+      summary: List the realms and groups that lists can be filtered by (viewer+)
+      description: >-
+        Returns the sorted names of the realms, host groups and service groups.
+        A caller bound to a contact only gets those of the hosts and services
+        within reach.
+      operationId: listConfigFilterValues
+      responses:
+        "200":
+          description: Names to filter by
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConfigFilterValues"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
   /api/v1/config/reload:
     post:
       tags:
@@ -3532,6 +3558,25 @@ components:
             $ref: "#/components/schemas/ProblemDetails"
 
   schemas:
+    ConfigFilterValues:
+      type: object
+      required:
+        - realms
+        - host_groups
+        - service_groups
+      properties:
+        realms:
+          type: array
+          items:
+            type: string
+        host_groups:
+          type: array
+          items:
+            type: string
+        service_groups:
+          type: array
+          items:
+            type: string
     ProblemDetails:
       type: object
       description: RFC 7807 Problem Details error payload

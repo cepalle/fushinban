@@ -143,6 +143,7 @@ describe('sseMachine pure helpers', () => {
     expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.downtimes);
     expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.comments);
     expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.acknowledgements);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.filterValues);
   });
 
   it('builds stream URL paths with optional last_event_id and ticket', () => {

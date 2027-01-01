@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
+import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
@@ -11,6 +12,7 @@ import { CommandModal } from '../components/CommandModals';
 import { ConfigFileEditor } from '../components/ConfigFileEditor';
 import { keepConfigDraft } from '../components/config/configDraftMemory';
 import { createInitialConfigEditorModel } from '../components/config/configEditorMachine';
+import { FilterCombobox } from '../components/FilterCombobox';
 import { Layout } from '../components/Layout';
 import { ModalDialog } from '../components/ModalDialog';
 import { QueryStateGuard } from '../components/QueryStateGuard';
@@ -502,5 +504,54 @@ describe('Sidebar', () => {
     expect(within(monitor).getByTestId('unhandled-problems-badge')).toHaveTextContent('2');
     expect(localStorage.getItem('fushinban_closed_nav_groups')).toBe('monitor');
     localStorage.clear();
+  });
+});
+
+describe('FilterCombobox', () => {
+  const setup = (options: readonly string[], initial = '') => {
+    const onChange = vi.fn();
+    const Host: React.FC = () => {
+      const [value, setValue] = useState(initial);
+      return (
+        <FilterCombobox
+          label="Realm"
+          placeholder="Realm…"
+          value={value}
+          options={options}
+          onChange={(next) => {
+            onChange(next);
+            setValue(next);
+          }}
+        />
+      );
+    };
+    render(<Host />);
+    return { input: screen.getByLabelText('Realm'), onChange };
+  };
+
+  it('applies a whole name only, in the case of the configuration', () => {
+    const { input, onChange } = setup(['Europe', 'US']);
+    fireEvent.change(input, { target: { value: 'eur' } });
+    expect(input).toHaveValue('eur');
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: 'europe' } });
+    expect(onChange).toHaveBeenLastCalledWith('Europe');
+    expect(input).toHaveValue('Europe');
+    fireEvent.change(input, { target: { value: '' } });
+    expect(onChange).toHaveBeenLastCalledWith('');
+  });
+
+  it('takes an unknown name on Enter and says so', () => {
+    const { input, onChange } = setup(['Europe']);
+    fireEvent.change(input, { target: { value: 'Mars' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).toHaveBeenLastCalledWith('Mars');
+    expect(input).toBeInvalid();
+  });
+
+  it('filters as one types when the names are not available', () => {
+    const { input, onChange } = setup([]);
+    fireEvent.change(input, { target: { value: 'Eur' } });
+    expect(onChange).toHaveBeenLastCalledWith('Eur');
   });
 });
