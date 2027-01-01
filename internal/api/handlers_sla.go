@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/sla"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/timeperiod"
+	"github.com/cepalle/fushinban/internal/catalog"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/sla"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/timeperiod"
 )
 
 func (s *Server) handleReportSLACompliance(w http.ResponseWriter, r *http.Request) {
@@ -53,7 +53,7 @@ func (s *Server) handleReportSLACompliance(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Only judge objects with an explicit sla_target unless the caller explicitly
+	// Only judge objects with an explicit fushinban_sla_target unless the caller explicitly
 	// asks for a what-if simulation via target_pct (D12).
 	defaultTarget := 0.0
 	if raw := strings.TrimSpace(r.URL.Query().Get("target_pct")); raw != "" {
@@ -78,8 +78,8 @@ func (s *Server) handleReportSLACompliance(w http.ResponseWriter, r *http.Reques
 	targets, tpEval := s.loadConfiguredSLATargets(r.Context(), scope)
 
 	// When no simulation target_pct is requested, evaluate ONLY explicitly
-	// configured SLA targets (D12), honoring each object's sla_window (unless an
-	// explicit range/window override was requested) and sla_period (business hours)
+	// configured SLA targets (D12), honoring each object's fushinban_sla_window (unless an
+	// explicit range/window override was requested) and fushinban_sla_period (business hours)
 	// with persisted daily rollups merged into the live trailing day (D11).
 	if defaultTarget == 0 {
 		var items []sla.Compliance

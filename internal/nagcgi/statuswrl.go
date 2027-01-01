@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // worldColors are the colours of hosts and of their names, by state.

@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/textenc"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/textenc"
 )
 
 var errUndetermined = errors.New("undetermined perfdata value")

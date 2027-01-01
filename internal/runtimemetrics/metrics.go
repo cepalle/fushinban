@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/memlimit"
 )
 
 const (
@@ -130,7 +130,7 @@ func WritePrometheus(b *strings.Builder) {
 	}
 
 	if cgroupBytes := cgroupLimitBytes(); cgroupBytes > 0 {
-		writeUint64Metric(b, "shinken_cgroup_memory_limit_bytes", "gauge", "Detected container cgroup memory limit in bytes.", uint64(cgroupBytes))
+		writeUint64Metric(b, "fushinban_cgroup_memory_limit_bytes", "gauge", "Detected container cgroup memory limit in bytes.", uint64(cgroupBytes))
 	}
 	if rssBytes, ok := processRSSBytes(); ok && rssBytes > 0 {
 		writeUint64Metric(b, "process_resident_memory_bytes", "gauge", "Resident memory size in bytes.", uint64(rssBytes))

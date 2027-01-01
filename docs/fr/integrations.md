@@ -4,19 +4,19 @@ Branchez les outils que vous utilisez déjà : tableaux de bord qui lisent Lives
 
 ## Livestatus
 
-Thruk, NagVis et d'autres outils peuvent lire Shinken-Go comme si c'était Nagios. Le Broker, ou `all-in-one`, sert 18 tables.
+Thruk, NagVis et d'autres outils peuvent lire Fushinban comme si c'était Nagios. Le Broker, ou `all-in-one`, sert 18 tables.
 
 | Accès | Réglage | Droits |
 | --- | --- | --- |
 | Socket Unix | `--livestatus-socket` | Tous, commandes comprises. Protégez le fichier |
-| TCP | `--livestatus-addr`, par défaut `127.0.0.1:6557` | Ceux de `SHINKEN_LIVESTATUS_ROLE`, par défaut `viewer` |
+| TCP | `--livestatus-addr`, par défaut `127.0.0.1:6557` | Ceux de `FUSHINBAN_LIVESTATUS_ROLE`, par défaut `viewer` |
 | HTTP | `POST /api/v1/livestatus` | Ceux du compte |
 
 - `viewer` lit les états et les messages, sans les secrets qu'ils peuvent contenir. Les commandes des contrôles et les variables personnalisées sont cachées. Cela suffit à NagVis.
 - `operator` envoie aussi des commandes, comme un acquittement depuis Thruk.
 - `admin` lit tout.
 
-En TCP, tous ceux qui peuvent se connecter ont ce rôle. Shinken-Go refuse `operator` et `admin` sur le réseau sans liste de réseaux autorisés ni certificats clients.
+En TCP, tous ceux qui peuvent se connecter ont ce rôle. Fushinban refuse `operator` et `admin` sur le réseau sans liste de réseaux autorisés ni certificats clients.
 
 ```text
 GET services
@@ -25,7 +25,7 @@ Filter: state = 2
 OutputFormat: json
 ```
 
-- Pour écouter ailleurs que sur la boucle locale, listez les réseaux autorisés dans `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, ou exigez des certificats clients avec `SHINKEN_LIVESTATUS_TLS_CA`.
+- Pour écouter ailleurs que sur la boucle locale, listez les réseaux autorisés dans `FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS`, ou exigez des certificats clients avec `FUSHINBAN_LIVESTATUS_TLS_CA`.
 - `AuthUser` limite la réponse à ce dont un contact s'occupe.
 - `WaitTrigger`, `WaitCondition`, `StatsGroupBy` et les formats `json`, `python`, `python3`, `csv` et `wrapped_json` sont pris en charge.
 - Une requête qui lirait trop de lignes est refusée : 100 000 pour un Broker qui peut utiliser 1 Gio, et plus en proportion. Si cela arrive, donnez plus de mémoire au Broker, ou ajoutez un filtre, par exemple sur un groupe. Voyez les [limites](./scaling.md#limites-connues).
@@ -39,13 +39,13 @@ D'autres programmes peuvent envoyer des résultats au lieu d'être contrôlés. 
 | API HTTP | Toujours actif : `POST /api/v1/passive` |
 | `ws-arbiter` de Shinken | Toujours actif : `POST /push_check_result`, `POST /push_host_status` |
 | NSCA v2 et v3 | `--nsca-addr`, par défaut `127.0.0.1:5667` |
-| Fichier de commandes (`nagios.cmd`) | `--command-file /var/run/shinken/nagios.cmd` |
+| Fichier de commandes (`nagios.cmd`) | `--command-file /var/run/fushinban/nagios.cmd` |
 | Dossier de résultats de Nagios 4 | `--check-result-path` |
 | Traps SNMP v1, v2c et v3 | `--snmp-trap-addr` : voir [Traps SNMP](#traps-snmp) |
 
 ### NSCA
 
-Définissez `SHINKEN_NSCA_PASSWORD`, et la même méthode que dans `send_nsca.cfg` avec `SHINKEN_NSCA_ENCRYPTION` :
+Définissez `FUSHINBAN_NSCA_PASSWORD`, et la même méthode que dans `send_nsca.cfg` avec `FUSHINBAN_NSCA_ENCRYPTION` :
 
 | Valeur | Méthode |
 | --- | --- |
@@ -53,29 +53,29 @@ Définissez `SHINKEN_NSCA_PASSWORD`, et la même méthode que dans `send_nsca.cf
 | `1` | XOR, la valeur par défaut avec un mot de passe. Elle masque, mais ne protège pas |
 | `14`, `15`, `16` | Rijndael (AES). Prenez `14` avec `send_nsca` |
 
-Pour écouter sur le réseau, utilisez TLS (`SHINKEN_NSCA_TLS_CERT` et `SHINKEN_NSCA_TLS_KEY`), ou acceptez le trafic en clair avec `SHINKEN_ALLOW_INSECURE_NSCA=true` et limitez les émetteurs avec `SHINKEN_NSCA_ALLOWED_CIDRS`.
+Pour écouter sur le réseau, utilisez TLS (`FUSHINBAN_NSCA_TLS_CERT` et `FUSHINBAN_NSCA_TLS_KEY`), ou acceptez le trafic en clair avec `FUSHINBAN_ALLOW_INSECURE_NSCA=true` et limitez les émetteurs avec `FUSHINBAN_NSCA_ALLOWED_CIDRS`.
 
 ### Traps SNMP
 
 Un équipement peut signaler de lui-même qu'il s'est passé quelque chose. Choisissez où écouter, et qui croire :
 
 ```bash
-SHINKEN_SNMP_TRAP_ADDR=:162
-SHINKEN_SNMP_TRAP_COMMUNITY=my-community
-SHINKEN_SNMP_TRAP_ALLOWED_CIDRS=10.0.0.0/8
+FUSHINBAN_SNMP_TRAP_ADDR=:162
+FUSHINBAN_SNMP_TRAP_COMMUNITY=my-community
+FUSHINBAN_SNMP_TRAP_ALLOWED_CIDRS=10.0.0.0/8
 ```
 
 Dites ensuite, dans la configuration, ce que chaque trap veut dire :
 
 ```cfg
-define snmptrap {
+define fushinban_snmptrap {
     snmptrap_name       link-down
     trap_oid            1.3.6.1.6.3.1.1.5.3
     service_description Network
     state               critical
     output              Port $1 is down
 }
-define snmptrap {
+define fushinban_snmptrap {
     snmptrap_name       link-up
     trap_oid            1.3.6.1.6.3.1.1.5.4
     service_description Network
@@ -94,7 +94,7 @@ define snmptrap {
 | `output` | Texte du résultat : `$1` est la première variable, `$*` toutes, `$O` l'OID et `$A` l'adresse de l'équipement |
 
 - Un trap dont aucun objet ne parle est seulement compté. Le journal du Receiver le dit, une fois par minute au plus.
-- Pour SNMPv3, `SHINKEN_SNMP_TRAP_USERS_FILE` nomme un fichier qui contient les lignes `createUser` de `snmptrapd.conf` : `createUser alice SHA256 "password" AES "password"`. Les versions 1 et 2c envoient leur communauté en clair : préférez la version 3 sur un réseau que vous ne maîtrisez pas.
+- Pour SNMPv3, `FUSHINBAN_SNMP_TRAP_USERS_FILE` nomme un fichier qui contient les lignes `createUser` de `snmptrapd.conf` : `createUser alice SHA256 "password" AES "password"`. Les versions 1 et 2c envoient leur communauté en clair : préférez la version 3 sur un réseau que vous ne maîtrisez pas.
 - Les demandes « inform » reçoivent une réponse en version 2c. La version 3 n'accepte que les traps.
 - Les traps se perdent quand le réseau tombe. Gardez un contrôle régulier pour ce qui compte, ou utilisez `check_freshness`.
 
@@ -118,7 +118,7 @@ curl -u alice "https://monitoring.example.com/nagios/cgi-bin/avail.cgi?host=all&
 
 Un navigateur utilise la session de l'interface web, ou demande le nom d'utilisateur et le mot de passe. Un outil les envoie avec chaque requête.
 
-Le `cgi.cfg` placé à côté de votre configuration est lu, puis relu quand il change. `--cgi-config-file` sur le Broker, ou `SHINKEN_CGI_CONFIG_FILE`, en désigne un autre :
+Le `cgi.cfg` placé à côté de votre configuration est lu, puis relu quand il change. `--cgi-config-file` sur le Broker, ou `FUSHINBAN_CGI_CONFIG_FILE`, en désigne un autre :
 
 | Directive | Effet |
 | --- | --- |
@@ -162,19 +162,19 @@ Des modules du Broker écrivent les fichiers que Nagios et Shinken écrivaient :
 | `audit-log` | Événements, dans le journal du Broker |
 
 ```bash
-shinken broker \
+fushinban broker \
   --modules status-dat,nagios-log \
-  --module-config status-dat.path=/var/lib/shinken/status.dat \
+  --module-config status-dat.path=/var/lib/fushinban/status.dat \
   --module-config status-dat.interval=5s \
-  --module-config nagios-log.path=/var/log/shinken/nagios.log
+  --module-config nagios-log.path=/var/log/fushinban/nagios.log
 ```
 
-`status-dat` et `retention-dat` écrivent toutes les 10 secondes, sauf si `interval` dit autre chose. Les variables sont `SHINKEN_BROKER_MODULES` et `SHINKEN_BROKER_MODULE_CONFIGS`.
+`status-dat` et `retention-dat` écrivent toutes les 10 secondes, sauf si `interval` dit autre chose. Les variables sont `FUSHINBAN_BROKER_MODULES` et `FUSHINBAN_BROKER_MODULE_CONFIGS`.
 
 Pour écrire `objects.cache` une seule fois, sans Broker :
 
 ```bash
-shinken objects-cache --config-dir /etc/shinken --output /tmp/objects.cache
+fushinban objects-cache --config-dir /etc/fushinban --output /tmp/objects.cache
 ```
 
 ## Graphite et InfluxDB
@@ -182,12 +182,12 @@ shinken objects-cache --config-dir /etc/shinken --output /tmp/objects.cache
 Deux modules du Broker envoient chaque mesure à une base de séries temporelles, en plus des graphiques intégrés :
 
 ```bash
-shinken broker \
+fushinban broker \
   --modules graphite,influxdb \
   --module-config graphite.addr=graphite.example.com:2003 \
   --module-config influxdb.url=https://influxdb.example.com:8086 \
   --module-config influxdb.org=ops \
-  --module-config influxdb.bucket=shinken \
+  --module-config influxdb.bucket=fushinban \
   --module-config influxdb.token_file=/run/secrets/influxdb-token
 ```
 
@@ -207,8 +207,8 @@ shinken broker \
 
 ## Prometheus
 
-L'API sert `/metrics` : états des hôtes et des services, santé du cluster, et activité. Les [métriques à surveiller](./high-availability.md#surveiller-shinken-go) sont listées avec la haute disponibilité.
+L'API sert `/metrics` : états des hôtes et des services, santé du cluster, et activité. Les [métriques à surveiller](./high-availability.md#surveiller-fushinban) sont listées avec la haute disponibilité.
 
 ## API REST
 
-Tout ce que fait la Console web passe par l'API, décrite dans [openapi.yaml](https://cepalle.github.io/shinken-go/downloads/raw/openapi.yaml). Voyez la [référence](./reference.md#api).
+Tout ce que fait la Console web passe par l'API, décrite dans [openapi.yaml](https://cepalle.github.io/fushinban/downloads/raw/openapi.yaml). Voyez la [référence](./reference.md#api).

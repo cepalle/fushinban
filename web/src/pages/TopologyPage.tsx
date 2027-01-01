@@ -59,7 +59,7 @@ export const TopologyPage: React.FC = () => {
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Topology &amp; Impact Graph</h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Distributed 6-daemon Shinken cluster health, config hash sync, and interactive causal
+            Distributed 6-daemon Fushinban cluster health, config hash sync, and interactive causal
             dependency DAG.
           </p>
         </div>

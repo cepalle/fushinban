@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestNagios4ObjectsAndGlobals(t *testing.T) {
@@ -79,18 +79,18 @@ define servicegroup {
     action_url        https://runbook/sg
 }
 define host {
-    host_name     app-1
-    address       10.0.0.1
-    check_command chk
-    importance    5
-    stalk_on      o,d,N
+    host_name         app-1
+    address           10.0.0.1
+    check_command     chk
+    importance        5
+    stalking_options  o,d,N
 }
 define service {
     host_name           app-1
     service_description DB
     check_command       chk
     hourly_value        4
-    stalk_on            w,c,N
+    stalking_options    w,c,N
 }
 define service {
     host_name           app-1

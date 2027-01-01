@@ -15,7 +15,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/cepalle/shinken-go/internal/store/docstore"
+	"github.com/cepalle/fushinban/internal/store/docstore"
 )
 
 const mysqlLockTable = tablePrefix + "locks"
@@ -101,7 +101,7 @@ func OpenMySQL(rawURL string, maxConns int) (*Engine, error) {
 	}
 	name := strings.TrimPrefix(u.Path, "/")
 	if name == "" || strings.Contains(name, "/") {
-		return nil, errors.New("invalid MySQL URL: it must name a database, as in mysql://user:password@host:3306/shinken")
+		return nil, errors.New("invalid MySQL URL: it must name a database, as in mysql://user:password@host:3306/fushinban")
 	}
 	options := u.Query()
 	address := "tcp(" + net.JoinHostPort(cmp.Or(u.Hostname(), "127.0.0.1"), cmp.Or(u.Port(), "3306")) + ")"

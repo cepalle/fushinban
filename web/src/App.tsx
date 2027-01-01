@@ -134,7 +134,7 @@ const RequireAuth: React.FC<{
               API temporarily unavailable
             </h1>
             <p className="text-xs text-slate-300">
-              Reconnecting to the Shinken-Go Broker. Your session will resume automatically as soon
+              Reconnecting to the Fushinban Broker. Your session will resume automatically as soon
               as the API responds.
             </p>
             <p className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono text-[11px] text-amber-200/90">
@@ -401,7 +401,7 @@ export const AppRoutes: React.FC = () => {
         }
         // Distinguish transient 502/503/network errors from genuine 401 unauthenticated state.
         setSessionError(
-          err instanceof Error && err.message ? err.message : 'Unable to reach Shinken-Go API',
+          err instanceof Error && err.message ? err.message : 'Unable to reach Fushinban API',
         );
       })
       .finally(() => {
@@ -432,9 +432,9 @@ export const AppRoutes: React.FC = () => {
       setSessionError(null);
       setUser(null);
     };
-    window.addEventListener('shinken:unauthorized', onUnauth);
+    window.addEventListener('fushinban:unauthorized', onUnauth);
     return () => {
-      window.removeEventListener('shinken:unauthorized', onUnauth);
+      window.removeEventListener('fushinban:unauthorized', onUnauth);
     };
   }, []);
 
@@ -483,7 +483,7 @@ export const AppRoutes: React.FC = () => {
 };
 
 export const App: React.FC = () => (
-  <ErrorBoundary title="Shinken-Go Console Error">
+  <ErrorBoundary title="Fushinban Console Error">
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
         <AppRoutes />

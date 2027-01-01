@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // DailyRollup stores aggregated SLA availability counters for one UTC calendar day
@@ -50,7 +50,7 @@ func ValidateWindow(raw string) error {
 	return err
 }
 
-// ResolveWindow turns an sla_window specification into a [From, To] Period ending at now.
+// ResolveWindow turns an fushinban_sla_window specification into a [From, To] Period ending at now.
 // Empty defaults to a rolling 30-day window.
 func ResolveWindow(raw string, now time.Time) (Period, error) {
 	now = now.UTC()
@@ -79,21 +79,21 @@ func ResolveWindow(raw string, now time.Time) (Period, error) {
 	if strings.HasSuffix(s, "d") {
 		n, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
 		if err != nil || n < 1 || n > 366 {
-			return Period{}, fmt.Errorf("invalid sla_window %q: days must be between 1d and 366d", raw)
+			return Period{}, fmt.Errorf("invalid fushinban_sla_window %q: days must be between 1d and 366d", raw)
 		}
 		return Period{From: now.Add(-time.Duration(n) * 24 * time.Hour), To: now}, nil
 	}
 	if strings.HasSuffix(s, "h") {
 		n, err := strconv.Atoi(strings.TrimSuffix(s, "h"))
 		if err != nil || n < 1 || n > 366*24 {
-			return Period{}, fmt.Errorf("invalid sla_window %q: hours must be between 1h and 8784h", raw)
+			return Period{}, fmt.Errorf("invalid fushinban_sla_window %q: hours must be between 1h and 8784h", raw)
 		}
 		return Period{From: now.Add(-time.Duration(n) * time.Hour), To: now}, nil
 	}
 	if d, err := time.ParseDuration(s); err == nil && d >= time.Minute && d <= 366*24*time.Hour {
 		return Period{From: now.Add(-d), To: now}, nil
 	}
-	return Period{}, fmt.Errorf("invalid sla_window %q: use rolling (e.g. 24h, 7d, 30d, 365d) or calendar (day, week, month, quarter, year)", raw)
+	return Period{}, fmt.Errorf("invalid fushinban_sla_window %q: use rolling (e.g. 24h, 7d, 30d, 365d) or calendar (day, week, month, quarter, year)", raw)
 }
 
 // RollupFromAvailability converts a single UTC day's Availability into a DailyRollup.

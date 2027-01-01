@@ -26,40 +26,41 @@ func words(lists ...string) map[string]bool {
 const (
 	everyObject = "use name register definition_order imported_from id alias notes"
 	targets     = " host_name hostgroup_name hostgroups "
-	checkable   = ` alias display_name bp_rule check_command check_period check_interval normal_check_interval
-		retry_interval retry_check_interval max_check_attempts check_timeout check_freshness freshness_threshold
-		active_checks_enabled passive_checks_enabled initial_state parents realm
+	checkable   = ` alias display_name check_command check_period check_interval normal_check_interval
+		retry_interval retry_check_interval max_check_attempts fushinban_check_timeout check_freshness freshness_threshold
+		active_checks_enabled passive_checks_enabled initial_state parents
 		notifications_enabled notification_interval notification_period notification_options first_notification_delay
-		contacts contact_groups contactgroups escalations
+		contacts contact_groups escalations
 		event_handler event_handler_enabled event_handler_period low_flap_threshold high_flap_threshold flap_detection_enabled
-		flap_detection_options stalking_options stalk_on obsess_over process_perf_data process_performance_data
+		flap_detection_options stalking_options process_perf_data
 		retain_status_information retain_nonstatus_information
-		business_impact criticity importance hourly_value poller_tag reactionner_tag triggers labels
-		check_modulations checkmodulations result_modulations resultmodulations macro_modulations macromodulations
-		business_impact_modulations criticity_modulations
+		business_impact criticity importance hourly_value poller_tag reactionner_tag fushinban_triggers labels
+		checkmodulations resultmodulations macromodulations business_impact_modulations
 		business_rule_output_template business_rule_smart_notifications business_rule_downtime_as_ack
 		business_rule_host_notification_options business_rule_service_notification_options
 		maintenance_period maintenance_checks_enabled maintenance_check_command maintenance_check_period
-		maintenance_check_interval maintenance_retry_interval sla_period sla_target sla_warning_margin sla_window snapshot_enabled snapshot_command snapshot_period snapshot_criteria snapshot_interval `
-	display    = " notes notes_url action_url icon_image icon_image_alt statusmap_image 2d_coords "
-	groupTexts = " alias notes notes_url action_url members "
-	notifying  = ` host_notifications_enabled service_notifications_enabled host_notification_period
+		maintenance_check_interval maintenance_retry_interval snapshot_enabled snapshot_command snapshot_period snapshot_criteria snapshot_interval
+		fushinban_sla_period fushinban_sla_target fushinban_sla_warning_margin fushinban_sla_window `
+	display     = " notes notes_url action_url icon_image icon_image_alt "
+	hostDisplay = " statusmap_image 2d_coords 3d_coords vrml_image "
+	groupTexts  = " alias notes members "
+	linked      = " notes_url action_url "
+	notifying   = ` host_notifications_enabled service_notifications_enabled host_notification_period
 		service_notification_period host_notification_options service_notification_options
 		host_notification_commands service_notification_commands min_business_impact min_criticity `
 	dependency = targets + `dependent_host_name dependent_hostgroup_name dependent_hostgroups inherits_parent
 		execution_failure_criteria execution_failure_options notification_failure_criteria
 		notification_failure_options dependency_period `
 	escalating = ` first_notification last_notification first_notification_time last_notification_time
-		notification_interval escalation_period escalation_options contacts contact_groups contactgroups `
-	satellite = ` address port realm spare passive modules manage_sub_realms data_timeout poller_tag poller_tags
-		reactionner_tag reactionner_tags `
+		notification_interval escalation_period escalation_options contacts contact_groups `
+	satellite = ` address port realm spare passive modules manage_sub_realms data_timeout `
 )
 
 // knownDirectives are the directives that each type of object uses. The types left out hold
 // directives of any name.
 var knownDirectives = map[string]map[string]bool{
-	"host": words(everyObject, targets, checkable, display,
-		"address 3d_coords vrml_image obsess_over_host service_overrides service_excludes service_includes"),
+	"host": words(everyObject, checkable, display, hostDisplay,
+		"host_name hostgroups address realm obsess_over_host service_overrides service_excludes service_includes"),
 	"service": words(everyObject, targets, checkable, display,
 		`service_description servicegroups service_groups is_volatile obsess_over_service duplicate_foreach
 		default_value service_dependencies merge_host_contacts host_dependency_enabled`),
@@ -68,8 +69,8 @@ var knownDirectives = map[string]map[string]bool{
 		contact_groups notificationways minimum_importance minimum_value`),
 	"notificationway":   words(everyObject, notifying, "notificationway_name"),
 	"contactgroup":      words(everyObject, groupTexts, "contactgroup_name contactgroup_members"),
-	"hostgroup":         words(everyObject, groupTexts, "hostgroup_name hostgroup_members realm contacts contact_groups contactgroups"),
-	"servicegroup":      words(everyObject, groupTexts, "servicegroup_name servicegroup_members contacts contact_groups contactgroups"),
+	"hostgroup":         words(everyObject, groupTexts, linked, "hostgroup_name hostgroup_members realm contacts contact_groups"),
+	"servicegroup":      words(everyObject, groupTexts, linked, "servicegroup_name servicegroup_members contacts contact_groups"),
 	"command":           words(everyObject, "command_name command_line poller_tag timeout"),
 	"realm":             words(everyObject, "realm_name realm_members default"),
 	"hostdependency":    words(everyObject, dependency),
@@ -77,31 +78,31 @@ var knownDirectives = map[string]map[string]bool{
 	"escalation":        words(everyObject, escalating, "escalation_name"),
 	"hostescalation":    words(everyObject, escalating, targets),
 	"serviceescalation": words(everyObject, escalating, targets, "service_description servicegroup_name servicegroups"),
-	"hostextinfo":       words(everyObject, targets, display, "3d_coords vrml_image"),
-	"serviceextinfo":    words(everyObject, targets, display, "service_description"),
-	"checkmodulation":   words(everyObject, "checkmodulation_name check_command check_period check_interval normal_check_interval retry_interval retry_check_interval max_check_attempts"),
-	"resultmodulation":  words(everyObject, "resultmodulation_name exit_codes_match exit_code_modulation exit_codes_translate critical_is_warning modulation_period"),
+	"hostextinfo":       words(everyObject, "host_name hostgroup_name", display, hostDisplay),
+	"serviceextinfo":    words(everyObject, "host_name hostgroup_name", display, "service_description"),
+	"checkmodulation":   words(everyObject, "checkmodulation_name check_command check_period fushinban_check_interval fushinban_retry_interval fushinban_max_check_attempts"),
+	"resultmodulation":  words(everyObject, "resultmodulation_name exit_codes_match exit_code_modulation modulation_period fushinban_exit_codes_translate fushinban_critical_is_warning"),
 	"businessimpactmodulation": words(everyObject,
-		"businessimpactmodulation_name business_impact_modulation_name business_impact modulation_period"),
+		"business_impact_modulation_name business_impact modulation_period"),
 	"macromodulation": words(everyObject, "macromodulation_name modulation_period"),
-	"snmptrap":        words(everyObject, "snmptrap_name trap_oid host_name service_description state output variable variable_matches"),
-	"trigger":         words(everyObject, "trigger_name condition action target value enabled"),
-	"source":          words(everyObject, "source_name source_type address credentials_env credentials_file interval rules output_file realm enabled folder base_dn filter namespace community ports region project subscription insecure"),
+	typeSNMPTrap:      words(everyObject, "snmptrap_name trap_oid host_name service_description state output variable variable_matches"),
+	typeTrigger:       words(everyObject, "trigger_name condition action target value enabled"),
+	typeSource:        words(everyObject, "source_name source_type address credentials_env credentials_file interval rules output_file realm enabled folder base_dn filter namespace community ports region project subscription insecure"),
 	"arbiter":         words(everyObject, satellite, "arbiter_name"),
 	"scheduler":       words(everyObject, satellite, "scheduler_name"),
-	"poller":          words(everyObject, satellite, "poller_name"),
-	"reactionner":     words(everyObject, satellite, "reactionner_name"),
+	"poller":          words(everyObject, satellite, "poller_name poller_tags"),
+	"reactionner":     words(everyObject, satellite, "reactionner_name reactionner_tags"),
 	"broker":          words(everyObject, satellite, "broker_name"),
 	"receiver":        words(everyObject, satellite, "receiver_name"),
 }
 
 const (
-	pythonCode     = "code in Python cannot run here: write a trigger object, and name it in triggers"
+	pythonCode     = "code in Python cannot run here: write a fushinban_trigger object, and name it in fushinban_triggers"
 	consoleUsers   = "the users of the web console are managed apart from contacts"
 	ownMap         = "the web console draws its own maps"
 	readForDisplay = "nothing here uses it"
 	resultLost     = "a check whose result does not come is run again by itself"
-	daemonLinks    = "the services of Shinken-Go connect to each other by themselves"
+	daemonLinks    = "the services of Fushinban connect to each other by themselves"
 )
 
 // inertDirectives are the directives of Nagios and Shinken that change nothing here, and why.
@@ -160,44 +161,47 @@ type directiveUse struct{ objType, key string }
 
 // directiveNote is what there is to say about a directive, once for all the objects that have it.
 type directiveNote struct {
-	first   Directive
-	count   int
-	message string
+	severity string
+	first    Directive
+	count    int
+	message  string
 }
 
-// checkDirectives reports the directives that change nothing, on the definitions as written.
+// checkDirectives reports the directives that change nothing, and those that have another name, on
+// the definitions as written.
 func checkDirectives(blocks []*RawBlock) []ValidationIssue {
 	notes := make(map[directiveUse]*directiveNote)
-	add := func(objType string, d Directive, format string, args ...any) {
+	add := func(objType, severity string, d Directive, format string, args ...any) {
 		use := directiveUse{objType, d.Key}
 		if n := notes[use]; n != nil {
 			n.count++
 			return
 		}
-		notes[use] = &directiveNote{first: d, count: 1, message: fmt.Sprintf(format, args...)}
+		notes[use] = &directiveNote{severity: severity, first: d, count: 1, message: fmt.Sprintf(format, args...)}
 	}
 	for _, blk := range blocks {
 		known := knownDirectives[blk.Type]
-		if known == nil {
-			continue
-		}
 		for key, d := range blk.Directives {
 			key = strings.TrimPrefix(key, "+")
+			if severity, message, found := formerNameIssue(blk.Type, key); found {
+				add(blk.Type, severity, d, "%s", message)
+				continue
+			}
 			switch {
-			case strings.HasPrefix(key, "_"):
+			case known == nil, strings.HasPrefix(key, "_"):
 			case !known[key]:
 				if slices.ContainsFunc(satelliteDirectivesWithoutEffect, func(w directiveWithoutEffect) bool { return w.key == key }) {
 					continue // see buildSatellite
 				}
 				if why := inertDirectives[key]; why != "" {
 					if !isOff(d.Value) {
-						add(blk.Type, d, "%s has no effect: %s", key, why)
+						add(blk.Type, "warning", d, "%s has no effect: %s", key, why)
 					}
 					continue
 				}
-				add(blk.Type, d, "unknown directive %q: it is ignored", key)
+				add(blk.Type, "warning", d, "unknown directive %q: it is ignored", key)
 			case strings.TrimSpace(d.Value) == "":
-				add(blk.Type, d, "%s has no value: it is ignored", key)
+				add(blk.Type, "warning", d, "%s has no value: it is ignored", key)
 			}
 		}
 	}
@@ -207,7 +211,7 @@ func checkDirectives(blocks []*RawBlock) []ValidationIssue {
 		if n.count > 1 {
 			msg += fmt.Sprintf(" (%d definitions have it)", n.count)
 		}
-		out = append(out, ValidationIssue{Severity: "warning", Object: use.objType, File: n.first.File, Line: n.first.Line, Message: msg})
+		out = append(out, ValidationIssue{Severity: n.severity, Object: use.objType, File: n.first.File, Line: n.first.Line, Message: msg})
 	}
 	return out
 }

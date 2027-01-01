@@ -8,7 +8,7 @@ import (
 )
 
 // nagiosIntervalLength is what Nagios and Shinken take when interval_length is not set, where
-// Shinken-Go takes one second.
+// Fushinban takes one second.
 const nagiosIntervalLength = 60
 
 // assumedInterval says how to read "check_interval 5" when the files do not set interval_length.
@@ -20,6 +20,7 @@ type assumedInterval struct {
 // scaledDirectives are those a number without a unit multiplies by interval_length.
 var scaledDirectives = []string{
 	"check_interval", "normal_check_interval", "retry_interval", "retry_check_interval",
+	"fushinban_check_interval", "fushinban_retry_interval",
 	"notification_interval", "first_notification_delay",
 }
 
@@ -31,7 +32,7 @@ var shinkenDaemonSettings = []string{
 
 // assumeInterval recognizes files written for Nagios or the Python Shinken, which count in
 // minutes: taken for seconds, every check would run sixty times too often. Directives that
-// only hint at them do not outweigh the built-in checks, the mark of Shinken-Go files.
+// only hint at them do not outweigh the built-in checks, the mark of Fushinban files.
 func assumeInterval(rc *RawConfig, mainFile string) assumedInterval {
 	if rc.IntervalLength > 0 || rc.GlobalSettings["interval_length"] != "" {
 		return assumedInterval{}
@@ -51,7 +52,8 @@ func assumeInterval(rc *RawConfig, mainFile string) assumedInterval {
 		native = native || strings.HasPrefix(v, "builtin://")
 	}
 	for _, b := range rc.Blocks {
-		if spec, ok := LookupObjectSpec(b.Type); ok && spec.LegacyOnly {
+		_, renamed := CurrentType(b)
+		if spec, ok := LookupObjectSpec(b.Type); ok && spec.LegacyOnly && !renamed {
 			legacy = true
 		}
 		for _, key := range []string{"criticity", "normal_check_interval", "retry_check_interval"} {

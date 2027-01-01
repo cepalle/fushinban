@@ -6,8 +6,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/bprule"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestEdgesOfHostRulesAndLoneServices(t *testing.T) {

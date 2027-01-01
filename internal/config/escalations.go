@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // escalationTerms are what every kind of escalation says.
@@ -38,7 +38,7 @@ func (b *objectBuilder) readEscalation(blk *RawBlock, ownInterval time.Duration,
 		period:        getStr(blk, "escalation_period"),
 		options:       getList(blk, "escalation_options"),
 		contacts:      getList(blk, "contacts"),
-		contactGroups: mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups")),
+		contactGroups: getList(blk, "contact_groups"),
 		time: domain.EscalationTime{
 			FirstNotificationTime: units("first_notification_time"),
 			LastNotificationTime:  units("last_notification_time"),

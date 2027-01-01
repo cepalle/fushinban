@@ -4,17 +4,17 @@ Corrigez des résultats avec des triggers, regroupez vos contrôles, découvrez 
 
 ## Triggers
 
-Un trigger modifie un résultat avant que Shinken-Go décide de l'état. Il remplace les triggers Python de Shinken par des conditions simples, incapables d'exécuter du code.
+Un trigger modifie un résultat avant que Fushinban décide de l'état. Il remplace les triggers Python de Shinken par des conditions simples, incapables d'exécuter du code.
 
 ```cfg
-define trigger {
+define fushinban_trigger {
     trigger_name slow-is-serious
     condition    metric("time") > 300 && state != "OK"
     action       set_business_impact
     value        5
 }
 
-define trigger {
+define fushinban_trigger {
     trigger_name mark-timeouts
     condition    exit_code == 2 && contains(lower(output), "timeout")
     action       set_output
@@ -22,7 +22,7 @@ define trigger {
 }
 ```
 
-Attachez-les à un hôte ou à un service avec `triggers slow-is-serious,mark-timeouts`. Ils s'exécutent dans cet ordre, et chacun voit les changements du précédent.
+Attachez-les à un hôte ou à un service avec `fushinban_triggers slow-is-serious,mark-timeouts`. Ils s'exécutent dans cet ordre, et chacun voit les changements du précédent.
 
 | Élément | Valeurs |
 | --- | --- |
@@ -58,10 +58,10 @@ Un pack contient des commandes, des modèles et des services prêts pour une tec
 | `cloud-cloudflare` | Incidents, jeton, zones et pools Load Balancer |
 
 ```bash
-shinken packs list
-shinken packs info postgresql
-shinken packs install postgresql --config-dir /etc/shinken
-shinken packs uninstall postgresql --config-dir /etc/shinken
+fushinban packs list
+fushinban packs info postgresql
+fushinban packs install postgresql --config-dir /etc/fushinban
+fushinban packs uninstall postgresql --config-dir /etc/fushinban
 ```
 
 Utilisez ensuite le modèle du pack sur vos hôtes :
@@ -92,43 +92,43 @@ Un pack est un dossier avec un `pack.json`, un `commands.cfg` et un `templates.c
 
 - Commencez chaque nom d'objet par `pack-my-service-`, pour que deux packs ne se gênent jamais.
 - Donnez une valeur par défaut à chaque macro `$_HOST...$` dans le modèle d'hôte.
-- Placez le dossier dans celui que désigne `--packs-dir`, ou `SHINKEN_PACKS_DIR`. `shinken packs list --packs-dir <directory>` doit l'afficher.
+- Placez le dossier dans celui que désigne `--packs-dir`, ou `FUSHINBAN_PACKS_DIR`. `fushinban packs list --packs-dir <directory>` doit l'afficher.
 
 ## Découverte
 
-Shinken-Go analyse un réseau et propose une configuration pour ce qui répond :
+Fushinban analyse un réseau et propose une configuration pour ce qui répond :
 
 ```bash
-shinken discover --targets 10.0.0.0/24 --allowed-cidrs 10.0.0.0/8 \
-  --ports 22,80,443,5432 --config-dir /etc/shinken
+fushinban discover --targets 10.0.0.0/24 --allowed-cidrs 10.0.0.0/8 \
+  --ports 22,80,443,5432 --config-dir /etc/fushinban
 ```
 
 Les adresses privées sont refusées tant que `--allowed-cidrs` ne les cite pas.
 
-Une analyse couvre 256 adresses au plus. La page *Discovery* de la Console web fait la même chose, pour les administrateurs, sur les réseaux listés dans `SHINKEN_DISCOVERY_ALLOWED_CIDRS`.
+Une analyse couvre 256 adresses au plus. La page *Discovery* de la Console web fait la même chose, pour les administrateurs, sur les réseaux listés dans `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS`.
 
 Des règles décident quel modèle va à quelle machine :
 
 ```cfg
 define discoveryrule {
-    discoveryrule_name web-servers
-    matches_ports      80,443
-    matches_banner     nginx|apache
-    matches_labels     env=prod
-    matches_folder     Production/Web
-    host_pattern       web-*
-    host_template      pack-http-host
-    add_host_groups    web-servers
-    realm              All
+    discoveryrule_name         web-servers
+    fushinban_matches_ports    80,443
+    fushinban_matches_banner   nginx|apache
+    fushinban_matches_labels   env=prod
+    fushinban_matches_folder   Production/Web
+    fushinban_host_pattern     web-*
+    fushinban_host_template    pack-http-host
+    fushinban_add_host_groups  web-servers
+    realm                      All
 }
 ```
 
 ### Sources planifiées et analyseur d'hôte
 
-Déclarez des collecteurs d'inventaire planifiés avec `define source` (`vmware`, `aws`, `azure`, `gcp`, `ovh`, `scaleway`, `kubernetes`, `csv`, `http_json`, `network`, ou `ldap` uniquement pour l'inventaire) :
+Déclarez des collecteurs d'inventaire planifiés avec `define fushinban_source` (`vmware`, `aws`, `azure`, `gcp`, `ovh`, `scaleway`, `kubernetes`, `csv`, `http_json`, `network`, ou `ldap` uniquement pour l'inventaire) :
 
 ```cfg
-define source {
+define fushinban_source {
     source_name     vcenter-prod
     source_type     vmware
     address         https://vcenter.internal
@@ -139,7 +139,15 @@ define source {
 }
 ```
 
-Les collecteurs associent les actifs par identité stable, appliquent les règles de découverte, créent des brouillons de configuration dans la Console web et signalent les hôtes disparus sans jamais les supprimer automatiquement. Utilisez l'*Analyseur d'hôte* (`POST /api/v1/discovery/host-analyze`) pour inspecter un serveur via SNMPv2c ou WinRM et proposer disques, services et packs.
+Les collecteurs associent les actifs par identité stable, appliquent les règles de découverte, créent des brouillons de configuration dans la Console web et signalent les hôtes disparus sans jamais les supprimer automatiquement.
+
+- Une source ne modifie que ses propres objets : ceux qui portent sa variable `_FUSHINBAN_SOURCE`, ou qui sont dans son fichier `output_file` sans autre `_FUSHINBAN_SOURCE`. Un hôte déjà écrit ailleurs reste tel quel.
+- Une source a un seul brouillon ouvert à la fois. Une nouvelle proposition remplace la précédente, sauf si quelqu'un l'a modifiée ou soumise. Un brouillon dont le fichier a changé entre-temps est refusé au moment de l'appliquer.
+- Les services de `fushinban_add_services` sont proposés avec le nouvel hôte, pas pour un hôte déjà connu.
+- Une réponse incomplète ou illisible est une erreur, jamais un inventaire vide : aucun hôte n'est alors signalé comme disparu.
+- Les adresses privées sont refusées tant qu'elles ne sont pas dans `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS`. Donnez cette variable au `broker`, ou à `all-in-one`.
+
+Utilisez l'*Analyseur d'hôte* (`POST /api/v1/discovery/host-analyze`) pour inspecter un serveur via SNMPv2c ou WinRM et proposer disques, services et packs.
 
 Une règle s'applique quand un des ports est ouvert et que le texte correspond au titre de la page ou à l'en-tête `Server`.
 
@@ -163,9 +171,9 @@ define command {
 }
 ```
 
-Indiquez le serveur de messagerie dans l'environnement du `reactionner`, ou de `all-in-one` : `SHINKEN_SMTP_HOST`, `SHINKEN_SMTP_PORT`, `SHINKEN_SMTP_FROM`, `SHINKEN_SMTP_USER`, `SHINKEN_SMTP_PASSWORD`, et `SHINKEN_SMTP_TLS_MODE` (`opportunistic`, `require` ou `implicit`).
+Indiquez le serveur de messagerie dans l'environnement du `reactionner`, ou de `all-in-one` : `FUSHINBAN_SMTP_HOST`, `FUSHINBAN_SMTP_PORT`, `FUSHINBAN_SMTP_FROM`, `FUSHINBAN_SMTP_USER`, `FUSHINBAN_SMTP_PASSWORD`, et `FUSHINBAN_SMTP_TLS_MODE` (`opportunistic`, `require` ou `implicit`).
 
-Les adresses privées sont refusées par défaut. Listez vos serveurs internes dans `SHINKEN_NOTIFIER_ALLOWED_CIDRS`.
+Les adresses privées sont refusées par défaut. Listez vos serveurs internes dans `FUSHINBAN_NOTIFIER_ALLOWED_CIDRS`.
 
 ### Votre propre script de notification
 
@@ -174,7 +182,7 @@ Il suit les mêmes règles que [vos propres plugins](./checks.md#vos-propres-plu
 | Code de sortie | Sens |
 | --- | --- |
 | `0` | L'alerte est partie |
-| `75` | Il est certain que rien n'est parti : Shinken-Go réessaie plus tard |
+| `75` | Il est certain que rien n'est parti : Fushinban réessaie plus tard |
 | Tout autre code, ou un délai dépassé | L'alerte est peut-être partie. Elle est signalée comme non confirmée, et n'est pas renvoyée |
 
 ## Gestionnaires d'événements

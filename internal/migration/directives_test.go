@@ -81,7 +81,7 @@ define host {
     poller_tag                   dmz
     reactionner_tag              sms
     obsess_over_host             1
-    process_performance_data     0
+    process_perf_data            0
     retain_status_information    1
     retain_nonstatus_information 0
 }
@@ -98,16 +98,16 @@ define poller {
     processes_by_worker 4
 }
 define checkmodulation {
-    checkmodulation_name fast
-    check_command        chk
-    check_interval       1
-    retry_interval       0.5
-    max_check_attempts   4
+    checkmodulation_name          fast
+    check_command                 chk
+    fushinban_check_interval      1
+    fushinban_retry_interval      0.5
+    fushinban_max_check_attempts  4
 }
 define resultmodulation {
-    resultmodulation_name soft
-    exit_codes_translate  2:1,3:0
-    critical_is_warning   1
+    resultmodulation_name           soft
+    fushinban_exit_codes_translate  2:1,3:0
+    fushinban_critical_is_warning   1
 }
 define discoveryrule {
     discoveryrule_name linux-auto
@@ -130,7 +130,7 @@ define discoveryrule {
 		"poller_tag", "dmz",
 		"reactionner_tag", "sms",
 		"obsess_over_host",
-		"process_performance_data",
+		"process_perf_data",
 		"retain_status_information",
 		"retain_nonstatus_information",
 		"passive",
@@ -232,12 +232,12 @@ define host {
 		t.Fatalf("MigrateLegacyText: %v", err)
 	}
 	for _, want := range []string{
-		"SHINKEN_BROKER_MODULES=status-dat",
-		"SHINKEN_BROKER_MODULES=nagios-log",
-		"SHINKEN_BROKER_MODULES=service-perfdata",
-		"SHINKEN_BROKER_MODULES=host-perfdata",
-		"SHINKEN_BROKER_MODULES=perfdata-file",
-		"SHINKEN_BROKER_MODULES=syslog",
+		"FUSHINBAN_BROKER_MODULES=status-dat",
+		"FUSHINBAN_BROKER_MODULES=nagios-log",
+		"FUSHINBAN_BROKER_MODULES=service-perfdata",
+		"FUSHINBAN_BROKER_MODULES=host-perfdata",
+		"FUSHINBAN_BROKER_MODULES=perfdata-file",
+		"FUSHINBAN_BROKER_MODULES=syslog",
 	} {
 		found := false
 		for _, c := range rep.Conversions {

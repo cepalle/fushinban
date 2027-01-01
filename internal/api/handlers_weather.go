@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // WeatherTile summarizes monitoring health for one realm, hostgroup, servicegroup,

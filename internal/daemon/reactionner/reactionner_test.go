@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/plugins"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
+	"github.com/cepalle/fushinban/internal/plugins"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 func hostPortOf(t *testing.T, srv *httptest.Server) (string, int) {
@@ -202,7 +202,7 @@ func TestReactionner_LeaseDispatchNotificationsAndEventHandlers(t *testing.T) {
 	}
 	for _, role := range seenRoles {
 		if role != "reactionner" {
-			t.Fatalf("expected X-Shinken-Role=reactionner, got %q", role)
+			t.Fatalf("expected X-Fushinban-Role=reactionner, got %q", role)
 		}
 	}
 	if len(webhookReqs) != 1 || webhookReqs[0].HostName != "payment-gw-01" || webhookReqs[0].NotificationType != "PROBLEM" {
@@ -693,7 +693,7 @@ func TestReactionner_AuthFailClosedAndLeaderEpochZeroRejected(t *testing.T) {
 	noRoleCli := rpc.NewClient(tok, 3*time.Second)
 	err = noRoleCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{ConfigHash: "h1", Active: true, LeaderEpoch: 3})
 	if !rpc.IsHTTPStatus(err, http.StatusForbidden) {
-		t.Fatalf("expected 403 without X-Shinken-Role, got %v", err)
+		t.Fatalf("expected 403 without X-Fushinban-Role, got %v", err)
 	}
 
 	arbCli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 3 * time.Second, Role: string(domain.RoleArbiter)})

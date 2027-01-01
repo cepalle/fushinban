@@ -18,7 +18,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func stringPinsBuffer(s, buf string) bool {
@@ -35,7 +35,7 @@ func TestParse_DetachesStringsFromRawBuffer(t *testing.T) {
 	var sb strings.Builder
 	sb.WriteString("# " + strings.Repeat("padding-", 8192) + "\n")
 	sb.WriteString("interval_length=60\n")
-	sb.WriteString("log_file=/var/log/shinken/shinken.log\n")
+	sb.WriteString("log_file=/var/log/fushinban/shinken.log\n")
 	sb.WriteString("$USER1$=/usr/lib/nagios/plugins\n")
 	sb.WriteString(`
 define timeperiod {
@@ -246,7 +246,7 @@ define resultmodulation {
 	modulation_period 24x7
 }
 define businessimpactmodulation {
-	businessimpactmodulation_name bi-1
+	business_impact_modulation_name bi-1
 	business_impact 5
 	modulation_period 24x7
 }
@@ -255,16 +255,16 @@ define macromodulation {
 	modulation_period 24x7
 	_FOO bar
 }
-define trigger {
+define fushinban_trigger {
 	trigger_name tr-1
 	condition state == CRITICAL
 	action set_exit_code
 	value 1
 }
 define discoveryrule {
-	discoveryrule_name dr-1
-	matches_ports 80,443
-	host_template linux-tpl
+	discoveryrule_name       dr-1
+	fushinban_matches_ports  80,443
+	fushinban_host_template  linux-tpl
 }
 `
 	raw, err := ParseText("parity.cfg", cfgText)

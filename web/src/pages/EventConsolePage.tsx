@@ -65,7 +65,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
       events.push(ev);
     }
   }
-  const pinnedProblems = pages[0]?.pinned_problems ?? 0;
+  const pinnedProblems = pages[0]?.open_problems_count ?? 0;
   const selectedProblems = events.filter((ev) => ev.kind === 'problem' && selected[ev.id]);
 
   const bulkAckMutation = useMutation({

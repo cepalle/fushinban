@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // SLADailyRollup stores per-day aggregated SLA availability counters for one object
@@ -77,7 +77,7 @@ type ConfigDraftStore interface {
 	DeleteConfigDraft(ctx context.Context, id string) error
 }
 
-// CollectorRun records one execution of a scheduled discovery source (`define source`).
+// CollectorRun records one execution of a scheduled discovery source (`define fushinban_source`).
 type CollectorRun struct {
 	ID           string          `json:"id"`
 	SourceName   string          `json:"source_name"`

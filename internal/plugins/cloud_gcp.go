@@ -27,7 +27,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/fushinban/internal/netguard"
 )
 
 const (

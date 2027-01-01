@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 const (

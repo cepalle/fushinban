@@ -369,7 +369,7 @@ func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, t
 					}
 				}
 				if len(cleaned) > 0 {
-					out["use_templates"] = Directive{Key: "use_templates", Value: strings.Join(cleaned, ","), File: useDir.File, Line: useDir.Line}
+					out["fushinban_use_templates"] = Directive{Key: "fushinban_use_templates", Value: strings.Join(cleaned, ","), File: useDir.File, Line: useDir.Line}
 				}
 				names = nil
 			}
@@ -418,11 +418,11 @@ func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, t
 	if b.Type == "discoveryrule" {
 		if plusUse, ok := b.Directives["+use"]; ok && strings.TrimSpace(plusUse.Value) != "" {
 			var existing []string
-			if cur, hasCur := out["use_templates"]; hasCur {
+			if cur, hasCur := out["fushinban_use_templates"]; hasCur {
 				existing = splitList(cur.Value)
 			}
 			combined := mergeUniqueLists(existing, splitList(plusUse.Value))
-			out["use_templates"] = Directive{Key: "use_templates", Value: strings.Join(combined, ","), File: plusUse.File, Line: plusUse.Line}
+			out["fushinban_use_templates"] = Directive{Key: "fushinban_use_templates", Value: strings.Join(combined, ","), File: plusUse.File, Line: plusUse.Line}
 			delete(out, "+use")
 		}
 	}
@@ -573,14 +573,6 @@ var additiveAliases = map[string][]string{
 	"dependent_servicegroup_name": {"dependent_servicegroups"},
 	"contactgroups":               {"contact_groups"},
 	"contact_groups":              {"contactgroups"},
-	"business_impact_modulations": {"criticity_modulations"},
-	"criticity_modulations":       {"business_impact_modulations"},
-	"check_modulations":           {"checkmodulations"},
-	"checkmodulations":            {"check_modulations"},
-	"result_modulations":          {"resultmodulations"},
-	"resultmodulations":           {"result_modulations"},
-	"macro_modulations":           {"macromodulations"},
-	"macromodulations":            {"macro_modulations"},
 }
 
 func mergeSingleDirective(dst map[string]Directive, k string, d Directive, objType string, isTP bool) {

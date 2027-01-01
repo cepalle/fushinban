@@ -32,11 +32,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/macro"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/textenc"
+	"github.com/cepalle/fushinban/internal/clock"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/macro"
+	"github.com/cepalle/fushinban/internal/netguard"
+	"github.com/cepalle/fushinban/internal/textenc"
 )
 
 const defaultWebhookTimeout = 8 * time.Second
@@ -58,12 +58,12 @@ type SMTPConfig struct {
 
 func smtpConfigFromEnv() SMTPConfig {
 	return SMTPConfig{
-		Host:     strings.TrimSpace(os.Getenv("SHINKEN_SMTP_HOST")),
-		Port:     strings.TrimSpace(os.Getenv("SHINKEN_SMTP_PORT")),
-		From:     strings.TrimSpace(os.Getenv("SHINKEN_SMTP_FROM")),
-		User:     strings.TrimSpace(os.Getenv("SHINKEN_SMTP_USER")),
-		Password: strings.TrimSpace(os.Getenv("SHINKEN_SMTP_PASSWORD")),
-		TLSMode:  strings.ToLower(strings.TrimSpace(os.Getenv("SHINKEN_SMTP_TLS_MODE"))),
+		Host:     strings.TrimSpace(os.Getenv("FUSHINBAN_SMTP_HOST")),
+		Port:     strings.TrimSpace(os.Getenv("FUSHINBAN_SMTP_PORT")),
+		From:     strings.TrimSpace(os.Getenv("FUSHINBAN_SMTP_FROM")),
+		User:     strings.TrimSpace(os.Getenv("FUSHINBAN_SMTP_USER")),
+		Password: strings.TrimSpace(os.Getenv("FUSHINBAN_SMTP_PASSWORD")),
+		TLSMode:  strings.ToLower(strings.TrimSpace(os.Getenv("FUSHINBAN_SMTP_TLS_MODE"))),
 	}
 }
 
@@ -617,7 +617,7 @@ func parseWebhookChannelArgs(name string, args []string) (rawURL string, opts we
 	fs.SetOutput(io.Discard)
 	var hdrs multiStringFlag
 	fs.Var(&hdrs, "header", "extra HTTP header 'Key: Value' (repeatable)")
-	secret := fs.String("secret", "", "HMAC-SHA256 signing secret (sets X-Shinken-Signature-256)")
+	secret := fs.String("secret", "", "HMAC-SHA256 signing secret (sets X-Fushinban-Signature-256)")
 	urlFlag := fs.String("url", "", "webhook target URL")
 
 	parseArgs := args
@@ -776,7 +776,8 @@ func postWebhookWithOptions(ctx context.Context, client *http.Client, rawURL str
 	if opts.secret != "" {
 		mac := hmac.New(sha256.New, []byte(opts.secret))
 		mac.Write(body)
-		req.Header.Set("X-Shinken-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		signature := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		req.Header.Set("X-Fushinban-Signature-256", signature)
 	}
 	resp, err := client.Do(req) // #nosec G704 -- same as above
 	if err != nil {
@@ -829,7 +830,7 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 
 	host := firstNonEmpty(*hostFlag, env.SMTPConfig.Host)
 	portStr := firstNonEmpty(*portFlag, env.SMTPConfig.Port, "25")
-	from := sanitizeHeader(firstNonEmpty(*fromFlag, env.SMTPConfig.From, "shinken@localhost"))
+	from := sanitizeHeader(firstNonEmpty(*fromFlag, env.SMTPConfig.From, "fushinban@localhost"))
 	toRaw := firstNonEmpty(*toFlag, req.ContactEmail)
 	user := firstNonEmpty(*userFlag, env.SMTPConfig.User)
 	pass := firstNonEmpty(*passFlag, env.SMTPConfig.Password)
@@ -843,7 +844,7 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	}
 
 	if host == "" {
-		res.Error = "SMTP host missing (provide -H or SHINKEN_SMTP_HOST)"
+		res.Error = "SMTP host missing (provide -H or FUSHINBAN_SMTP_HOST)"
 		res.Output = res.Error
 		return res
 	}
@@ -876,7 +877,7 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		if notifType == "" {
 			notifType = "ALERT"
 		}
-		subject = fmt.Sprintf("[Shinken %s] %s is %s", notifType, targetLabel, req.State)
+		subject = fmt.Sprintf("[Fushinban %s] %s is %s", notifType, targetLabel, req.State)
 	}
 
 	clk := env.clockOrReal()

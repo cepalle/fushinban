@@ -262,7 +262,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         <button
           type="button"
           disabled={hosts.length === 0}
-          onClick={() => downloadCsvFile('shinken-hosts.csv', buildHostsCsv(hosts))}
+          onClick={() => downloadCsvFile('fushinban-hosts.csv', buildHostsCsv(hosts))}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
         >
           <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV

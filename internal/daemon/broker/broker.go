@@ -15,14 +15,15 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/memlimit"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/queryhandler"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/clock"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/graph"
+	"github.com/cepalle/fushinban/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/netguard"
+	"github.com/cepalle/fushinban/internal/outputcodec"
+	"github.com/cepalle/fushinban/internal/queryhandler"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 const (
@@ -60,6 +61,9 @@ type Options struct {
 	// to its counterpart for services.
 	AllowExternalPlugins bool
 	AllowedPluginDir     string
+	// DiscoveryPolicy tells which addresses the scheduled sources may reach, as for a source run from
+	// the API. Empty, it refuses private addresses.
+	DiscoveryPolicy netguard.Policy
 	// Workers may run the checks of the Poller of the same program, nil when there is none.
 	Workers *queryhandler.Workers
 	// QuerySocketServed tells that a query handler already has its own socket.
@@ -101,7 +105,7 @@ func (h *schedPollerHandle) cleanup() {
 	h.cancel()
 }
 
-// Daemon implements the Shinken Broker role: consumes Broks concurrently from all
+// Daemon implements the Fushinban Broker role: consumes Broks concurrently from all
 // active Schedulers on independent loops, elects a single ingestor per Scheduler via
 // LeaseStore, persists broks & durable cursors in single fenced transactions, tracks topology
 // from the active Arbiter, fans out live events over SSE (including coalesced multi-Broker
@@ -115,6 +119,7 @@ type Daemon struct {
 	store           store.Store
 	client          *rpc.Client
 	startedAt       time.Time
+	slaNext         slaObjectConfig // where EvaluateSLAOnce goes on; it does not run twice at the same time
 
 	mu                sync.RWMutex
 	active            bool

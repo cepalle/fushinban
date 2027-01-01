@@ -23,11 +23,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 // haMemoryStore wraps *memory.Store and implements store.LeaseStore and
@@ -995,7 +995,7 @@ func TestArbiter_PerSatelliteTrackingGzipRoleAndIsolatesFailure(t *testing.T) {
 		t.Fatal("expected Arbiter RPC client to gzip-compress PushConfig requests")
 	}
 	if gotRole != string(domain.RoleArbiter) {
-		t.Fatalf("expected X-Shinken-Role=%q, got %q", domain.RoleArbiter, gotRole)
+		t.Fatalf("expected X-Fushinban-Role=%q, got %q", domain.RoleArbiter, gotRole)
 	}
 
 	// Receiver recovers -> ONLY recv-1 is pushed; sched-1 remains at 1 push.
@@ -2462,9 +2462,9 @@ func TestArbiter_DaemonAuthMiddlewareFailClosedWithoutRoleHeader(t *testing.T) {
 		return rr.Code
 	}
 
-	// /rpc/topology requires arbiter or broker role and MUST fail closed when X-Shinken-Role is omitted.
+	// /rpc/topology requires arbiter or broker role and MUST fail closed when X-Fushinban-Role is omitted.
 	if code := doReq("/rpc/topology", "shared-secret", ""); code != http.StatusForbidden {
-		t.Fatalf("expected 403 when X-Shinken-Role omitted with shared token, got %d", code)
+		t.Fatalf("expected 403 when X-Fushinban-Role omitted with shared token, got %d", code)
 	}
 	if code := doReq("/rpc/topology", "shared-secret", string(domain.RolePoller)); code != http.StatusForbidden {
 		t.Fatalf("expected 403 for disallowed role poller, got %d", code)

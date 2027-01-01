@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // PrepareDowntime checks a downtime and gives it the form every backend stores.

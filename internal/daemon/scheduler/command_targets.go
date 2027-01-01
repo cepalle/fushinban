@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // commandTargetsLocked returns the hosts and services a command acts on, among those of this

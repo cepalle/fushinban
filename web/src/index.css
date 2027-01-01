@@ -30,11 +30,11 @@
   }
 }
 
-html.shinken-wall-mode .shinken-app-sidebar,
-html.shinken-wall-mode .shinken-app-header {
+html.fushinban-wall-mode .fushinban-app-sidebar,
+html.fushinban-wall-mode .fushinban-app-header {
   display: none;
 }
 
-html.shinken-wall-mode main {
+html.fushinban-wall-mode main {
   max-width: none;
 }

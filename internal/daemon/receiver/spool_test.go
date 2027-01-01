@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/clock"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 // fakeScheduler records what a Receiver forwards. Hosts listed in down get a 503.
@@ -234,7 +234,7 @@ func TestWSArbiterEndpoints(t *testing.T) {
 	post := func(path, contentType, body string) int {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer tok")
-		req.Header.Set("X-Shinken-Role", "broker")
+		req.Header.Set("X-Fushinban-Role", "broker")
 		req.Header.Set("Content-Type", contentType)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)

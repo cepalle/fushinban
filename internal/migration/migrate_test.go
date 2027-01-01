@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/macro"
 )
 
 func TestLegacyNagios_NagiosCfgEntrypoint(t *testing.T) {
@@ -89,7 +89,7 @@ func TestMigrateLegacyDirectory_FullShinken2ConversionAndWrite(t *testing.T) {
 		"builtin://check_snmp -H $HOSTADDRESS$ -P 2c -C $USER2$ -o 1.3.6.1.2.1.1.3.0 -l uptime",
 		"builtin://check_nrpe -H $HOSTADDRESS$ -c $ARG1$ -a $ARG2$",
 		"builtin://notify_smtp",
-		"bp_rule             (app-01,HTTP | app-02,HTTP) & core-sw-01,SNMP Uptime",
+		"bp_rule!(app-01,HTTP | app-02,HTTP) & core-sw-01,SNMP Uptime",
 		"check_interval",
 		"5m",
 		"business_impact",
@@ -279,7 +279,7 @@ func TestMigrate_CanonicalAndTemplateFileBucketsMatchObjectSpecs(t *testing.T) {
 	modulation_period 24x7
 }`,
 		"businessimpactmodulation": `define businessimpactmodulation {
-	businessimpactmodulation_name extra_bi
+	business_impact_modulation_name extra_bi
 	business_impact 4
 	modulation_period 24x7
 }`,
@@ -288,7 +288,7 @@ func TestMigrate_CanonicalAndTemplateFileBucketsMatchObjectSpecs(t *testing.T) {
 	modulation_period 24x7
 	_EXTRA 1
 }`,
-		"trigger": `define trigger {
+		"fushinban_trigger": `define fushinban_trigger {
 	trigger_name extra_trigger
 	condition state == CRITICAL
 	action set_exit_code
@@ -296,9 +296,9 @@ func TestMigrate_CanonicalAndTemplateFileBucketsMatchObjectSpecs(t *testing.T) {
 }`,
 		"discoveryrule": `define discoveryrule {
 	discoveryrule_name extra_rule
-	matches_ports 80
+	fushinban_matches_ports 80
 }`,
-		"snmptrap": `define snmptrap {
+		"fushinban_snmptrap": `define fushinban_snmptrap {
 	snmptrap_name extra_trap
 	trap_oid 1.3.6.1.6.3.1.1.5.3
 	state critical
@@ -327,7 +327,7 @@ func TestMigrate_CanonicalAndTemplateFileBucketsMatchObjectSpecs(t *testing.T) {
 	receiver_name recv-1
 	port 7773
 }`,
-		"source": `define source {
+		"fushinban_source": `define fushinban_source {
 	source_name cmdb-1
 	source_type csv
 	address https://cmdb.internal/hosts.csv

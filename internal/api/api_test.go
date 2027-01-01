@@ -23,14 +23,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/packs"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/daemon/broker"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
+	"github.com/cepalle/fushinban/internal/outputcodec"
+	"github.com/cepalle/fushinban/internal/packs"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 func doAPIReq(handler http.Handler, method, path, token string, body any) *httptest.ResponseRecorder {
@@ -729,6 +729,33 @@ func (m *mockConfigFileBroker) GetConfigFile(_ context.Context, relPath string) 
 	return &cp, nil
 }
 
+// saveEach stands for an Arbiter that applies several changes together.
+func saveEach(ctx context.Context, b interface {
+	SaveConfigFile(context.Context, rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error)
+	DeleteConfigFile(context.Context, string) error
+}, req rpc.SaveConfigFilesRequest) (rpc.SaveConfigFilesResponse, error) {
+	var out rpc.SaveConfigFilesResponse
+	for _, ch := range req.Changes {
+		if ch.Delete {
+			if err := b.DeleteConfigFile(ctx, ch.Path); err != nil {
+				return out, err
+			}
+			out.Files = append(out.Files, rpc.SavedConfigFile{Path: ch.Path, Deleted: true})
+			continue
+		}
+		resp, err := b.SaveConfigFile(ctx, rpc.SaveConfigFileRequest{Path: ch.Path, Content: ch.Content, Author: req.Author, ExpectedSHA256: ch.ExpectedSHA256, DelegatedContact: req.DelegatedContact})
+		if err != nil {
+			return out, err
+		}
+		out.Files = append(out.Files, rpc.SavedConfigFile{Path: resp.Path, SHA256: resp.SHA256, PreviousContent: resp.PreviousContent})
+	}
+	return out, nil
+}
+
+func (m *mockConfigFileBroker) SaveConfigFiles(ctx context.Context, req rpc.SaveConfigFilesRequest) (rpc.SaveConfigFilesResponse, error) {
+	return saveEach(ctx, m, req)
+}
+
 func (m *mockConfigFileBroker) SaveConfigFile(_ context.Context, req rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -838,8 +865,8 @@ func TestAPI_OIDCConfigDisabledAndEnabled(t *testing.T) {
 		JWTSecret: "test-secret",
 		OIDC: &OIDCConfig{
 			IssuerURL:   "https://idp.example.test",
-			ClientID:    "shinken-web",
-			RedirectURL: "https://shinken.example.test/api/v1/auth/oidc/callback",
+			ClientID:    "fushinban-web",
+			RedirectURL: "https://fushinban.example.test/api/v1/auth/oidc/callback",
 			DisplayName: "Keycloak SSO",
 		},
 	})
@@ -855,10 +882,10 @@ func TestAPI_OIDCConfigDisabledAndEnabled(t *testing.T) {
 	}
 
 	// 3. Fallback to OIDCConfigFromEnv when Options.OIDC is nil.
-	t.Setenv("SHINKEN_OIDC_ISSUER_URL", "https://env-idp.example.test")
-	t.Setenv("SHINKEN_OIDC_CLIENT_ID", "env-client")
-	t.Setenv("SHINKEN_OIDC_REDIRECT_URL", "https://shinken.example.test/api/v1/auth/oidc/callback")
-	t.Setenv("SHINKEN_OIDC_DISPLAY_NAME", "Env Okta")
+	t.Setenv("FUSHINBAN_OIDC_ISSUER_URL", "https://env-idp.example.test")
+	t.Setenv("FUSHINBAN_OIDC_CLIENT_ID", "env-client")
+	t.Setenv("FUSHINBAN_OIDC_REDIRECT_URL", "https://fushinban.example.test/api/v1/auth/oidc/callback")
+	t.Setenv("FUSHINBAN_OIDC_DISPLAY_NAME", "Env Okta")
 
 	envSrv := NewServer(Options{
 		Broker:    brk,
@@ -1815,7 +1842,7 @@ func TestAuth_NarrowAuthStoreInterface(t *testing.T) {
 	provider := NewOIDCProvider(OIDCConfig{
 		IssuerURL:   "https://idp.example.com",
 		ClientID:    "client-1",
-		RedirectURL: "https://shinken.example.com/api/v1/auth/oidc/callback",
+		RedirectURL: "https://fushinban.example.com/api/v1/auth/oidc/callback",
 	}, narrow, authMgr, nil)
 	if !provider.Enabled() {
 		t.Fatal("expected OIDCProvider enabled with AuthStore-only")

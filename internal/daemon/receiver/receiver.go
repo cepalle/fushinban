@@ -27,17 +27,17 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/daemon/satellite"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/extcmd"
-	"github.com/cepalle/shinken-go/internal/fsutil"
-	"github.com/cepalle/shinken-go/internal/memlimit"
-	"github.com/cepalle/shinken-go/internal/nsca"
-	"github.com/cepalle/shinken-go/internal/perfdata"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/snmptrap"
-	"github.com/cepalle/shinken-go/internal/textenc"
+	"github.com/cepalle/fushinban/internal/clock"
+	"github.com/cepalle/fushinban/internal/daemon/satellite"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/extcmd"
+	"github.com/cepalle/fushinban/internal/fsutil"
+	"github.com/cepalle/fushinban/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/nsca"
+	"github.com/cepalle/fushinban/internal/perfdata"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/snmptrap"
+	"github.com/cepalle/fushinban/internal/textenc"
 )
 
 const (
@@ -79,7 +79,7 @@ type Options struct {
 	Logger                *slog.Logger
 }
 
-// Daemon implements the Shinken Receiver role: accepts passive check results
+// Daemon implements the Fushinban Receiver role: accepts passive check results
 // and external commands (HTTP, NSCA v3 binary TCP, and Nagios command pipe/file)
 // and routes them to the owning Scheduler using a lock-free routing table.
 type Daemon struct {
@@ -631,7 +631,7 @@ func (d *Daemon) processSpoolFile(ctx context.Context, procPath string) {
 			return
 		}
 		if retryFile == nil {
-			tmp, tmpErr := os.CreateTemp(filepath.Dir(procPath), ".shinken-retry-*.tmp")
+			tmp, tmpErr := os.CreateTemp(filepath.Dir(procPath), ".fushinban-retry-*.tmp")
 			if tmpErr != nil {
 				retryWriteErr = tmpErr
 				return

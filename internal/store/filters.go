@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // Visibility is the set of objects a filter lets through: the allowed hosts with their services,

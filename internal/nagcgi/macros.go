@@ -3,8 +3,8 @@
 package nagcgi
 
 import (
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/macro"
 )
 
 // macros gives the value of the macros in the notes and the addresses of objects. Those of the

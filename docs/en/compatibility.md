@@ -1,8 +1,8 @@
 # Compatibility
 
-What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of configuration are tested on every change.
+What Fushinban understands from Nagios 3/4 and Shinken 2.x. Both kinds of configuration are tested on every change.
 
-`shinken check-config` tells you, for your own files, which directives have no effect.
+`fushinban check-config` tells you, for your own files, which directives have no effect.
 
 ## Files and objects
 
@@ -17,6 +17,24 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 | Time periods | Exact dates, date ranges, days of the month, `monday 1`, `friday -1 november`, `/ N` intervals, `exclude`, `use_timezone` |
 | Contacts | `pager`, `address1` to `address6`, `notificationway`, `minimum_importance` |
 | Notes and links | `notes`, `notes_url`, `action_url`, `icon_image` on hosts, services and groups |
+
+## Names of Fushinban
+
+A directive keeps the name that Nagios or Shinken gave it. What only Fushinban does has a name that starts with `fushinban_`, so that you see at once what another program would not understand:
+
+| Written in | Name | Use |
+| --- | --- | --- |
+| Hosts and services | `fushinban_sla_target` | Availability to reach, in percent: `99.9`. Creates a service `SLA`, which alerts below it |
+| | `fushinban_sla_window` | Over which time: `24h`, `7d`, `30d`, `month`, `quarter`, `year` |
+| | `fushinban_sla_period` | Time period that counts |
+| | `fushinban_sla_warning_margin` | How far above the target the warning starts |
+| | `fushinban_check_timeout` | Longest time of a check, in seconds. For all the uses of a command, write `timeout` in the command, as in Shinken |
+| | `fushinban_triggers` | The [triggers](./extend.md#triggers) to apply |
+| `checkmodulation` | `fushinban_check_interval`, `fushinban_retry_interval`, `fushinban_max_check_attempts` | Another pace during the period |
+| `resultmodulation` | `fushinban_critical_is_warning` | `1`: a CRITICAL becomes a WARNING |
+| | `fushinban_exit_codes_translate` | Several codes at once: `2:1,3:0` |
+| `discoveryrule` | `fushinban_matches_*`, `fushinban_host_*`, `fushinban_add_*`, `fushinban_use_templates` | [Discovery](./extend.md#discovery) |
+| Objects | `fushinban_trigger`, `fushinban_snmptrap`, `fushinban_source` | [Triggers](./extend.md#triggers), [SNMP traps](./integrations.md#snmp-traps), [inventory sources](./extend.md#scheduled-sources-and-host-analyzer) |
 
 ## Macros
 
@@ -36,7 +54,7 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 | Dependencies | `parents` of hosts and services, `hostdependency`, `servicedependency`, `soft_state_dependencies`. When a host changes state, its parents and children are checked at once; the objects that one depends on are checked before its contacts are notified |
 | Results | Passive checks, `check_freshness`, `is_volatile`, `stalking_options`, flapping |
 | Alerts | Escalations, `notification_options`, `first_notification_delay`, normal and sticky acknowledgements, maintenance windows |
-| Shinken | `bp_rule`, `business_impact`, realms and `manage_sub_realms`, `poller_tag` and `reactionner_tag`, the four modulations |
+| Shinken | `check_command bp_rule!...`, `business_impact`, realms and `manage_sub_realms`, `poller_tag` and `reactionner_tag`, the four modulations |
 | Services of Shinken | Services of host templates, `service_excludes`, `service_includes`, `service_overrides`, `duplicate_foreach`, `definition_order`, expressions of groups |
 | Business rules | On hosts and services, all the selectors, `business_rule_smart_notifications`, `business_rule_downtime_as_ack`, `business_rule_output_template` |
 | Time | `escalation` objects based on time, `maintenance_period`, `maintenance_check_command`, snapshots (`snapshot_command`) |
@@ -50,7 +68,7 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 | Livestatus | 18 tables, including `statehist` and `log` |
 | NRPE | v2, v3 and v4 |
 | NSCA | v2 and v3 |
-| SNMP traps | v1, v2c and v3, described by `snmptrap` objects |
+| SNMP traps | v1, v2c and v3, described by `fushinban_snmptrap` objects |
 | Pages of Nagios | [The CGIs](./integrations.md#pages-of-nagios), with `cgi.cfg` |
 | Nagios 4 | JSON CGIs, Query Handler, workers, `check_result_path` |
 
@@ -58,7 +76,7 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 
 ## Files of nagios.cfg
 
-By default, Shinken-Go does not touch the files that `nagios.cfg` names: a Nagios still running may use them. With `--nagios-files`, or `SHINKEN_NAGIOS_FILES=true` on the Arbiter, it reads and writes them as Nagios does:
+By default, Fushinban does not touch the files that `nagios.cfg` names: a Nagios still running may use them. With `--nagios-files`, or `FUSHINBAN_NAGIOS_FILES=true` on the Arbiter, it reads and writes them as Nagios does:
 
 | Directive | Effect |
 | --- | --- |
@@ -76,11 +94,11 @@ A relative path starts from the directory of `nagios.cfg`. The Broker writes, th
 
 ## Programs of Nagios
 
-`shinken nagios` and `shinken nagiostats` take the arguments of the two programs of Nagios. A link with their name is enough for your scripts to keep working:
+`fushinban nagios` and `fushinban nagiostats` take the arguments of the two programs of Nagios. A link with their name is enough for your scripts to keep working:
 
 ```bash
-ln -s /usr/local/bin/shinken /usr/local/nagios/bin/nagios
-ln -s /usr/local/bin/shinken /usr/local/nagios/bin/nagiostats
+ln -s /usr/local/bin/fushinban /usr/local/nagios/bin/nagios
+ln -s /usr/local/bin/fushinban /usr/local/nagios/bin/nagiostats
 
 nagios -v /usr/local/nagios/etc/nagios.cfg    # check the configuration
 nagios -d /usr/local/nagios/etc/nagios.cfg    # run in the background, with the files of nagios.cfg
@@ -88,7 +106,7 @@ nagiostats -c /usr/local/nagios/etc/nagios.cfg
 nagiostats -m -d NUMSVCOK,NUMSVCPROB,AVGACTSVCLAT    # for MRTG
 ```
 
-The other settings come from the `SHINKEN_*` [variables](./reference.md#variables). With `-d`, what the program prints goes to `shinken-go.log`, next to `log_file`.
+The other settings come from the `FUSHINBAN_*` [variables](./reference.md#variables). With `-d`, what the program prints goes to `fushinban.log`, next to `log_file`.
 
 ## What is not supported
 
@@ -107,10 +125,12 @@ These directives are accepted so that your files load, but have no effect:
 
 - `min_workers`, `max_workers`, `processes_by_worker` and `max_concurrent_checks`: a Poller [has no workers](./scaling.md#checks-run-at-the-same-time);
 - `manage_arbiters` and `max_check_age` of the daemons;
-- `log_long_plugin_output`, and `escape_html_tags=0` outside `cgi.cfg`;
+- `log_long_plugin_output` of Icinga 1, and `escape_html_tags=0` outside `cgi.cfg`;
 - the directives of Shinken for what works in another way here, such as `time_to_orphanage` or `custom_views`.
 
 `check-config` names each one that your files use, with the reason. It also reports the directives it does not know, which are often typos.
+
+`keep_unknown_macros`, a setting of Icinga 1, is read too.
 
 ## What behaves differently
 
@@ -123,5 +143,5 @@ These directives are accepted so that your files load, but have no effect:
 - In `status.dat` and `nagios.log`, comments, maintenance windows, events and problems have large numbers, unique across Schedulers.
 - `PROCESS_FILE` only reads files of the directory of the command file.
 - In the pages and the JSON CGIs of Nagios, what follows is accepted and changes nothing, because states and history are kept across restarts: `assumestateretention`, `assumestatesduringnotrunning`, `assumestatesduringnagiosdowntime`, `backtrack`, `backtrackedarchives`, `initialstateslogged`. The filters `noflapping` and `nosystem` change nothing either.
-- A maintenance window or a flapping object does not add a comment. The statistics of the process are given by `shinken nagiostats`, not by `extinfo.cgi`.
+- A maintenance window or a flapping object does not add a comment. The statistics of the process are given by `fushinban nagiostats`, not by `extinfo.cgi`.
 - With `log_rotation_method=n`, the pages show the history by day.

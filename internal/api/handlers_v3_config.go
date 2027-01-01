@@ -10,11 +10,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/migration"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/migration"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 // checkConfigPrecondition enforces optimistic concurrency checks via expected_sha256 / If-Match.
@@ -370,6 +370,9 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 		if current.Content == rev.Content && rev.PreviousContent != "" {
 			targetContent = rev.PreviousContent
 		}
+	} else if rev.Content == "" && rev.PreviousContent != "" {
+		// The revision deleted the file: bring it back.
+		targetContent = rev.PreviousContent
 	}
 	if delegatedContact(r) != "" {
 		curContent := ""
@@ -379,8 +382,6 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 		if !s.checkDelegatedWrite(w, r, rev.Path, curContent, targetContent) {
 			return
 		}
-	} else if rev.Content == "" && rev.PreviousContent != "" {
-		targetContent = rev.PreviousContent
 	}
 
 	actor := currentActor(r)

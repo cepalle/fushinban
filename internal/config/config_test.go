@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestCompile_InheritanceExpansionAndValidation(t *testing.T) {
@@ -80,7 +80,7 @@ define service {
 define service {
 	host_name              web-01
 	service_description    Storefront BP
-	bp_rule                (web-01,HTTP | web-02)
+	check_command          bp_rule!(web-01,HTTP | web-02)
 	check_period           24x7
 	notification_period    24x7
 }
@@ -169,7 +169,7 @@ define host {
 define service {
 	host_name h1
 	service_description badbp
-	bp_rule (h1 &
+	check_command bp_rule!(h1 &
 	check_period 24x7
 	notification_period 24x7
 }
@@ -231,9 +231,9 @@ define resultmodulation {
 }
 
 define businessimpactmodulation {
-	businessimpactmodulation_name night_low_impact
-	business_impact               1
-	modulation_period             nonworkhours
+	business_impact_modulation_name  night_low_impact
+	business_impact                  1
+	modulation_period                nonworkhours
 }
 
 define macromodulation {
@@ -250,7 +250,7 @@ define host {
 	check_period                24x7
 	notification_period         24x7
 	event_handler               restart_service!host
-	result_modulations          night_crit_to_warn
+	resultmodulations           night_crit_to_warn
 	business_impact_modulations night_low_impact
 }
 
@@ -259,8 +259,8 @@ define host {
 	host_name                   web-eu-01
 	address                     10.10.0.1
 	realm                       EU
-	check_modulations           night_light_check
-	macro_modulations           night_relaxed_thresholds
+	checkmodulations            night_light_check
+	macromodulations            night_relaxed_thresholds
 }
 
 define host {
@@ -277,10 +277,10 @@ define service {
 	check_period                24x7
 	notification_period         24x7
 	event_handler               restart_service!nginx
-	check_modulations           night_light_check
-	result_modulations          night_crit_to_warn
+	checkmodulations            night_light_check
+	resultmodulations           night_crit_to_warn
 	business_impact_modulations night_low_impact
-	macro_modulations           night_relaxed_thresholds
+	macromodulations            night_relaxed_thresholds
 }
 
 define service {
@@ -302,13 +302,13 @@ define hostgroup {
 }
 
 define discoveryrule {
-	discoveryrule_name  web_linux
-	matches_ports       22, 80, 443
-	matches_banner      nginx
-	host_template       linux-web-tpl
-	add_host_groups     web, linux
-	add_services        HTTP, SSH
-	realm               EU
+	discoveryrule_name         web_linux
+	fushinban_matches_ports    22, 80, 443
+	fushinban_matches_banner   nginx
+	fushinban_host_template    linux-web-tpl
+	fushinban_add_host_groups  web, linux
+	fushinban_add_services     HTTP, SSH
+	realm                      EU
 }
 `
 	raw, err := ParseText("v2.cfg", cfgText)
@@ -443,14 +443,14 @@ define resultmodulation {
 	exit_code_modulation  1
 }
 define businessimpactmodulation {
-	businessimpactmodulation_name bad_bi_range
-	business_impact               9
-	modulation_period             24x7
+	business_impact_modulation_name  bad_bi_range
+	business_impact                  9
+	modulation_period                24x7
 }
 define businessimpactmodulation {
-	businessimpactmodulation_name bad_bi_period
-	business_impact               4
-	modulation_period             ghost_tp
+	business_impact_modulation_name  bad_bi_period
+	business_impact                  4
+	modulation_period                ghost_tp
 }
 define macromodulation {
 	macromodulation_name  bad_mm_period
@@ -458,14 +458,14 @@ define macromodulation {
 	_THRESHOLD            99
 }
 define discoveryrule {
-	discoveryrule_name  bad_disc
-	matches_ports       80
-	host_template       missing_tpl
-	realm               missing_realm
+	discoveryrule_name       bad_disc
+	fushinban_matches_ports  80
+	fushinban_host_template  missing_tpl
+	realm                    missing_realm
 }
 define discoveryrule {
-	discoveryrule_name  bad_disc_port
-	matches_ports       70000
+	discoveryrule_name       bad_disc_port
+	fushinban_matches_ports  70000
 }
 define host {
 	host_name                   h1
@@ -473,10 +473,10 @@ define host {
 	check_period                24x7
 	notification_period         24x7
 	event_handler               missing_eh_cmd
-	check_modulations           missing_cm
-	result_modulations          missing_rm
+	checkmodulations            missing_cm
+	resultmodulations           missing_rm
 	business_impact_modulations missing_bm
-	macro_modulations           missing_mm
+	macromodulations            missing_mm
 }
 define service {
 	host_name                   h1
@@ -485,10 +485,10 @@ define service {
 	check_period                24x7
 	notification_period         24x7
 	event_handler               missing_svc_eh
-	check_modulations           missing_cm
-	result_modulations          missing_rm
+	checkmodulations            missing_cm
+	resultmodulations           missing_rm
 	business_impact_modulations missing_bm
-	macro_modulations           missing_mm
+	macromodulations            missing_mm
 }
 `
 	res := ValidateText("bad_v2.cfg", badCfg)
@@ -509,7 +509,7 @@ define service {
 		`invalid exit_codes_match`,
 		`must be an integer between 0 and 5`,
 		`unknown modulation_period "ghost_tp"`,
-		`unknown host_template "missing_tpl"`,
+		`unknown fushinban_host_template "missing_tpl"`,
 		`unknown realm "missing_realm"`,
 		`out of valid range 1..65535`,
 		`unknown event_handler "missing_eh_cmd"`,
@@ -586,18 +586,18 @@ define contact {
 define contact {
 	use              base-sre
 	contact_name     alice
-	email            alice@shinken.local
+	email            alice@fushinban.local
 	notificationways +pager-critical
 }
 
-define trigger {
+define fushinban_trigger {
 	trigger_name http-high-latency
 	condition    state == OK && metric("http_ms") > 300
 	action       set_exit_code
 	value        1
 }
 
-define trigger {
+define fushinban_trigger {
 	trigger_name tag-breach
 	condition    exit_code >= 1
 	action       set_output
@@ -611,25 +611,25 @@ define hostgroup {
 }
 
 define host {
-	name            web-tpl
-	register        0
-	check_command   check_ok
-	check_period    24x7
-	notification_period 24x7
-	triggers        http-high-latency
+	name                 web-tpl
+	register             0
+	check_command        check_ok
+	check_period         24x7
+	notification_period  24x7
+	fushinban_triggers   http-high-latency
 }
 
 define host {
-	use             web-tpl
-	host_name       web-01
-	address         10.0.0.1
-	hostgroups      web
-	notes           Explicit host note
-	icon_image      direct-host.png
-	icon_image_alt  Direct Host Icon
-	statusmap_image direct-map.gd2
-	2d_coords       100,200
-	triggers        +tag-breach
+	use                 web-tpl
+	host_name           web-01
+	address             10.0.0.1
+	hostgroups          web
+	notes               Explicit host note
+	icon_image          direct-host.png
+	icon_image_alt      Direct Host Icon
+	statusmap_image     direct-map.gd2
+	2d_coords           100,200
+	fushinban_triggers  +tag-breach
 }
 
 define host {
@@ -645,7 +645,7 @@ define service {
 	check_command       check_ok
 	check_period        24x7
 	notification_period 24x7
-	triggers            http-high-latency
+	fushinban_triggers  http-high-latency
 	icon_image          svc-direct.png
 }
 
@@ -819,21 +819,21 @@ define contact {
 	notificationways no-such-nw
 }
 
-define trigger {
+define fushinban_trigger {
 	trigger_name bad-cond-trigger
 	condition    state == &&
 	action       set_exit_code
 	value        1
 }
 
-define trigger {
+define fushinban_trigger {
 	trigger_name bad-action-trigger
 	condition    state == CRITICAL
 	action       run_shell
 	value        echo pwn
 }
 
-define trigger {
+define fushinban_trigger {
 	trigger_name bad-exit-trigger
 	condition    state == OK
 	action       set_exit_code
@@ -845,7 +845,7 @@ define host {
 	check_command       check_ok
 	check_period        24x7
 	notification_period 24x7
-	triggers            ghost-trigger
+	fushinban_triggers  ghost-trigger
 }
 
 define service {
@@ -854,7 +854,7 @@ define service {
 	check_command       check_ok
 	check_period        24x7
 	notification_period 24x7
-	triggers            ghost-svc-trigger
+	fushinban_triggers  ghost-svc-trigger
 }
 
 define hostextinfo {

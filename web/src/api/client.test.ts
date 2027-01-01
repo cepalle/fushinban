@@ -482,7 +482,7 @@ describe('API runtime validation: malformed 2xx payloads rejected cleanly', () =
 describe('RFC 7807 ProblemDetails parsing & error resilience', () => {
   it('parses full RFC 7807 ProblemDetails with validation issues and extra fields', async () => {
     const rawProblem = {
-      type: 'https://shinken.dev/problems/validation_failed',
+      type: 'https://cepalle.github.io/fushinban/problems/validation_failed',
       title: 'Unprocessable Entity',
       status: 422,
       detail: 'invalid host configuration',
@@ -583,16 +583,16 @@ describe('204 No Content & 401 unauthorized event dispatch', () => {
     await expect(api.me()).rejects.toBeInstanceOf(ResponseValidationError);
   });
 
-  it('clears session and dispatches shinken:unauthorized on protected 401s, but not on auth endpoints', async () => {
+  it('clears session and dispatches fushinban:unauthorized on protected 401s, but not on auth endpoints', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch');
     const unauthEvents: Event[] = [];
     const listener = (ev: Event) => {
       unauthEvents.push(ev);
     };
-    window.addEventListener('shinken:unauthorized', listener);
+    window.addEventListener('fushinban:unauthorized', listener);
 
     try {
-      // Auth endpoints must NOT clear session or dispatch shinken:unauthorized
+      // Auth endpoints must NOT clear session or dispatch fushinban:unauthorized
       setSession(sampleAdmin, '2026-12-31T00:00:00Z');
       setBearerToken('tok-keep');
 
@@ -612,7 +612,7 @@ describe('204 No Content & 401 unauthorized event dispatch', () => {
       expect(getBearerToken()).toBe('tok-keep');
       expect(unauthEvents).toHaveLength(0);
 
-      // Protected endpoint 401 clears session and dispatches shinken:unauthorized
+      // Protected endpoint 401 clears session and dispatches fushinban:unauthorized
       fetchMock.mockResolvedValueOnce(
         jsonResponse({ detail: 'token revoked', code: 'token_revoked' }, 401),
       );
@@ -624,7 +624,7 @@ describe('204 No Content & 401 unauthorized event dispatch', () => {
       expect(getBearerToken()).toBeNull();
       expect(unauthEvents).toHaveLength(1);
     } finally {
-      window.removeEventListener('shinken:unauthorized', listener);
+      window.removeEventListener('fushinban:unauthorized', listener);
     }
   });
 });

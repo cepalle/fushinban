@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/fsutil"
+	"github.com/cepalle/fushinban/internal/fsutil"
 )
 
 const defaultModuleMaxBytes = int64(64 << 20) // size at which an append-only file is rotated
@@ -50,7 +50,7 @@ func cfgPerm(cfg map[string]any, def os.FileMode) (os.FileMode, error) {
 
 // moduleVersion returns the name of the program to write in files.
 func moduleVersion(cfg map[string]any) string {
-	return cmp.Or(cfgString(cfg, "version"), "shinken-go")
+	return cmp.Or(cfgString(cfg, "version"), "fushinban")
 }
 
 func (f *outputFile) replace(data []byte) error {

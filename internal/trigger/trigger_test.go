@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/perfdata"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/perfdata"
 )
 
 func TestParseCondition_SyntaxErrors(t *testing.T) {

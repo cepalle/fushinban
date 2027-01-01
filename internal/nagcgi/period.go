@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/sla"
-	"github.com/cepalle/shinken-go/internal/timeperiod"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/sla"
+	"github.com/cepalle/fushinban/internal/timeperiod"
 )
 
 // Target limits what is read of the history to a host, or to a service.

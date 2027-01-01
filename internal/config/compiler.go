@@ -12,7 +12,7 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // CompiledConfig is the immutable, validated object graph produced by the compiler.

@@ -8,9 +8,9 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/macro"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/macro"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 // Timeouts of Nagios for the commands that follow a check.

@@ -8,10 +8,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/collectors"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/collectors"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 const (
@@ -20,7 +19,7 @@ const (
 	collectorLeaseTTL            = 45 * time.Second
 )
 
-// runCollectorScheduler periodically runs enabled `define source` collectors
+// runCollectorScheduler periodically runs enabled `define fushinban_source` collectors
 // whose interval has elapsed, persisting CollectorRun records and staging Lot 4
 // ConfigDraft proposals without ever auto-deleting missing hosts.
 func (d *Daemon) runCollectorScheduler(ctx context.Context) {
@@ -46,7 +45,7 @@ func (d *Daemon) runCollectorScheduler(ctx context.Context) {
 	}
 }
 
-// RunDueCollectorsOnce checks all compiled `define source` objects under a cluster
+// RunDueCollectorsOnce checks all compiled `define fushinban_source` objects under a cluster
 // lease and runs those due since their last CollectorRun.
 func (d *Daemon) RunDueCollectorsOnce(ctx context.Context, now time.Time, reg *collectors.Registry) error {
 	if d.store == nil {
@@ -73,15 +72,23 @@ func (d *Daemon) RunDueCollectorsOnce(ctx context.Context, now time.Time, reg *c
 		return nil
 	}
 	if reg == nil {
-		reg = collectors.NewDefaultRegistry(netguard.DefaultStrictPolicy())
+		reg = collectors.NewDefaultRegistry(d.opts.DiscoveryPolicy)
 	}
 
-	files := make(map[string]string)
-	if entries, lErr := d.ListConfigFiles(ctx); lErr == nil {
-		for _, f := range entries {
-			if ef, gErr := d.GetConfigFile(ctx, f.Path); gErr == nil && ef != nil {
-				files[f.Path] = ef.Content
-			}
+	// The whole configuration, or nothing: a source would propose the hosts of a file that could not
+	// be read a second time.
+	entries, err := d.ListConfigFiles(ctx)
+	if err != nil {
+		return fmt.Errorf("list configuration files: %w", err)
+	}
+	files := make(map[string]string, len(entries))
+	for _, f := range entries {
+		ef, gErr := d.GetConfigFile(ctx, f.Path)
+		if gErr != nil {
+			return fmt.Errorf("read configuration file %s: %w", f.Path, gErr)
+		}
+		if ef != nil {
+			files[f.Path] = ef.Content
 		}
 	}
 
@@ -106,13 +113,11 @@ func (d *Daemon) RunDueCollectorsOnce(ctx context.Context, now time.Time, reg *c
 		if syncErr != nil {
 			d.logger.Warn("collector sync returned error", "source", src.Name, "err", syncErr)
 		}
+		if draftErr := collectors.SaveDraft(ctx, d.store, src.Name, &outcome); draftErr != nil {
+			d.logger.Warn("save collector draft failed", "source", src.Name, "err", draftErr)
+		}
 		if saveErr := d.store.SaveCollectorRun(ctx, outcome.Run); saveErr != nil {
 			d.logger.Warn("save collector run failed", "source", src.Name, "err", saveErr)
-		}
-		if outcome.Draft != nil {
-			if _, draftErr := d.store.SaveConfigDraft(ctx, *outcome.Draft); draftErr != nil {
-				d.logger.Warn("save collector draft failed", "source", src.Name, "err", draftErr)
-			}
 		}
 	}
 	return nil

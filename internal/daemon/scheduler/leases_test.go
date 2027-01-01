@@ -3,12 +3,13 @@
 package scheduler
 
 import (
+	"encoding/json"
 	"math/rand/v2"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // The state given to a skipped check goes through the state machine: history, business rules and
@@ -164,5 +165,65 @@ func TestIDSequence(t *testing.T) {
 	restarted := newIDSequence("scheduler-1")
 	if id := restarted.next(testNow.Add(time.Second)); id <= last {
 		t.Fatalf("after a restart: %d, before: %d", id, last)
+	}
+}
+
+// A result that waited on a Poller during a cut tells nothing about the present: only its performance
+// data is kept, at the time of the check. One whose lease still runs counts as any other.
+func TestReplayedResultsNeverChangeAStateThatMovedOn(t *testing.T) {
+	d, fc := newLoadedScheduler(t, testNow, oneOfEach(domain.GlobalSettings{}), nil)
+	fc.Advance(10 * time.Second)
+	byID := make(map[string]domain.CheckRequest)
+	for _, c := range d.LeaseChecks("p", 10) {
+		byID[c.ServiceDesc] = c
+	}
+	answer := func(c domain.CheckRequest, at time.Time) domain.CheckResult {
+		return domain.CheckResult{RequestID: c.ID, ObjectType: c.ObjectType, HostName: c.HostName, ServiceDesc: c.ServiceDesc,
+			ExitCode: 2, Output: "CRITICAL", PerfdataRaw: "load=4", CheckTime: at}
+	}
+	points := func(since uint64) (times []time.Time) {
+		for _, b := range d.FetchBroks(since, 100).Broks {
+			if b.Type == domain.BrokPerfdata {
+				var batch domain.PerfdataBatchPayload
+				if err := json.Unmarshal(b.Payload, &batch); err != nil {
+					t.Fatal(err)
+				}
+				for _, p := range batch.Points {
+					times = append(times, p.Time)
+				}
+			}
+		}
+		return times
+	}
+
+	// The lease of the service has ended, and its number now belongs to another check.
+	checkedAt := fc.Now()
+	late := answer(byID["s"], checkedAt)
+	late.RequestID = byID[""].ID
+	cursor := d.LastBrokSeq()
+	d.SubmitReplayedResults([]domain.CheckResult{late})
+	if st := d.svcs[svcS.service()]; st.State == domain.ServiceCritical {
+		t.Fatal("a late result changed the state")
+	}
+	if got := points(cursor); len(got) != 1 || !got[0].Equal(checkedAt) {
+		t.Fatalf("performance data at %v, want one point at %v", got, checkedAt)
+	}
+	if d.inflight[byID[""].ID] == nil {
+		t.Fatal("a late result ended the lease of another check")
+	}
+
+	d.SubmitReplayedResults([]domain.CheckResult{answer(byID["s"], checkedAt)})
+	if st := d.svcs[svcS.service()]; st.State != domain.ServiceCritical {
+		t.Fatalf("a result whose lease runs was ignored: %v", st.State)
+	}
+
+	// The answer of the Scheduler was lost, and the Poller sends the same result again.
+	cursor = d.LastBrokSeq()
+	d.SubmitReplayedResults([]domain.CheckResult{answer(byID["s"], checkedAt)})
+	if got := points(cursor); len(got) != 0 {
+		t.Fatalf("the performance data of one check is stored twice: %v", got)
+	}
+	if got := leaseAlerts(d); len(got) > 1 {
+		t.Fatalf("one problem gave %d alerts", len(got))
 	}
 }

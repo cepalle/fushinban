@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // ParseExternalCommand parses classic Nagios/Shinken external command pipe syntax:

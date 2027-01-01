@@ -5,7 +5,7 @@ package mongoengine_test
 import (
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/store/database/databasetest"
+	"github.com/cepalle/fushinban/internal/store/database/databasetest"
 )
 
 func TestMongoDB(t *testing.T) { databasetest.MongoDB.Run(t) }

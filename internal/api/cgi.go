@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/nagjson"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/catalog"
+	"github.com/cepalle/fushinban/internal/nagjson"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 // nagiosCGI is one of the JSON CGIs of Nagios Core 4.

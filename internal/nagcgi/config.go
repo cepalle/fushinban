@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
+	"github.com/cepalle/fushinban/internal/catalog"
 )
 
 // Config is what cgi.cfg asks for.

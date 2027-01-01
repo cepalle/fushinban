@@ -14,7 +14,7 @@ FROM nginxinc/nginx-unprivileged:1.30-alpine-slim AS runtime
 USER root
 RUN echo "@nginx https://nginx.org/packages/alpine/v$(cut -d. -f1,2 /etc/alpine-release)/main" >> /etc/apk/repositories && \
     apk upgrade --no-cache && apk add --no-cache --upgrade nginx@nginx
-ENV API_UPSTREAM=shinken:8090
+ENV API_UPSTREAM=fushinban:8090
 ENV NGINX_ENVSUBST_FILTER=^API_UPSTREAM$
 COPY --from=builder --chown=101:101 /web/dist /usr/share/nginx/html
 COPY --chown=101:101 web/nginx-security-headers.conf /etc/nginx/security-headers.conf

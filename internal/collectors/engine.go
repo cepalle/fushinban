@@ -4,8 +4,11 @@ package collectors
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path"
@@ -16,10 +19,12 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/discovery"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 // CollectedAsset represents one host or contact discovered by an external collector source.
@@ -168,6 +173,9 @@ type SyncOutcome struct {
 // applies discovery rules (ports, banner, OS, labels, folder, host_pattern),
 // flags disappeared assets WITHOUT auto-deleting them, and prepares a Lot 4
 // ConfigDraft when additions or changes are found.
+//
+// currentFiles must hold the whole configuration: a host that the run does not see there would be
+// proposed a second time. Objects that the source did not write itself are never changed.
 func SyncSource(
 	ctx context.Context,
 	src domain.CollectorSource,
@@ -207,7 +215,7 @@ func SyncSource(
 	if outPath == "" {
 		outPath = "sources/" + src.Name + ".cfg"
 	}
-	prevContent := currentFiles[outPath]
+	outPath = path.Clean(strings.ReplaceAll(outPath, "\\", "/"))
 
 	// Parse existing configuration to index known hosts & contacts across ALL files,
 	// plus those specifically managed in outPath so we detect disappearances safely.
@@ -215,39 +223,68 @@ func SyncSource(
 	existingByHost := make(map[string]*config.RawBlock)
 	existingByAddr := make(map[string]*config.RawBlock)
 	existingContacts := make(map[string]*config.RawBlock)
-	managedHostsInOutFile := make(map[string]bool)
+	managedHosts := make(map[string]bool)
+	known := make(map[string]bool) // commands, templates of services, and services by host
 
 	if len(currentFiles) > 0 {
-		if raw, pErr := config.ParseFiles(currentFiles); pErr == nil {
-			for _, blk := range raw.Blocks {
-				switch blk.Type {
-				case "host":
-					hn := strings.TrimSpace(blk.Directives["host_name"].Value)
-					addr := strings.TrimSpace(blk.Directives["address"].Value)
-					ext := strings.TrimSpace(blk.Directives["_external_id"].Value)
-					if ext != "" {
-						existingByExtID[strings.ToLower(ext)] = blk
+		raw, pErr := config.ParseFiles(currentFiles)
+		if pErr != nil {
+			pErr = fmt.Errorf("read the current configuration: %w", pErr)
+			run := store.CollectorRun{
+				ID: runID, SourceName: src.Name, SourceType: src.SourceType,
+				Status: "error", ErrorMessage: pErr.Error(), AssetsSeen: len(assets),
+				StartedAt: started, CompletedAt: time.Now().UTC(),
+			}
+			return SyncOutcome{Run: run}, pErr
+		}
+		for _, blk := range raw.Blocks {
+			switch blk.Type {
+			case "command":
+				known[commandKey(blk.Directives["command_name"].Value)] = true
+			case "service":
+				if name := strings.TrimSpace(blk.Directives["name"].Value); name != "" {
+					known[serviceTemplateKey(name)] = true
+				}
+				for _, hn := range strings.Split(blk.Directives["host_name"].Value, ",") {
+					known[serviceKey(hn, blk.Directives["service_description"].Value)] = true
+				}
+			case "host":
+				hn := strings.TrimSpace(blk.Directives["host_name"].Value)
+				addr := strings.TrimSpace(blk.Directives["address"].Value)
+				ext := directive(blk, config.VarExternalID)
+				if ext != "" {
+					existingByExtID[strings.ToLower(ext)] = blk
+				}
+				if hn != "" {
+					existingByHost[strings.ToLower(hn)] = blk
+					if ownedBySource(blk, src.Name, outPath) {
+						managedHosts[strings.ToLower(hn)] = true
 					}
-					if hn != "" {
-						existingByHost[strings.ToLower(hn)] = blk
-						if blk.File == outPath {
-							managedHostsInOutFile[strings.ToLower(hn)] = true
-						}
-					}
-					if addr != "" {
-						existingByAddr[strings.ToLower(addr)] = blk
-					}
-				case "contact":
-					cn := strings.TrimSpace(blk.Directives["contact_name"].Value)
-					if cn != "" {
-						existingContacts[strings.ToLower(cn)] = blk
-					}
+				}
+				if addr != "" {
+					existingByAddr[strings.ToLower(addr)] = blk
+				}
+			case "contact":
+				cn := strings.TrimSpace(blk.Directives["contact_name"].Value)
+				if cn != "" {
+					existingContacts[strings.ToLower(cn)] = blk
 				}
 			}
 		}
 	}
 
-	nextContent := prevContent
+	next := make(map[string]string) // new content of the files that change
+	upsert := func(file string, key config.BlockKey, dirs map[string]string) error {
+		content, ok := next[file]
+		if !ok {
+			content = currentFiles[file]
+		}
+		updated, _, upErr := config.UpsertBlock(content, key, dirs, nil)
+		if upErr == nil {
+			next[file] = updated
+		}
+		return upErr
+	}
 	seenManagedHosts := make(map[string]bool)
 	var added, changed, missing []string
 
@@ -262,9 +299,9 @@ func SyncSource(
 				continue
 			}
 			dirs := map[string]string{
-				"contact_name": cname,
-				"alias":        cleanCfgVal(firstNonEmpty(asset.Alias, cname)),
-				"_SOURCE":      src.Name,
+				"contact_name":   cname,
+				"alias":          cleanCfgVal(firstNonEmpty(asset.Alias, cname)),
+				config.VarSource: src.Name,
 			}
 			if asset.Email != "" {
 				dirs["email"] = cleanCfgVal(asset.Email)
@@ -276,17 +313,21 @@ func SyncSource(
 				dirs["contactgroups"] = strings.Join(cleanIdentList(asset.Groups), ",")
 			}
 			if asset.ExternalID != "" {
-				dirs["_EXTERNAL_ID"] = cleanCfgVal(asset.ExternalID)
+				dirs[config.VarExternalID] = cleanCfgVal(asset.ExternalID)
 			}
 			prevBlk := existingContacts[strings.ToLower(cname)]
-			updated, _, upErr := config.UpsertBlock(nextContent, config.BlockKey{Type: "contact", Name: cname}, dirs, nil)
-			if upErr == nil {
+			if prevBlk != nil && (!ownedBySource(prevBlk, src.Name, outPath) || !assetBlockChanged(prevBlk, dirs)) {
+				continue
+			}
+			file := outPath
+			if prevBlk != nil {
+				file = prevBlk.File
+			}
+			if upsert(file, config.BlockKey{Type: "contact", Name: cname}, dirs) == nil {
 				if prevBlk == nil {
 					added = append(added, "contact:"+cname)
-					nextContent = updated
-				} else if updated != nextContent {
+				} else {
 					changed = append(changed, "contact:"+cname)
-					nextContent = updated
 				}
 			}
 			continue
@@ -305,7 +346,7 @@ func SyncSource(
 			continue
 		}
 
-		// Stable match order: _EXTERNAL_ID -> host_name -> address.
+		// Stable match order: external ID -> host_name -> address.
 		var existing *config.RawBlock
 		if asset.ExternalID != "" {
 			existing = existingByExtID[strings.ToLower(asset.ExternalID)]
@@ -322,6 +363,9 @@ func SyncSource(
 			}
 		}
 		seenManagedHosts[strings.ToLower(hostName)] = true
+		if existing != nil && !ownedBySource(existing, src.Name, outPath) {
+			continue // someone else wrote it, maybe in another file: a second definition would break the configuration
+		}
 
 		// Apply discovery rules (including labels, folder, host_pattern, OS, ports, banner).
 		matched := MatchRulesForAsset(asset, rules)
@@ -330,9 +374,9 @@ func SyncSource(
 		realm := firstNonEmpty(matched.Realm, asset.Realm, src.Realm)
 
 		dirs := map[string]string{
-			"host_name": hostName,
-			"address":   addr,
-			"_SOURCE":   src.Name,
+			"host_name":      hostName,
+			"address":        addr,
+			config.VarSource: src.Name,
 		}
 		if asset.Alias != "" {
 			dirs["alias"] = cleanCfgVal(asset.Alias)
@@ -347,10 +391,10 @@ func SyncSource(
 			dirs["realm"] = cleanCfgVal(realm)
 		}
 		if asset.ExternalID != "" {
-			dirs["_EXTERNAL_ID"] = cleanCfgVal(asset.ExternalID)
+			dirs[config.VarExternalID] = cleanCfgVal(asset.ExternalID)
 		}
 		if asset.Folder != "" {
-			dirs["_FOLDER"] = cleanCfgVal(asset.Folder)
+			dirs[config.VarFolder] = cleanCfgVal(asset.Folder)
 		}
 		if asset.OS != "" {
 			dirs["_OS"] = cleanCfgVal(asset.OS)
@@ -360,21 +404,24 @@ func SyncSource(
 			dirs["labels"] = strings.Join(labels, ",")
 		}
 
-		updated, _, upErr := config.UpsertBlock(nextContent, config.BlockKey{Type: "host", Name: hostName}, dirs, nil)
-		if upErr != nil {
+		key := config.BlockKey{Type: "host", Name: hostName}
+		if existing != nil {
+			if assetBlockChanged(existing, dirs) && upsert(existing.File, key, dirs) == nil {
+				changed = append(changed, hostName)
+			}
 			continue
 		}
-		if existing == nil {
-			added = append(added, hostName)
-			nextContent = updated
-		} else if assetBlockChanged(existing, dirs) {
-			changed = append(changed, hostName)
-			nextContent = updated
+		if upsert(outPath, key, dirs) != nil {
+			continue
+		}
+		added = append(added, hostName)
+		for _, svc := range mergeUnique(asset.Services, matched.Services) {
+			addService(upsert, outPath, src.Name, hostName, cleanCfgVal(svc), asset.OpenPorts, known)
 		}
 	}
 
 	// Safety Guarantee #2: Disappeared hosts are NEVER auto-deleted; report them clearly!
-	for managed := range managedHostsInOutFile {
+	for managed := range managedHosts {
 		if !seenManagedHosts[managed] {
 			missing = append(missing, managed)
 		}
@@ -383,7 +430,29 @@ func SyncSource(
 	sort.Strings(changed)
 	sort.Strings(missing)
 
-	diff := config.UnifiedDiff(outPath, prevContent, nextContent)
+	var changes []store.ConfigDraftChange
+	var diffs strings.Builder
+	for _, file := range slices.Sorted(maps.Keys(next)) {
+		prevContent, exists := currentFiles[file]
+		diff := config.UnifiedDiff(file, prevContent, next[file])
+		if diff == "" {
+			continue
+		}
+		diffs.WriteString(diff)
+		changes = append(changes, store.ConfigDraftChange{
+			Path:            file,
+			Action:          "upsert",
+			Content:         next[file],
+			PreviousContent: prevContent,
+			ExpectedSHA256:  expectedSHA(prevContent, exists),
+			Summary:         fmt.Sprintf("Collector %s sync: %d added, %d changed, %d missing (not deleted)", src.Name, len(added), len(changed), len(missing)),
+		})
+	}
+	diff := diffs.String()
+	nextContent, ok := next[outPath]
+	if !ok {
+		nextContent = currentFiles[outPath]
+	}
 	detailsBytes, marshalErr := json.Marshal(map[string]any{
 		"added":       added,
 		"changed":     changed,
@@ -396,8 +465,8 @@ func SyncSource(
 
 	var draft *store.ConfigDraft
 	draftID := ""
-	if (len(added) > 0 || len(changed) > 0) && diff != "" {
-		draftID = "draft-" + uuid.New().String()
+	if len(changes) > 0 {
+		draftID = draftIDPrefix(src.Name) + uuid.New().String()
 		if author == "" {
 			author = "collector:" + src.Name
 		}
@@ -408,15 +477,9 @@ func SyncSource(
 				"Automated proposal from collector %s (%s). Missing assets (%d) are flagged only and never auto-deleted.",
 				src.Name, src.SourceType, len(missing),
 			),
-			Author: author,
-			Status: "draft",
-			Changes: []store.ConfigDraftChange{{
-				Path:            outPath,
-				Action:          "upsert",
-				Content:         nextContent,
-				PreviousContent: prevContent,
-				Summary:         fmt.Sprintf("Collector %s sync: %d added, %d changed, %d missing (not deleted)", src.Name, len(added), len(changed), len(missing)),
-			}},
+			Author:  author,
+			Status:  "draft",
+			Changes: changes,
 		}
 	}
 
@@ -445,6 +508,130 @@ func SyncSource(
 		Diff:          diff,
 		Draft:         draft,
 	}, nil
+}
+
+// SaveDraft stores the draft of a run. A source that nobody reviews would otherwise pile up one
+// draft per run, each of them older than the configuration. So a run that proposes what an open draft
+// of the same source already proposes keeps that draft, and a draft that nobody touched gives way to
+// the new one. A draft that someone edited or submitted stays: the checksums of its changes keep it
+// from undoing what has been applied since.
+func SaveDraft(ctx context.Context, st store.ConfigDraftStore, sourceName string, out *SyncOutcome) error {
+	if out.Draft == nil {
+		return nil
+	}
+	fail := func(err error) error {
+		out.Draft, out.Run.DraftID = nil, ""
+		return err
+	}
+	var replaced []store.ConfigDraft
+	for _, status := range []string{"draft", "pending_review"} {
+		open, err := st.ListConfigDrafts(ctx, "", status)
+		if err != nil {
+			return fail(err)
+		}
+		for _, d := range open {
+			if !strings.HasPrefix(d.ID, draftIDPrefix(sourceName)) {
+				continue
+			}
+			if sameChanges(d.Changes, out.Draft.Changes) {
+				out.Draft, out.Run.DraftID = &d, d.ID
+				return nil
+			}
+			if status == "draft" && d.UpdatedAt.Sub(d.CreatedAt) < time.Second {
+				replaced = append(replaced, d)
+			}
+		}
+	}
+	saved, err := st.SaveConfigDraft(ctx, *out.Draft)
+	if err != nil {
+		return fail(err)
+	}
+	out.Draft = saved
+	for _, d := range replaced {
+		d.Status = "discarded"
+		d.ReviewNote = "Replaced by " + saved.ID
+		if _, err := st.SaveConfigDraft(ctx, d); err != nil {
+			return fmt.Errorf("discard draft %s: %w", d.ID, err)
+		}
+	}
+	return nil
+}
+
+// draftIDPrefix starts the ID of every draft of a source. It is a checksum, because the name of a
+// source may be long and may start like the name of another one.
+func draftIDPrefix(sourceName string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(sourceName))))
+	return "draft-src-" + hex.EncodeToString(sum[:6]) + "-"
+}
+
+func sameChanges(a, b []store.ConfigDraftChange) bool {
+	return slices.EqualFunc(a, b, func(x, y store.ConfigDraftChange) bool {
+		return x.Path == y.Path && x.Action == y.Action && x.Content == y.Content && x.ExpectedSHA256 == y.ExpectedSHA256
+	})
+}
+
+// expectedSHA makes the Arbiter refuse a change when the file is no longer the one the run has read.
+func expectedSHA(content string, exists bool) string {
+	if !exists {
+		return rpc.NoFileSHA256
+	}
+	sum := sha256.Sum256([]byte(content))
+	return hex.EncodeToString(sum[:])
+}
+
+// ownedBySource reports whether the source may change this object: it wrote it, or the object is in
+// the file of the source and names no other one.
+func ownedBySource(blk *config.RawBlock, sourceName, outPath string) bool {
+	if owner := directive(blk, config.VarSource); owner != "" {
+		return strings.EqualFold(owner, sourceName)
+	}
+	return blk.File == outPath
+}
+
+func commandKey(name string) string {
+	return "command\x00" + strings.TrimSpace(name)
+}
+
+func serviceTemplateKey(name string) string {
+	return "template\x00" + strings.TrimSpace(name)
+}
+
+func serviceKey(host, desc string) string {
+	return "service\x00" + strings.ToLower(strings.TrimSpace(host)) + "\x00" + strings.TrimSpace(desc)
+}
+
+// addService adds a service that a discovery rule asks for on a new host, with the command it needs
+// when the configuration does not have it.
+func addService(
+	upsert func(file string, key config.BlockKey, dirs map[string]string) error,
+	file, sourceName, hostName, desc string, openPorts []int, known map[string]bool,
+) {
+	if desc == "" || known[serviceKey(hostName, desc)] {
+		return
+	}
+	check := discovery.SuggestCheckCommand(desc, openPorts, 0)
+	name, _, _ := strings.Cut(check, "!")
+	if !known[commandKey(name)] {
+		if upsert(file, config.BlockKey{Type: "command", Name: name}, map[string]string{
+			"command_name": name,
+			"command_line": discovery.CommandLineFor(name),
+		}) != nil {
+			return
+		}
+		known[commandKey(name)] = true
+	}
+	dirs := map[string]string{
+		"host_name":           hostName,
+		"service_description": desc,
+		"check_command":       check,
+		config.VarSource:      sourceName,
+	}
+	if known[serviceTemplateKey("generic-service")] {
+		dirs["use"] = "generic-service"
+	}
+	if upsert(file, config.BlockKey{Type: "service", HostName: hostName, ServiceDesc: desc}, dirs) == nil {
+		known[serviceKey(hostName, desc)] = true
+	}
 }
 
 // RuleMatchResult accumulates templates, groups, services, and realm applied by discovery rules.
@@ -567,10 +754,22 @@ func filterSourceRules(all []domain.DiscoveryRule, allow []string) []domain.Disc
 	return out
 }
 
+// directive returns the value of a directive. The parser keeps the case of custom variables.
+func directive(blk *config.RawBlock, name string) string {
+	if d, ok := blk.Directives[name]; ok {
+		return strings.TrimSpace(d.Value)
+	}
+	for k, d := range blk.Directives {
+		if strings.EqualFold(k, name) {
+			return strings.TrimSpace(d.Value)
+		}
+	}
+	return ""
+}
+
 func assetBlockChanged(existing *config.RawBlock, desired map[string]string) bool {
 	for k, v := range desired {
-		cur := strings.TrimSpace(existing.Directives[strings.ToLower(k)].Value)
-		if cur != strings.TrimSpace(v) {
+		if v = strings.TrimSpace(v); v != "" && directive(existing, k) != v {
 			return true
 		}
 	}

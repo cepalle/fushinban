@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 // ConsoleEvent represents a unified entry in the Event Console (bac à événements).
@@ -178,7 +178,7 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	var historyEvents []ConsoleEvent
+	var historyEvents []consoleHistoryEvent
 	var nextCur eventConsoleCursor
 	nextCur.Page = cur.Page + 1
 
@@ -225,7 +225,7 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 					Message:     h.Output,
 					OccurredAt:  h.OccurredAt,
 				}
-				historyEvents = append(historyEvents, ev)
+				historyEvents = append(historyEvents, consoleHistoryEvent{ev, store.StateChangePosition(&h)})
 			}
 		}
 	}
@@ -260,25 +260,30 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 					Message:     fmt.Sprintf("[%s -> %s] %s", n.NotificationType, n.ContactName, n.Output),
 					OccurredAt:  n.OccurredAt,
 				}
-				historyEvents = append(historyEvents, ev)
+				historyEvents = append(historyEvents, consoleHistoryEvent{ev, store.NotificationPosition(&n)})
 			}
 		}
 	}
 
-	slices.SortFunc(historyEvents, func(a, b ConsoleEvent) int {
-		if !a.OccurredAt.Equal(b.OccurredAt) {
-			return b.OccurredAt.Compare(a.OccurredAt)
-		}
-		return cmp.Compare(a.ID, b.ID)
+	// Stable: two events of one kind at the same time stay in the order of their cursor.
+	slices.SortStableFunc(historyEvents, func(a, b consoleHistoryEvent) int {
+		return b.OccurredAt.Compare(a.OccurredAt)
 	})
 	if len(historyEvents) > limit {
+		if hasKeyset {
+			// The next page of each kind starts with its first event left out of this one.
+			cutCursor(historyEvents[limit:], "state_change", &nextCur.HistCursor)
+			cutCursor(historyEvents[limit:], "notification", &nextCur.NotifCursor)
+		}
 		historyEvents = historyEvents[:limit]
 	}
 
 	// Open root problems are ALWAYS preserved at the top of page 0 and never displaced by history.
 	events := make([]ConsoleEvent, 0, len(openProblems)+len(historyEvents))
 	events = append(events, openProblems...)
-	events = append(events, historyEvents...)
+	for _, ev := range historyEvents {
+		events = append(events, ev.ConsoleEvent)
+	}
 
 	encodedNext := encodeEventCursor(nextCur)
 	if encodedNext != "" {
@@ -290,6 +295,24 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 		"next_cursor":         encodedNext,
 		"events":              events,
 	})
+}
+
+// consoleHistoryEvent is an event with its position in the history it comes from.
+type consoleHistoryEvent struct {
+	ConsoleEvent
+	pos store.HistoryCursor
+}
+
+// cutCursor moves a cursor back to the first event of a kind that the page leaves out, if there is one.
+func cutCursor(left []consoleHistoryEvent, kind string, cursor *string) {
+	for _, ev := range left {
+		if ev.Kind == kind {
+			pos := ev.pos
+			pos.ID++ // a cursor is exclusive
+			*cursor = store.EncodeHistoryCursor(pos)
+			return
+		}
+	}
 }
 
 func eventMatchesFilter(ev ConsoleEvent, stateFilter, q string) bool {

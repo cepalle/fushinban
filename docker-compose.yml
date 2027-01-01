@@ -1,3 +1,5 @@
+# The names that start with shinken date from before the project changed its name: the volumes and the
+# database keep them, because they hold data.
 x-backend-base: &backend-base
   build:
     context: .
@@ -9,21 +11,21 @@ x-cloud-credentials: &cloud-credentials
     required: false
 
 x-cluster-db-env: &cluster-db-env
-  SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
+  FUSHINBAN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
 
 x-cluster-rpc-env: &cluster-rpc-env
-  SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-}
-  SHINKEN_RPC_ROLE_TOKENS: ${SHINKEN_CLUSTER_RPC_ROLE_TOKENS:-}
+  FUSHINBAN_RPC_TOKEN: ${FUSHINBAN_CLUSTER_RPC_TOKEN:-}
+  FUSHINBAN_RPC_ROLE_TOKENS: ${FUSHINBAN_CLUSTER_RPC_ROLE_TOKENS:-}
 
 x-cluster-broker-env: &cluster-broker-env
   <<: [*cluster-db-env, *cluster-rpc-env]
-  SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
-  SHINKEN_ALLOW_INSECURE_COOKIES: ${SHINKEN_CLUSTER_ALLOW_INSECURE_COOKIES:-false}
-  SHINKEN_TRUSTED_PROXIES: ${SHINKEN_CLUSTER_TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32,::1/128,fc00::/7}
-  SHINKEN_LIVESTATUS_ALLOWED_CIDRS: ${SHINKEN_LIVESTATUS_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
-  SHINKEN_JWT_SECRET: ${SHINKEN_CLUSTER_JWT_SECRET:-}
-  SHINKEN_ADMIN_USER: ${SHINKEN_CLUSTER_ADMIN_USER:-admin}
-  SHINKEN_ADMIN_PASSWORD: ${SHINKEN_CLUSTER_ADMIN_PASSWORD:-}
+  FUSHINBAN_DEV_MODE: ${FUSHINBAN_CLUSTER_DEV_MODE:-false}
+  FUSHINBAN_ALLOW_INSECURE_COOKIES: ${FUSHINBAN_CLUSTER_ALLOW_INSECURE_COOKIES:-false}
+  FUSHINBAN_TRUSTED_PROXIES: ${FUSHINBAN_CLUSTER_TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32,::1/128,fc00::/7}
+  FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS: ${FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+  FUSHINBAN_JWT_SECRET: ${FUSHINBAN_CLUSTER_JWT_SECRET:-}
+  FUSHINBAN_ADMIN_USER: ${FUSHINBAN_CLUSTER_ADMIN_USER:-admin}
+  FUSHINBAN_ADMIN_PASSWORD: ${FUSHINBAN_CLUSTER_ADMIN_PASSWORD:-}
 
 services:
   postgres:
@@ -42,24 +44,24 @@ services:
       timeout: 3s
       retries: 20
 
-  # Default local dev mode: all 6 real Shinken daemons communicating via loopback RPC + HTTP API + Livestatus + NSCA
-  shinken:
+  # Default local dev mode: all 6 real Fushinban daemons communicating via loopback RPC + HTTP API + Livestatus + NSCA
+  fushinban:
     <<: *backend-base
     command: ["all-in-one", "--config-dir", "/app/configs/demo", "--api-addr", ":8090", "--livestatus-addr", ":6557", "--nsca-addr", ":5667"]
     env_file: *cloud-credentials
     environment:
-      SHINKEN_DEV_MODE: ${SHINKEN_DEV_MODE:-true}
-      SHINKEN_ALLOW_INSECURE_RPC: ${SHINKEN_ALLOW_INSECURE_RPC:-true}
-      SHINKEN_STATE_DIR: /app/state
-      SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
-      SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}
-      SHINKEN_JWT_SECRET: ${SHINKEN_JWT_SECRET:-dev-jwt-secret-change-in-production}
-      SHINKEN_ADMIN_USER: ${SHINKEN_ADMIN_USER:-admin}
-      SHINKEN_ADMIN_PASSWORD: ${SHINKEN_ADMIN_PASSWORD:-shinken-admin}
-      SHINKEN_NSCA_PASSWORD: ${SHINKEN_NSCA_PASSWORD:-shinken-nsca-dev}
-      SHINKEN_NSCA_ALLOWED_CIDRS: ${SHINKEN_NSCA_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
-      SHINKEN_ALLOW_INSECURE_NSCA: ${SHINKEN_ALLOW_INSECURE_NSCA:-true}
-      SHINKEN_LIVESTATUS_ALLOWED_CIDRS: ${SHINKEN_LIVESTATUS_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      FUSHINBAN_DEV_MODE: ${FUSHINBAN_DEV_MODE:-true}
+      FUSHINBAN_ALLOW_INSECURE_RPC: ${FUSHINBAN_ALLOW_INSECURE_RPC:-true}
+      FUSHINBAN_STATE_DIR: /app/state
+      FUSHINBAN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
+      FUSHINBAN_RPC_TOKEN: ${FUSHINBAN_RPC_TOKEN:-dev-cluster-token}
+      FUSHINBAN_JWT_SECRET: ${FUSHINBAN_JWT_SECRET:-dev-jwt-secret-change-in-production}
+      FUSHINBAN_ADMIN_USER: ${FUSHINBAN_ADMIN_USER:-admin}
+      FUSHINBAN_ADMIN_PASSWORD: ${FUSHINBAN_ADMIN_PASSWORD:-fushinban-admin}
+      FUSHINBAN_NSCA_PASSWORD: ${FUSHINBAN_NSCA_PASSWORD:-fushinban-nsca-dev}
+      FUSHINBAN_NSCA_ALLOWED_CIDRS: ${FUSHINBAN_NSCA_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      FUSHINBAN_ALLOW_INSECURE_NSCA: ${FUSHINBAN_ALLOW_INSECURE_NSCA:-true}
+      FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS: ${FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
     ports:
       - "127.0.0.1:8090:8090"
       - "127.0.0.1:6557:6557"
@@ -80,11 +82,11 @@ services:
       context: .
       dockerfile: Dockerfile.web
     environment:
-      API_UPSTREAM: shinken:8090
+      API_UPSTREAM: fushinban:8090
     ports:
-      - "127.0.0.1:${SHINKEN_WEB_PORT:-8085}:8080"
+      - "127.0.0.1:${FUSHINBAN_WEB_PORT:-8085}:8080"
     depends_on:
-      shinken:
+      fushinban:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/nginx-health"]
@@ -92,7 +94,7 @@ services:
       timeout: 3s
       retries: 10
 
-  # Distributed 12-container HA cluster mode (requires .env with SHINKEN_CLUSTER_* secrets; see .env.example):
+  # Distributed 12-container HA cluster mode (requires .env with FUSHINBAN_CLUSTER_* secrets; see .env.example):
   # docker compose --profile cluster up -d --build postgres arbiter arbiter-spare scheduler-1 scheduler-spare poller-1 poller-2 reactionner-1 receiver-1 broker-1 broker-2 web-cluster
   arbiter:
     <<: *backend-base
@@ -100,7 +102,7 @@ services:
     command: ["arbiter", "--name", "arbiter-1", "--config-dir", "/app/configs/cluster", "--listen", ":7770", "--advertise", "arbiter", "--port", "7770"]
     environment:
       <<: [*cluster-db-env, *cluster-rpc-env]
-      SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
+      FUSHINBAN_DEV_MODE: ${FUSHINBAN_CLUSTER_DEV_MODE:-false}
     volumes:
       - shinken_arbiter_config:/app/configs/cluster
     depends_on:
@@ -118,7 +120,7 @@ services:
     command: ["arbiter", "--name", "arbiter-spare", "--config-dir", "/app/configs/cluster", "--listen", ":7770", "--advertise", "arbiter-spare", "--port", "7770", "--spare"]
     environment:
       <<: [*cluster-db-env, *cluster-rpc-env]
-      SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
+      FUSHINBAN_DEV_MODE: ${FUSHINBAN_CLUSTER_DEV_MODE:-false}
     volumes:
       - shinken_arbiter_spare_config:/app/configs/cluster
     depends_on:
@@ -206,10 +208,10 @@ services:
       - "127.0.0.1:5668:5667"
     environment:
       <<: *cluster-rpc-env
-      SHINKEN_NSCA_PASSWORD: ${SHINKEN_CLUSTER_NSCA_PASSWORD:-}
-      SHINKEN_NSCA_ENCRYPTION: ${SHINKEN_CLUSTER_NSCA_ENCRYPTION:-1}
-      SHINKEN_NSCA_ALLOWED_CIDRS: ${SHINKEN_NSCA_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
-      SHINKEN_ALLOW_INSECURE_NSCA: ${SHINKEN_ALLOW_INSECURE_NSCA:-true}
+      FUSHINBAN_NSCA_PASSWORD: ${FUSHINBAN_CLUSTER_NSCA_PASSWORD:-}
+      FUSHINBAN_NSCA_ENCRYPTION: ${FUSHINBAN_CLUSTER_NSCA_ENCRYPTION:-1}
+      FUSHINBAN_NSCA_ALLOWED_CIDRS: ${FUSHINBAN_NSCA_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      FUSHINBAN_ALLOW_INSECURE_NSCA: ${FUSHINBAN_ALLOW_INSECURE_NSCA:-true}
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 7773"]
       interval: 5s
@@ -259,12 +261,12 @@ services:
     profiles: ["cluster"]
     build: { context: ., dockerfile: Dockerfile.web }
     environment:
-      API_UPSTREAM: shinken_brokers
+      API_UPSTREAM: fushinban_brokers
     configs:
       - source: nginx_cluster_upstream
         target: /etc/nginx/conf.d/00-brokers-upstream.conf
     ports:
-      - "127.0.0.1:${SHINKEN_WEB_CLUSTER_PORT:-8086}:8080"
+      - "127.0.0.1:${FUSHINBAN_WEB_CLUSTER_PORT:-8086}:8080"
     depends_on:
       broker-1:
         condition: service_healthy
@@ -279,7 +281,7 @@ services:
 configs:
   nginx_cluster_upstream:
     content: |
-      upstream shinken_brokers {
+      upstream fushinban_brokers {
           server broker-1:8090 max_fails=2 fail_timeout=10s;
           server broker-2:8090 max_fails=2 fail_timeout=10s;
           keepalive 32;

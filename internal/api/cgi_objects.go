@@ -5,10 +5,10 @@ package api
 import (
 	"slices"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/nagfmt"
-	"github.com/cepalle/shinken-go/internal/nagjson"
+	"github.com/cepalle/fushinban/internal/catalog"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/nagfmt"
+	"github.com/cepalle/fushinban/internal/nagjson"
 )
 
 // objectJSON is objectjson.cgi: the configuration.

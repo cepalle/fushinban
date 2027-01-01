@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/extcmd"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/extcmd"
 )
 
 // loggedCommands returns the commands that the Scheduler reported after an event.

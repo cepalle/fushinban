@@ -23,8 +23,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 type mockOIDCIdP struct {
@@ -261,13 +261,13 @@ func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
 	ctx := context.Background()
 	idp := newMockOIDCIdP(t, "oidc-test-secret")
 	st := memory.New()
-	auth := NewAuthManager("shinken-jwt-secret", time.Hour)
+	auth := NewAuthManager("fushinban-jwt-secret", time.Hour)
 
 	provider := NewOIDCProvider(OIDCConfig{
 		IssuerURL:         idp.server.URL,
-		ClientID:          "shinken-web",
+		ClientID:          "fushinban-web",
 		ClientSecret:      "oidc-test-secret",
-		RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+		RedirectURL:       "https://fushinban.local/api/v1/auth/oidc/callback",
 		AdminGroups:       []string{"sre-admins"},
 		OperatorGroups:    []string{"sre-operators"},
 		DefaultRole:       "viewer",
@@ -303,7 +303,7 @@ func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
 	idp.nextClaims = map[string]any{
 		"iss":                idp.server.URL,
 		"sub":                "user-sub-001",
-		"aud":                "shinken-web",
+		"aud":                "fushinban-web",
 		"exp":                time.Now().UTC().Add(10 * time.Minute).Unix(),
 		"iat":                time.Now().UTC().Unix(),
 		"nonce":              nonce,
@@ -337,7 +337,7 @@ func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
 	}
 	tokenStr := sessionCookie.Value
 
-	// Verify issued Shinken-Go session JWT has admin role & correct user claims.
+	// Verify issued Fushinban session JWT has admin role & correct user claims.
 	claims, err := auth.VerifyToken(tokenStr)
 	if err != nil {
 		t.Fatalf("issued session JWT invalid: %v", err)
@@ -388,8 +388,8 @@ func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
 	idp.nextClaims = map[string]any{
 		"iss":                idp.server.URL,
 		"sub":                "user-sub-001",
-		"aud":                []string{"shinken-web", "extra-aud"},
-		"azp":                "shinken-web",
+		"aud":                []string{"fushinban-web", "extra-aud"},
+		"azp":                "fushinban-web",
 		"exp":                time.Now().UTC().Add(10 * time.Minute).Unix(),
 		"nonce":              nonce2,
 		"preferred_username": "alice.sre",
@@ -436,8 +436,8 @@ func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
 	idp.nextClaims = map[string]any{
 		"iss":                idp.server.URL,
 		"sub":                "user-sub-001",
-		"aud":                []string{"shinken-web", "extra-aud"},
-		"azp":                "shinken-web",
+		"aud":                []string{"fushinban-web", "extra-aud"},
+		"azp":                "fushinban-web",
 		"exp":                time.Now().UTC().Add(10 * time.Minute).Unix(),
 		"nonce":              nonce3,
 		"preferred_username": "alice.sre",
@@ -481,13 +481,13 @@ func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
 func TestOIDC_ES256AndHS256Verification(t *testing.T) {
 	idp := newMockOIDCIdP(t, "hs256-shared-secret")
 	st := memory.New()
-	auth := NewAuthManager("shinken-jwt-secret", time.Hour)
+	auth := NewAuthManager("fushinban-jwt-secret", time.Hour)
 
 	provider := NewOIDCProvider(OIDCConfig{
 		IssuerURL:         idp.server.URL,
-		ClientID:          "shinken-web",
+		ClientID:          "fushinban-web",
 		ClientSecret:      "hs256-shared-secret",
-		RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+		RedirectURL:       "https://fushinban.local/api/v1/auth/oidc/callback",
 		DefaultRole:       "viewer",
 		AllowHS256:        true, // explicit opt-in tested here; default HS256 rejection tested separately
 		AllowInsecureHTTP: true,
@@ -512,7 +512,7 @@ func TestOIDC_ES256AndHS256Verification(t *testing.T) {
 			idp.nextClaims = map[string]any{
 				"iss":                idp.server.URL,
 				"sub":                "sub-" + tc.alg,
-				"aud":                "shinken-web",
+				"aud":                "fushinban-web",
 				"exp":                time.Now().UTC().Add(5 * time.Minute).Unix(),
 				"nonce":              nonce,
 				"preferred_username": tc.username,
@@ -551,7 +551,7 @@ func TestOIDC_ES256AndHS256Verification(t *testing.T) {
 func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 	idp := newMockOIDCIdP(t, "oidc-test-secret")
 	st := memory.New()
-	auth := NewAuthManager("shinken-jwt-secret", time.Hour)
+	auth := NewAuthManager("fushinban-jwt-secret", time.Hour)
 
 	// Disabled provider behavior.
 	disabled := NewOIDCProvider(OIDCConfig{}, st, auth, nil)
@@ -576,14 +576,14 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 
 	provider := NewOIDCProvider(OIDCConfig{
 		IssuerURL:         idp.server.URL,
-		ClientID:          "shinken-web",
+		ClientID:          "fushinban-web",
 		ClientSecret:      "oidc-test-secret",
-		RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+		RedirectURL:       "https://fushinban.local/api/v1/auth/oidc/callback",
 		AdminGroups:       []string{"sre-admins"},
 		AllowInsecureHTTP: true,
 		HTTPClient:        idp.server.Client(),
 	}, st, auth, nil)
-	if provider.Config().ClientID != "shinken-web" {
+	if provider.Config().ClientID != "fushinban-web" {
 		t.Fatalf("unexpected provider.Config(): %+v", provider.Config())
 	}
 
@@ -613,7 +613,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 		idp.nextClaims = map[string]any{
 			"iss":   idp.server.URL,
 			"sub":   "user-exp",
-			"aud":   "shinken-web",
+			"aud":   "fushinban-web",
 			"exp":   time.Now().UTC().Add(-2 * time.Minute).Unix(),
 			"nonce": nonce,
 		}
@@ -638,7 +638,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 		idp.nextClaims = map[string]any{
 			"iss":   idp.server.URL,
 			"sub":   "user-tamper",
-			"aud":   "shinken-web",
+			"aud":   "fushinban-web",
 			"exp":   time.Now().UTC().Add(5 * time.Minute).Unix(),
 			"nonce": nonce,
 		}
@@ -663,7 +663,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 		idp.nextClaims = map[string]any{
 			"iss":   idp.server.URL,
 			"sub":   "user-tamper-ec",
-			"aud":   "shinken-web",
+			"aud":   "fushinban-web",
 			"exp":   time.Now().UTC().Add(5 * time.Minute).Unix(),
 			"nonce": nonce,
 		}
@@ -688,7 +688,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 		idp.nextClaims = map[string]any{
 			"iss":   idp.server.URL,
 			"sub":   "user-none",
-			"aud":   "shinken-web",
+			"aud":   "fushinban-web",
 			"exp":   time.Now().UTC().Add(5 * time.Minute).Unix(),
 			"nonce": nonce,
 		}
@@ -738,7 +738,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 		idp.nextClaims = map[string]any{
 			"iss":   "https://evil-issuer.example.com",
 			"sub":   "user-badiss",
-			"aud":   "shinken-web",
+			"aud":   "fushinban-web",
 			"exp":   time.Now().UTC().Add(5 * time.Minute).Unix(),
 			"nonce": nonce,
 		}
@@ -772,14 +772,14 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 }
 
 func TestOIDC_ConfigFromEnv(t *testing.T) {
-	t.Setenv("SHINKEN_OIDC_ISSUER_URL", "https://auth.example.com/realms/ops/")
-	t.Setenv("SHINKEN_OIDC_CLIENT_ID", "shinken-go")
-	t.Setenv("SHINKEN_OIDC_CLIENT_SECRET", "top-secret")
-	t.Setenv("SHINKEN_OIDC_REDIRECT_URL", "https://monitoring.example.com/api/v1/auth/oidc/callback")
-	t.Setenv("SHINKEN_OIDC_ADMIN_GROUPS", "sre-admins, platform-leads")
-	t.Setenv("SHINKEN_OIDC_OPERATOR_GROUPS", "oncall")
-	t.Setenv("SHINKEN_OIDC_DEFAULT_ROLE", "viewer")
-	t.Setenv("SHINKEN_OIDC_DISPLAY_NAME", "Keycloak")
+	t.Setenv("FUSHINBAN_OIDC_ISSUER_URL", "https://auth.example.com/realms/ops/")
+	t.Setenv("FUSHINBAN_OIDC_CLIENT_ID", "fushinban")
+	t.Setenv("FUSHINBAN_OIDC_CLIENT_SECRET", "top-secret")
+	t.Setenv("FUSHINBAN_OIDC_REDIRECT_URL", "https://monitoring.example.com/api/v1/auth/oidc/callback")
+	t.Setenv("FUSHINBAN_OIDC_ADMIN_GROUPS", "sre-admins, platform-leads")
+	t.Setenv("FUSHINBAN_OIDC_OPERATOR_GROUPS", "oncall")
+	t.Setenv("FUSHINBAN_OIDC_DEFAULT_ROLE", "viewer")
+	t.Setenv("FUSHINBAN_OIDC_DISPLAY_NAME", "Keycloak")
 
 	cfg := OIDCConfigFromEnv()
 	if !cfg.Enabled() {

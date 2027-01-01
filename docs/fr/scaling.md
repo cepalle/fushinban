@@ -1,6 +1,6 @@
 # Volumétrie
 
-Shinken-Go vise **250 000 services dans un cluster, vérifiés toutes les 5 minutes, ou 100 000 vérifiés chaque minute**. Au-delà, ajoutez des Schedulers.
+Fushinban vise **250 000 services dans un cluster, vérifiés toutes les 5 minutes, ou 100 000 vérifiés chaque minute**. Au-delà, ajoutez des Schedulers.
 
 ## Chiffres de référence
 
@@ -26,7 +26,7 @@ Faites un essai avec votre propre configuration avant de compter sur un chiffre.
 
 ## Dimensionner votre installation
 
-`shinken check-config -s` donne le nombre de contrôles par minute de votre configuration.
+`fushinban check-config -s` donne le nombre de contrôles par minute de votre configuration.
 
 ### Les contrôles exécutés en même temps
 
@@ -43,7 +43,7 @@ Si vous avez beaucoup de plugins externes, comptez combien doivent tourner en m�
 
 > plugins = plugins externes par seconde × durée d'un plugin en secondes. Ajoutez 20 %.
 
-Par exemple, 20 000 plugins de 1 seconde par minute en demandent 400. Si c'est plus que la limite, ajoutez des Pollers. Si vos plugins utilisent bien moins de 64 Mio, augmentez plutôt la limite : `--max-plugins`, `SHINKEN_MAX_PLUGINS`, ou `poller.maxPlugins` avec Helm.
+Par exemple, 20 000 plugins de 1 seconde par minute en demandent 400. Si c'est plus que la limite, ajoutez des Pollers. Si vos plugins utilisent bien moins de 64 Mio, augmentez plutôt la limite : `--max-plugins`, `FUSHINBAN_MAX_PLUGINS`, ou `poller.maxPlugins` avec Helm.
 
 ### Plusieurs Schedulers
 
@@ -77,7 +77,7 @@ Une machine de 512 Go donne donc 128 Go comme base à chaque démon. Chacun l'é
 **Quand un démon a son propre serveur**, donnez-lui plus avec un seul réglage, par exemple 85 % de la machine :
 
 ```bash
-SHINKEN_MEMLIMIT_RATIO=0.85
+FUSHINBAN_MEMLIMIT_RATIO=0.85
 ```
 
 Toutes les limites suivent, et il n'y a rien d'autre à régler. Sur un serveur partagé par plusieurs démons, gardez la valeur par défaut.
@@ -86,13 +86,13 @@ Toutes les limites suivent, et il n'y a rien d'autre à régler. Sur un serveur 
 
 Les Schedulers gardent les résultats jusqu'au retour de la base, dans un quart de la mémoire qu'ils peuvent utiliser. Un contrôle prend environ 1,5 Ko. Pour 250 000 services contrôlés toutes les 5 minutes par un seul Scheduler :
 
-| Mémoire de la machine | Panne couverte par défaut | Avec `SHINKEN_MEMLIMIT_RATIO=0.85` |
+| Mémoire de la machine | Panne couverte par défaut | Avec `FUSHINBAN_MEMLIMIT_RATIO=0.85` |
 | --- | --- | --- |
 | 32 Go | Environ 25 minutes | Environ 1 heure 25 |
 | 128 Go | Environ 1 heure 40 | Environ 5 heures 40 |
 | 512 Go | Environ 6 heures 30 | Environ 22 heures |
 
-Avec plusieurs Schedulers, chacun sur sa machine, la durée est multipliée par leur nombre. Au-delà, seules les mesures les plus anciennes se perdent. Au retour de la base, la Console web rattrape son retard du plus ancien résultat au plus récent. Pour changer cette part, réglez `SHINKEN_LATE_EVENTS_MEMORY`, en Mio. Ces résultats se perdent si le Scheduler lui-même s'arrête.
+Avec plusieurs Schedulers, chacun sur sa machine, la durée est multipliée par leur nombre. Au-delà, seules les mesures les plus anciennes se perdent. Au retour de la base, la Console web rattrape son retard du plus ancien résultat au plus récent. Pour changer cette part, réglez `FUSHINBAN_LATE_EVENTS_MEMORY`, en Mio. Ces résultats se perdent si le Scheduler lui-même s'arrête.
 
 ## Limites connues
 
@@ -100,18 +100,18 @@ Les chiffres valent pour un démon qui peut utiliser 1 Gio. Ceux marqués d'une 
 
 | Limite | Ce qui se passe | Que faire |
 | --- | --- | --- |
-| Des résultats plus rapides que la base pendant longtemps | Le Scheduler [garde les résultats](#quand-la-base-sarrête), puis perd les mesures les plus anciennes. Les états et les alertes restent justes | Donnez un disque plus rapide à la base. Surveillez les [événements](./high-availability.md#surveiller-shinken-go) |
+| Des résultats plus rapides que la base pendant longtemps | Le Scheduler [garde les résultats](#quand-la-base-sarrête), puis perd les mesures les plus anciennes. Les états et les alertes restent justes | Donnez un disque plus rapide à la base. Surveillez les [événements](./high-availability.md#surveiller-fushinban) |
 | 100 000 lignes par requête Livestatus * | La requête est refusée | Donnez plus de mémoire au Broker, ou filtrez les requêtes, sur un groupe par exemple |
 | 2 000 000 définitions, 200 000 fichiers, 256 Mio par fichier * | La configuration est refusée | Utilisez des modèles et des groupes plutôt que des définitions générées |
 | 256 adresses par découverte | L'analyse est refusée | Analysez plusieurs réseaux plus petits |
 
-Deux valeurs par défaut ne suivent pas la machine, parce qu'elles protègent les autres : les connexions à la base (`SHINKEN_DB_MAX_CONNS`) et les alertes envoyées en même temps à votre serveur de courrier (`SHINKEN_MAX_ALERTS`).
+Deux valeurs par défaut ne suivent pas la machine, parce qu'elles protègent les autres : les connexions à la base (`FUSHINBAN_DB_MAX_CONNS`) et les alertes envoyées en même temps à votre serveur de courrier (`FUSHINBAN_MAX_ALERTS`).
 
 ## Des contrôles en retard
 
 Un contrôle est en retard quand le dernier date de plus que son intervalle. Dans ce cas :
 
-1. comparez `shinken_checks_running` aux [limites des Pollers](#les-contrôles-exécutés-en-même-temps). S'il en atteint une, ajoutez des Pollers, ou augmentez `--max-plugins` ;
+1. comparez `fushinban_checks_running` aux [limites des Pollers](#les-contrôles-exécutés-en-même-temps). S'il en atteint une, ajoutez des Pollers, ou augmentez `--max-plugins` ;
 2. remplacez les plugins externes par des [contrôles intégrés](./checks.md) ;
 3. regardez le processeur des Pollers, et ajoutez-en un s'il est plein ;
-4. regardez `shinken_ingest_lag_seconds`. S'il augmente, la base est trop lente : le plus souvent à cause de son disque.
+4. regardez `fushinban_ingest_lag_seconds`. S'il augmente, la base est trop lente : le plus souvent à cause de son disque.

@@ -8,7 +8,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestReloadableTLS_ReloadsCAEvenWhenKeypairFails(t *testing.T) {

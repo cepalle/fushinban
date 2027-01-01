@@ -21,33 +21,33 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: shinken
-          POSTGRES_PASSWORD: shinken
-          POSTGRES_DB: shinken
+          POSTGRES_USER: fushinban
+          POSTGRES_PASSWORD: fushinban
+          POSTGRES_DB: fushinban
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U shinken -d shinken"
+          --health-cmd="pg_isready -U fushinban -d fushinban"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
       mysql:
         image: mysql:8.4
         env:
-          MYSQL_ROOT_PASSWORD: shinken
-          MYSQL_DATABASE: shinken
+          MYSQL_ROOT_PASSWORD: fushinban
+          MYSQL_DATABASE: fushinban
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -pshinken"
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pfushinban"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
       mariadb:
         image: mariadb:11.4
         env:
-          MARIADB_ROOT_PASSWORD: shinken
-          MARIADB_DATABASE: shinken
+          MARIADB_ROOT_PASSWORD: fushinban
+          MARIADB_DATABASE: fushinban
         ports:
           - 3307:3306
         options: >-
@@ -78,23 +78,23 @@ jobs:
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: Validate configs & packs
         run: |
-          go run ./cmd/shinken check-config --config-dir ./configs/demo
-          go run ./cmd/shinken check-config --config-dir ./configs/cluster
-          go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-shinken
-          go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-nagios
-          go run ./cmd/shinken packs list
+          go run ./cmd/fushinban check-config --config-dir ./configs/demo
+          go run ./cmd/fushinban check-config --config-dir ./configs/cluster
+          go run ./cmd/fushinban check-config --config-dir ./internal/config/testdata/legacy-shinken
+          go run ./cmd/fushinban check-config --config-dir ./internal/config/testdata/legacy-nagios
+          go run ./cmd/fushinban packs list
       - name: Run tests with race detector (including serialized PG16 integration)
         shell: bash
         run: |
           go test -race -count=1 ./...
-          SHINKEN_TEST_DATABASE_URL="postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable" \
+          FUSHINBAN_TEST_DATABASE_URL="postgres://fushinban:fushinban@127.0.0.1:5432/fushinban?sslmode=disable" \
             go test -race -count=1 -p=1 ./internal/store/postgres/... ./internal/daemon/cluster/...
       - name: Run the checks against real servers
         env:
-          SHINKEN_TEST_DATABASE_URL: postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable
-          SHINKEN_TEST_MYSQL_URL: mysql://root:shinken@127.0.0.1:3306/shinken
-          SHINKEN_TEST_MARIADB_URL: mysql://root:shinken@127.0.0.1:3307/shinken
-          SHINKEN_TEST_VSPHERE_URL: https://user:pass@127.0.0.1:8989
+          FUSHINBAN_TEST_DATABASE_URL: postgres://fushinban:fushinban@127.0.0.1:5432/fushinban?sslmode=disable
+          FUSHINBAN_TEST_MYSQL_URL: mysql://root:fushinban@127.0.0.1:3306/fushinban
+          FUSHINBAN_TEST_MARIADB_URL: mysql://root:fushinban@127.0.0.1:3307/fushinban
+          FUSHINBAN_TEST_VSPHERE_URL: https://user:pass@127.0.0.1:8989
         run: go test -count=1 -run 'Live$' ./internal/plugins
       - name: Fuzz smoke pass (all packages with Fuzz* targets)
         shell: bash
@@ -133,18 +133,18 @@ jobs:
       mysql:
         image: mysql:8.4
         env:
-          MYSQL_ROOT_PASSWORD: shinken
+          MYSQL_ROOT_PASSWORD: fushinban
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -pshinken"
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pfushinban"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
       mariadb:
         image: mariadb:11.4
         env:
-          MARIADB_ROOT_PASSWORD: shinken
+          MARIADB_ROOT_PASSWORD: fushinban
         ports:
           - 3307:3306
         options: >-
@@ -155,7 +155,7 @@ jobs:
       oracle:
         image: gvenzl/oracle-free:23-slim-faststart
         env:
-          ORACLE_PASSWORD: shinken
+          ORACLE_PASSWORD: fushinban
         ports:
           - 1521:1521
         options: >-
@@ -178,10 +178,10 @@ jobs:
           timeout 60 bash -c 'until docker exec mongo mongosh --quiet --eval "quit(db.hello().isWritablePrimary ? 0 : 1)"; do sleep 1; done'
       - name: Run the store on every database
         env:
-          SHINKEN_TEST_MYSQL_URL: mysql://root:shinken@127.0.0.1:3306/shinken
-          SHINKEN_TEST_MARIADB_URL: mariadb://root:shinken@127.0.0.1:3307/shinken
-          SHINKEN_TEST_ORACLE_URL: oracle://system:shinken@127.0.0.1:1521/FREEPDB1
-          SHINKEN_TEST_MONGODB_URL: mongodb://127.0.0.1:27017/?directConnection=true
+          FUSHINBAN_TEST_MYSQL_URL: mysql://root:fushinban@127.0.0.1:3306/fushinban
+          FUSHINBAN_TEST_MARIADB_URL: mariadb://root:fushinban@127.0.0.1:3307/fushinban
+          FUSHINBAN_TEST_ORACLE_URL: oracle://system:fushinban@127.0.0.1:1521/FREEPDB1
+          FUSHINBAN_TEST_MONGODB_URL: mongodb://127.0.0.1:27017/?directConnection=true
         run: |
           go test -race -count=1 ./internal/store/docstore/... ./internal/store/database/...
           go test -race -count=1 -run '^TestOutage' ./internal/daemon/cluster
@@ -200,11 +200,11 @@ jobs:
         run: go vet ./...
       - name: Validate configs & packs on Windows
         run: |
-          go run ./cmd/shinken check-config --config-dir ./configs/demo
-          go run ./cmd/shinken check-config --config-dir ./configs/cluster
-          go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-shinken
-          go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-nagios
-          go run ./cmd/shinken packs list
+          go run ./cmd/fushinban check-config --config-dir ./configs/demo
+          go run ./cmd/fushinban check-config --config-dir ./configs/cluster
+          go run ./cmd/fushinban check-config --config-dir ./internal/config/testdata/legacy-shinken
+          go run ./cmd/fushinban check-config --config-dir ./internal/config/testdata/legacy-nagios
+          go run ./cmd/fushinban packs list
       - name: Run tests with race detector on Windows
         run: go test -race -count=1 ./...
       - name: Run check_winrm against this Windows
@@ -212,15 +212,15 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $password = "Sk1-$([guid]::NewGuid())"
-          New-LocalUser -Name shinken -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
-          Add-LocalGroupMember -Group Administrators -Member shinken
+          New-LocalUser -Name fushinban -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
+          Add-LocalGroupMember -Group Administrators -Member fushinban
           # A local administrator who signs in from the network keeps its rights.
           New-ItemProperty -Path HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System -Name LocalAccountTokenFilterPolicy -Value 1 -PropertyType DWord -Force | Out-Null
           Start-Service WinRM
           $cert = New-SelfSignedCertificate -DnsName localhost -CertStoreLocation Cert:\LocalMachine\My
           Get-ChildItem WSMan:\localhost\Listener | Where-Object Keys -Contains 'Transport=HTTPS' | Remove-Item -Recurse -Force
           New-Item WSMan:\localhost\Listener -Transport HTTPS -Address * -CertificateThumbPrint $cert.Thumbprint -Force | Out-Null
-          $env:SHINKEN_TEST_WINRM_URL = "https://shinken:$password@127.0.0.1:5986"
+          $env:FUSHINBAN_TEST_WINRM_URL = "https://fushinban:$password@127.0.0.1:5986"
           go test -count=1 -v -run TestCheckWinRM_Live ./internal/plugins
 
   frontend:
@@ -348,14 +348,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          helm lint --strict deploy/helm/shinken-go
+          helm lint --strict deploy/helm/fushinban
 
           # 1. Default profile
-          helm template shinken-ci deploy/helm/shinken-go > /tmp/rendered-default.yaml
+          helm template fushinban-ci deploy/helm/fushinban > /tmp/rendered-default.yaml
           test -s /tmp/rendered-default.yaml
 
           # 2. Strict production profile (all core K8s resources, mTLS, OIDC, Ingress, NetworkPolicy, NSCA)
-          helm template shinken-prod deploy/helm/shinken-go \
+          helm template fushinban-prod deploy/helm/fushinban \
             --set security.strictSecrets=true \
             --set security.rpcToken=prod-rpc-token-9f8e7d6c5b4a32109f8e7d6c5b4a3210 \
             --set security.jwtSecret=prod-jwt-secret-1a2b3c4d5e6f78901a2b3c4d5e6f7890 \
@@ -364,20 +364,20 @@ jobs:
             --set ingress.enabled=true \
             --set oidc.enabled=true \
             --set oidc.issuerURL=https://idp.example.com \
-            --set oidc.clientID=shinken-web \
+            --set oidc.clientID=fushinban-web \
             --set oidc.clientSecret=prod-oidc-secret-strong-123456 \
-            --set oidc.redirectURL=https://shinken.example.com/api/v1/auth/oidc/callback \
+            --set oidc.redirectURL=https://fushinban.example.com/api/v1/auth/oidc/callback \
             --set rpcTLS.enabled=true \
             --set networkPolicy.enabled=true \
             --set receiver.nsca.enabled=true \
             --set receiver.nsca.password=prod-nsca-pass-strong-123456 \
             --set receiver.nsca.tls.enabled=true \
-            --set receiver.nsca.tls.secretName=shinken-nsca-tls \
-            --set 'poller.extraEnvFrom[0].secretRef.name=shinken-cloud' \
+            --set receiver.nsca.tls.secretName=fushinban-nsca-tls \
+            --set 'poller.extraEnvFrom[0].secretRef.name=fushinban-cloud' \
             --set 'poller.extraVolumes[0].name=gcp-key' \
-            --set 'poller.extraVolumes[0].secret.secretName=shinken-gcp-key' \
+            --set 'poller.extraVolumes[0].secret.secretName=fushinban-gcp-key' \
             --set 'poller.extraVolumeMounts[0].name=gcp-key' \
-            --set 'poller.extraVolumeMounts[0].mountPath=/etc/shinken/gcp' \
+            --set 'poller.extraVolumeMounts[0].mountPath=/etc/fushinban/gcp' \
             --set scheduler.primary.replicas=3 \
             --set affinity.podAntiAffinity=hard \
             > /tmp/rendered-strict-prod.yaml
@@ -385,11 +385,11 @@ jobs:
           test "$(grep -c 'scheduler_name scheduler-[123]$' /tmp/rendered-strict-prod.yaml)" = 3
 
           # 3. Strict external-secret + Prometheus ServiceMonitor profile
-          helm template shinken-prod-ext deploy/helm/shinken-go \
+          helm template fushinban-prod-ext deploy/helm/fushinban \
             --set security.strictSecrets=true \
-            --set security.existingSecret=shinken-external-secrets \
+            --set security.existingSecret=fushinban-external-secrets \
             --set postgresql.enabled=false \
-            --set postgresql.externalSecretRef.name=shinken-pg-secret \
+            --set postgresql.externalSecretRef.name=fushinban-pg-secret \
             --set serviceMonitor.enabled=true \
             --set serviceMonitor.daemons.enabled=true \
             --set networkPolicy.enabled=true \
@@ -399,11 +399,11 @@ jobs:
           test -s /tmp/rendered-strict-ext.yaml
 
           # 4. Negative guards: strictSecrets=true must reject defaults, short jwtSecret, empty trustedProxies under Ingress, missing daemon tlsConfig under rpcTLS; NetworkPolicy & Arbiter DB guards must fail closed unconditionally
-          if helm template shinken-fail deploy/helm/shinken-go --set security.strictSecrets=true >/dev/null 2>&1; then
+          if helm template fushinban-fail deploy/helm/fushinban --set security.strictSecrets=true >/dev/null 2>&1; then
             echo "ERROR: strictSecrets=true unexpectedly succeeded with default placeholder secrets" >&2
             exit 1
           fi
-          if helm template shinken-fail-short deploy/helm/shinken-go \
+          if helm template fushinban-fail-short deploy/helm/fushinban \
             --set security.strictSecrets=true \
             --set security.rpcToken=prod-rpc-token-9f8e7d6c5b4a32109f8e7d6c5b4a3210 \
             --set security.jwtSecret=short \
@@ -412,33 +412,33 @@ jobs:
             echo "ERROR: strictSecrets=true unexpectedly succeeded with <32 byte jwtSecret" >&2
             exit 1
           fi
-          if helm template shinken-fail-proxies deploy/helm/shinken-go \
+          if helm template fushinban-fail-proxies deploy/helm/fushinban \
             --set security.strictSecrets=true \
-            --set security.existingSecret=shinken-external-secrets \
+            --set security.existingSecret=fushinban-external-secrets \
             --set ingress.enabled=true \
             --set security.trustedProxies="" >/dev/null 2>&1; then
             echo "ERROR: strictSecrets=true + ingress.enabled=true unexpectedly succeeded with empty security.trustedProxies" >&2
             exit 1
           fi
-          if helm template shinken-fail-prom deploy/helm/shinken-go \
+          if helm template fushinban-fail-prom deploy/helm/fushinban \
             --set serviceMonitor.enabled=true \
             --set serviceMonitor.daemons.enabled=true \
             --set networkPolicy.enabled=true >/dev/null 2>&1; then
             echo "ERROR: networkPolicy.enabled + serviceMonitor.daemons.enabled unexpectedly succeeded without networkPolicy.prometheusNamespaceSelector" >&2
             exit 1
           fi
-          if helm template shinken-fail-extpg-np deploy/helm/shinken-go \
+          if helm template fushinban-fail-extpg-np deploy/helm/fushinban \
             --set postgresql.enabled=false \
-            --set postgresql.externalSecretRef.name=shinken-pg-secret \
+            --set postgresql.externalSecretRef.name=fushinban-pg-secret \
             --set networkPolicy.enabled=true >/dev/null 2>&1; then
             echo "ERROR: networkPolicy.enabled + postgresql.enabled=false unexpectedly succeeded without networkPolicy.externalPostgresPeers" >&2
             exit 1
           fi
-          if helm template shinken-fail-tls deploy/helm/shinken-go \
+          if helm template fushinban-fail-tls deploy/helm/fushinban \
             --set security.strictSecrets=true \
-            --set security.existingSecret=shinken-external-secrets \
+            --set security.existingSecret=fushinban-external-secrets \
             --set postgresql.enabled=false \
-            --set postgresql.externalSecretRef.name=shinken-pg-secret \
+            --set postgresql.externalSecretRef.name=fushinban-pg-secret \
             --set rpcTLS.enabled=true \
             --set serviceMonitor.enabled=true \
             --set serviceMonitor.daemons.enabled=true \
@@ -448,13 +448,13 @@ jobs:
             echo "ERROR: strictSecrets=true unexpectedly succeeded with rpcTLS+daemons ServiceMonitor without tlsConfig" >&2
             exit 1
           fi
-          if helm template shinken-fail-arbiter-ha-nodb deploy/helm/shinken-go \
+          if helm template fushinban-fail-arbiter-ha-nodb deploy/helm/fushinban \
             --set arbiter.database.enabled=false \
             --set arbiter.spare.enabled=true >/dev/null 2>&1; then
             echo "ERROR: arbiter.database.enabled=false unexpectedly succeeded with arbiter.spare.enabled=true" >&2
             exit 1
           fi
-          if helm template shinken-fail-arbiter-ephemeral-rw deploy/helm/shinken-go \
+          if helm template fushinban-fail-arbiter-ephemeral-rw deploy/helm/fushinban \
             --set arbiter.database.enabled=false \
             --set arbiter.spare.enabled=false \
             --set arbiter.readOnlyConfig=false \
@@ -485,7 +485,7 @@ jobs:
         with:
           context: .
           file: Dockerfile
-          tags: shinken-ci-backend:kind
+          tags: fushinban-ci-backend:kind
           load: true
           cache-from: type=gha,scope=e2e-backend
       - name: Build web image
@@ -493,7 +493,7 @@ jobs:
         with:
           context: .
           file: Dockerfile.web
-          tags: shinken-ci-web:kind
+          tags: fushinban-ci-web:kind
           load: true
           cache-from: type=gha,scope=e2e-web
       - name: Create kind cluster
@@ -502,19 +502,19 @@ jobs:
           cluster_name: kind
       - name: Load images into kind
         run: |
-          kind load docker-image shinken-ci-backend:kind
-          kind load docker-image shinken-ci-web:kind
+          kind load docker-image fushinban-ci-backend:kind
+          kind load docker-image fushinban-ci-web:kind
       - name: Install Helm chart into kind and verify readiness
         shell: bash
         run: |
           set -euo pipefail
-          helm upgrade --install shinken-smoke deploy/helm/shinken-go \
-            --namespace shinken-smoke --create-namespace \
+          helm upgrade --install fushinban-smoke deploy/helm/fushinban \
+            --namespace fushinban-smoke --create-namespace \
             --wait --timeout 5m \
-            --set images.backend.repository=shinken-ci-backend \
+            --set images.backend.repository=fushinban-ci-backend \
             --set images.backend.tag=kind \
             --set images.backend.pullPolicy=Never \
-            --set images.web.repository=shinken-ci-web \
+            --set images.web.repository=fushinban-ci-web \
             --set images.web.tag=kind \
             --set images.web.pullPolicy=Never \
             --set security.strictSecrets=true \
@@ -524,9 +524,9 @@ jobs:
             --set postgresql.auth.password=kind-smoke-pg-pass-1234 \
             --set config.includeDemoObjects=true \
             --set affinity.podAntiAffinity=soft
-          kubectl -n shinken-smoke get pods -o wide
-          kubectl -n shinken-smoke wait --for=condition=Ready pod --all --timeout=120s
-          kubectl -n shinken-smoke port-forward svc/shinken-smoke-shinken-go-web 18085:80 >/tmp/pf-web.log 2>&1 &
+          kubectl -n fushinban-smoke get pods -o wide
+          kubectl -n fushinban-smoke wait --for=condition=Ready pod --all --timeout=120s
+          kubectl -n fushinban-smoke port-forward svc/fushinban-smoke-web 18085:80 >/tmp/pf-web.log 2>&1 &
           pf_pid=$!
           trap 'kill "${pf_pid}" >/dev/null 2>&1 || true' EXIT
           for i in $(seq 1 30); do
@@ -543,11 +543,11 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          kubectl -n shinken-smoke get all -o wide || true
-          kubectl -n shinken-smoke describe pods || true
-          for pod in $(kubectl -n shinken-smoke get pods -o name 2>/dev/null || true); do
+          kubectl -n fushinban-smoke get all -o wide || true
+          kubectl -n fushinban-smoke describe pods || true
+          for pod in $(kubectl -n fushinban-smoke get pods -o name 2>/dev/null || true); do
             echo "=== LOGS: ${pod} ==="
-            kubectl -n shinken-smoke logs "${pod}" --all-containers --tail=80 || true
+            kubectl -n fushinban-smoke logs "${pod}" --all-containers --tail=80 || true
           done
 
   # The gate of the release, before the merge. The release scans again, for amd64 and arm64.
@@ -573,7 +573,7 @@ jobs:
         with:
           context: .
           file: ${{ matrix.dockerfile }}
-          tags: shinken-ci-${{ matrix.component }}:scan
+          tags: fushinban-ci-${{ matrix.component }}:scan
           load: true
           # A cached "apk upgrade" would keep packages whose fixes came later.
           no-cache-filters: runtime
@@ -581,17 +581,17 @@ jobs:
       - name: Install Trivy (SHA-256 verified)
         uses: ./.github/actions/install-trivy
       - name: Refuse high and critical vulnerabilities that have a fix
-        run: trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" --exit-code 1 shinken-ci-${{ matrix.component }}:scan
+        run: trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" --exit-code 1 fushinban-ci-${{ matrix.component }}:scan
 
   compose-cluster-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      SHINKEN_CLUSTER_RPC_TOKEN: ci-cluster-rpc-token-0123456789abcdef0123456789abcdef
-      SHINKEN_CLUSTER_JWT_SECRET: ci-cluster-jwt-secret-0123456789abcdef0123456789abcdef
-      SHINKEN_CLUSTER_ADMIN_PASSWORD: ci-cluster-admin-pass-123456
-      SHINKEN_CLUSTER_NSCA_PASSWORD: ci-cluster-nsca-pass-123456
-      SHINKEN_CLUSTER_ALLOW_INSECURE_COOKIES: 'true'
+      FUSHINBAN_CLUSTER_RPC_TOKEN: ci-cluster-rpc-token-0123456789abcdef0123456789abcdef
+      FUSHINBAN_CLUSTER_JWT_SECRET: ci-cluster-jwt-secret-0123456789abcdef0123456789abcdef
+      FUSHINBAN_CLUSTER_ADMIN_PASSWORD: ci-cluster-admin-pass-123456
+      FUSHINBAN_CLUSTER_NSCA_PASSWORD: ci-cluster-nsca-pass-123456
+      FUSHINBAN_CLUSTER_ALLOW_INSECURE_COOKIES: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -605,7 +605,7 @@ jobs:
         with:
           context: .
           file: Dockerfile
-          tags: shinken-ci-backend:cluster
+          tags: fushinban-ci-backend:cluster
           load: true
           cache-from: type=gha,scope=e2e-backend
       - name: Build web image
@@ -613,7 +613,7 @@ jobs:
         with:
           context: .
           file: Dockerfile.web
-          tags: shinken-ci-web:cluster
+          tags: fushinban-ci-web:cluster
           load: true
           cache-from: type=gha,scope=e2e-web
       - name: Smoke-test 12-container --profile cluster startup
@@ -622,17 +622,17 @@ jobs:
           set -euo pipefail
           cat > /tmp/compose.cluster-images.yml <<'EOF'
           services:
-            arbiter: { image: shinken-ci-backend:cluster }
-            arbiter-spare: { image: shinken-ci-backend:cluster }
-            scheduler-1: { image: shinken-ci-backend:cluster }
-            scheduler-spare: { image: shinken-ci-backend:cluster }
-            poller-1: { image: shinken-ci-backend:cluster }
-            poller-2: { image: shinken-ci-backend:cluster }
-            reactionner-1: { image: shinken-ci-backend:cluster }
-            receiver-1: { image: shinken-ci-backend:cluster }
-            broker-1: { image: shinken-ci-backend:cluster }
-            broker-2: { image: shinken-ci-backend:cluster }
-            web-cluster: { image: shinken-ci-web:cluster }
+            arbiter: { image: fushinban-ci-backend:cluster }
+            arbiter-spare: { image: fushinban-ci-backend:cluster }
+            scheduler-1: { image: fushinban-ci-backend:cluster }
+            scheduler-spare: { image: fushinban-ci-backend:cluster }
+            poller-1: { image: fushinban-ci-backend:cluster }
+            poller-2: { image: fushinban-ci-backend:cluster }
+            reactionner-1: { image: fushinban-ci-backend:cluster }
+            receiver-1: { image: fushinban-ci-backend:cluster }
+            broker-1: { image: fushinban-ci-backend:cluster }
+            broker-2: { image: fushinban-ci-backend:cluster }
+            web-cluster: { image: fushinban-ci-web:cluster }
           EOF
           trap 'docker compose --profile cluster -f docker-compose.yml -f /tmp/compose.cluster-images.yml logs --tail=40 arbiter broker-1 web-cluster || true; docker compose --profile cluster -f docker-compose.yml -f /tmp/compose.cluster-images.yml down -v' EXIT
           docker compose --profile cluster -f docker-compose.yml -f /tmp/compose.cluster-images.yml up -d --no-build \
@@ -671,7 +671,7 @@ jobs:
         with:
           context: .
           file: Dockerfile
-          tags: shinken-ci-backend:e2e
+          tags: fushinban-ci-backend:e2e
           load: true
           cache-from: type=gha,scope=e2e-backend
           cache-to: type=gha,mode=max,scope=e2e-backend
@@ -680,23 +680,23 @@ jobs:
         with:
           context: .
           file: Dockerfile.web
-          tags: shinken-ci-web:e2e
+          tags: fushinban-ci-web:e2e
           load: true
           cache-from: type=gha,scope=e2e-web
           cache-to: type=gha,mode=max,scope=e2e-web
-      - name: Start full stack & poll readiness (PostgreSQL + Shinken-Go + Nginx WebUI)
+      - name: Start full stack & poll readiness (PostgreSQL + Fushinban + Nginx WebUI)
         shell: bash
         run: |
           set -euo pipefail
           cat > /tmp/compose.e2e-images.yml <<'EOF'
           services:
-            shinken:
-              image: shinken-ci-backend:e2e
+            fushinban:
+              image: fushinban-ci-backend:e2e
             web:
-              image: shinken-ci-web:e2e
+              image: fushinban-ci-web:e2e
           EOF
 
-          docker compose -f docker-compose.yml -f /tmp/compose.e2e-images.yml up -d --no-build postgres shinken web
+          docker compose -f docker-compose.yml -f /tmp/compose.e2e-images.yml up -d --no-build postgres fushinban web
 
           # 1. Poll backend /readyz, Nginx /nginx-health, and proxied /readyz through :8085
           ready=0
@@ -722,7 +722,7 @@ jobs:
           trap 'rm -f "${COOKIE_JAR}"' EXIT
           curl -fsS -c "${COOKIE_JAR}" \
             -H 'Content-Type: application/json' \
-            -d '{"username":"admin","password":"shinken-admin"}' \
+            -d '{"username":"admin","password":"fushinban-admin"}' \
             http://127.0.0.1:8085/api/v1/auth/login >/dev/null
 
           populated=0
@@ -763,5 +763,5 @@ jobs:
       - name: Tear down stack
         if: always()
         run: |
-          docker compose -f docker-compose.yml -f /tmp/compose.e2e-images.yml logs --tail=80 shinken web || true
+          docker compose -f docker-compose.yml -f /tmp/compose.e2e-images.yml logs --tail=80 fushinban web || true
           docker compose -f docker-compose.yml -f /tmp/compose.e2e-images.yml down -v

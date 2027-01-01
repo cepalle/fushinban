@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/config"
+	"github.com/cepalle/fushinban/internal/config"
 )
 
 var legacyNoopDirectives = map[string]bool{
@@ -108,6 +108,34 @@ func renderNormalizedBlock(
 		lk := strings.ToLower(k)
 		v := strings.TrimSpace(d.Value)
 
+		if (b.Type == "host" || b.Type == "service") && lk == config.RuleCommand {
+			report.Conversions = append(report.Conversions, MigrationItem{
+				Severity: "converted",
+				Category: "bp_rule",
+				Object:   objLabel,
+				Before:   "bp_rule " + v,
+				After:    "check_command bp_rule!" + v,
+				Message:  "A business rule is written in `check_command`, as in Shinken.",
+			})
+			setEntry("check_command", "bp_rule!"+v)
+			continue
+		}
+		if _, hasRule := b.Directives[config.RuleCommand]; hasRule && lk == "check_command" && (b.Type == "host" || b.Type == "service") {
+			continue // the rule was read instead
+		}
+
+		if name, renamed := config.CurrentDirective(b.Type, strings.TrimPrefix(lk, "+")); renamed {
+			report.Conversions = append(report.Conversions, MigrationItem{
+				Severity: "converted", Category: "directive", Object: objLabel,
+				Before: lk + " " + v, After: name + " " + v,
+				Message: fmt.Sprintf("Renamed `%s` to `%s`: the former name is neither of Nagios nor of Shinken.", lk, name),
+			})
+			if strings.HasPrefix(lk, "+") {
+				name = "+" + name
+			}
+			k, lk = name, name
+		}
+
 		if b.Type == "command" && lk == "command_line" {
 			if opts.ConvertPlugins {
 				newCmd, item, warn := convertLegacyCommandLine(objLabel, v)
@@ -137,23 +165,9 @@ func renderNormalizedBlock(
 				Category: "trigger",
 				Object:   objLabel,
 				Before:   fmt.Sprintf("trigger_name %s", v),
-				After:    fmt.Sprintf("triggers %s (define a declarative `define trigger` block)", v),
-				Message:  fmt.Sprintf("Legacy Python trigger_name %q requires a declarative `define trigger { condition ...; action ... }` block in Shinken-Go.", v),
+				After:    fmt.Sprintf("fushinban_triggers %s (define a declarative `define fushinban_trigger` block)", v),
+				Message:  fmt.Sprintf("Legacy Python trigger_name %q requires a declarative `define fushinban_trigger { condition ...; action ... }` block in Fushinban.", v),
 			})
-			continue
-		}
-
-		if (b.Type == "host" || b.Type == "service") && lk == "check_command" && strings.HasPrefix(strings.ToLower(v), "bp_rule!") {
-			expr := strings.TrimSpace(v[len("bp_rule!"):])
-			report.Conversions = append(report.Conversions, MigrationItem{
-				Severity: "converted",
-				Category: "bp_rule",
-				Object:   objLabel,
-				Before:   "check_command " + v,
-				After:    "bp_rule " + expr,
-				Message:  "Converted legacy Shinken `check_command bp_rule!...` into canonical `bp_rule` directive.",
-			})
-			setEntry("bp_rule", expr)
 			continue
 		}
 
@@ -184,14 +198,6 @@ func renderNormalizedBlock(
 			})
 			setEntry("business_impact", v)
 			continue
-		case "criticity_modulations":
-			report.Conversions = append(report.Conversions, MigrationItem{
-				Severity: "converted", Category: "directive", Object: objLabel,
-				Before: "criticity_modulations " + v, After: "business_impact_modulations " + v,
-				Message: "Renamed legacy Shinken `criticity_modulations` to `business_impact_modulations`.",
-			})
-			setEntry("business_impact_modulations", v)
-			continue
 		case "hourly_value":
 			report.Conversions = append(report.Conversions, MigrationItem{
 				Severity: "converted", Category: "directive", Object: objLabel,
@@ -208,27 +214,14 @@ func renderNormalizedBlock(
 			})
 			setEntry("minimum_importance", v)
 			continue
-		case "stalk_on":
-			report.Conversions = append(report.Conversions, MigrationItem{
-				Severity: "converted", Category: "directive", Object: objLabel,
-				Before: "stalk_on " + v, After: "stalking_options " + v,
-				Message: "Normalized Nagios 4.4 `stalk_on` alias to `stalking_options` (preserving uppercase `N` casing).",
-			})
-			mergeListEntry("stalking_options", v)
-			continue
 		case "stalking_options":
 			mergeListEntry("stalking_options", v)
 			continue
-		case "check_interval", "retry_interval", "notification_interval", "first_notification_delay",
+		case "check_interval", "retry_interval", "fushinban_check_interval", "fushinban_retry_interval", "notification_interval", "first_notification_delay",
 			"snapshot_interval", "maintenance_check_interval", "maintenance_retry_interval", "first_notification_time", "last_notification_time":
 			nv := scaleIntervalValue(v, intervalScale)
 			setEntry(lk, nv)
 			continue
-		case "hostgroup_name":
-			if b.Type == "host" {
-				mergeListEntry("hostgroups", v)
-				continue
-			}
 		case "hostgroups":
 			if b.Type == "host" {
 				mergeListEntry("hostgroups", v)
@@ -242,10 +235,6 @@ func renderNormalizedBlock(
 			mergeListEntry("servicegroups", v)
 			continue
 		case "contactgroups":
-			if b.Type == "host" || b.Type == "service" || b.Type == "hostescalation" || b.Type == "serviceescalation" {
-				mergeListEntry("contact_groups", v)
-				continue
-			}
 			if b.Type == "contact" {
 				mergeListEntry("contactgroups", v)
 				continue
@@ -269,7 +258,7 @@ func renderNormalizedBlock(
 					Object:   objLabel,
 					Before:   fmt.Sprintf("%s %s", lk, v),
 					After:    "local/OIDC RBAC (admin / operator / viewer)",
-					Message:  fmt.Sprintf("Legacy contact auth directive `%s` was omitted; configure permissions via Shinken-Go local users or OIDC/OAuth2 RBAC instead.", lk),
+					Message:  fmt.Sprintf("Legacy contact auth directive `%s` was omitted; configure permissions via Fushinban local users or OIDC/OAuth2 RBAC instead.", lk),
 				})
 			} else {
 				report.Conversions = append(report.Conversions, MigrationItem{
@@ -277,7 +266,7 @@ func renderNormalizedBlock(
 					Category: "directive",
 					Object:   objLabel,
 					Before:   fmt.Sprintf("%s %s", lk, v),
-					Message:  fmt.Sprintf("Removed obsolete legacy directive `%s` (handled automatically by Shinken-Go).", lk),
+					Message:  fmt.Sprintf("Removed obsolete legacy directive `%s` (handled automatically by Fushinban).", lk),
 				})
 			}
 			continue

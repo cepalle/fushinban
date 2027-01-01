@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-const OIDC_RETURN_TO_STORAGE_KEY = 'shinken_oidc_return_to';
+const OIDC_RETURN_TO_STORAGE_KEY = 'fushinban_oidc_return_to';
 
 /**
  * Validates that a redirect URL (e.g. OIDC login URL) uses a safe same-origin

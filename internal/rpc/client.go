@@ -21,9 +21,9 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/memlimit"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/outputcodec"
 )
 
 // HTTPError represents a non-2xx HTTP response returned by an RPC peer.
@@ -131,7 +131,7 @@ type ClientOptions struct {
 	DisableOutputSidecar bool
 }
 
-// Client sends authenticated JSON requests between Shinken daemons.
+// Client sends authenticated JSON requests between Fushinban daemons.
 type Client struct {
 	mu                   sync.RWMutex
 	token                string
@@ -287,7 +287,7 @@ func (c *Client) SetGzipRequests(enabled bool) {
 	c.mu.Unlock()
 }
 
-// SetRole sets the X-Shinken-Role header transmitted on outgoing RPC calls.
+// SetRole sets the X-Fushinban-Role header transmitted on outgoing RPC calls.
 func (c *Client) SetRole(role string) {
 	c.mu.Lock()
 	c.role = strings.TrimSpace(role)

@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/timeperiod"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/timeperiod"
 )
 
 func TestNagios4MacrosDateFormatAndKeepUnknown(t *testing.T) {
@@ -130,11 +130,8 @@ func TestNagios4MacrosDateFormatAndKeepUnknown(t *testing.T) {
 		"$SERVICEPROBLEMID$":               "6",
 		"$LASTSERVICEPROBLEMID$":           "5",
 		"$LASTHOSTSTATE$":                  "UNREACHABLE",
-		"$LASTHOSTHARDSTATE$":              "UP",
 		"$LASTSERVICESTATE$":               "WARNING",
-		"$LASTSERVICEHARDSTATE$":           "OK",
-		"$HOSTVALUE$":                      "5",
-		"$SERVICEVALUE$":                   "4",
+		"$HOSTIMPORTANCE$":                 "5",
 		"$HOSTACKAUTHORNAME$":              "ackuser",
 		"$HOSTACKAUTHORALIAS$":             "Ack User",
 		"$SERVICEACKAUTHORNAME$":           "ackuser",

@@ -1,0 +1,14 @@
+{{- if and (not .Values.broker.cgiConfig.existingConfigMap) (ne (trim (.Values.broker.cgiConfig.content | default "")) "") }}
+{{- $fullname := include "fushinban.fullname" . -}}
+{{- $labels := include "fushinban.labels" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-cgi-config
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "fushinban.selectorLabels" (dict "root" . "component" "broker") | nindent 4 }}
+data:
+  cgi.cfg: |
+    {{- .Values.broker.cgiConfig.content | nindent 4 }}
+{{- end }}

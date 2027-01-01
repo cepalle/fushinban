@@ -24,12 +24,12 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/daemon/broker"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/graph"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 // --- Auth, Cookies, CSRF, TokenVersion, PATCH, CreateUser 409 vs 500 ---
@@ -144,7 +144,7 @@ func TestSecurity_SessionCookieLogoutCSRFNoQueryTokenAndPatchUser(t *testing.T) 
 	}
 	h := srv.Handler()
 
-	// 1. Login sets HttpOnly; Secure; SameSite=Lax shinken_session cookie.
+	// 1. Login sets HttpOnly; Secure; SameSite=Lax fushinban_session cookie.
 	loginRec := doAPIReq(h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
 		"username": "admin", "password": "adminpass",
 	})
@@ -192,7 +192,7 @@ func TestSecurity_SessionCookieLogoutCSRFNoQueryTokenAndPatchUser(t *testing.T) 
 
 	// 4. Cookie-authenticated state-changing POST without CSRF headers or cross-site is rejected (403).
 	createBody := `{"username":"u2","password":"password123","role":"viewer"}`
-	csrfBad := httptest.NewRequest(http.MethodPost, "https://shinken.local/api/v1/users", strings.NewReader(createBody))
+	csrfBad := httptest.NewRequest(http.MethodPost, "https://fushinban.local/api/v1/users", strings.NewReader(createBody))
 	csrfBad.AddCookie(sessCookie)
 	csrfBad.Header.Set("Sec-Fetch-Site", "cross-site")
 	csrfBad.Header.Set("Origin", "https://evil.example")
@@ -203,7 +203,7 @@ func TestSecurity_SessionCookieLogoutCSRFNoQueryTokenAndPatchUser(t *testing.T) 
 	}
 
 	// Missing Origin and Sec-Fetch-Site also rejected.
-	csrfMissing := httptest.NewRequest(http.MethodPost, "https://shinken.local/api/v1/users", strings.NewReader(createBody))
+	csrfMissing := httptest.NewRequest(http.MethodPost, "https://fushinban.local/api/v1/users", strings.NewReader(createBody))
 	csrfMissing.AddCookie(sessCookie)
 	csrfMissingRec := httptest.NewRecorder()
 	h.ServeHTTP(csrfMissingRec, csrfMissing)
@@ -212,9 +212,9 @@ func TestSecurity_SessionCookieLogoutCSRFNoQueryTokenAndPatchUser(t *testing.T) 
 	}
 
 	// Same-origin cookie POST succeeds.
-	csrfOK := httptest.NewRequest(http.MethodPost, "https://shinken.local/api/v1/users", strings.NewReader(createBody))
+	csrfOK := httptest.NewRequest(http.MethodPost, "https://fushinban.local/api/v1/users", strings.NewReader(createBody))
 	csrfOK.AddCookie(sessCookie)
-	csrfOK.Header.Set("Origin", "https://shinken.local")
+	csrfOK.Header.Set("Origin", "https://fushinban.local")
 	csrfOK.Header.Set("Sec-Fetch-Site", "same-origin")
 	csrfOKRec := httptest.NewRecorder()
 	h.ServeHTTP(csrfOKRec, csrfOK)
@@ -237,10 +237,10 @@ func TestSecurity_SessionCookieLogoutCSRFNoQueryTokenAndPatchUser(t *testing.T) 
 		t.Fatalf("unexpected PATCH user result: %+v", patched)
 	}
 
-	// 6. POST /api/v1/auth/logout clears shinken_session cookie (MaxAge=-1).
-	logoutReq := httptest.NewRequest(http.MethodPost, "https://shinken.local/api/v1/auth/logout", nil)
+	// 6. POST /api/v1/auth/logout clears fushinban_session cookie (MaxAge=-1).
+	logoutReq := httptest.NewRequest(http.MethodPost, "https://fushinban.local/api/v1/auth/logout", nil)
 	logoutReq.AddCookie(sessCookie)
-	logoutReq.Header.Set("Origin", "https://shinken.local")
+	logoutReq.Header.Set("Origin", "https://fushinban.local")
 	logoutRec := httptest.NewRecorder()
 	h.ServeHTTP(logoutRec, logoutReq)
 	if logoutRec.Code != http.StatusOK {
@@ -378,8 +378,8 @@ func TestSecurity_OIDCHardening(t *testing.T) {
 	// 1. Default OIDCConfig rejects http:// issuer and blocks loopback/IMDS via netguard.
 	strictProvider := NewOIDCProvider(OIDCConfig{
 		IssuerURL:   idp.server.URL, // http://127.0.0.1:...
-		ClientID:    "shinken-web",
-		RedirectURL: "https://shinken.local/api/v1/auth/oidc/callback",
+		ClientID:    "fushinban-web",
+		RedirectURL: "https://fushinban.local/api/v1/auth/oidc/callback",
 	}, st, auth, nil)
 	recHTTP := httptest.NewRecorder()
 	strictProvider.HandleLogin(recHTTP, httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/login", nil))
@@ -389,8 +389,8 @@ func TestSecurity_OIDCHardening(t *testing.T) {
 	// Even with AllowInsecureHTTP, default netguard HTTPClient blocks 127.0.0.1 loopback SSRF!
 	netguardProvider := NewOIDCProvider(OIDCConfig{
 		IssuerURL:         idp.server.URL,
-		ClientID:          "shinken-web",
-		RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+		ClientID:          "fushinban-web",
+		RedirectURL:       "https://fushinban.local/api/v1/auth/oidc/callback",
 		AllowInsecureHTTP: true,
 	}, st, auth, nil)
 	recSSRF := httptest.NewRecorder()
@@ -402,15 +402,15 @@ func TestSecurity_OIDCHardening(t *testing.T) {
 	haStates := &mockOIDCHAStateStore{}
 	provider := NewOIDCProvider(OIDCConfig{
 		IssuerURL:         idp.server.URL,
-		ClientID:          "shinken-web",
+		ClientID:          "fushinban-web",
 		ClientSecret:      "oidc-secret",
-		RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+		RedirectURL:       "https://fushinban.local/api/v1/auth/oidc/callback",
 		AllowInsecureHTTP: true,
 		HTTPClient:        idp.server.Client(),
 		StateStore:        haStates,
 	}, st, auth, nil)
 
-	// 2. Login CSRF: missing or mismatched shinken_oidc_state cookie rejected with 400.
+	// 2. Login CSRF: missing or mismatched fushinban_oidc_state cookie rejected with 400.
 	t.Run("login_csrf_blocked", func(t *testing.T) {
 		state, _, _, _ := startLoginAndExtractAuthParams(t, provider)
 		rec := httptest.NewRecorder()
@@ -440,7 +440,7 @@ func TestSecurity_OIDCHardening(t *testing.T) {
 		idp.nextClaims = map[string]any{
 			"iss": idp.server.URL,
 			"sub": "u-nononce",
-			"aud": "shinken-web",
+			"aud": "fushinban-web",
 			"exp": time.Now().UTC().Add(5 * time.Minute).Unix(),
 			// intentionally omitting "nonce"
 		}
@@ -465,7 +465,7 @@ func TestSecurity_OIDCHardening(t *testing.T) {
 		idp.nextClaims = map[string]any{
 			"iss":   idp.server.URL,
 			"sub":   "u-hs256",
-			"aud":   "shinken-web",
+			"aud":   "fushinban-web",
 			"exp":   time.Now().UTC().Add(5 * time.Minute).Unix(),
 			"nonce": nonce,
 		}
@@ -490,7 +490,7 @@ func TestSecurity_OIDCHardening(t *testing.T) {
 		idp.nextClaims = map[string]any{
 			"iss":   idp.server.URL,
 			"sub":   "u-multiaud",
-			"aud":   []string{"shinken-web", "other-client"},
+			"aud":   []string{"fushinban-web", "other-client"},
 			"exp":   time.Now().UTC().Add(5 * time.Minute).Unix(),
 			"nonce": nonce,
 		}
@@ -520,7 +520,7 @@ func TestSecurity_OIDCHardening(t *testing.T) {
 		idp.nextClaims = map[string]any{
 			"iss":                idp.server.URL,
 			"sub":                "attacker-sub",
-			"aud":                "shinken-web",
+			"aud":                "fushinban-web",
 			"exp":                time.Now().UTC().Add(5 * time.Minute).Unix(),
 			"nonce":              nonce,
 			"preferred_username": "localadmin",
@@ -606,14 +606,14 @@ func TestSecurity_CORSHeadersRequestIDAndMetricsProtection(t *testing.T) {
 	allowSrv := NewServer(Options{
 		Store:       st,
 		JWTSecret:   strings.Repeat("c", 32),
-		CORSOrigins: []string{"https://console.shinken.local"},
+		CORSOrigins: []string{"https://console.fushinban.local"},
 		OIDC:        &OIDCConfig{},
 	})
 	okReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	okReq.Header.Set("Origin", "https://console.shinken.local")
+	okReq.Header.Set("Origin", "https://console.fushinban.local")
 	okRec := httptest.NewRecorder()
 	allowSrv.Handler().ServeHTTP(okRec, okReq)
-	if okRec.Header().Get("Access-Control-Allow-Origin") != "https://console.shinken.local" ||
+	if okRec.Header().Get("Access-Control-Allow-Origin") != "https://console.fushinban.local" ||
 		okRec.Header().Get("Access-Control-Allow-Credentials") != "true" ||
 		!strings.Contains(okRec.Header().Get("Vary"), "Origin") {
 		t.Fatalf("unexpected allowlisted CORS headers: %+v", okRec.Header())

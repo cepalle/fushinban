@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 const defaultMaintenanceCheckInterval = 5 * time.Minute
@@ -56,23 +56,16 @@ func (b *objectBuilder) objectOptions(blk *RawBlock, snapshotStates []string, on
 }
 
 func processPerfData(blk *RawBlock, onErr func(msg string)) *bool {
-	if v := getBoolPtr(blk, "process_perf_data", onErr); v != nil {
-		return v
-	}
-	return getBoolPtr(blk, "process_performance_data", onErr)
+	return getBoolPtr(blk, "process_perf_data", onErr)
 }
 
 // splitRuleCommand separates a business rule from a command: Shinken writes it
 // "check_command bp_rule!expression".
-func splitRuleCommand(command, rule string) (newCommand, newRule string) {
-	if name, expr, ok := strings.Cut(command, "!"); ok && rule == "" && strings.EqualFold(strings.TrimSpace(name), "bp_rule") {
+func splitRuleCommand(command string) (newCommand, rule string) {
+	if name, expr, ok := strings.Cut(command, "!"); ok && strings.EqualFold(strings.TrimSpace(name), RuleCommand) {
 		return "", strings.TrimSpace(expr)
 	}
-	const keyword = "bp_rule "
-	if command == "" && len(rule) > len(keyword) && strings.EqualFold(rule[:len(keyword)], keyword) {
-		rule = strings.TrimSpace(rule[len(keyword):])
-	}
-	return command, rule
+	return command, ""
 }
 
 // applyCommandDefaults gives an object the poller_tag and the timeout of its command, unless it has

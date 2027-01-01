@@ -8,7 +8,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // AlertCount tells how often an object failed.

@@ -119,10 +119,10 @@ func TestObjectSpecs_RegistryInvariants(t *testing.T) {
 		}
 	}
 
-	if _, ok := LookupObjectSpec("no_such_shinken_object"); ok {
+	if _, ok := LookupObjectSpec("no_such_fushinban_object"); ok {
 		t.Error("LookupObjectSpec returned true for unknown object type")
 	}
-	if _, ok := CanonicalFileFor("no_such_shinken_object", false); ok {
+	if _, ok := CanonicalFileFor("no_such_fushinban_object", false); ok {
 		t.Error("CanonicalFileFor returned true for unknown object type")
 	}
 }
@@ -499,7 +499,7 @@ define host {
 	modulation_period 24x7
 }`,
 		"businessimpactmodulation": `define businessimpactmodulation {
-	businessimpactmodulation_name extra_bi
+	business_impact_modulation_name extra_bi
 	business_impact 4
 	modulation_period 24x7
 }`,
@@ -508,22 +508,22 @@ define host {
 	modulation_period 24x7
 	_EXTRA 1
 }`,
-		"trigger": `define trigger {
+		"fushinban_trigger": `define fushinban_trigger {
 	trigger_name extra_trigger
 	condition state == CRITICAL
 	action set_exit_code
 	value 1
 }`,
-		"snmptrap": `define snmptrap {
+		"fushinban_snmptrap": `define fushinban_snmptrap {
 	snmptrap_name extra_trap
 	trap_oid 1.3.6.1.6.3.1.1.5.3
 	state critical
 }`,
 		"discoveryrule": `define discoveryrule {
 	discoveryrule_name extra_rule
-	matches_ports 80
+	fushinban_matches_ports 80
 }`,
-		"source": `define source {
+		"fushinban_source": `define fushinban_source {
 	source_name extra_source
 	source_type csv
 	address     https://cmdb.internal/hosts.csv

@@ -20,11 +20,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/graph"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 // haStore wraps memory.Store with LeaseStore, BrokCursorStore, BrokBatchStore,
@@ -289,7 +289,7 @@ func TestBroker_FailClosedTLSAndRoleHeader(t *testing.T) {
 		t.Fatalf("expected fail-closed error for missing CA file, got brk=%v err=%v", brk, err)
 	}
 
-	// 3. Valid client must set X-Shinken-Role: broker on outgoing RPCs.
+	// 3. Valid client must set X-Fushinban-Role: broker on outgoing RPCs.
 	const tok = "role-tok"
 	var gotRole atomic.Value
 	schedSrv := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -316,7 +316,7 @@ func TestBroker_FailClosedTLSAndRoleHeader(t *testing.T) {
 
 	brk.pollBroks(context.Background())
 	if role, _ := gotRole.Load().(string); role != string(domain.RoleBroker) {
-		t.Fatalf("expected outgoing X-Shinken-Role=%q, got %q", domain.RoleBroker, role)
+		t.Fatalf("expected outgoing X-Fushinban-Role=%q, got %q", domain.RoleBroker, role)
 	}
 }
 
@@ -1590,7 +1590,7 @@ func TestBroker_ModulesRegistryIsolationAndLifecycle(t *testing.T) {
 		EnabledModules:    []string{"test-global-graphite", "healthy-sink"}, // healthy-sink skipped idempotently
 		ModuleConfigs: map[string]map[string]any{
 			"healthy-sink":         {"dsn": "http://metrics.local"},
-			"test-global-graphite": {"prefix": "shinken"},
+			"test-global-graphite": {"prefix": "fushinban"},
 		},
 	})
 
@@ -1608,7 +1608,7 @@ func TestBroker_ModulesRegistryIsolationAndLifecycle(t *testing.T) {
 	globalMu.Lock()
 	gm := globalModInst
 	globalMu.Unlock()
-	if gm == nil || gm.initCalls.Load() != 1 || gm.initCfg["prefix"] != "shinken" {
+	if gm == nil || gm.initCalls.Load() != 1 || gm.initCfg["prefix"] != "fushinban" {
 		t.Fatalf("expected global factory module initialized with config, got %+v", gm)
 	}
 	if localFactoryMod.initCalls.Load() != 1 {
@@ -2039,13 +2039,13 @@ func TestBroker_StandbyEpochGuardsAndAuthFailClosed(t *testing.T) {
 	brkSrv := httptest.NewServer(brk.Handler())
 	defer brkSrv.Close()
 
-	// Missing X-Shinken-Role with shared token must fail closed (403) on /rpc/config and /rpc/retention.
+	// Missing X-Fushinban-Role with shared token must fail closed (403) on /rpc/config and /rpc/retention.
 	noRoleCli := rpc.NewClient(tok, 5*time.Second)
 	if err := noRoleCli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{ConfigHash: "h1", Active: false}); !rpc.IsHTTPStatus(err, http.StatusForbidden) {
-		t.Fatalf("expected 403 when X-Shinken-Role omitted on /rpc/config, got %v", err)
+		t.Fatalf("expected 403 when X-Fushinban-Role omitted on /rpc/config, got %v", err)
 	}
 	if _, err := noRoleCli.FetchRetention(context.Background(), brkSrv.URL, rpc.RetentionRequest{SchedulerName: "sched-1"}); !rpc.IsHTTPStatus(err, http.StatusForbidden) {
-		t.Fatalf("expected 403 when X-Shinken-Role omitted on /rpc/retention, got %v", err)
+		t.Fatalf("expected 403 when X-Fushinban-Role omitted on /rpc/retention, got %v", err)
 	}
 
 	// Push Active=false with LeaderEpoch=3, SchedulerEpoch=5 -> standby broker skips pollTopology DB writes.

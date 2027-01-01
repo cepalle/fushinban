@@ -6,7 +6,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // Pure functional decision helpers extracted from lock-held scheduler methods.

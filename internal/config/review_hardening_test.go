@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestMultiPackAdditiveInheritance_HTTPAndLinuxPacks(t *testing.T) {
@@ -318,12 +318,12 @@ define hostdependency {
 define service {
 	host_name           h1
 	service_description S1
-	bp_rule             h2,S2
+	check_command       bp_rule!h2,S2
 }
 define service {
 	host_name           h2
 	service_description S2
-	bp_rule             h1,S1
+	check_command       bp_rule!h1,S1
 }
 define servicedependency {
 	host_name                     h1
@@ -463,12 +463,12 @@ define host {
 define service {
 	host_name           [prod] app-01
 	service_description Disk /var
-	bp_rule             [prod] app-02,Disk /*
+	check_command       bp_rule![prod] app-02,Disk /*
 }
 define service {
 	host_name           [prod] app-02
 	service_description Disk /data
-	bp_rule             [prod]*,Disk /var
+	check_command       bp_rule![prod]*,Disk /var
 }
 `
 	valRes := ValidateText("bp_glob_cycle.cfg", cyclicCfg)

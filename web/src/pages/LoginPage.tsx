@@ -97,7 +97,7 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
             <GitBranch className="h-5 w-5 text-white" aria-hidden="true" />
           </div>
           <div>
-            <h1 className="text-lg font-bold tracking-tight">Shinken-Go</h1>
+            <h1 className="text-lg font-bold tracking-tight">Fushinban</h1>
             <p className="text-xs text-slate-400">Distributed Monitoring Console</p>
           </div>
         </div>
@@ -177,7 +177,7 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
 
         {import.meta.env.DEV && (
           <div className="mt-5 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px] font-mono text-slate-400">
-            Dev mode hint: default seeded credentials are configured via <span className="text-slate-200">SHINKEN_ADMIN_USER</span> / <span className="text-slate-200">SHINKEN_ADMIN_PASSWORD</span>.
+            Dev mode hint: default seeded credentials are configured via <span className="text-slate-200">FUSHINBAN_ADMIN_USER</span> / <span className="text-slate-200">FUSHINBAN_ADMIN_PASSWORD</span>.
           </div>
         )}
       </div>

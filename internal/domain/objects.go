@@ -380,14 +380,14 @@ type ServiceEscalation struct {
 	EscalationTime
 }
 
-// Realm represents a Shinken scheduling/isolation domain.
+// Realm represents a Fushinban scheduling/isolation domain.
 type Realm struct {
 	Name         string   `json:"name"`
 	Default      bool     `json:"default"`
 	RealmMembers []string `json:"realm_members,omitempty"`
 }
 
-// SatelliteConfig describes a configured Shinken daemon instance.
+// SatelliteConfig describes a configured Fushinban daemon instance.
 type SatelliteConfig struct {
 	Name            string        `json:"name"`
 	Role            DaemonRole    `json:"role"`
@@ -458,7 +458,7 @@ type DiscoveryRule struct {
 	UseTemplates  []string `json:"use_templates,omitempty"`
 }
 
-// CollectorSource declares a scheduled inventory collector (`define source { ... }`)
+// CollectorSource declares a scheduled inventory collector (`define fushinban_source { ... }`)
 // for VMware, clouds, Kubernetes, CSV/HTTP APIs, chunked networks, or LDAP/AD inventory.
 type CollectorSource struct {
 	Name            string            `json:"name"`
@@ -532,7 +532,7 @@ type SNMPTrapConfig struct {
 	Senders map[string][]string `json:"senders,omitempty"`
 }
 
-// PackManifest describes an installable Shinken monitoring pack.
+// PackManifest describes an installable monitoring pack.
 type PackManifest struct {
 	Name        string            `json:"name"`
 	Version     string            `json:"version"`

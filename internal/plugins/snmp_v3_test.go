@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func startMockSNMPv3Agent(t *testing.T, v3 snmpV3Config, engineID []byte, wantOID string, value string) (host, port string, closeFn func()) {

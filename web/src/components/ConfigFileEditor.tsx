@@ -131,7 +131,7 @@ function computeLineDiff(before: string, after: string): DiffLine[] {
   return [...out, ...suffixLines];
 }
 
-const newFileTemplate = `# Custom Shinken configuration
+const newFileTemplate = `# Custom configuration
 define command {
     command_name check_custom_dummy
     command_line builtin://check_dummy 0 "OK - Custom check"

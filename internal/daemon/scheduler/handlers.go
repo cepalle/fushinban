@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/daemon/satellite"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/daemon/satellite"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 const (
@@ -229,7 +229,11 @@ func (d *Daemon) handleSubmitResults(w http.ResponseWriter, r *http.Request) {
 	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {
 		return
 	}
-	d.SubmitResults(req.Results)
+	if req.Replayed {
+		d.SubmitReplayedResults(req.Results)
+	} else {
+		d.SubmitResults(req.Results)
+	}
 	rpc.WriteOK(w)
 }
 

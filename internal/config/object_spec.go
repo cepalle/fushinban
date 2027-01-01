@@ -13,7 +13,7 @@ const (
 	ObjectCategoryService    ObjectCategory = "service"    // Monitored services
 	ObjectCategoryRelation   ObjectCategory = "relation"   // Dependencies and escalations
 	ObjectCategoryExtInfo    ObjectCategory = "extinfo"    // Metadata overlays merged onto hosts or services
-	ObjectCategorySatellite  ObjectCategory = "satellite"  // Distributed Shinken daemon definitions
+	ObjectCategorySatellite  ObjectCategory = "satellite"  // Distributed Fushinban daemon definitions
 	ObjectCategoryModulation ObjectCategory = "modulation" // Runtime check/result/business-impact/macro modulations
 	ObjectCategoryLegacy     ObjectCategory = "legacy"     // Legacy Shinken 2.x directives handled by migration only
 )
@@ -36,7 +36,7 @@ type ObjectSpec struct {
 }
 
 // objectSpecs is the single declarative source of truth for every Shinken/Nagios
-// configuration object type supported by Shinken-Go.
+// configuration object type supported by Fushinban.
 var objectSpecs = []ObjectSpec{
 	{
 		Type:             "timeperiod",
@@ -123,22 +123,16 @@ var objectSpecs = []ObjectSpec{
 		AdditiveKeys: []string{
 			"parents",
 			"hostgroups",
-			"hostgroup_name",
 			"contacts",
 			"contact_groups",
-			"contactgroups",
 			"notification_options",
-			"check_modulations",
 			"checkmodulations",
-			"result_modulations",
 			"resultmodulations",
 			"business_impact_modulations",
-			"criticity_modulations",
-			"macro_modulations",
 			"macromodulations",
 			"escalations",
 			"labels",
-			"triggers",
+			"fushinban_triggers",
 		},
 		CanonicalFile:    "hosts.cfg",
 		TemplateFile:     "templates.cfg",
@@ -151,7 +145,7 @@ var objectSpecs = []ObjectSpec{
 		Type:             "hostgroup",
 		Category:         ObjectCategoryCore,
 		PrimaryKeys:      []string{"hostgroup_name"},
-		AdditiveKeys:     []string{"members", "hostgroup_members", "contacts", "contact_groups", "contactgroups"},
+		AdditiveKeys:     []string{"members", "hostgroup_members", "contacts", "contact_groups"},
 		CanonicalFile:    "hosts.cfg",
 		TemplateFile:     "templates.cfg",
 		CompiledField:    "HostGrp",
@@ -172,19 +166,14 @@ var objectSpecs = []ObjectSpec{
 			"service_groups",
 			"contacts",
 			"contact_groups",
-			"contactgroups",
 			"notification_options",
-			"check_modulations",
 			"checkmodulations",
-			"result_modulations",
 			"resultmodulations",
 			"business_impact_modulations",
-			"criticity_modulations",
-			"macro_modulations",
 			"macromodulations",
 			"escalations",
 			"labels",
-			"triggers",
+			"fushinban_triggers",
 		},
 		CanonicalFile:    "services.cfg",
 		TemplateFile:     "templates.cfg",
@@ -197,7 +186,7 @@ var objectSpecs = []ObjectSpec{
 		Type:             "servicegroup",
 		Category:         ObjectCategoryCore,
 		PrimaryKeys:      []string{"servicegroup_name"},
-		AdditiveKeys:     []string{"members", "servicegroup_members", "contacts", "contact_groups", "contactgroups"},
+		AdditiveKeys:     []string{"members", "servicegroup_members", "contacts", "contact_groups"},
 		CanonicalFile:    "services.cfg",
 		TemplateFile:     "templates.cfg",
 		CompiledField:    "ServiceGrp",
@@ -263,7 +252,6 @@ var objectSpecs = []ObjectSpec{
 			"hostgroup_name",
 			"contacts",
 			"contact_groups",
-			"contactgroups",
 			"escalation_options",
 		},
 		CanonicalFile: "dependencies.cfg",
@@ -284,7 +272,6 @@ var objectSpecs = []ObjectSpec{
 			"servicegroup_name",
 			"contacts",
 			"contact_groups",
-			"contactgroups",
 			"escalation_options",
 		},
 		CanonicalFile: "dependencies.cfg",
@@ -296,7 +283,7 @@ var objectSpecs = []ObjectSpec{
 		Type:          "escalation",
 		Category:      ObjectCategoryRelation,
 		PrimaryKeys:   []string{"escalation_name"},
-		AdditiveKeys:  []string{"contacts", "contact_groups", "contactgroups", "escalation_options"},
+		AdditiveKeys:  []string{"contacts", "contact_groups", "escalation_options"},
 		CanonicalFile: "dependencies.cfg",
 		CompiledField: "HostEscs",
 		CountKey:      "host_escalations",
@@ -306,7 +293,7 @@ var objectSpecs = []ObjectSpec{
 		Type:          "hostextinfo",
 		Category:      ObjectCategoryExtInfo,
 		PrimaryKeys:   []string{"host_name"},
-		AdditiveKeys:  []string{"host_name", "hostgroups", "hostgroup_name"},
+		AdditiveKeys:  []string{"host_name", "hostgroup_name"},
 		CanonicalFile: "advanced.cfg",
 		CompiledField: "Hosts",
 		InConfigHash:  true,
@@ -315,7 +302,7 @@ var objectSpecs = []ObjectSpec{
 		Type:          "serviceextinfo",
 		Category:      ObjectCategoryExtInfo,
 		PrimaryKeys:   []string{"host_name", "service_description"},
-		AdditiveKeys:  []string{"host_name", "service_description", "hostgroups", "hostgroup_name"},
+		AdditiveKeys:  []string{"host_name", "service_description", "hostgroup_name"},
 		CanonicalFile: "advanced.cfg",
 		CompiledField: "Services",
 		InConfigHash:  true,
@@ -343,7 +330,7 @@ var objectSpecs = []ObjectSpec{
 	{
 		Type:             "businessimpactmodulation",
 		Category:         ObjectCategoryModulation,
-		PrimaryKeys:      []string{"businessimpactmodulation_name"},
+		PrimaryKeys:      []string{"business_impact_modulation_name"},
 		CanonicalFile:    "advanced.cfg",
 		CompiledField:    "BIMods",
 		CountKey:         "business_impact_modulations",
@@ -361,7 +348,7 @@ var objectSpecs = []ObjectSpec{
 		InConfigHash:     true,
 	},
 	{
-		Type:             "trigger",
+		Type:             typeTrigger,
 		Category:         ObjectCategoryCore,
 		PrimaryKeys:      []string{"trigger_name"},
 		CanonicalFile:    "advanced.cfg",
@@ -371,7 +358,7 @@ var objectSpecs = []ObjectSpec{
 		InConfigHash:     true,
 	},
 	{
-		Type:             "snmptrap",
+		Type:             typeSNMPTrap,
 		Category:         ObjectCategoryCore,
 		PrimaryKeys:      []string{"snmptrap_name"},
 		CanonicalFile:    "advanced.cfg",
@@ -384,7 +371,7 @@ var objectSpecs = []ObjectSpec{
 		Type:             "discoveryrule",
 		Category:         ObjectCategoryCore,
 		PrimaryKeys:      []string{"discoveryrule_name"},
-		AdditiveKeys:     []string{"use_templates", "add_host_groups", "add_services"},
+		AdditiveKeys:     []string{"fushinban_use_templates", "fushinban_add_host_groups", "fushinban_add_services"},
 		CanonicalFile:    "advanced.cfg",
 		CompiledField:    "DiscoveryRules",
 		CountKey:         "discovery_rules",
@@ -392,7 +379,7 @@ var objectSpecs = []ObjectSpec{
 		InConfigHash:     true,
 	},
 	{
-		Type:             "source",
+		Type:             typeSource,
 		Category:         ObjectCategoryCore,
 		PrimaryKeys:      []string{"source_name"},
 		AdditiveKeys:     []string{"rules"},
@@ -466,6 +453,13 @@ var objectSpecs = []ObjectSpec{
 		Type:          "discoveryrun",
 		Category:      ObjectCategoryLegacy,
 		PrimaryKeys:   []string{"discoveryrun_name"},
+		CanonicalFile: "advanced.cfg",
+		LegacyOnly:    true,
+	},
+	{
+		Type:          "trigger",
+		Category:      ObjectCategoryLegacy,
+		PrimaryKeys:   []string{"trigger_name"},
 		CanonicalFile: "advanced.cfg",
 		LegacyOnly:    true,
 	},

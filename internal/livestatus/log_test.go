@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 func TestLogMergesTheEventsAsNagiosLogsThem(t *testing.T) {

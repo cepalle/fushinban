@@ -1,6 +1,6 @@
 # Configure
 
-Shinken-Go reads the `.cfg` files of Nagios and Shinken. If you know them, only [the validation](#check-before-you-apply) and [the live editor](#change-a-running-system) are new.
+Fushinban reads the `.cfg` files of Nagios and Shinken. If you know them, only [the validation](#check-before-you-apply) and [the live editor](#change-a-running-system) are new.
 
 The examples below are fragments: the commands, time periods and contacts they name must exist in your configuration.
 
@@ -20,7 +20,7 @@ cfg_file=services.cfg
 cfg_dir=packs
 ```
 
-Keep `cfg_dir=packs`: that is where the [monitoring packs](./extend.md#monitoring-packs) are installed. Leave the `.shinken` directory alone, and out of version control: it belongs to Shinken-Go.
+Keep `cfg_dir=packs`: that is where the [monitoring packs](./extend.md#monitoring-packs) are installed. Leave the `.fushinban` directory alone, and out of version control: it belongs to Fushinban.
 
 ## Hosts, services and templates
 
@@ -87,13 +87,13 @@ Hosts linked this way are monitored by the same Scheduler. See [scale](./scaling
 
 ## Business services
 
-`bp_rule` computes a state from others, with `&` (and), `|` (or), `!` (not), `N of:` and patterns:
+`check_command bp_rule!...` computes a state from others, with `&` (and), `|` (or), `!` (not), `N of:` and patterns:
 
 ```cfg
 define service {
     host_name           business-services
     service_description Online shop
-    bp_rule             (web-01,HTTP | web-02,HTTP) & db-primary,PostgreSQL
+    check_command       bp_rule!(web-01,HTTP | web-02,HTTP) & db-primary,PostgreSQL
     business_impact     5
     check_interval      15s
 }
@@ -116,7 +116,7 @@ A rule can also be given to a host, which is then DOWN when the rule is not OK. 
 define service {
     host_name                         business-services
     service_description               Web farm
-    bp_rule                           -1 of: g:web-servers,HTTP
+    check_command                     bp_rule!-1 of: g:web-servers,HTTP
     business_rule_smart_notifications 1
     business_rule_output_template     $STATUS$: $($FULLNAME$ is $SHORTSTATUS$ )$
 }
@@ -283,9 +283,9 @@ define resultmodulation {
 }
 
 define businessimpactmodulation {
-    businessimpactmodulation_name daytime-critical
-    business_impact               5
-    modulation_period             workhours
+    business_impact_modulation_name  daytime-critical
+    business_impact                  5
+    modulation_period                workhours
 }
 
 define macromodulation {
@@ -296,7 +296,7 @@ define macromodulation {
 }
 ```
 
-Attach them to a host or a service with `check_modulations`, `result_modulations`, `business_impact_modulations` and `macro_modulations`.
+Attach them to a host or a service with `checkmodulations`, `resultmodulations`, `business_impact_modulations` and `macromodulations`.
 
 ## Links and notes for operators
 
@@ -305,8 +305,8 @@ Attach them to a host or a service with `check_modulations`, `result_modulations
 ## Check before you apply
 
 ```bash
-shinken check-config --config-dir /etc/shinken
-shinken check-config -s --config-dir /etc/shinken
+fushinban check-config --config-dir /etc/fushinban
+fushinban check-config -s --config-dir /etc/fushinban
 ```
 
 It only reads the files. It ends with `Configuration OK — zero errors.` and the exit code `0`, or lists the errors. Read its warnings too: they name the directives without effect, and the groups too big for one Scheduler. `-s` adds the number of checks per minute, which helps to [size your installation](./scaling.md#size-your-installation).
@@ -327,4 +327,4 @@ It only reads the files. It ends with `Configuration OK — zero errors.` and th
 
 An invalid file is refused with the code `422`, and a file changed by someone else with `409` or `412`. Nothing is written in either case.
 
-Files changed on disk and in the Web Console are merged at startup. If the same file changed on both sides, the Web Console version wins and the other one is kept in `.shinken/backup` (the last 20).
+Files changed on disk and in the Web Console are merged at startup. If the same file changed on both sides, the Web Console version wins and the other one is kept in `.fushinban/backup` (the last 20).

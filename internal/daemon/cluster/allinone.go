@@ -17,21 +17,22 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/cepalle/shinken-go/internal/daemon/arbiter"
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
-	"github.com/cepalle/shinken-go/internal/daemon/poller"
-	"github.com/cepalle/shinken-go/internal/daemon/reactionner"
-	"github.com/cepalle/shinken-go/internal/daemon/receiver"
-	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/livestatus"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/plugins"
-	"github.com/cepalle/shinken-go/internal/queryhandler"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/daemon/arbiter"
+	"github.com/cepalle/fushinban/internal/daemon/broker"
+	"github.com/cepalle/fushinban/internal/daemon/poller"
+	"github.com/cepalle/fushinban/internal/daemon/reactionner"
+	"github.com/cepalle/fushinban/internal/daemon/receiver"
+	"github.com/cepalle/fushinban/internal/daemon/scheduler"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/formername"
+	"github.com/cepalle/fushinban/internal/livestatus"
+	"github.com/cepalle/fushinban/internal/netguard"
+	"github.com/cepalle/fushinban/internal/outputcodec"
+	"github.com/cepalle/fushinban/internal/plugins"
+	"github.com/cepalle/fushinban/internal/queryhandler"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 const (
@@ -39,10 +40,10 @@ const (
 	defaultAllInOneLeaseTTL   = 15 * time.Second
 )
 
-// AllInOneOptions configures a local 6-daemon Shinken cluster running over real loopback RPC.
+// AllInOneOptions configures a local 6-daemon Fushinban cluster running over real loopback RPC.
 type AllInOneOptions struct {
 	ConfigDir                  string
-	StateDir                   string // where to record the alerts sent during a database outage, default <ConfigDir>/.shinken
+	StateDir                   string // where to record the alerts sent during a database outage, default <ConfigDir>/.fushinban
 	Token                      string
 	TLS                        rpc.TLSConfig
 	AuthOptions                rpc.AuthOptions
@@ -79,6 +80,7 @@ type AllInOneOptions struct {
 	PollerTags                 []string
 	ReactionnerTags            []string
 	AllowExternalPlugins       bool
+	DiscoveryPolicy            netguard.Policy // of the scheduled sources, see broker.Options
 	AllowedPluginDir           string
 	CredentialsDir             string
 	AllowLoopbackProbes        bool
@@ -91,7 +93,7 @@ type AllInOneOptions struct {
 	Logger                     *slog.Logger
 }
 
-// AllInOne composes all six real Shinken daemons communicating via HTTP/HTTPS RPC.
+// AllInOne composes all six real Fushinban daemons communicating via HTTP/HTTPS RPC.
 type AllInOne struct {
 	Arbiter     *arbiter.Daemon
 	Scheduler   *scheduler.Daemon
@@ -207,7 +209,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		opts.Version = "1.0.0"
 	}
 	if opts.StateDir == "" {
-		opts.StateDir = filepath.Join(opts.ConfigDir, arbiter.StateDirName)
+		opts.StateDir = filepath.Join(opts.ConfigDir, formername.StateDir(opts.ConfigDir))
 	}
 
 	if strings.TrimSpace(opts.NSCAAddr) != "" && !isLoopbackBindAddr(opts.NSCAAddr) && opts.NSCATLSConfig == nil && !opts.NSCAAllowInsecure {
@@ -454,6 +456,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		ModuleConfigs:        opts.ModuleConfigs,
 		AllowExternalPlugins: opts.AllowExternalPlugins,
 		AllowedPluginDir:     opts.AllowedPluginDir,
+		DiscoveryPolicy:      opts.DiscoveryPolicy,
 		QuerySocketServed:    opts.QuerySocketServed,
 		Workers:              opts.Workers,
 		Store:                opts.Store,

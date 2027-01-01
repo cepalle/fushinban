@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestResolve(t *testing.T) {
@@ -345,7 +345,7 @@ func TestResolve_Nagios34StandardAndOnDemandMacros(t *testing.T) {
 		"$HOSTDISPLAYNAME$", "$CONTACTPAGER$", "$TIMET$",
 		"$LASTHOSTSTATE$", "$LASTHOSTSTATEID$", "$LASTSERVICESTATE$", "$LASTSERVICESTATEID$",
 		"$HOSTDURATION$", "$HOSTDURATIONSEC$", "$SERVICEDURATION$", "$SERVICEDURATIONSEC$",
-		"$HOSTLASTCHECK$", "$SERVICELASTCHECK$",
+		"$LASTHOSTCHECK$", "$LASTSERVICECHECK$",
 		"$HOSTNOTES$", "$HOSTNOTESURL$", "$HOSTACTIONURL$",
 		"$SERVICENOTES$", "$SERVICENOTESURL$", "$SERVICEACTIONURL$",
 	}, "|")
@@ -369,7 +369,7 @@ func TestResolve_Nagios34StandardAndOnDemandMacros(t *testing.T) {
 			Description: "S2",
 		},
 	}
-	if got := Resolve("$HOSTDISPLAYNAME$|$HOSTLASTCHECK$|$SERVICELASTCHECK$", ctxNever); got != "Alias2|0|0" {
+	if got := Resolve("$HOSTDISPLAYNAME$|$LASTHOSTCHECK$|$LASTSERVICECHECK$", ctxNever); got != "Alias2|0|0" {
 		t.Fatalf("fallback/never-checked mismatch: got %q", got)
 	}
 	ctxNameOnly := Context{Host: &domain.Host{Name: "h3"}}

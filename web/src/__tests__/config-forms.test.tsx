@@ -96,6 +96,40 @@ describe('Lot 4 — Structured Object Forms, Provenance & Draft Workbench', () =
     });
   });
 
+  it('stages what the form says, not an older preview', async () => {
+    vi.spyOn(enterpriseApi, 'configObjectSchema').mockResolvedValue({
+      schemas: { host: [{ key: 'host_name', label: 'Host Name', kind: 'text', required: true }] },
+      templates: { host: [], service: [], contact: [] },
+      time_periods: [],
+      contacts: [],
+      contact_groups: [],
+      realms: [],
+    });
+    vi.spyOn(enterpriseApi, 'renderConfigBlock').mockImplementation((req) =>
+      Promise.resolve({
+        path: req.path,
+        matched: false,
+        previous_content: '',
+        content: `host_name ${req.directives?.host_name ?? ''}`,
+        expected_sha256: 'abc',
+        diff: `+host_name ${req.directives?.host_name ?? ''}`,
+      }),
+    );
+    const draftSpy = vi.spyOn(enterpriseApi, 'createConfigDraft').mockRejectedValue(new Error('stop here'));
+    renderWithClient(<ObjectFormEditor />);
+
+    fireEvent.change(await screen.findByLabelText(/Host Name/), { target: { value: 'old' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Preview Diff' }));
+    expect(await screen.findByText(/host_name old/)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Host Name/), { target: { value: 'new' } });
+    expect(screen.queryByText(/host_name old/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Target config file'), { target: { value: 'other.cfg' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Stage into Draft' }));
+    await waitFor(() => expect(draftSpy).toHaveBeenCalled());
+    expect(draftSpy.mock.calls[0]?.[0].changes[0]).toMatchObject({ path: 'other.cfg', content: 'host_name new' });
+  });
+
   it('validates and applies staged drafts in DraftWorkbench', async () => {
     vi.spyOn(enterpriseApi, 'listConfigDrafts').mockResolvedValue([
       {

@@ -8,7 +8,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/fushinban/internal/macro"
 )
 
 var (
@@ -22,7 +22,7 @@ type flagSpec struct {
 }
 
 // convertLegacyCommandLine rewrites common Nagios/Shinken plugin command lines into
-// pure-Go Shinken-Go builtin:// invocations while preserving custom scripts safely.
+// pure-Go Fushinban builtin:// invocations while preserving custom scripts safely.
 func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem, *MigrationItem) {
 	trimmed := strings.TrimSpace(cmdLine)
 	if trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "builtin://") {
@@ -38,7 +38,7 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			Object:   objLabel,
 			Before:   trimmed,
 			After:    converted,
-			Message:  "Converted legacy shell mail pipeline to built-in Go SMTP notifier (configure SHINKEN_SMTP_HOST / SHINKEN_SMTP_FROM, or switch to builtin://notify_log).",
+			Message:  "Converted legacy shell mail pipeline to built-in Go SMTP notifier (configure FUSHINBAN_SMTP_HOST / FUSHINBAN_SMTP_FROM, or switch to builtin://notify_log).",
 		}, nil
 	}
 
@@ -277,7 +277,7 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 }
 
 func standaloneArgBundleWarningMessage(bundle, pluginBase string) string {
-	return fmt.Sprintf("Standalone %s flag bundle detected in preserved external plugin %q: Shinken-Go tokenizes command_line before expanding macros (macro.ResolveArgs), so multi-flag values passed via %s remain a single argv token and must be split into explicit flags in command_line.", bundle, pluginBase, bundle)
+	return fmt.Sprintf("Standalone %s flag bundle detected in preserved external plugin %q: Fushinban tokenizes command_line before expanding macros (macro.ResolveArgs), so multi-flag values passed via %s remain a single argv token and must be split into explicit flags in command_line.", bundle, pluginBase, bundle)
 }
 
 // findStandaloneArgBundle detects a standalone $ARGn$ token that is not an argument

@@ -18,9 +18,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
 )
 
 func TestExpandTargets_CIDRAndCaps(t *testing.T) {
@@ -183,7 +183,7 @@ func TestScan_RealSocketsHTTPTitleRulesAndValidCfg(t *testing.T) {
 		t.Fatalf("SuggestedService = %v", res.SuggestedService)
 	}
 
-	// Verify GeneratedCfg parses AND compiles cleanly with Shinken-Go's own Nagios/Shinken validator!
+	// Verify GeneratedCfg parses AND compiles cleanly with Fushinban's own Nagios/Shinken validator!
 	rawCfg, err := config.ParseText("discovered.cfg", run.GeneratedCfg)
 	if err != nil {
 		t.Fatalf("config.ParseText(GeneratedCfg) failed: %v\n%s", err, run.GeneratedCfg)

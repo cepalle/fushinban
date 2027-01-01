@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 func TestFixPass2_OIDCSecurityAndValidation(t *testing.T) {
@@ -49,9 +49,9 @@ func TestFixPass2_OIDCSecurityAndValidation(t *testing.T) {
 
 	provider := NewOIDCProvider(OIDCConfig{
 		IssuerURL:         idp.server.URL,
-		ClientID:          "shinken-web",
+		ClientID:          "fushinban-web",
 		ClientSecret:      "oidc-fp2-secret",
-		RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+		RedirectURL:       "https://fushinban.local/api/v1/auth/oidc/callback",
 		AdminGroups:       []string{"sre-admins"},
 		DefaultRole:       "operator",
 		AllowInsecureHTTP: true,
@@ -66,7 +66,7 @@ func TestFixPass2_OIDCSecurityAndValidation(t *testing.T) {
 	provider.discovery = &docCopy
 	provider.discoveryExp = time.Now().UTC().Add(time.Hour)
 
-	// 1. Missing state/code must NOT clear the shinken_oidc_state cookie.
+	// 1. Missing state/code must NOT clear the fushinban_oidc_state cookie.
 	missRec := httptest.NewRecorder()
 	missReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback", nil)
 	provider.HandleCallback(missRec, missReq)
@@ -108,7 +108,7 @@ func TestFixPass2_OIDCSecurityAndValidation(t *testing.T) {
 		idp.nextClaims = map[string]any{
 			"iss":   idp.server.URL,
 			"sub":   "future-sub",
-			"aud":   "shinken-web",
+			"aud":   "fushinban-web",
 			"iat":   time.Now().UTC().Add(5 * time.Minute).Unix(),
 			"exp":   time.Now().UTC().Add(10 * time.Minute).Unix(),
 			"nonce": nonce,
@@ -140,7 +140,7 @@ func TestFixPass2_OIDCSecurityAndValidation(t *testing.T) {
 			"iss":                idp.server.URL,
 			"sub":                "victim-sub",
 			"preferred_username": "victim-user",
-			"aud":                "shinken-web",
+			"aud":                "fushinban-web",
 			"iat":                time.Now().UTC().Unix(),
 			"exp":                time.Now().UTC().Add(10 * time.Minute).Unix(),
 			"nonce":              nonce,
@@ -174,7 +174,7 @@ func TestFixPass2_OIDCSecurityAndValidation(t *testing.T) {
 			"iss":                idp.server.URL,
 			"sub":                "err-sub",
 			"preferred_username": "err-user",
-			"aud":                "shinken-web",
+			"aud":                "fushinban-web",
 			"iat":                time.Now().UTC().Unix(),
 			"exp":                time.Now().UTC().Add(10 * time.Minute).Unix(),
 			"nonce":              nonce,
@@ -197,9 +197,9 @@ func TestFixPass2_OIDCSecurityAndValidation(t *testing.T) {
 	t.Run("userinfo_error_fails_closed_for_viewer_default_role", func(t *testing.T) {
 		viewerProv := NewOIDCProvider(OIDCConfig{
 			IssuerURL:         idp.server.URL,
-			ClientID:          "shinken-web",
+			ClientID:          "fushinban-web",
 			ClientSecret:      "oidc-fp2-secret",
-			RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+			RedirectURL:       "https://fushinban.local/api/v1/auth/oidc/callback",
 			AdminGroups:       []string{"sre-admins"},
 			DefaultRole:       "viewer",
 			AllowInsecureHTTP: true,
@@ -227,7 +227,7 @@ func TestFixPass2_OIDCSecurityAndValidation(t *testing.T) {
 			"iss":                idp.server.URL,
 			"sub":                "err-viewer-sub",
 			"preferred_username": "err-viewer-user",
-			"aud":                "shinken-web",
+			"aud":                "fushinban-web",
 			"iat":                time.Now().UTC().Unix(),
 			"exp":                time.Now().UTC().Add(10 * time.Minute).Unix(),
 			"nonce":              nonce,
@@ -539,6 +539,10 @@ func (b *zeroByteConfigBroker) GetConfigFile(context.Context, string) (*domain.C
 
 func (b *zeroByteConfigBroker) SaveConfigFile(context.Context, rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error) {
 	return rpc.SaveConfigFileResponse{}, nil
+}
+
+func (b *zeroByteConfigBroker) SaveConfigFiles(ctx context.Context, req rpc.SaveConfigFilesRequest) (rpc.SaveConfigFilesResponse, error) {
+	return saveEach(ctx, b, req)
 }
 
 func (b *zeroByteConfigBroker) DeleteConfigFile(context.Context, string) error {

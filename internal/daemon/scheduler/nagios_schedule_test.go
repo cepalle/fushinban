@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // dueAfter postpones every check by an hour, then returns which ones are due at once after act.

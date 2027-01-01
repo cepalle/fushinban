@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/nsca"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/nsca"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 func TestReceiverPropagatesLegacyStaticXORIV(t *testing.T) {

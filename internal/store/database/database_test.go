@@ -7,26 +7,26 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestOf(t *testing.T) {
 	for url, want := range map[string]string{
-		"postgres://u:s3cret@db/shinken":                "PostgreSQL",
-		"postgresql://db/shinken":                       "PostgreSQL",
-		"host=db user=u password=s3cret":                "PostgreSQL",
-		"host=::1 user=u password=s3cret":               "PostgreSQL",
-		" mysql://u:s3cret@db/shinken":                  "MySQL",
-		"MariaDB://u:s3cret@db/shinken":                 "MariaDB",
-		"mongodb://u:s3cret@a,b,c/shinken?replicaSet=r": "MongoDB",
-		"mongodb+srv://u:s3cret@db/shinken":             "MongoDB",
-		"sqlite:/var/lib/shinken/shinken.db":            "SQLite",
-		"sqlite:C:/shinken.db":                          "SQLite",
-		"oracle://u:s3cret@db/shinken":                  "Oracle",
-		"redis://u:s3cret@db":                           "",
-		"oops://u:s3cret@db":                            "",
-		"u:s3cret@db":                                   "",
-		"shinken":                                       "",
+		"postgres://u:s3cret@db/fushinban":                "PostgreSQL",
+		"postgresql://db/fushinban":                       "PostgreSQL",
+		"host=db user=u password=s3cret":                  "PostgreSQL",
+		"host=::1 user=u password=s3cret":                 "PostgreSQL",
+		" mysql://u:s3cret@db/fushinban":                  "MySQL",
+		"MariaDB://u:s3cret@db/fushinban":                 "MariaDB",
+		"mongodb://u:s3cret@a,b,c/fushinban?replicaSet=r": "MongoDB",
+		"mongodb+srv://u:s3cret@db/fushinban":             "MongoDB",
+		"sqlite:/var/lib/fushinban/fushinban.db":          "SQLite",
+		"sqlite:C:/fushinban.db":                          "SQLite",
+		"oracle://u:s3cret@db/fushinban":                  "Oracle",
+		"redis://u:s3cret@db":                             "",
+		"oops://u:s3cret@db":                              "",
+		"u:s3cret@db":                                     "",
+		"fushinban":                                       "",
 	} {
 		got, err := Of(url)
 		if got.Name != want || (err == nil) != (want != "") {
@@ -39,7 +39,7 @@ func TestOf(t *testing.T) {
 }
 
 func TestOpen_SQLite(t *testing.T) {
-	url := "sqlite:" + filepath.ToSlash(filepath.Join(t.TempDir(), "with space", "..", "shinken.db"))
+	url := "sqlite:" + filepath.ToSlash(filepath.Join(t.TempDir(), "with space", "..", "fushinban.db"))
 	d, err := Of(url)
 	if err != nil || d.Shared {
 		t.Fatalf("%+v, %v", d, err)

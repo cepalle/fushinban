@@ -28,7 +28,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestAuthMiddleware_FailClosedAndOptions(t *testing.T) {
@@ -96,11 +96,11 @@ func TestAuthMiddleware_FailClosedAndOptions(t *testing.T) {
 			t.Fatalf("expected 200 for IPv6 loopback, got %d", recV6.Code)
 		}
 
-		t.Setenv("SHINKEN_ALLOW_INSECURE_RPC", "true")
+		t.Setenv("FUSHINBAN_ALLOW_INSECURE_RPC", "true")
 		recEnv := httptest.NewRecorder()
 		h.ServeHTTP(recEnv, nonLoop)
 		if recEnv.Code != http.StatusOK {
-			t.Fatalf("expected 200 when SHINKEN_ALLOW_INSECURE_RPC=true, got %d", recEnv.Code)
+			t.Fatalf("expected 200 when FUSHINBAN_ALLOW_INSECURE_RPC=true, got %d", recEnv.Code)
 		}
 	})
 
@@ -120,7 +120,7 @@ func TestAuthMiddleware_FailClosedAndOptions(t *testing.T) {
 	t.Run("pure mTLS authenticates with empty tokens", func(t *testing.T) {
 		verifiedTLS := &tls.ConnectionState{
 			VerifiedChains: [][]*x509.Certificate{{
-				{Subject: pkix.Name{CommonName: "shinken-scheduler"}},
+				{Subject: pkix.Name{CommonName: "fushinban-scheduler"}},
 			}},
 		}
 		for name, h := range map[string]http.Handler{
@@ -157,7 +157,7 @@ func TestAuthMiddleware_FailClosedAndOptions(t *testing.T) {
 		}
 
 		// Verified chain with SAN URI role and no bearer token -> 200.
-		spiffeURI, err := url.Parse("spiffe://shinken.local/ns/prod/role/arbiter")
+		spiffeURI, err := url.Parse("spiffe://fushinban.local/ns/prod/role/arbiter")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -210,7 +210,7 @@ func TestRoleAuthMiddleware_TokensHeadersAndMTLS(t *testing.T) {
 			t.Fatalf("expected 200 for arbiter role token, got %d", rec1.Code)
 		}
 
-		// Poller token rejected with 403 even if spoofing X-Shinken-Role: arbiter.
+		// Poller token rejected with 403 even if spoofing X-Fushinban-Role: arbiter.
 		req2 := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
 		req2.Header.Set(TokenHeader, "tok-poller")
 		req2.Header.Set(RoleHeader, "arbiter")
@@ -256,11 +256,11 @@ func TestRoleAuthMiddleware_TokensHeadersAndMTLS(t *testing.T) {
 		}
 	})
 
-	t.Run("mTLS SAN URI, shinken-role CN, prefix boundary, and role-less fallback", func(t *testing.T) {
+	t.Run("mTLS SAN URI, fushinban-role CN, prefix boundary, and role-less fallback", func(t *testing.T) {
 		h := RoleAuthMiddleware("arbiter", "scheduler")(okHandler)
 
-		arbiterURI, _ := url.Parse("spiffe://shinken.local/role/arbiter")
-		pollerURI, _ := url.Parse("spiffe://shinken.local/role/poller")
+		arbiterURI, _ := url.Parse("spiffe://fushinban.local/role/arbiter")
+		pollerURI, _ := url.Parse("spiffe://fushinban.local/role/poller")
 
 		cases := []struct {
 			name   string
@@ -280,25 +280,25 @@ func TestRoleAuthMiddleware_TokensHeadersAndMTLS(t *testing.T) {
 				want:   http.StatusForbidden,
 			},
 			{
-				name: "shinken-scheduler CN allowed",
-				cert: &x509.Certificate{Subject: pkix.Name{CommonName: "shinken-scheduler"}},
+				name: "fushinban-scheduler CN allowed",
+				cert: &x509.Certificate{Subject: pkix.Name{CommonName: "fushinban-scheduler"}},
 				want: http.StatusOK,
 			},
 			{
-				name:   "shinken-arbiterx CN does not match arbiter role",
-				cert:   &x509.Certificate{Subject: pkix.Name{CommonName: "shinken-arbiterx"}},
+				name:   "fushinban-arbiterx CN does not match arbiter role",
+				cert:   &x509.Certificate{Subject: pkix.Name{CommonName: "fushinban-arbiterx"}},
 				header: "",
 				want:   http.StatusForbidden,
 			},
 			{
 				name:   "generic mTLS cert falls back to RoleHeader",
-				cert:   &x509.Certificate{Subject: pkix.Name{CommonName: "shinken-test-client"}},
+				cert:   &x509.Certificate{Subject: pkix.Name{CommonName: "fushinban-test-client"}},
 				header: "arbiter",
 				want:   http.StatusOK,
 			},
 			{
 				name:   "generic mTLS cert with disallowed RoleHeader rejected",
-				cert:   &x509.Certificate{Subject: pkix.Name{CommonName: "shinken-test-client"}},
+				cert:   &x509.Certificate{Subject: pkix.Name{CommonName: "fushinban-test-client"}},
 				header: "poller",
 				want:   http.StatusForbidden,
 			},
@@ -777,8 +777,8 @@ func TestMatchesAllowedRole_ExactURIAndRolePrefix(t *testing.T) {
 
 	// URI and role: forms must match strictly (no prefix matching).
 	for _, reject := range []string{
-		"spiffe://shinken.local/role/arbiter-readonly",
-		"spiffe://shinken.local/ns/prod/role/arbiter.reader",
+		"spiffe://fushinban.local/role/arbiter-readonly",
+		"spiffe://fushinban.local/ns/prod/role/arbiter.reader",
 		"role:arbiter-readonly",
 		"role:scheduler-1",
 		"poller-1",
@@ -791,12 +791,12 @@ func TestMatchesAllowedRole_ExactURIAndRolePrefix(t *testing.T) {
 
 	// Exact URI/role: and bare CN/DNS instance names must match.
 	for _, accept := range []string{
-		"spiffe://shinken.local/role/arbiter",
+		"spiffe://fushinban.local/role/arbiter",
 		"role:arbiter",
 		"arbiter",
 		"scheduler-1",
-		"scheduler.shinken.local",
-		"shinken-scheduler-1",
+		"scheduler.fushinban.local",
+		"fushinban-scheduler-1",
 	} {
 		if !matchesAllowedRole(accept, allowed) {
 			t.Fatalf("matchesAllowedRole(%q) unexpectedly returned false", accept)
@@ -808,7 +808,7 @@ func TestMatchesAllowedRole_ExactURIAndRolePrefix(t *testing.T) {
 	})
 	h := RoleAuthMiddleware("arbiter")(okHandler)
 
-	roSpiffe, _ := url.Parse("spiffe://shinken.local/role/arbiter-readonly")
+	roSpiffe, _ := url.Parse("spiffe://fushinban.local/role/arbiter-readonly")
 	roRoleURI, _ := url.Parse("role:arbiter-readonly")
 	for _, tc := range []struct {
 		name string
@@ -819,7 +819,7 @@ func TestMatchesAllowedRole_ExactURIAndRolePrefix(t *testing.T) {
 		{"role URI arbiter-readonly rejected", &x509.Certificate{URIs: []*url.URL{roRoleURI}}, http.StatusForbidden},
 		{"CN role:arbiter-readonly rejected", &x509.Certificate{Subject: pkix.Name{CommonName: "role:arbiter-readonly"}}, http.StatusForbidden},
 		{"OU role:arbiter-readonly rejected", &x509.Certificate{Subject: pkix.Name{OrganizationalUnit: []string{"role:arbiter-readonly"}}}, http.StatusForbidden},
-		{"CN shinken-arbiter-1 allowed", &x509.Certificate{Subject: pkix.Name{CommonName: "shinken-arbiter-1"}}, http.StatusOK},
+		{"CN fushinban-arbiter-1 allowed", &x509.Certificate{Subject: pkix.Name{CommonName: "fushinban-arbiter-1"}}, http.StatusOK},
 		{"DNS arbiter-2.local allowed", &x509.Certificate{DNSNames: []string{"arbiter-2.local"}}, http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -855,13 +855,13 @@ func TestDaemonAuthMiddleware_FailClosedWithSharedToken(t *testing.T) {
 
 	h := DaemonAuthMiddleware("shared-secret", AuthOptions{}, "arbiter")(okHandler)
 
-	// Shared token with omitted X-Shinken-Role MUST fail closed (403).
+	// Shared token with omitted X-Fushinban-Role MUST fail closed (403).
 	reqNoRole := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
 	reqNoRole.Header.Set(TokenHeader, "shared-secret")
 	recNoRole := httptest.NewRecorder()
 	h.ServeHTTP(recNoRole, reqNoRole)
 	if recNoRole.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 when X-Shinken-Role omitted with shared token, got %d (%s)", recNoRole.Code, recNoRole.Body.String())
+		t.Fatalf("expected 403 when X-Fushinban-Role omitted with shared token, got %d (%s)", recNoRole.Code, recNoRole.Body.String())
 	}
 
 	// Shared token with wrong role -> 403.
@@ -1182,7 +1182,7 @@ func TestRoleTokens_PreventSpoofingWithSharedFallbackAndBearer(t *testing.T) {
 		AllowedRoles: []string{"arbiter", "poller"},
 	}, okHandler)
 
-	// Shared token CANNOT spoof X-Shinken-Role: arbiter when arbiter has a RoleToken.
+	// Shared token CANNOT spoof X-Fushinban-Role: arbiter when arbiter has a RoleToken.
 	reqSpoofShared := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
 	reqSpoofShared.Header.Set(TokenHeader, "shared-secret")
 	reqSpoofShared.Header.Set(RoleHeader, "arbiter")
@@ -1192,14 +1192,14 @@ func TestRoleTokens_PreventSpoofingWithSharedFallbackAndBearer(t *testing.T) {
 		t.Fatalf("expected 403 when shared token tries to spoof protected role arbiter, got %d", rec.Code)
 	}
 
-	// Poller token CANNOT spoof X-Shinken-Role: arbiter even on an endpoint allowing both roles.
+	// Poller token CANNOT spoof X-Fushinban-Role: arbiter even on an endpoint allowing both roles.
 	reqSpoofRole := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
 	reqSpoofRole.Header.Set(TokenHeader, "tok-poller")
 	reqSpoofRole.Header.Set(RoleHeader, "arbiter")
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, reqSpoofRole)
 	if rec2.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 when poller token spoofs X-Shinken-Role: arbiter, got %d", rec2.Code)
+		t.Fatalf("expected 403 when poller token spoofs X-Fushinban-Role: arbiter, got %d", rec2.Code)
 	}
 
 	// Bearer token matching RoleTokens["arbiter"] with matching role succeeds.

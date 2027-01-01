@@ -7,10 +7,10 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/graph"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 // CommandRouter routes operator commands and passive checks to cluster daemons.
@@ -36,6 +36,7 @@ type ConfigFileBroker interface {
 	ListConfigFiles(ctx context.Context) ([]domain.ConfigFileEntry, error)
 	GetConfigFile(ctx context.Context, relPath string) (*domain.ConfigFileEntry, error)
 	SaveConfigFile(ctx context.Context, req rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error)
+	SaveConfigFiles(ctx context.Context, req rpc.SaveConfigFilesRequest) (rpc.SaveConfigFilesResponse, error)
 	DeleteConfigFile(ctx context.Context, relPath string) error
 }
 

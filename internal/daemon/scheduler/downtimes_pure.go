@@ -7,7 +7,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // endedDowntimeMemory is how long a downtime that is over stays in memory.

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestMigrateLegacyDirectory_FullNagios34FixturePreservesParityFields(t *testing.T) {

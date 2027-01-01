@@ -6,7 +6,7 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // notified is who hears of an object.
@@ -22,7 +22,7 @@ func (n *notified) add(o notified) {
 func groupContacts(blk *RawBlock) notified {
 	return notified{
 		contacts: getList(blk, "contacts"),
-		groups:   mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups")),
+		groups:   getList(blk, "contact_groups"),
 	}
 }
 

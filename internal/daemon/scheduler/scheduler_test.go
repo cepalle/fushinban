@@ -20,12 +20,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/clock"
+	"github.com/cepalle/fushinban/internal/daemon/broker"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/outputcodec"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 func TestScheduler_LeaseFSMBPRuleAndCommands(t *testing.T) {
@@ -2206,7 +2206,7 @@ func TestLegacyBrokerRollingUpgradeMaterialization(t *testing.T) {
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()
 
-	// Legacy Broker client omits X-Shinken-Capabilities header.
+	// Legacy Broker client omits X-Fushinban-Capabilities header.
 	legacyCli, err := rpc.NewClientWithOptions(rpc.ClientOptions{
 		Token: "tok-leg", Timeout: 5 * time.Second, Role: string(domain.RoleBroker), DisableOutputSidecar: true,
 	})
@@ -2370,8 +2370,8 @@ func TestScheduler_CommandUnknownDowntimeReturns404(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("X-Shinken-Token", "tok-404")
-	req.Header.Set("X-Shinken-Role", string(domain.RoleBroker))
+	req.Header.Set("X-Fushinban-Token", "tok-404")
+	req.Header.Set("X-Fushinban-Role", string(domain.RoleBroker))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

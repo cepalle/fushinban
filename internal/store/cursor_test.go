@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
-// Clients keep cursors between two versions of shinken-go: their format must not change.
+// Clients keep cursors between two versions of fushinban: their format must not change.
 func TestCursorsKeepTheirFormat(t *testing.T) {
 	host := domain.HostStatus{Name: "wéb-01", EffectiveBusinessImpact: 4, State: domain.HostDown}
 	service := domain.ServiceStatus{HostName: "wéb-01", Description: "Disk /", EffectiveBusinessImpact: 3, State: domain.ServiceCritical}

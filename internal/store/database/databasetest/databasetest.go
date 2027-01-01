@@ -15,10 +15,10 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
-	"github.com/cepalle/shinken-go/internal/store/docstore"
-	"github.com/cepalle/shinken-go/internal/store/docstore/enginetest"
-	"github.com/cepalle/shinken-go/internal/store/docstore/mongoengine"
-	"github.com/cepalle/shinken-go/internal/store/docstore/sqlengine"
+	"github.com/cepalle/fushinban/internal/store/docstore"
+	"github.com/cepalle/fushinban/internal/store/docstore/enginetest"
+	"github.com/cepalle/fushinban/internal/store/docstore/mongoengine"
+	"github.com/cepalle/fushinban/internal/store/docstore/sqlengine"
 )
 
 const maxConns = 8
@@ -37,10 +37,10 @@ func inPath(u *url.URL, name string) { u.Path = "/" + name }
 
 // The servers that a docstore supports.
 var (
-	MySQL   = Server{Name: "MySQL", variable: "SHINKEN_TEST_MYSQL_URL", open: sqlengine.OpenMySQL, pool: mysqlPool, locate: inPath}
-	MariaDB = Server{Name: "MariaDB", variable: "SHINKEN_TEST_MARIADB_URL", open: sqlengine.OpenMySQL, pool: mysqlPool, locate: inPath}
-	MongoDB = Server{Name: "MongoDB", variable: "SHINKEN_TEST_MONGODB_URL", pool: mongoPool, locate: inPath}
-	Oracle  = Server{Name: "Oracle", variable: "SHINKEN_TEST_ORACLE_URL", open: sqlengine.OpenOracle, pool: oraclePool, locate: func(u *url.URL, name string) {
+	MySQL   = Server{Name: "MySQL", variable: "FUSHINBAN_TEST_MYSQL_URL", open: sqlengine.OpenMySQL, pool: mysqlPool, locate: inPath}
+	MariaDB = Server{Name: "MariaDB", variable: "FUSHINBAN_TEST_MARIADB_URL", open: sqlengine.OpenMySQL, pool: mysqlPool, locate: inPath}
+	MongoDB = Server{Name: "MongoDB", variable: "FUSHINBAN_TEST_MONGODB_URL", pool: mongoPool, locate: inPath}
+	Oracle  = Server{Name: "Oracle", variable: "FUSHINBAN_TEST_ORACLE_URL", open: sqlengine.OpenOracle, pool: oraclePool, locate: func(u *url.URL, name string) {
 		u.User = url.UserPassword(name, oraclePassword)
 	}}
 )
@@ -135,7 +135,7 @@ func mysqlPool(t *testing.T, server *url.URL) *enginetest.Pool {
 		[]string{"CREATE DATABASE %s"}, []string{"DROP DATABASE %s"})
 }
 
-const oraclePassword = "shinken"
+const oraclePassword = "fushinban"
 
 func oraclePool(t *testing.T, server *url.URL) *enginetest.Pool {
 	t.Helper()

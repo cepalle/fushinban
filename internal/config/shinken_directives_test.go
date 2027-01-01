@@ -11,7 +11,7 @@ import (
 	"time"
 	_ "time/tzdata" // some systems no longer install the older names, such as US/Mountain
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestGlobalSettingsParsingAndDispatch(t *testing.T) {
@@ -272,14 +272,14 @@ define host {
     name           base-host
     register       0
     contact_groups cg-a
-    hostgroup_name hg-a
+    hostgroups     hg-a
 }
 define host {
     use                   base-host
     host_name             srv-1
     address               10.0.0.1
     check_command         chk
-    +contactgroups        cg-b
+    +contact_groups       cg-b
     +hostgroups           hg-b
     notification_period   workhours
     notification_interval 0
@@ -325,16 +325,16 @@ define host {
     register 0
 }
 define checkmodulation {
-    checkmodulation_name fast-check
-    check_command        chk
-    check_interval       10
-    retry_interval       5
-    max_check_attempts   4
+    checkmodulation_name          fast-check
+    check_command                 chk
+    fushinban_check_interval      10
+    fushinban_retry_interval      5
+    fushinban_max_check_attempts  4
 }
 define resultmodulation {
-    resultmodulation_name soft-crit
-    exit_codes_translate  2:1,3:0
-    critical_is_warning   1
+    resultmodulation_name           soft-crit
+    fushinban_exit_codes_translate  2:1,3:0
+    fushinban_critical_is_warning   1
 }
 define poller {
     poller_name         poller-1
@@ -364,7 +364,7 @@ define host {
     poller_tag                   dmz
     reactionner_tag              sms
     obsess_over_host             1
-    process_performance_data     0
+    process_perf_data            0
     retain_status_information    1
     retain_nonstatus_information 0
 }

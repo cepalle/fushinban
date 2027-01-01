@@ -5,8 +5,8 @@ package arbiter
 import (
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestEvaluateFailover_SubRealmSpareInheritance(t *testing.T) {

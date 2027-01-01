@@ -280,7 +280,7 @@ describe('AppRoutes session error resilience & OIDC returnTo restoration', () =>
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: /Livestatus/i })).toBeInTheDocument();
     });
-    expect(window.sessionStorage.getItem('shinken_oidc_return_to')).toBeNull();
+    expect(window.sessionStorage.getItem('fushinban_oidc_return_to')).toBeNull();
   });
 
   it('clears saved OIDC returnTo when server-side callback redirects straight to the deep link', async () => {
@@ -299,6 +299,6 @@ describe('AppRoutes session error resilience & OIDC returnTo restoration', () =>
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: /Livestatus/i })).toBeInTheDocument();
     });
-    expect(window.sessionStorage.getItem('shinken_oidc_return_to')).toBeNull();
+    expect(window.sessionStorage.getItem('fushinban_oidc_return_to')).toBeNull();
   });
 });

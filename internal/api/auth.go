@@ -25,14 +25,14 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 var dummyBcryptHash []byte
 
 func init() {
-	h, err := bcrypt.GenerateFromPassword([]byte("shinken-dummy-timing-guard"), bcrypt.DefaultCost) // #nosec G101 -- non-secret timing-oracle guard input
+	h, err := bcrypt.GenerateFromPassword([]byte("fushinban-dummy-timing-guard"), bcrypt.DefaultCost) // #nosec G101 -- non-secret timing-oracle guard input
 	if err != nil {
 		panic("api: failed to initialize dummy bcrypt hash: " + err.Error())
 	}
@@ -45,9 +45,9 @@ const (
 	claimsKey ctxKey = "auth_claims"
 
 	// SessionCookieName is the HttpOnly session cookie carrying the signed JWT.
-	SessionCookieName = "shinken_session"
+	SessionCookieName = "fushinban_session"
 	// HostSessionCookieName is the __Host- prefixed HttpOnly cookie used on HTTPS/Secure origins.
-	HostSessionCookieName = "__Host-shinken_session"
+	HostSessionCookieName = "__Host-fushinban_session"
 
 	deprecatedWeakDevSecret = "shinken-go-dev-secret-change-in-production" // #nosec G101 -- blocklist constant rejecting legacy insecure dev secret
 	minProdSecretBytes      = 32
@@ -139,7 +139,7 @@ func NewAuthManager(secret string, ttl time.Duration) *AuthManager {
 		if _, err := rand.Read(secretBytes); err != nil {
 			panic("api: crypto/rand unavailable for ephemeral JWT secret: " + err.Error())
 		}
-		slog.Warn("SHINKEN_JWT_SECRET not configured; generated ephemeral 32-byte CSPRNG secret (sessions will not survive restarts or span multiple brokers)")
+		slog.Warn("FUSHINBAN_JWT_SECRET not configured; generated ephemeral 32-byte CSPRNG secret (sessions will not survive restarts or span multiple brokers)")
 	} else {
 		secretBytes = []byte(secret)
 	}
@@ -174,7 +174,7 @@ func (a *AuthManager) SeedDefaultAdmin(ctx context.Context, st store.AuthStore, 
 		username = "admin"
 	}
 	if password == "" {
-		password = "shinken-admin"
+		password = "fushinban-admin" // #nosec G101 -- published, and refused outside dev mode
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
@@ -350,7 +350,7 @@ func clearSessionCookieForRequest(w http.ResponseWriter, allowInsecure, isHTTPS 
 }
 
 // extractAuthToken reads JWT strictly from Authorization: Bearer header or the
-// HttpOnly __Host-shinken_session / shinken_session cookie (NEVER from ?token= query parameters).
+// HttpOnly __Host-fushinban_session / fushinban_session cookie (NEVER from ?token= query parameters).
 func extractAuthToken(r *http.Request) (string, authSource) {
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
@@ -557,7 +557,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 // requireStreamAuth authenticates SSE connections via Authorization header,
-// HttpOnly __Host-shinken_session / shinken_session cookie, OR a short-lived single-use ?ticket= issued
+// HttpOnly __Host-fushinban_session / fushinban_session cookie, OR a short-lived single-use ?ticket= issued
 // by POST /api/v1/stream/ticket (never raw 24h JWTs in URLs).
 func (s *Server) requireStreamAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

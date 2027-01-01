@@ -1,12 +1,12 @@
 # Sécurité
 
-Ce qu'il faut régler avant d'ouvrir Shinken-Go à d'autres, et comment fonctionnent les comptes, le chiffrement et les règles réseau.
+Ce qu'il faut régler avant d'ouvrir Fushinban à d'autres, et comment fonctionnent les comptes, le chiffrement et les règles réseau.
 
 ## Avant la production
 
-- [ ] Changez le mot de passe de `admin`, ou définissez `SHINKEN_ADMIN_PASSWORD`.
-- [ ] Donnez à `SHINKEN_JWT_SECRET` (32 caractères au moins) et à `SHINKEN_RPC_TOKEN` des valeurs aléatoires : `openssl rand -hex 32`.
-- [ ] Vérifiez que `SHINKEN_DEV_MODE` n'est pas à `true`.
+- [ ] Changez le mot de passe de `admin`, ou définissez `FUSHINBAN_ADMIN_PASSWORD`.
+- [ ] Donnez à `FUSHINBAN_JWT_SECRET` (32 caractères au moins) et à `FUSHINBAN_RPC_TOKEN` des valeurs aléatoires : `openssl rand -hex 32`.
+- [ ] Vérifiez que `FUSHINBAN_DEV_MODE` n'est pas à `true`.
 - [ ] Servez la Console web et l'API en HTTPS.
 - [ ] Protégez le trafic [entre les démons](#entre-les-démons) s'ils sont sur plusieurs machines.
 - [ ] Mettez les secrets dans des variables d'environnement ou des Secrets Kubernetes, jamais dans un fichier `.cfg` versionné.
@@ -32,24 +32,24 @@ Dans **Utilisateurs**, un administrateur peut autoriser un compte lié à un con
 - ne lit et ne modifie que les fichiers dont tous les objets sont à son contact ;
 - ne peut pas toucher aux objets partagés : modèles, commandes, contacts, groupes, périodes, dépendances et escalades des autres ;
 - choisit un `check_command` parmi les commandes qui contrôlent déjà quelque chose. Pour en ouvrir une nouvelle, utilisez-la d'abord vous-même. Ses arguments restent libres : n'utilisez pas comme contrôle une commande dont les arguments peuvent nuire ;
-- ne peut ni changer `event_handler`, `snapshot_command`, `maintenance_check_command`, `triggers`, `poller_tag`, `service_overrides` et les modulations, ni utiliser les macros `$USERn$`, qui contiennent souvent des mots de passe.
+- ne peut ni changer `event_handler`, `snapshot_command`, `maintenance_check_command`, `fushinban_triggers`, `poller_tag`, `service_overrides` et les modulations, ni utiliser les macros `$USERn$`, qui contiennent souvent des mots de passe.
 
 ## Connexion unique
 
-Shinken-Go fonctionne avec les fournisseurs OpenID Connect comme Keycloak, Okta, Entra ID ou Authentik. Définissez ces variables sur le `broker`, ou sur `all-in-one` :
+Fushinban fonctionne avec les fournisseurs OpenID Connect comme Keycloak, Okta, Entra ID ou Authentik. Définissez ces variables sur le `broker`, ou sur `all-in-one` :
 
 ```ini
-SHINKEN_OIDC_ISSUER_URL=https://auth.example.com/realms/ops
-SHINKEN_OIDC_CLIENT_ID=shinken
-SHINKEN_OIDC_CLIENT_SECRET=...
-SHINKEN_OIDC_REDIRECT_URL=https://monitoring.example.com/api/v1/auth/oidc/callback
-SHINKEN_OIDC_ADMIN_GROUPS=monitoring-admins
-SHINKEN_OIDC_OPERATOR_GROUPS=on-call,noc
-SHINKEN_OIDC_DEFAULT_ROLE=viewer
-SHINKEN_OIDC_DISPLAY_NAME=Company account
+FUSHINBAN_OIDC_ISSUER_URL=https://auth.example.com/realms/ops
+FUSHINBAN_OIDC_CLIENT_ID=fushinban
+FUSHINBAN_OIDC_CLIENT_SECRET=...
+FUSHINBAN_OIDC_REDIRECT_URL=https://monitoring.example.com/api/v1/auth/oidc/callback
+FUSHINBAN_OIDC_ADMIN_GROUPS=monitoring-admins
+FUSHINBAN_OIDC_OPERATOR_GROUPS=on-call,noc
+FUSHINBAN_OIDC_DEFAULT_ROLE=viewer
+FUSHINBAN_OIDC_DISPLAY_NAME=Company account
 ```
 
-Si le fournisseur a une adresse privée, ajoutez-la à `SHINKEN_OIDC_ALLOWED_CIDRS`. Avec Helm, utilisez les valeurs `oidc.*`.
+Si le fournisseur a une adresse privée, ajoutez-la à `FUSHINBAN_OIDC_ALLOWED_CIDRS`. Avec Helm, utilisez les valeurs `oidc.*`.
 
 ## Fichier htpasswd existant
 
@@ -57,28 +57,28 @@ Si le fournisseur a une adresse privée, ajoutez-la à `SHINKEN_OIDC_ALLOWED_CID
 
 ## HTTPS
 
-Laissez un proxy inverse gérer le HTTPS, ou donnez un certificat à l'API avec `SHINKEN_API_TLS_CERT` et `SHINKEN_API_TLS_KEY`.
+Laissez un proxy inverse gérer le HTTPS, ou donnez un certificat à l'API avec `FUSHINBAN_API_TLS_CERT` et `FUSHINBAN_API_TLS_KEY`.
 
-Derrière un proxy, listez ses adresses dans `SHINKEN_TRUSTED_PROXIES`, pour que les vraies adresses des utilisateurs soient connues.
+Derrière un proxy, listez ses adresses dans `FUSHINBAN_TRUSTED_PROXIES`, pour que les vraies adresses des utilisateurs soient connues.
 
 ## Entre les démons
 
-`SHINKEN_RPC_TOKEN` est partagé par tous les démons. Pour mieux vous protéger :
+`FUSHINBAN_RPC_TOKEN` est partagé par tous les démons. Pour mieux vous protéger :
 
-- **TLS mutuel** : `SHINKEN_RPC_TLS_CERT`, `SHINKEN_RPC_TLS_KEY` et `SHINKEN_RPC_TLS_CA` sur chaque démon. Les certificats sont relus quand ils changent.
-- **Un jeton par rôle** : `SHINKEN_RPC_ROLE_TOKENS=arbiter=...,scheduler=...`, pour qu'un jeton volé ne donne qu'un seul rôle.
+- **TLS mutuel** : `FUSHINBAN_RPC_TLS_CERT`, `FUSHINBAN_RPC_TLS_KEY` et `FUSHINBAN_RPC_TLS_CA` sur chaque démon. Les certificats sont relus quand ils changent.
+- **Un jeton par rôle** : `FUSHINBAN_RPC_ROLE_TOKENS=arbiter=...,scheduler=...`, pour qu'un jeton volé ne donne qu'un seul rôle.
 
 ## Règles réseau
 
 | Quoi | Par défaut | Réglage |
 | --- | --- | --- |
-| Livestatus | Cette machine seulement | `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, ou des certificats avec `SHINKEN_LIVESTATUS_TLS_CA` |
-| NSCA | Cette machine seulement | `SHINKEN_NSCA_ALLOWED_CIDRS`, `SHINKEN_NSCA_TLS_CERT` |
-| Traps SNMP | Non reçus | `SHINKEN_SNMP_TRAP_ADDR`, `SHINKEN_SNMP_TRAP_ALLOWED_CIDRS` |
-| Alertes vers des adresses privées | Refusées | `SHINKEN_NOTIFIER_ALLOWED_CIDRS` |
-| Découverte d'adresses privées | Refusée | `SHINKEN_DISCOVERY_ALLOWED_CIDRS` |
-| Contrôles de la machine du Poller | Refusés | `SHINKEN_ALLOW_LOOPBACK_PROBES` |
-| `/metrics` de l'API | Ouvert | `SHINKEN_PROTECT_METRICS`, `SHINKEN_METRICS_TOKEN` |
+| Livestatus | Cette machine seulement | `FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS`, ou des certificats avec `FUSHINBAN_LIVESTATUS_TLS_CA` |
+| NSCA | Cette machine seulement | `FUSHINBAN_NSCA_ALLOWED_CIDRS`, `FUSHINBAN_NSCA_TLS_CERT` |
+| Traps SNMP | Non reçus | `FUSHINBAN_SNMP_TRAP_ADDR`, `FUSHINBAN_SNMP_TRAP_ALLOWED_CIDRS` |
+| Alertes vers des adresses privées | Refusées | `FUSHINBAN_NOTIFIER_ALLOWED_CIDRS` |
+| Découverte d'adresses privées | Refusée | `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` |
+| Contrôles de la machine du Poller | Refusés | `FUSHINBAN_ALLOW_LOOPBACK_PROBES` |
+| `/metrics` de l'API | Ouvert | `FUSHINBAN_PROTECT_METRICS`, `FUSHINBAN_METRICS_TOKEN` |
 
 Les contrôles ne peuvent jamais joindre l'adresse de métadonnées des fournisseurs cloud, qui donne des identifiants.
 
@@ -88,20 +88,20 @@ Les programmes externes sont refusés tant que vous ne désignez pas leur dossie
 
 ## Changer un secret
 
-- **JWT** : mettez l'ancienne valeur dans `SHINKEN_JWT_PREVIOUS_SECRET` et la nouvelle dans `SHINKEN_JWT_SECRET`. Les sessions restent ouvertes. Retirez l'ancienne plus tard.
+- **JWT** : mettez l'ancienne valeur dans `FUSHINBAN_JWT_PREVIOUS_SECRET` et la nouvelle dans `FUSHINBAN_JWT_SECRET`. Les sessions restent ouvertes. Retirez l'ancienne plus tard.
 - **Jeton RPC** : changez-le sur chaque démon, puis redémarrez-les.
 
 ## Chiffrer la base
 
-Avec `SHINKEN_DB_ENCRYPTION_KEY`, les données sont chiffrées avant d'être écrites. PostgreSQL chiffre les fichiers de configuration et leurs versions, les brouillons, les commentaires, le journal d'audit et les découvertes, et `SHINKEN_DB_ENCRYPT_OUTPUTS` y ajoute le texte des contrôles dans l'historique. L'état en cours, les mesures et les notifications restent en clair. Les autres bases chiffrent tout le contenu des documents, mais pas leurs clés.
+Avec `FUSHINBAN_DB_ENCRYPTION_KEY`, les données sont chiffrées avant d'être écrites. PostgreSQL chiffre les fichiers de configuration et leurs versions, les brouillons, les commentaires, le journal d'audit et les découvertes, et `FUSHINBAN_DB_ENCRYPT_OUTPUTS` y ajoute le texte des contrôles dans l'historique. L'état en cours, les mesures et les notifications restent en clair. Les autres bases chiffrent tout le contenu des documents, mais pas leurs clés.
 
 Créez une clé avec `openssl rand -hex 32`, et donnez la même à tous les démons. **Gardez-en une copie hors du serveur : sans elle, les données chiffrées sont perdues**, sauvegardes comprises.
 
 Pour chiffrer une base existante, ou changer de clé :
 
 1. Sauvegardez la base.
-2. Mettez la nouvelle clé dans `SHINKEN_DB_ENCRYPTION_KEY` et l'ancienne, s'il y en a une, dans `SHINKEN_DB_PREVIOUS_ENCRYPTION_KEYS`, sur tous les démons. Redémarrez-les.
-3. Lancez `shinken db-encrypt` avec les mêmes variables. PostgreSQL accepte que les démons tournent. Pour les autres bases, arrêtez-les d'abord et attendez une minute : la commande refuse de démarrer sinon.
+2. Mettez la nouvelle clé dans `FUSHINBAN_DB_ENCRYPTION_KEY` et l'ancienne, s'il y en a une, dans `FUSHINBAN_DB_PREVIOUS_ENCRYPTION_KEYS`, sur tous les démons. Redémarrez-les.
+3. Lancez `fushinban db-encrypt` avec les mêmes variables. PostgreSQL accepte que les démons tournent. Pour les autres bases, arrêtez-les d'abord et attendez une minute : la commande refuse de démarrer sinon.
 4. Retirez l'ancienne clé quand la commande a réussi. Si elle signale des valeurs illisibles, elle les a laissées intactes : il manque une ancienne clé.
 
 ## Vérifier ce que vous installez

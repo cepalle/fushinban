@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/plugins"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/plugins"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 func hostPortOf(t *testing.T, srv *httptest.Server) (string, int) {
@@ -202,7 +202,7 @@ func TestPoller_LeaseExecuteSubmitAndStats(t *testing.T) {
 	}
 	for _, role := range seenRoles {
 		if role != "poller" {
-			t.Fatalf("expected X-Shinken-Role=poller, got %q", role)
+			t.Fatalf("expected X-Fushinban-Role=poller, got %q", role)
 		}
 	}
 	r1, ok1 := submitted["chk-1"]
@@ -702,18 +702,18 @@ func TestPoller_AuthFailClosedAndLeaderEpochZeroRejected(t *testing.T) {
 	srv := httptest.NewServer(p.Handler())
 	defer srv.Close()
 
-	// Shared token with omitted X-Shinken-Role must fail closed (403).
+	// Shared token with omitted X-Fushinban-Role must fail closed (403).
 	noRoleCli := rpc.NewClient(tok, 3*time.Second)
 	err = noRoleCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{ConfigHash: "h1", Active: true, LeaderEpoch: 2})
 	if !rpc.IsHTTPStatus(err, http.StatusForbidden) {
-		t.Fatalf("expected 403 without X-Shinken-Role, got %v", err)
+		t.Fatalf("expected 403 without X-Fushinban-Role, got %v", err)
 	}
 
 	// Wrong role must fail closed (403).
 	wrongRoleCli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 3 * time.Second, Role: string(domain.RolePoller)})
 	err = wrongRoleCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{ConfigHash: "h1", Active: true, LeaderEpoch: 2})
 	if !rpc.IsHTTPStatus(err, http.StatusForbidden) {
-		t.Fatalf("expected 403 with wrong X-Shinken-Role=poller, got %v", err)
+		t.Fatalf("expected 403 with wrong X-Fushinban-Role=poller, got %v", err)
 	}
 
 	// Valid arbiter role promotes LeaderEpoch=2 and SchedulerEpoch=5.

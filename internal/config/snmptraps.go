@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/snmptrap"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/snmptrap"
 )
 
 // trapStates gives the exit code of each state that a snmptrap object can name.
@@ -23,10 +23,10 @@ var trapStates = map[string]int{
 func (b *objectBuilder) buildSNMPTrap(blk *RawBlock) {
 	name := getStr(blk, "snmptrap_name")
 	if name == "" {
-		b.addErr("snmptrap", blk, "missing snmptrap_name")
+		b.addErr(typeSNMPTrap, blk, "missing snmptrap_name")
 		return
 	}
-	obj := "snmptrap:" + name
+	obj := typeSNMPTrap + ":" + name
 	if _, dup := b.cfg.SNMPTraps[name]; dup {
 		b.addErr(obj, blk, fmt.Sprintf("duplicate snmptrap %q", name))
 		return
@@ -54,7 +54,7 @@ func (b *objectBuilder) buildSNMPTrap(blk *RawBlock) {
 
 func validateSNMPTraps(cfg *CompiledConfig, addErr, addWarn func(obj, msg string)) {
 	for name, rule := range cfg.SNMPTraps {
-		obj := "snmptrap:" + name
+		obj := typeSNMPTrap + ":" + name
 		if err := snmptrap.Validate(&rule); err != nil {
 			addErr(obj, err.Error())
 		}

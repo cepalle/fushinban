@@ -5,13 +5,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/collectors"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/collectors"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 func (s *Server) collectorRunStore() store.CollectorRunStore {
@@ -50,7 +51,7 @@ func (s *Server) loadCompiledSourcesAndRules(ctx context.Context) ([]domain.Coll
 	return parsed.Sources, parsed.Rules, nil
 }
 
-// handleListSources lists compiled `define source` collectors paired with their last run status.
+// handleListSources lists compiled `define fushinban_source` collectors paired with their last run status.
 func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 	sources, _, err := s.loadCompiledSourcesAndRules(r.Context())
 	if err != nil {
@@ -97,7 +98,26 @@ func (s *Server) handleListCollectorRuns(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, nonNilSlice(runs))
 }
 
-// handleRunSource triggers an immediate sync for one named `define source`,
+// loadWholeConfig fails when a file cannot be read: a source would propose its hosts a second time.
+func loadWholeConfig(ctx context.Context, cf ConfigFileBroker) (map[string]string, error) {
+	entries, err := cf.ListConfigFiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	files := make(map[string]string, len(entries))
+	for _, f := range entries {
+		entry, err := cf.GetConfigFile(ctx, f.Path)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", f.Path, err)
+		}
+		if entry != nil {
+			files[f.Path] = entry.Content
+		}
+	}
+	return files, nil
+}
+
+// handleRunSource triggers an immediate sync for one named `define fushinban_source`,
 // persists its CollectorRun, and stages a Lot 4 ConfigDraft when additions/changes exist.
 func (s *Server) handleRunSource(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.PathValue("name"))
@@ -131,23 +151,24 @@ func (s *Server) handleRunSource(w http.ResponseWriter, r *http.Request) {
 
 	files := make(map[string]string)
 	if cf := s.configFileClient(); cf != nil {
-		if loaded, _, lErr := s.loadAllConfigFileContents(r.Context(), cf); lErr == nil {
-			files = loaded
+		loaded, lErr := loadWholeConfig(r.Context(), cf)
+		if lErr != nil {
+			s.writeBadGatewayError(w, r, "load the current configuration failed", lErr)
+			return
 		}
+		files = loaded
 	}
 
 	actor := currentActor(r)
 	outcome, syncErr := collectors.SyncSource(r.Context(), *target, col, files, rules, actor)
+	if ds := s.configDraftStore(); ds != nil {
+		if err := collectors.SaveDraft(r.Context(), ds, target.Name, &outcome); err != nil {
+			s.logger.Warn("save collector draft failed", "source", target.Name, "err", err)
+		}
+	}
 	if cs := s.collectorRunStore(); cs != nil {
 		if saveErr := cs.SaveCollectorRun(r.Context(), outcome.Run); saveErr != nil {
 			s.logger.Warn("save collector run failed", "source", target.Name, "err", saveErr)
-		}
-	}
-	if outcome.Draft != nil {
-		if ds := s.configDraftStore(); ds != nil {
-			if savedDraft, dErr := ds.SaveConfigDraft(r.Context(), *outcome.Draft); dErr == nil {
-				outcome.Draft = savedDraft
-			}
 		}
 	}
 	s.audit(r.Context(), actor, "RUN_COLLECTOR_SOURCE", target.Name, mustJSON(map[string]any{

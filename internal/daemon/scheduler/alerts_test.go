@@ -19,11 +19,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/clock"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 var errNoDatabase = errors.New("connection refused")
@@ -519,9 +519,9 @@ func TestAlerts_Chaos(t *testing.T) {
 	}
 }
 
-// chaosSeeds covers 150 scenarios, or as many as SHINKEN_CHAOS_SEEDS asks for.
+// chaosSeeds covers 150 scenarios, or as many as FUSHINBAN_CHAOS_SEEDS asks for.
 func chaosSeeds() uint64 {
-	if n, err := strconv.ParseUint(os.Getenv("SHINKEN_CHAOS_SEEDS"), 10, 64); err == nil {
+	if n, err := strconv.ParseUint(os.Getenv("FUSHINBAN_CHAOS_SEEDS"), 10, 64); err == nil {
 		return n
 	}
 	return 150

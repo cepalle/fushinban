@@ -3,6 +3,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,11 +12,11 @@ import (
 	"strings"
 	"uuid"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/catalog"
+	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 func (s *Server) configDraftStore() store.ConfigDraftStore {
@@ -91,25 +92,24 @@ func (s *Server) handleConfigObjectSchema(w http.ResponseWriter, r *http.Request
 			{Key: "check_command", Label: "Check Command", Kind: "text", Placeholder: "check_icmp"},
 			{Key: "check_interval", Label: "Check Interval", Kind: "text", Placeholder: "60s"},
 			{Key: "business_impact", Label: "Business Impact (0-5)", Kind: "number", Placeholder: "3"},
-			{Key: "sla_target", Label: "SLA Target (%)", Kind: "number", Placeholder: "99.9"},
-			{Key: "sla_window", Label: "SLA Window", Kind: "select", Options: []string{"", "24h", "7d", "30d", "month", "quarter", "year"}},
-			{Key: "sla_period", Label: "SLA Business Period", Kind: "text", Placeholder: "workhours"},
+			{Key: "fushinban_sla_target", Label: "SLA Target (%)", Kind: "number", Placeholder: "99.9"},
+			{Key: "fushinban_sla_window", Label: "SLA Window", Kind: "select", Options: []string{"", "24h", "7d", "30d", "month", "quarter", "year"}},
+			{Key: "fushinban_sla_period", Label: "SLA Business Period", Kind: "text", Placeholder: "workhours"},
 			{Key: "labels", Label: "Labels / Tags", Kind: "csv", Placeholder: "prod,payments"},
 		},
 		"service": {
 			{Key: "host_name", Label: "Host Name", Kind: "text", Required: true, Placeholder: "web-03"},
 			{Key: "service_description", Label: "Service Description", Kind: "text", Required: true, Placeholder: "HTTPS"},
 			{Key: "use", Label: "Templates (use)", Kind: "template", Placeholder: "generic-service"},
-			{Key: "check_command", Label: "Check Command", Kind: "text", Placeholder: "check_http!-S"},
-			{Key: "bp_rule", Label: "Business Rule (bp_rule)", Kind: "text", Placeholder: "(web-01,HTTP | web-02,HTTP)"},
+			{Key: "check_command", Label: "Check Command", Kind: "text", Placeholder: "check_http!-S, or bp_rule!web-01,HTTP | web-02,HTTP"},
 			{Key: "servicegroups", Label: "Service Groups", Kind: "csv", Placeholder: "frontend"},
 			{Key: "contacts", Label: "Contacts", Kind: "csv", Placeholder: "web-lead"},
 			{Key: "contact_groups", Label: "Contact Groups", Kind: "csv", Placeholder: "team-web"},
 			{Key: "check_interval", Label: "Check Interval", Kind: "text", Placeholder: "60s"},
 			{Key: "business_impact", Label: "Business Impact (0-5)", Kind: "number", Placeholder: "4"},
-			{Key: "sla_target", Label: "SLA Target (%)", Kind: "number", Placeholder: "99.95"},
-			{Key: "sla_window", Label: "SLA Window", Kind: "select", Options: []string{"", "24h", "7d", "30d", "month", "quarter", "year"}},
-			{Key: "sla_period", Label: "SLA Business Period", Kind: "text", Placeholder: "workhours"},
+			{Key: "fushinban_sla_target", Label: "SLA Target (%)", Kind: "number", Placeholder: "99.95"},
+			{Key: "fushinban_sla_window", Label: "SLA Window", Kind: "select", Options: []string{"", "24h", "7d", "30d", "month", "quarter", "year"}},
+			{Key: "fushinban_sla_period", Label: "SLA Business Period", Kind: "text", Placeholder: "workhours"},
 		},
 		"template": {
 			{Key: "name", Label: "Template Name", Kind: "text", Required: true, Placeholder: "linux-prod"},
@@ -712,31 +712,15 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 	}
 
 	actor := currentActor(r)
-	appliedPaths := make([]string, 0, len(d.Changes))
+	req := rpc.SaveConfigFilesRequest{Author: actor, DelegatedContact: delegated}
+	messages := make([]string, 0, len(d.Changes))
 	for _, ch := range d.Changes {
 		p := strings.TrimSpace(ch.Path)
 		if p == "" {
 			continue
 		}
-		if ch.Action == "delete" {
-			var delErr error
-			if ext, ok := cf.(DeleteConfigFileRequestBroker); ok {
-				delErr = ext.DeleteConfigFileWithRequest(r.Context(), rpc.DeleteConfigFileRequest{
-					Path: p, Author: actor, ExpectedSHA256: ch.ExpectedSHA256, DelegatedContact: delegated,
-				})
-			} else {
-				delErr = cf.DeleteConfigFile(r.Context(), p)
-			}
-			if delErr != nil {
-				s.writeConfigRPCError(w, r, p, delErr, "", false)
-				return
-			}
-			appliedPaths = append(appliedPaths, p)
-			continue
-		}
-
-		// Per-file delegation safety check before writing.
-		if delegated != "" {
+		isDelete := ch.Action == "delete"
+		if delegated != "" && !isDelete {
 			var existingContent string
 			if cur, getErr := cf.GetConfigFile(r.Context(), p); getErr == nil && cur != nil {
 				existingContent = cur.Content
@@ -745,24 +729,34 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 		}
-
-		msg := strings.TrimSpace(ch.Summary)
-		if msg == "" {
-			msg = fmt.Sprintf("Draft %s: %s", d.ID, d.Title)
+		change := rpc.ConfigFileChange{Path: p, Delete: isDelete, ExpectedSHA256: ch.ExpectedSHA256}
+		if !isDelete {
+			change.Content = ch.Content
 		}
-		_, savedPath, ok := s.commitConfigFileWrite(w, r, cf, configWriteInput{
-			Path:               p,
-			Content:            ch.Content,
-			Author:             actor,
-			Message:            msg,
-			BodyExpectedSHA256: ch.ExpectedSHA256,
-			ActionVerb:         "applying draft",
-			RevisionLabel:      "draft",
-		})
-		if !ok {
-			return
-		}
-		appliedPaths = append(appliedPaths, savedPath)
+		req.Changes = append(req.Changes, change)
+		messages = append(messages, cmp.Or(strings.TrimSpace(ch.Summary), fmt.Sprintf("Draft %s: %s", d.ID, d.Title)))
+	}
+	if len(req.Changes) == 0 {
+		writeProblemReq(w, r, http.StatusBadRequest, "empty_draft", "draft has no staged changes")
+		return
+	}
+	// All the files at once: one of them may need another one to be valid.
+	resp, err := cf.SaveConfigFiles(r.Context(), req)
+	if err != nil {
+		s.writeConfigRPCError(w, r, "draft", err, "", false)
+		return
+	}
+	appliedPaths := make([]string, 0, len(resp.Files))
+	for i, f := range resp.Files {
+		appliedPaths = append(appliedPaths, f.Path)
+		s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
+			Path:            f.Path,
+			Content:         req.Changes[i].Content,
+			PreviousContent: f.PreviousContent,
+			Author:          actor,
+			Message:         messages[i],
+			SHA256:          f.SHA256,
+		}, "draft")
 	}
 
 	now := s.nowTime().UTC()

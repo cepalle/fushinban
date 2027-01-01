@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // subject is the kind of object that a macro is about.
@@ -312,7 +312,7 @@ func lookupHost(upper string, ctx *Context) (string, bool) {
 		return cmp.Or(h.DisplayName, h.Alias, h.Name), true
 	case "HOSTGROUPNAMES":
 		return strings.Join(h.HostGroups, ","), true
-	case "HOSTIMPORTANCE", "HOSTVALUE":
+	case "HOSTIMPORTANCE":
 		return number(h.Importance), true
 	case "HOSTANDSERVICESIMPORTANCE":
 		return number(h.Importance + ctx.hostServices(h.Name).Importance), true
@@ -362,10 +362,6 @@ func lookupHost(upper string, ctx *Context) (string, bool) {
 		return st.LastState.String(), true
 	case "LASTHOSTSTATEID":
 		return stateID(int(st.LastState), pending), true
-	case "LASTHOSTHARDSTATE":
-		return st.LastHardState.String(), true
-	case "LASTHOSTHARDSTATEID":
-		return stateID(int(st.LastHardState), pending), true
 	case "HOSTOUTPUT":
 		return st.Output, true
 	case "LONGHOSTOUTPUT":
@@ -390,7 +386,7 @@ func lookupHost(upper string, ctx *Context) (string, bool) {
 		return number(int(ctx.since(st.LastStateChange) / time.Second)), true
 	case "HOSTDOWNTIME":
 		return downtimeDepth(st.DowntimeDepth, st.InDowntime), true
-	case "LASTHOSTCHECK", "HOSTLASTCHECK":
+	case "LASTHOSTCHECK":
 		return stamp(st.LastCheck), true
 	case "LASTHOSTSTATECHANGE":
 		return stamp(st.LastStateChange), true
@@ -454,7 +450,7 @@ func lookupService(upper string, ctx *Context) (string, bool) {
 		return strings.Join(s.ServiceGroups, ","), true
 	case "SERVICEISVOLATILE":
 		return flag(s.IsVolatile), true
-	case "SERVICEIMPORTANCE", "SERVICEVALUE":
+	case "SERVICEIMPORTANCE":
 		return number(s.Importance), true
 	case "SERVICEINFOURL":
 		return ctx.websiteURL() + "/cgi-bin/extinfo.cgi?type=2&host=" + encodeURL(s.HostName) + "&service=" + encodeURL(s.Description), true
@@ -492,10 +488,6 @@ func lookupService(upper string, ctx *Context) (string, bool) {
 		return st.LastState.String(), true
 	case "LASTSERVICESTATEID":
 		return stateID(int(st.LastState), pending), true
-	case "LASTSERVICEHARDSTATE":
-		return st.LastHardState.String(), true
-	case "LASTSERVICEHARDSTATEID":
-		return stateID(int(st.LastHardState), pending), true
 	case "SERVICEOUTPUT":
 		return st.Output, true
 	case "LONGSERVICEOUTPUT":
@@ -520,7 +512,7 @@ func lookupService(upper string, ctx *Context) (string, bool) {
 		return number(int(ctx.since(st.LastStateChange) / time.Second)), true
 	case "SERVICEDOWNTIME":
 		return downtimeDepth(st.DowntimeDepth, st.InDowntime), true
-	case "LASTSERVICECHECK", "SERVICELASTCHECK":
+	case "LASTSERVICECHECK":
 		return stamp(st.LastCheck), true
 	case "LASTSERVICESTATECHANGE":
 		return stamp(st.LastStateChange), true

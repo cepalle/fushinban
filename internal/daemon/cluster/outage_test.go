@@ -21,17 +21,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/daemon/arbiter"
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
-	"github.com/cepalle/shinken-go/internal/daemon/reactionner"
-	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/database"
-	"github.com/cepalle/shinken-go/internal/store/database/databasetest"
-	"github.com/cepalle/shinken-go/internal/store/docstore"
-	"github.com/cepalle/shinken-go/internal/store/docstore/enginetest"
+	"github.com/cepalle/fushinban/internal/daemon/arbiter"
+	"github.com/cepalle/fushinban/internal/daemon/broker"
+	"github.com/cepalle/fushinban/internal/daemon/reactionner"
+	"github.com/cepalle/fushinban/internal/daemon/scheduler"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/database"
+	"github.com/cepalle/fushinban/internal/store/database/databasetest"
+	"github.com/cepalle/fushinban/internal/store/docstore"
+	"github.com/cepalle/fushinban/internal/store/docstore/enginetest"
 )
 
 // These tests break one part of a running cluster at a time. They check that alerts leave, and
@@ -363,7 +363,7 @@ func onEveryDatabase(t *testing.T, schema string, test func(t *testing.T, db *ou
 // A single server loses its database, then gets it back, then restarts.
 func TestOutage_AllInOneWithoutDatabaseThenRestarted(t *testing.T) {
 	t.Parallel()
-	onEveryDatabase(t, "shinken_outage_single", testOutageAllInOne)
+	onEveryDatabase(t, "fushinban_outage_single", testOutageAllInOne)
 }
 
 func testOutageAllInOne(t *testing.T, db *outageDatabase) {
@@ -462,7 +462,7 @@ func startDaemon[D daemon](t *testing.T, build func(port int) (D, error)) (D, *r
 // Separate daemons lose their Arbiter, then a Scheduler, then the database.
 func TestOutage_ClusterLosesEachPart(t *testing.T) {
 	t.Parallel()
-	onEveryDatabase(t, "shinken_outage_cluster", testOutageCluster)
+	onEveryDatabase(t, "fushinban_outage_cluster", testOutageCluster)
 }
 
 func testOutageCluster(t *testing.T, db *outageDatabase) {
@@ -549,7 +549,7 @@ func testOutageCluster(t *testing.T, db *outageDatabase) {
 // that ask whether they may send an alert.
 func TestOutage_SilentDatabase(t *testing.T) {
 	t.Parallel()
-	onEveryDatabase(t, "shinken_outage_silent", func(t *testing.T, db *outageDatabase) {
+	onEveryDatabase(t, "fushinban_outage_silent", func(t *testing.T, db *outageDatabase) {
 		const patience, grace = time.Second, 2 * time.Second
 		st := db.open()
 		if _, err := st.TakeOverAlerts(t.Context(), domain.AlertOwner{ID: "o", LeaderEpoch: 1, SchedulerEpoch: 1}, map[string]int64{"h": 0}); err != nil {

@@ -1,6 +1,6 @@
 # Scale
 
-Shinken-Go targets **250,000 services in one cluster, checked every 5 minutes, or 100,000 checked every minute**. Beyond that, add Schedulers.
+Fushinban targets **250,000 services in one cluster, checked every 5 minutes, or 100,000 checked every minute**. Beyond that, add Schedulers.
 
 ## Reference figures
 
@@ -26,7 +26,7 @@ Test with your own configuration before you rely on a figure. `builtin://check_s
 
 ## Size your installation
 
-`shinken check-config -s` gives the number of checks per minute of your configuration.
+`fushinban check-config -s` gives the number of checks per minute of your configuration.
 
 ### Checks run at the same time
 
@@ -43,7 +43,7 @@ If you have many external plugins, count how many must run at the same time:
 
 > plugins = external plugins per second × duration of a plugin in seconds. Add 20%.
 
-For example, 20,000 plugins of 1 second per minute need 400. If it is more than the limit, add Pollers. If your plugins use much less than 64 MiB, raise the limit instead: `--max-plugins`, `SHINKEN_MAX_PLUGINS`, or `poller.maxPlugins` with Helm.
+For example, 20,000 plugins of 1 second per minute need 400. If it is more than the limit, add Pollers. If your plugins use much less than 64 MiB, raise the limit instead: `--max-plugins`, `FUSHINBAN_MAX_PLUGINS`, or `poller.maxPlugins` with Helm.
 
 ### Several Schedulers
 
@@ -77,7 +77,7 @@ A machine with 512 GB therefore gives 128 GB to each daemon as a basis. Each one
 **When a daemon has a server of its own**, give it more with a single setting, such as 85% of the machine:
 
 ```bash
-SHINKEN_MEMLIMIT_RATIO=0.85
+FUSHINBAN_MEMLIMIT_RATIO=0.85
 ```
 
 All the limits follow, and there is nothing else to set. On a server shared by several daemons, keep the default.
@@ -86,13 +86,13 @@ All the limits follow, and there is nothing else to set. On a server shared by s
 
 The Schedulers keep the results until the database is back, in a quarter of the memory they may use. A check takes about 1.5 KB. For 250,000 services checked every 5 minutes by a single Scheduler:
 
-| Memory of the machine | Outage covered by default | With `SHINKEN_MEMLIMIT_RATIO=0.85` |
+| Memory of the machine | Outage covered by default | With `FUSHINBAN_MEMLIMIT_RATIO=0.85` |
 | --- | --- | --- |
 | 32 GB | About 25 minutes | About 1 hour 25 minutes |
 | 128 GB | About 1 hour 40 minutes | About 5 hours 40 minutes |
 | 512 GB | About 6 hours 30 minutes | About 22 hours |
 
-With several Schedulers, each on its own machine, the duration is multiplied by their number. Beyond it, only the oldest measurements are lost. When the database is back, the Web Console catches up from the oldest result to the newest. To change this share, set `SHINKEN_LATE_EVENTS_MEMORY`, in MiB. These results are lost if the Scheduler itself stops.
+With several Schedulers, each on its own machine, the duration is multiplied by their number. Beyond it, only the oldest measurements are lost. When the database is back, the Web Console catches up from the oldest result to the newest. To change this share, set `FUSHINBAN_LATE_EVENTS_MEMORY`, in MiB. These results are lost if the Scheduler itself stops.
 
 ## Known limits
 
@@ -100,18 +100,18 @@ The figures are for a daemon that may use 1 GiB. Those marked with a star grow i
 
 | Limit | What happens | What to do |
 | --- | --- | --- |
-| Results faster than the database for a long time | The Scheduler [keeps the results](#when-the-database-stops), then loses the oldest measurements. States and alerts stay right | Give the database a faster disk. Watch the [events](./high-availability.md#watch-shinken-go) |
+| Results faster than the database for a long time | The Scheduler [keeps the results](#when-the-database-stops), then loses the oldest measurements. States and alerts stay right | Give the database a faster disk. Watch the [events](./high-availability.md#watch-fushinban) |
 | 100,000 rows per Livestatus query * | The query is refused | Give the Broker more memory, or filter the queries, on a group for example |
 | 2,000,000 definitions, 200,000 files, 256 MiB per file * | The configuration is refused | Use templates and groups instead of generated definitions |
 | 256 addresses per discovery | The scan is refused | Scan several smaller networks |
 
-Two defaults do not follow the machine, because they protect others: the connections to the database (`SHINKEN_DB_MAX_CONNS`) and the alerts sent at the same time to your mail server (`SHINKEN_MAX_ALERTS`).
+Two defaults do not follow the machine, because they protect others: the connections to the database (`FUSHINBAN_DB_MAX_CONNS`) and the alerts sent at the same time to your mail server (`FUSHINBAN_MAX_ALERTS`).
 
 ## Slow checks
 
 A check is late when the last one is older than its interval. Then:
 
-1. compare `shinken_checks_running` with the [limits of the Pollers](#checks-run-at-the-same-time). If it reaches one of them, add Pollers, or raise `--max-plugins`;
+1. compare `fushinban_checks_running` with the [limits of the Pollers](#checks-run-at-the-same-time). If it reaches one of them, add Pollers, or raise `--max-plugins`;
 2. replace the external plugins with [built-in checks](./checks.md);
 3. check the processor of the Pollers, and add one if it is full;
-4. look at `shinken_ingest_lag_seconds`. If it grows, the database is too slow: that is usually its disk.
+4. look at `fushinban_ingest_lag_seconds`. If it grows, the database is too slow: that is usually its disk.

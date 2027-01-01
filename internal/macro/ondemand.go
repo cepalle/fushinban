@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // expandOnDemand expands $PREFIX:target$: the macro $PREFIX$ of the object that target names. The

@@ -5,7 +5,7 @@ package fsm
 import (
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func (ctx EvalContext) depHostState(h *domain.HostStatus) domain.HostState {

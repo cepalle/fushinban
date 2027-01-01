@@ -1,6 +1,6 @@
 # Configurer
 
-Shinken-Go lit les fichiers `.cfg` de Nagios et de Shinken. Si vous les connaissez, seules [la validation](#valider-avant-dappliquer) et [l'édition en direct](#modifier-un-système-en-marche) sont nouvelles.
+Fushinban lit les fichiers `.cfg` de Nagios et de Shinken. Si vous les connaissez, seules [la validation](#valider-avant-dappliquer) et [l'édition en direct](#modifier-un-système-en-marche) sont nouvelles.
 
 Les exemples ci-dessous sont des extraits : les commandes, plages horaires et contacts qu'ils citent doivent exister dans votre configuration.
 
@@ -20,7 +20,7 @@ cfg_file=services.cfg
 cfg_dir=packs
 ```
 
-Gardez `cfg_dir=packs` : c'est là que s'installent les [packs de surveillance](./extend.md#packs-de-surveillance). Ne touchez pas au dossier `.shinken`, et tenez-le hors du gestionnaire de versions : il appartient à Shinken-Go.
+Gardez `cfg_dir=packs` : c'est là que s'installent les [packs de surveillance](./extend.md#packs-de-surveillance). Ne touchez pas au dossier `.fushinban`, et tenez-le hors du gestionnaire de versions : il appartient à Fushinban.
 
 ## Hôtes, services et modèles
 
@@ -87,13 +87,13 @@ Les hôtes ainsi liés sont surveillés par le même Scheduler. Voyez la [volum�
 
 ## Services métier
 
-`bp_rule` calcule un état à partir d'autres, avec `&` (et), `|` (ou), `!` (non), `N of:` et des motifs :
+`check_command bp_rule!...` calcule un état à partir d'autres, avec `&` (et), `|` (ou), `!` (non), `N of:` et des motifs :
 
 ```cfg
 define service {
     host_name           business-services
     service_description Online shop
-    bp_rule             (web-01,HTTP | web-02,HTTP) & db-primary,PostgreSQL
+    check_command       bp_rule!(web-01,HTTP | web-02,HTTP) & db-primary,PostgreSQL
     business_impact     5
     check_interval      15s
 }
@@ -116,7 +116,7 @@ Une règle peut aussi être donnée à un hôte, qui est alors DOWN quand la rè
 define service {
     host_name                         business-services
     service_description               Web farm
-    bp_rule                           -1 of: g:web-servers,HTTP
+    check_command                     bp_rule!-1 of: g:web-servers,HTTP
     business_rule_smart_notifications 1
     business_rule_output_template     $STATUS$: $($FULLNAME$ is $SHORTSTATUS$ )$
 }
@@ -283,9 +283,9 @@ define resultmodulation {
 }
 
 define businessimpactmodulation {
-    businessimpactmodulation_name daytime-critical
-    business_impact               5
-    modulation_period             workhours
+    business_impact_modulation_name  daytime-critical
+    business_impact                  5
+    modulation_period                workhours
 }
 
 define macromodulation {
@@ -296,7 +296,7 @@ define macromodulation {
 }
 ```
 
-Attachez-les à un hôte ou à un service avec `check_modulations`, `result_modulations`, `business_impact_modulations` et `macro_modulations`.
+Attachez-les à un hôte ou à un service avec `checkmodulations`, `resultmodulations`, `business_impact_modulations` et `macromodulations`.
 
 ## Liens et notes pour les opérateurs
 
@@ -305,8 +305,8 @@ Attachez-les à un hôte ou à un service avec `check_modulations`, `result_modu
 ## Valider avant d'appliquer
 
 ```bash
-shinken check-config --config-dir /etc/shinken
-shinken check-config -s --config-dir /etc/shinken
+fushinban check-config --config-dir /etc/fushinban
+fushinban check-config -s --config-dir /etc/fushinban
 ```
 
 La commande ne fait que lire les fichiers. Elle se termine par `Configuration OK — zero errors.` et le code de sortie `0`, ou liste les erreurs. Lisez aussi ses avertissements : ils citent les directives sans effet, et les groupes trop gros pour un seul Scheduler. `-s` ajoute le nombre de contrôles par minute, qui aide à [dimensionner votre installation](./scaling.md#dimensionner-votre-installation).
@@ -327,4 +327,4 @@ La commande ne fait que lire les fichiers. Elle se termine par `Configuration OK
 
 Un fichier invalide est refusé avec le code `422`, et un fichier changé par quelqu'un d'autre avec `409` ou `412`. Rien n'est écrit dans ces deux cas.
 
-Les fichiers changés sur le disque et dans la Console web sont fusionnés au démarrage. Si le même fichier a changé des deux côtés, la version de la Console web l'emporte et l'autre est gardée dans `.shinken/backup` (les 20 dernières).
+Les fichiers changés sur le disque et dans la Console web sont fusionnés au démarrage. Si le même fichier a changé des deux côtés, la version de la Console web l'emporte et l'autre est gardée dans `.fushinban/backup` (les 20 dernières).

@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/bprule"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // serviceBlockTemplate holds block-invariant directives parsed once per service
@@ -22,13 +22,11 @@ import (
 type serviceBlockTemplate struct {
 	rawDesc            string
 	rawCheckCmd        string
-	rawBPRule          string
 	rawDisplayName     string
 	rawEventHandler    string
 	rawNotes           string
 	rawNotesURL        string
 	rawActionURL       string
-	blockRealm         string
 	hasExplicitBI      bool
 	explicitBI         int
 	baseCustomVars     map[string]string
@@ -72,8 +70,6 @@ type serviceBlockTemplate struct {
 	triggers           []string
 	iconImage          string
 	iconImageAlt       string
-	statusMapImage     string
-	coords2D           string
 	pollerTag          string
 	reactionnerTag     string
 	obsessOver         bool
@@ -118,7 +114,7 @@ func (b *objectBuilder) buildServices() {
 }
 
 // synthesizeSLAServices creates a passive "SLA" (or "SLA: <service>") service
-// for every host/service declaring sla_target > 0, inheriting contacts,
+// for every host/service declaring fushinban_sla_target > 0, inheriting contacts,
 // notification period, impact, and realm so SLA breach alerts pass through the
 // Scheduler's normal notification & at-most-once outbox pipeline.
 func (b *objectBuilder) synthesizeSLAServices() {
@@ -128,19 +124,19 @@ func (b *objectBuilder) synthesizeSLAServices() {
 			return
 		}
 		custom := map[string]string{
-			"_SLA_MANAGED":      "1",
-			"_SLA_SUBJECT_TYPE": subjectType,
-			"_SLA_SUBJECT_DESC": subjectDesc,
-			"_SLA_TARGET":       fmt.Sprintf("%.4g", target),
+			VarSLAManaged:                 "1",
+			"_FUSHINBAN_SLA_SUBJECT_TYPE": subjectType,
+			"_FUSHINBAN_SLA_SUBJECT_DESC": subjectDesc,
+			"_FUSHINBAN_SLA_TARGET":       fmt.Sprintf("%.4g", target),
 		}
 		if warnMargin > 0 {
-			custom["_SLA_WARNING_MARGIN"] = fmt.Sprintf("%.4g", warnMargin)
+			custom["_FUSHINBAN_SLA_WARNING_MARGIN"] = fmt.Sprintf("%.4g", warnMargin)
 		}
 		if window != "" {
-			custom["_SLA_WINDOW"] = window
+			custom["_FUSHINBAN_SLA_WINDOW"] = window
 		}
 		if period != "" {
-			custom["_SLA_PERIOD"] = period
+			custom["_FUSHINBAN_SLA_PERIOD"] = period
 		}
 		b.cfg.Services[key] = domain.Service{
 			HostName:             hostName,
@@ -172,7 +168,7 @@ func (b *objectBuilder) synthesizeSLAServices() {
 	}
 	existingSvcs := make([]domain.Service, 0, len(b.cfg.Services))
 	for _, s := range b.cfg.Services {
-		if s.SLATarget > 0 && s.CustomVars["_SLA_MANAGED"] != "1" {
+		if s.SLATarget > 0 && s.CustomVars[VarSLAManaged] != "1" {
 			existingSvcs = append(existingSvcs, s)
 		}
 	}
@@ -347,20 +343,18 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 	return serviceBlockTemplate{
 		rawDesc:            rawDesc,
 		rawCheckCmd:        getStr(blk, "check_command"),
-		rawBPRule:          getStr(blk, "bp_rule"),
 		rawDisplayName:     getStr(blk, "display_name"),
 		rawEventHandler:    getStr(blk, "event_handler"),
 		rawNotes:           getStr(blk, "notes"),
 		rawNotesURL:        getStr(blk, "notes_url"),
 		rawActionURL:       getStr(blk, "action_url"),
-		blockRealm:         getStr(blk, "realm"),
 		hasExplicitBI:      hasExplicitBI,
 		explicitBI:         parseIntDirAny(blk, []string{"business_impact", "criticity"}, 0, svcErr),
 		importance:         parseIntDirAny(blk, []string{"importance", "hourly_value"}, 0, svcErr),
-		slaTarget:          parseFloatDir(blk, "sla_target", 0, svcErr),
-		slaWarningMargin:   parseFloatDir(blk, "sla_warning_margin", 0, svcErr),
-		slaWindow:          strings.TrimSpace(getStr(blk, "sla_window")),
-		slaPeriod:          strings.TrimSpace(getStr(blk, "sla_period")),
+		slaTarget:          parseFloatDir(blk, "fushinban_sla_target", 0, svcErr),
+		slaWarningMargin:   parseFloatDir(blk, "fushinban_sla_warning_margin", 0, svcErr),
+		slaWindow:          strings.TrimSpace(getStr(blk, "fushinban_sla_window")),
+		slaPeriod:          strings.TrimSpace(getStr(blk, "fushinban_sla_period")),
 		baseCustomVars:     getCustomVars(blk),
 		parents:            getList(blk, "parents"),
 		svcGroups:          mergeUniqueLists(getList(blk, "servicegroups"), getList(blk, "service_groups")),
@@ -368,7 +362,7 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		checkInterval:      parseDurationDirAny(blk, []string{"check_interval", "normal_check_interval"}, 60*time.Second, b.intervalUnit, svcErr),
 		retryInterval:      parseDurationDirAny(blk, []string{"retry_interval", "retry_check_interval"}, 15*time.Second, b.intervalUnit, svcErr),
 		maxAttempts:        parseIntDir(blk, "max_check_attempts", 3, svcErr),
-		checkTimeout:       parseDurationSecDir(blk, "check_timeout", 10*time.Second, svcErr),
+		checkTimeout:       parseDurationSecDir(blk, "fushinban_check_timeout", 10*time.Second, svcErr),
 		checkFreshness:     getBool(blk, "check_freshness", false, svcErr),
 		freshnessThreshold: parseDurationSecDir(blk, "freshness_threshold", 0, svcErr),
 		activeEnabled:      getBool(blk, "active_checks_enabled", true, svcErr),
@@ -381,27 +375,25 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		notifOptions:       defaultSlice(getList(blk, "notification_options"), []string{"w", "c", "u", "r"}),
 		firstNotifDelay:    parseDurationDirAny(blk, []string{"first_notification_delay"}, 0, b.intervalUnit, svcErr),
 		blockContacts:      getList(blk, "contacts"),
-		blockContactGroups: mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups")),
+		blockContactGroups: getList(blk, "contact_groups"),
 		flapEnabled:        getBool(blk, "flap_detection_enabled", true, svcErr),
 		flapOptions:        getList(blk, "flap_detection_options"),
-		stalkingOptions:    mergeUniqueLists(getList(blk, "stalking_options"), getList(blk, "stalk_on")),
+		stalkingOptions:    getList(blk, "stalking_options"),
 		initialState:       strings.ToLower(getStr(blk, "initial_state")),
 		lowFlap:            parseFloatDir(blk, "low_flap_threshold", b.flap.serviceLow, svcErr),
 		highFlap:           parseFloatDir(blk, "high_flap_threshold", b.flap.serviceHigh, svcErr),
 		hasEHFlag:          blk.Directives["event_handler_enabled"].Value != "",
 		ehFlagVal:          getBool(blk, "event_handler_enabled", true, svcErr),
-		checkMods:          getAnyList(blk, "check_modulations", "checkmodulations"),
-		resultMods:         getAnyList(blk, "result_modulations", "resultmodulations"),
-		biMods:             mergeUniqueLists(getList(blk, "business_impact_modulations"), getList(blk, "criticity_modulations")),
-		macroMods:          getAnyList(blk, "macro_modulations", "macromodulations"),
-		triggers:           getList(blk, "triggers"),
+		checkMods:          getList(blk, "checkmodulations"),
+		resultMods:         getList(blk, "resultmodulations"),
+		biMods:             getList(blk, "business_impact_modulations"),
+		macroMods:          getList(blk, "macromodulations"),
+		triggers:           getList(blk, "fushinban_triggers"),
 		iconImage:          getStr(blk, "icon_image"),
 		iconImageAlt:       getStr(blk, "icon_image_alt"),
-		statusMapImage:     getStr(blk, "statusmap_image"),
-		coords2D:           getStr(blk, "2d_coords"),
 		pollerTag:          getStr(blk, "poller_tag"),
 		reactionnerTag:     getStr(blk, "reactionner_tag"),
-		obsessOver:         getBool(blk, "obsess_over_service", getBool(blk, "obsess_over", true, svcErr), svcErr),
+		obsessOver:         getBool(blk, "obsess_over_service", true, svcErr),
 		processPerfData:    processPerfData(blk, svcErr),
 		retainStatusInfo:   getBoolPtr(blk, "retain_status_information", svcErr),
 		retainNonStatus:    getBoolPtr(blk, "retain_nonstatus_information", svcErr),
@@ -411,7 +403,7 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		ignoresHost:        !getBool(blk, "host_dependency_enabled", true, svcErr),
 		mergeHostContacts:  getBool(blk, "merge_host_contacts", false, svcErr),
 		refusesContacts:    blk.refusesContacts,
-		hasCheckTimeout:    getStr(blk, "check_timeout") != "",
+		hasCheckTimeout:    getStr(blk, "fushinban_check_timeout") != "",
 		options:            b.objectOptions(blk, []string{"w", "c", "u"}, svcErr),
 	}
 }
@@ -431,8 +423,7 @@ func (b *objectBuilder) materializeServiceInstance(
 	b.serviceOrigins[key] = &serviceOrigin{blk: blk, order: definitionOrder(blk)}
 
 	checkCmd := applyDuplicateVars(tpl.rawCheckCmd, inst)
-	bpRuleExpr := applyDuplicateVars(tpl.rawBPRule, inst)
-	checkCmd, bpRuleExpr = splitRuleCommand(checkCmd, bpRuleExpr)
+	checkCmd, bpRuleExpr := splitRuleCommand(checkCmd)
 
 	eventHandler := applyDuplicateVars(tpl.rawEventHandler, inst)
 	ehEnabled := eventHandler != ""
@@ -485,7 +476,6 @@ func (b *objectBuilder) materializeServiceInstance(
 		HighFlapThreshold:          tpl.highFlap,
 		BusinessImpact:             domain.BusinessImpact(tpl.explicitBI).Clamp(),
 		Importance:                 tpl.importance,
-		Realm:                      tpl.blockRealm,
 		SLATarget:                  tpl.slaTarget,
 		SLAWarningMargin:           tpl.slaWarningMargin,
 		SLAWindow:                  tpl.slaWindow,
@@ -502,8 +492,6 @@ func (b *objectBuilder) materializeServiceInstance(
 		ActionURL:                  applyDuplicateVars(tpl.rawActionURL, inst),
 		IconImage:                  tpl.iconImage,
 		IconImageAlt:               tpl.iconImageAlt,
-		StatusMapImage:             tpl.statusMapImage,
-		Coords2D:                   tpl.coords2D,
 		PollerTag:                  tpl.pollerTag,
 		ReactionnerTag:             tpl.reactionnerTag,
 		ObsessOver:                 tpl.obsessOver,
@@ -564,9 +552,7 @@ func (b *objectBuilder) materializeServiceInstance(
 // inheritFromHost gives a service what it leaves to its host. Nagios does it for contacts and
 // notifications, Shinken for the rest too.
 func (b *objectBuilder) inheritFromHost(svc *domain.Service, tpl *serviceBlockTemplate, host *domain.Host) {
-	if svc.Realm == "" {
-		svc.Realm = host.Realm
-	}
+	svc.Realm = host.Realm
 	if !tpl.hasExplicitBI {
 		svc.BusinessImpact = host.BusinessImpact
 	}
@@ -871,6 +857,9 @@ func (idx *hostTargetIndex) hostsUsing(raw string) ([]string, error) {
 // expandTargets returns the hosts that host_name and hostgroup_name stand for, whether they are
 // lists or expressions.
 func (b *objectBuilder) expandTargets(obj string, blk *RawBlock) []string {
+	if strings.HasSuffix(blk.Type, "extinfo") {
+		return b.expandHosts(obj, blk, "host_name", "hostgroup_name")
+	}
 	return b.expandHosts(obj, blk, "host_name", "hostgroup_name", "hostgroups")
 }
 

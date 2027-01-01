@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // leaseFollowUps takes everything there is to run: each batch has one command an object.

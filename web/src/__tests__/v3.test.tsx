@@ -122,8 +122,7 @@ describe('LoginPage OIDC SSO', () => {
     expect(loginSpy).toHaveBeenCalledWith('admin', 's3cr3t-pass');
     expect(onLogin).toHaveBeenCalledWith(adminUser);
     expect(getSessionUser()?.username).toBe('admin');
-    expect(localStorage.getItem('shinken_token')).toBeNull();
-    expect(localStorage.getItem('shinken_user')).toBeNull();
+    expect(Object.keys(localStorage).filter((key) => /token|user/i.test(key))).toEqual([]);
   });
 
   it('displays OIDC callback errors from URL query params and redirects back to deep link after login', async () => {
@@ -159,7 +158,7 @@ describe('LoginPage OIDC SSO', () => {
       );
       ssoLink.addEventListener('click', (ev) => ev.preventDefault(), { once: true });
       fireEvent.click(ssoLink);
-      expect(window.sessionStorage.getItem('shinken_oidc_return_to')).toBe(
+      expect(window.sessionStorage.getItem('fushinban_oidc_return_to')).toBe(
         '/hosts/web-01?tab=metrics',
       );
     });
@@ -170,7 +169,7 @@ describe('LoginPage OIDC SSO', () => {
     await waitFor(() => {
       expect(screen.getByText('Deep-linked host view')).toBeInTheDocument();
     });
-    expect(window.sessionStorage.getItem('shinken_oidc_return_to')).toBeNull();
+    expect(window.sessionStorage.getItem('fushinban_oidc_return_to')).toBeNull();
   });
 
   it('rejects plain http external OIDC login URLs while permitting https URLs', async () => {
@@ -211,7 +210,7 @@ describe('PacksPage (Monitoring Packs)', () => {
       tags: ['http', 'tls', 'trigger'],
       files: {
         'commands.cfg': 'define command {\n  command_name check_http_pack\n}',
-        'triggers.cfg': 'define trigger {\n  trigger_name http_slow\n}',
+        'triggers.cfg': 'define fushinban_trigger {\n  trigger_name http_slow\n}',
       },
       installed: false,
     },
@@ -424,11 +423,11 @@ describe('OperationsPage (Contact Downtimes, Raw Pipe, Retention)', () => {
 describe('ConfigPage v3 (File Editor, Revisions, Notification Ways & Triggers)', () => {
   const v3Config: ConfigObjectsResponse = {
     hash: 'sha256-v3',
-    source: '/etc/shinken',
+    source: '/etc/fushinban',
     loaded_at: '2026-12-28T12:00:00Z',
     counts: { hosts: 1, services: 1, commands: 1, contacts: 1, time_periods: 1, realms: 1 },
     hosts: [{ name: 'web-01', address: '10.0.1.11', realm: 'Europe', business_impact: 3 }],
-    contacts: [{ name: 'oncall-sre', email: 'oncall@shinken.local', notification_ways: ['pager-critical-24x7'] }],
+    contacts: [{ name: 'oncall-sre', email: 'oncall@fushinban.local', notification_ways: ['pager-critical-24x7'] }],
     notification_ways: [
       {
         name: 'pager-critical-24x7',

@@ -10,9 +10,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/bprule"
+	"github.com/cepalle/fushinban/internal/catalog"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func (s *Server) handleBPRulePreview(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +67,7 @@ func (s *Server) handleBPRulePreview(w http.ResponseWriter, r *http.Request) {
     use                     generic-service
     host_name               %s
     service_description     %s
-    bp_rule                 %s
+    check_command           bp_rule!%s
     business_impact         %d
     check_interval          %d
 }

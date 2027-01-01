@@ -9,7 +9,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // queuedAlert is an alert (or event handler run) on its way to a Reactionner.

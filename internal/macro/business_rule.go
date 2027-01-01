@@ -5,7 +5,7 @@ package macro
 import (
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // ResolveBusinessRule replaces the macros of the rule of a host, or of a service when it is not

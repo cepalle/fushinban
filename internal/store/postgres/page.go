@@ -8,7 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/cepalle/shinken-go/internal/outputcodec"
+	"github.com/cepalle/fushinban/internal/outputcodec"
 )
 
 type rowQuerier interface {

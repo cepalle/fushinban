@@ -27,12 +27,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/memlimit"
 )
 
 const (
-	TokenHeader       = "X-Shinken-Token" // #nosec G101 -- HTTP header name constant, not a credential
+	TokenHeader       = "X-Fushinban-Token" // #nosec G101 -- HTTP header name constant, not a credential
 	RequestIDHeader   = "X-Request-ID"
 	TraceparentHeader = "traceparent"
 
@@ -53,11 +53,11 @@ func LargeBodyLimit() int64 { return memlimit.Scale[int64](128 << 20) }
 type rpcCtxKey string
 
 const (
-	rpcVerifiedRoleKey           rpcCtxKey = "shinken_rpc_verified_role"
-	rpcProtectedRolesKey         rpcCtxKey = "shinken_rpc_protected_roles"
-	rpcRequestIDKey              rpcCtxKey = "shinken_rpc_request_id"
-	rpcTraceparentKey            rpcCtxKey = "shinken_rpc_traceparent"
-	rpcProtocolVersionCheckedKey rpcCtxKey = "shinken_rpc_proto_checked"
+	rpcVerifiedRoleKey           rpcCtxKey = "fushinban_rpc_verified_role"
+	rpcProtectedRolesKey         rpcCtxKey = "fushinban_rpc_protected_roles"
+	rpcRequestIDKey              rpcCtxKey = "fushinban_rpc_request_id"
+	rpcTraceparentKey            rpcCtxKey = "fushinban_rpc_traceparent"
+	rpcProtocolVersionCheckedKey rpcCtxKey = "fushinban_rpc_proto_checked"
 )
 
 var (
@@ -82,7 +82,7 @@ var (
 )
 
 // ParseRoleTokens parses comma-separated per-role RPC bearer tokens in the form
-// "arbiter=tok1,scheduler=tok2,..." for the 6 canonical Shinken daemon roles.
+// "arbiter=tok1,scheduler=tok2,..." for the 6 canonical Fushinban daemon roles.
 // Empty/whitespace-only input returns (nil, nil).
 func ParseRoleTokens(raw string) (map[string]string, error) {
 	if strings.TrimSpace(raw) == "" {
@@ -147,7 +147,7 @@ func warnSharedTokenSelfAssertedOnce() {
 	}
 	sharedTokenRoleWarned = true
 	sharedTokenRoleWarnMu.Unlock()
-	slog.Warn("rpc auth uses a single shared token without mTLS or per-role tokens; X-Shinken-Role is self-asserted — configure SHINKEN_RPC_ROLE_TOKENS (--rpc-role-tokens) or mTLS for production")
+	slog.Warn("rpc auth uses a single shared token without mTLS or per-role tokens; X-Fushinban-Role is self-asserted — configure FUSHINBAN_RPC_ROLE_TOKENS (--rpc-role-tokens) or mTLS for production")
 }
 
 // HealthHandler serves an unauthenticated HTTP liveness probe (GET /healthz).
@@ -355,7 +355,7 @@ func isSupportedProtocolVersion(raw string) bool {
 }
 
 // ProtocolVersionMiddleware rejects requests carrying an unsupported
-// X-Shinken-RPC-Version major version with HTTP 400. Empty headers are accepted.
+// X-Fushinban-RPC-Version major version with HTTP 400. Empty headers are accepted.
 // A context flag prevents redundant validation when chained behind RequestIDMiddleware.
 func ProtocolVersionMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -373,7 +373,7 @@ func ProtocolVersionMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// RequestIDMiddleware validates X-Shinken-RPC-Version, extracts or generates
+// RequestIDMiddleware validates X-Fushinban-RPC-Version, extracts or generates
 // X-Request-ID, echoes it on the response, and propagates both X-Request-ID
 // and traceparent in request context.
 func RequestIDMiddleware(next http.Handler) http.Handler {
@@ -433,7 +433,7 @@ func FormatBaseURLWithScheme(scheme, address string, port int) string {
 }
 
 func envAllowInsecureRPC() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("SHINKEN_ALLOW_INSECURE_RPC")))
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("FUSHINBAN_ALLOW_INSECURE_RPC")))
 	return v == "1" || v == "true" || v == "yes"
 }
 
@@ -465,10 +465,10 @@ func verifiedLeafCert(r *http.Request) *x509.Certificate {
 	return r.TLS.VerifiedChains[0][0]
 }
 
-// AuthMiddleware enforces X-Shinken-Token when token is non-empty, while always
+// AuthMiddleware enforces X-Fushinban-Token when token is non-empty, while always
 // allowing verified mTLS peers when token is empty. When token is empty and no
 // verified mTLS client certificate is present, requests from non-loopback peers
-// are rejected (fail-closed) unless SHINKEN_ALLOW_INSECURE_RPC=true is set.
+// are rejected (fail-closed) unless FUSHINBAN_ALLOW_INSECURE_RPC=true is set.
 func AuthMiddleware(token string, next http.Handler) http.Handler {
 	if token != "" {
 		return AuthMiddlewareWithOptions(token, AuthOptions{}, next)
@@ -496,10 +496,10 @@ func AuthMiddleware(token string, next http.Handler) http.Handler {
 //
 // When no authentication mode is configured (empty token, no role tokens,
 // RequireMTLS false, AllowInsecure false, and AllowLoopback false), it defaults
-// to AllowLoopback (plus AllowInsecure when SHINKEN_ALLOW_INSECURE_RPC is truthy).
+// to AllowLoopback (plus AllowInsecure when FUSHINBAN_ALLOW_INSECURE_RPC is truthy).
 // Whenever authentication is active (shared token, role tokens, mTLS, or
 // opts.AllowedRoles) and allowedRoles is non-empty, role ACLs fail closed even
-// when X-Shinken-Role is omitted.
+// when X-Fushinban-Role is omitted.
 func DaemonAuthMiddleware(token string, opts AuthOptions, allowedRoles ...string) func(http.Handler) http.Handler {
 	effOpts := opts
 	effOpts.AllowedRoles = slices.Clone(opts.AllowedRoles)
@@ -548,7 +548,7 @@ func RequireAuth(token string, next http.Handler) http.Handler {
 //   - If a verified mTLS client certificate chain is present:
 //   - When no shared or per-role tokens are configured, the peer is
 //     authenticated by mTLS alone.
-//   - When opts.RequireMTLS is true and X-Shinken-Token is absent, the peer
+//   - When opts.RequireMTLS is true and X-Fushinban-Token is absent, the peer
 //     is authenticated by mTLS alone (a supplied token is still validated and
 //     rejected with 401 if invalid).
 //   - When neither shared nor per-role tokens are configured and no verified
@@ -558,9 +558,9 @@ func RequireAuth(token string, next http.Handler) http.Handler {
 // Role binding precedence (enforced by RoleAuthMiddleware):
 //  1. Verified mTLS client certificate role (SAN URI spiffe://.../role/<r> or
 //     role:<r>, then OU, CN, SAN DNSNames matching role:<r> or a canonical
-//     daemon role / shinken-<role>) — never overridable by header or token.
+//     daemon role / fushinban-<role>) — never overridable by header or token.
 //  2. Verified per-role token role bound by this middleware.
-//  3. X-Shinken-Role header (only when the verified mTLS cert carries no role
+//  3. X-Fushinban-Role header (only when the verified mTLS cert carries no role
 //     or when authenticated with a shared token without mTLS).
 func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler) http.Handler {
 	handler := next
@@ -686,9 +686,9 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 // Role resolution precedence:
 //  1. Verified mTLS client certificate role (SAN URI spiffe://.../role/<r> or
 //     role:<r>, then OU, CN, SAN DNSNames matching role:<r> or a canonical
-//     daemon role / shinken-<role>) — never overridable by header or token.
+//     daemon role / fushinban-<role>) — never overridable by header or token.
 //  2. Verified per-role token role stored by AuthMiddlewareWithOptions.
-//  3. X-Shinken-Role header (for mTLS peers whose cert carries no role, or
+//  3. X-Fushinban-Role header (for mTLS peers whose cert carries no role, or
 //     shared-token deployments without mTLS).
 func RoleAuthMiddleware(allowedRoles ...string) func(http.Handler) http.Handler {
 	allowed := make(map[string]bool, len(allowedRoles))
@@ -719,7 +719,7 @@ func isCallerRoleAllowed(r *http.Request, allowed map[string]bool) bool {
 	if vr, ok := r.Context().Value(rpcVerifiedRoleKey).(verifiedRole); ok && vr.name != "" {
 		normVR := strings.ToLower(strings.TrimSpace(vr.name))
 		// If authenticated via a per-role token and the caller explicitly claims a
-		// different role in X-Shinken-Role, reject the spoofing attempt.
+		// different role in X-Fushinban-Role, reject the spoofing attempt.
 		if vr.fromRoleToken && hdrRole != "" && hdrRole != normVR {
 			return false
 		}
@@ -739,7 +739,7 @@ func isCallerRoleAllowed(r *http.Request, allowed map[string]bool) bool {
 		}
 	}
 
-	// 3. Explicit X-Shinken-Role header (role-less mTLS cert or shared-token without mTLS).
+	// 3. Explicit X-Fushinban-Role header (role-less mTLS cert or shared-token without mTLS).
 	// When per-role tokens are configured, refuse header-only role claims for any
 	// role governed by RoleTokens so a shared fallback token cannot spoof that role.
 	if hdrRole != "" {
@@ -810,7 +810,7 @@ func extractRoleFromName(candidate string) (string, bool) {
 	if after, ok := strings.CutPrefix(c, "role:"); ok {
 		return strings.TrimSpace(after), true
 	}
-	trimmed := strings.TrimPrefix(c, "shinken-")
+	trimmed := strings.TrimPrefix(c, "fushinban-")
 	for _, role := range knownDaemonRoles {
 		if matchesRoleToken(trimmed, role) {
 			return role, false
@@ -828,7 +828,7 @@ func matchesRoleToken(candidate, role string) bool {
 // matchesAllowedRole requires exact matching for URI roles ("spiffe://.../role/<r>")
 // and "role:<r>" identities so values like "role:arbiter-readonly" never match
 // "arbiter" by prefix. Instance suffixes ("-"/"." ) are allowed only for bare
-// CN/DNS hostnames such as "scheduler-1" or "shinken-scheduler-1".
+// CN/DNS hostnames such as "scheduler-1" or "fushinban-scheduler-1".
 func matchesAllowedRole(candidate string, allowed map[string]bool) bool {
 	c := strings.ToLower(strings.TrimSpace(candidate))
 	if c == "" {
@@ -849,7 +849,7 @@ func matchesAllowedRole(candidate string, allowed map[string]bool) bool {
 	if allowed[c] {
 		return true
 	}
-	trimmed := strings.TrimPrefix(c, "shinken-")
+	trimmed := strings.TrimPrefix(c, "fushinban-")
 	for role := range allowed {
 		if matchesRoleToken(c, role) || matchesRoleToken(trimmed, role) {
 			return true

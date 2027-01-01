@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/plugins"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/plugins"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 const (
@@ -77,7 +77,7 @@ func startTrapReceiver(t *testing.T, allowed []netip.Prefix, decide func(n int64
 	}
 	req := httptest.NewRequest(http.MethodPost, "/rpc/config", bytes.NewReader(push))
 	req.Header.Set("Authorization", "Bearer tok")
-	req.Header.Set("X-Shinken-Role", "arbiter")
+	req.Header.Set("X-Fushinban-Role", "arbiter")
 	rec := httptest.NewRecorder()
 	d.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

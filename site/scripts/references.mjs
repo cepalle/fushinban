@@ -10,15 +10,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const SKILLS_DIR = path.join(ROOT, '.agents', 'plugins', 'shinken-go', 'skills');
-const PAGES_URL = 'https://cepalle.github.io/shinken-go/';
+const SKILLS_DIR = path.join(ROOT, '.agents', 'plugins', 'fushinban', 'skills');
+const PAGES_URL = 'https://cepalle.github.io/fushinban/';
 
 const REFERENCES = {
-  'shinken-configure': ['configuration'],
-  'shinken-customize': ['checks', 'extend'],
-  'shinken-deploy-security': ['install', 'security', 'reference'],
-  'shinken-ha-operations': ['high-availability', 'scaling', 'storage', 'integrations'],
-  'shinken-migrate-legacy': ['migration', 'compatibility'],
+  'fushinban-configure': ['configuration'],
+  'fushinban-customize': ['checks', 'extend'],
+  'fushinban-deploy-security': ['install', 'security', 'reference'],
+  'fushinban-ha-operations': ['high-availability', 'scaling', 'storage', 'integrations'],
+  'fushinban-migrate-legacy': ['migration', 'compatibility'],
 };
 
 const read = (file) => fs.readFileSync(file, 'utf8').replaceAll('\r\n', '\n');

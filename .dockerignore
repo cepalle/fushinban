@@ -10,7 +10,7 @@ site/
 .agents/
 deploy/
 api/
-**/.shinken/
+**/.fushinban/
 *.exe
 *.test.exe
 *.test
