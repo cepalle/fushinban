@@ -6852,6 +6852,9 @@ components:
           type: boolean
         filters:
           type: object
+          description: >-
+            Query parameters of the page the view opens, by name. In a `list` view, `list` says which
+            list: `hosts`, `problems` or `services` (the default).
           additionalProperties: true
         layout:
           type: object
@@ -6902,6 +6905,9 @@ components:
           type: boolean
         filters:
           type: object
+          description: >-
+            Query parameters of the page the view opens, by name. In a `list` view, `list` says which
+            list: `hosts`, `problems` or `services` (the default).
           additionalProperties: true
         layout:
           type: object
@@ -6944,6 +6950,9 @@ components:
           type: boolean
         filters:
           type: object
+          description: >-
+            Query parameters of the page the view opens, by name. In a `list` view, `list` says which
+            list: `hosts`, `problems` or `services` (the default).
           additionalProperties: true
         layout:
           type: object

@@ -2949,6 +2949,7 @@ export interface components {
             /** @enum {string} */
             share_access?: "view" | "edit";
             default_for_team?: boolean;
+            /** @description Query parameters of the page the view opens, by name. In a `list` view, `list` says which list: `hosts`, `problems` or `services` (the default). */
             filters: {
                 [key: string]: unknown;
             };
@@ -2973,6 +2974,7 @@ export interface components {
             /** @enum {string} */
             share_access?: "view" | "edit";
             default_for_team?: boolean;
+            /** @description Query parameters of the page the view opens, by name. In a `list` view, `list` says which list: `hosts`, `problems` or `services` (the default). */
             filters?: {
                 [key: string]: unknown;
             };
@@ -2993,6 +2995,7 @@ export interface components {
             /** @enum {string} */
             share_access?: "view" | "edit";
             default_for_team?: boolean;
+            /** @description Query parameters of the page the view opens, by name. In a `list` view, `list` says which list: `hosts`, `problems` or `services` (the default). */
             filters?: {
                 [key: string]: unknown;
             };

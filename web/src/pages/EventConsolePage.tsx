@@ -10,6 +10,7 @@ import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuthUser } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { SavedFiltersMenu } from '../components/SavedFiltersMenu';
 import { ObjectFlagPills, StateBadge } from '../components/StateBadge';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { Timestamp } from '../components/Timestamp';
@@ -153,14 +154,17 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
             notifications.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void query.refetch()}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-        >
-          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-          Refresh
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <SavedFiltersMenu page="events" user={user} />
+          <button
+            type="button"
+            onClick={() => void query.refetch()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            Refresh
+          </button>
+        </div>
       </div>
 
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />

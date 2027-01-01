@@ -8,6 +8,7 @@ import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-rou
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ApiError, api } from '../api/client';
 import type { AuthUser, HostStatus, OverviewStats, SaveConfigFileResponse } from '../api/types';
+import { enterpriseApi, type SavedView } from '../api/enterprise';
 import { CommandModal } from '../components/CommandModals';
 import { ConfigFileEditor } from '../components/ConfigFileEditor';
 import { keepConfigDraft } from '../components/config/configDraftMemory';
@@ -16,6 +17,7 @@ import { FilterCombobox } from '../components/FilterCombobox';
 import { Layout } from '../components/Layout';
 import { ModalDialog } from '../components/ModalDialog';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { SavedFiltersMenu } from '../components/SavedFiltersMenu';
 import { WallModeButton } from '../components/WallModeButton';
 import { HistoryPage } from '../pages/HistoryPage';
 import { HostDetailPage } from '../pages/HostDetailPage';
@@ -393,6 +395,91 @@ describe('Lists as cards', () => {
     expect(screen.getByLabelText('Select host alpha')).toBeChecked();
     fireEvent.change(screen.getByLabelText('Sort by'), { target: { value: 'state' } });
     await waitFor(() => expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ sort: 'state' })));
+  });
+});
+
+describe('SavedFiltersMenu', () => {
+  const saved: SavedView = {
+    id: 'v1',
+    name: 'Down in Europe',
+    kind: 'list',
+    owner: 'admin',
+    shared: false,
+    filters: { list: 'hosts', state: 'DOWN', realm: 'Europe' },
+    layout: {},
+    created_at: '2027-01-01T00:00:00Z',
+    updated_at: '2027-01-01T00:00:00Z',
+  };
+
+  function renderMenu(path: string, user: AuthUser = admin) {
+    renderAt(
+      <>
+        <SavedFiltersMenu page="hosts" user={user} />
+        <Where />
+      </>,
+      path,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Saved filters' }));
+  }
+
+  it('saves the filters of the address, private unless shared', async () => {
+    vi.spyOn(enterpriseApi, 'listViews').mockResolvedValue([]);
+    const create = vi.spyOn(enterpriseApi, 'createView').mockResolvedValue(saved);
+    renderMenu('/hosts?state=DOWN&sort=name');
+    fireEvent.change(await screen.findByLabelText('Name for the current filters'), {
+      target: { value: ' Night shift ' },
+    });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith({
+        name: 'Night shift',
+        kind: 'list',
+        filters: { list: 'hosts', state: 'DOWN', sort: 'name' },
+        share_scope: 'private',
+      }),
+    );
+  });
+
+  it('neither claims an empty list nor saves when the list cannot be read', async () => {
+    vi.spyOn(enterpriseApi, 'listViews').mockRejectedValue(new ApiError(500, 'database is down'));
+    const create = vi.spyOn(enterpriseApi, 'createView').mockResolvedValue(saved);
+    renderMenu('/hosts?state=UP');
+    expect(await screen.findByRole('alert')).toHaveTextContent('database is down');
+    expect(screen.queryByText(/No saved filters/)).not.toBeInTheDocument();
+    const field = screen.getByLabelText('Name for the current filters');
+    fireEvent.change(field, { target: { value: 'Down in Europe' } });
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    fireEvent.submit(field);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('applies a view, closes, and replaces a view of the same name', async () => {
+    vi.spyOn(enterpriseApi, 'listViews').mockResolvedValue([saved]);
+    const update = vi.spyOn(enterpriseApi, 'updateView').mockResolvedValue(saved);
+    renderMenu('/hosts?state=UP');
+    fireEvent.change(await screen.findByLabelText('Name for the current filters'), {
+      target: { value: 'Down in Europe' },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'Replace' }));
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith('v1', { filters: { list: 'hosts', state: 'UP' } }),
+    );
+
+    fireEvent.click(screen.getByRole('link', { name: 'Down in Europe' }));
+    expect(screen.getByTestId('where')).toHaveTextContent('/hosts?state=DOWN&realm=Europe');
+    expect(screen.queryByRole('link', { name: 'Down in Europe' })).not.toBeInTheDocument();
+  });
+
+  it('closes on Escape and gives the focus back, and offers nothing a viewer may not do', async () => {
+    vi.spyOn(enterpriseApi, 'listViews').mockResolvedValue([saved]);
+    renderMenu('/hosts?state=UP', { ...admin, username: 'vera', role: 'viewer' });
+    const link = await screen.findByRole('link', { name: /Down in Europe/ });
+    expect(screen.queryByRole('button', { name: /Delete/ })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Share with everyone')).not.toBeInTheDocument();
+    fireEvent.keyDown(link, { key: 'Escape' });
+    expect(link).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Saved filters' })).toHaveFocus();
   });
 });
 

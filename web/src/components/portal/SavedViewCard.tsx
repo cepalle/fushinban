@@ -4,7 +4,7 @@ import type React from 'react';
 import { Link } from 'react-router-dom';
 import { ExternalLink, Share2, Star, Trash2, Users } from 'lucide-react';
 import type { SavedView } from '../../api/enterprise';
-import { launchPathFor, shareBadgeText } from './savedViewHelpers';
+import { launchPathFor, shareBadgeText, viewKindLabel } from './savedViewHelpers';
 
 interface Props {
   view: SavedView;
@@ -31,7 +31,7 @@ export const SavedViewCard: React.FC<Props> = ({
     <div>
       <div className="flex items-center justify-between gap-2 text-[11px] font-mono uppercase text-slate-600 dark:text-slate-400">
         <span className="inline-flex items-center gap-1">
-          {view.kind}
+          {viewKindLabel(view)}
           {view.default_for_team && (
             <Star className="h-3 w-3 text-amber-500" aria-label="Default team portal" />
           )}
