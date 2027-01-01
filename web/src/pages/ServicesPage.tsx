@@ -25,6 +25,7 @@ import {
 } from '../components/StateBadge';
 import { FilterCombobox } from '../components/FilterCombobox';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { SavedFiltersMenu } from '../components/SavedFiltersMenu';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { ListCardControls } from '../components/ListCardControls';
@@ -254,14 +255,17 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
             Active checks, passive checks, and composite Business Process rules.
           </p>
         </div>
-        <button
-          type="button"
-          disabled={services.length === 0}
-          onClick={() => downloadCsvFile('fushinban-services.csv', buildServicesCsv(services))}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
-        >
-          <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {user && <SavedFiltersMenu page="services" user={user} />}
+          <button
+            type="button"
+            disabled={services.length === 0}
+            onClick={() => downloadCsvFile('fushinban-services.csv', buildServicesCsv(services))}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
+          </button>
+        </div>
       </div>
 
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />

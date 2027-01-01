@@ -25,6 +25,7 @@ import {
 } from '../components/StateBadge';
 import { FilterCombobox } from '../components/FilterCombobox';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { SavedFiltersMenu } from '../components/SavedFiltersMenu';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { ListCardControls } from '../components/ListCardControls';
@@ -252,14 +253,17 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
             Live inventory with parent reachability, realms, and business impact.
           </p>
         </div>
-        <button
-          type="button"
-          disabled={hosts.length === 0}
-          onClick={() => downloadCsvFile('fushinban-hosts.csv', buildHostsCsv(hosts))}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
-        >
-          <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {user && <SavedFiltersMenu page="hosts" user={user} />}
+          <button
+            type="button"
+            disabled={hosts.length === 0}
+            onClick={() => downloadCsvFile('fushinban-hosts.csv', buildHostsCsv(hosts))}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
+          </button>
+        </div>
       </div>
 
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />

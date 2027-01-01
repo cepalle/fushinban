@@ -20,6 +20,7 @@ import { CommandModal, type ModalKind } from '../components/CommandModals';
 import { currentAckOf } from '../components/commands/commandModalMachine';
 import { FilterCombobox } from '../components/FilterCombobox';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { SavedFiltersMenu } from '../components/SavedFiltersMenu';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { WallModeButton } from '../components/WallModeButton';
@@ -147,7 +148,8 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             problem and ranked by effective business impact.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <SavedFiltersMenu page="problems" user={user} />
           <button
             type="button"
             disabled={problems.length === 0}
