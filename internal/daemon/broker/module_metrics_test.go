@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
 )
 
 var metricsTime = time.Unix(1700000000, 0).UTC()
@@ -58,7 +59,7 @@ func TestGraphiteModule(t *testing.T) {
 	}()
 
 	m := &graphiteModule{}
-	if err := m.Init(t.Context(), map[string]any{"addr": ln.Addr().String(), "prefix": "prod.", "thresholds": "yes"}); err != nil {
+	if err := m.Init(t.Context(), map[string]any{"addr": ln.Addr().String(), "prefix": "prod.", "thresholds": "yes", "allow_loopback": true}); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = m.Close() }()
@@ -103,7 +104,7 @@ func TestGraphiteModuleOverUDP(t *testing.T) {
 	}
 	defer func() { _ = pc.Close() }()
 	m := &graphiteModule{}
-	if err := m.Init(t.Context(), map[string]any{"addr": pc.LocalAddr().String(), "network": "udp"}); err != nil {
+	if err := m.Init(t.Context(), map[string]any{"addr": pc.LocalAddr().String(), "network": "udp", "allow_loopback": true}); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = m.Close() }()
@@ -149,7 +150,7 @@ func TestInfluxModule(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := &influxModule{}
-	if err := m.Init(t.Context(), map[string]any{"url": srv.URL + "/", "org": "ops", "bucket": "fushinban", "token_file": secret}); err != nil {
+	if err := m.Init(t.Context(), map[string]any{"url": srv.URL + "/", "org": "ops", "bucket": "fushinban", "token_file": secret, "allow_loopback": true}); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = m.Close() }()
@@ -169,7 +170,7 @@ perfdata,host=web.example.com,metric=rta,unit=ms value=0.25 1700000000
 
 	// Version 1.
 	v1 := &influxModule{}
-	if err := v1.Init(t.Context(), map[string]any{"url": srv.URL, "database": "fushinban", "username": "u", "password": "p", "measurement": "nagios"}); err != nil {
+	if err := v1.Init(t.Context(), map[string]any{"url": srv.URL, "database": "fushinban", "username": "u", "password": "p", "measurement": "nagios", "allow_loopback": true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := v1.HandleBroks(t.Context(), perfBrok(t, samplePoints()[1])); err != nil {
@@ -232,5 +233,41 @@ func TestMetricsExporterKeepsWhatDidNotArrive(t *testing.T) {
 	down, now = false, now.Add(metricsRetryDelay)
 	if err := e.flush(t.Context()); err != nil || len(received) != 2 || e.size != 0 || e.lost != 0 {
 		t.Fatalf("err=%v received=%d size=%d", err, len(received), e.size)
+	}
+}
+
+func TestMetricsAndSyslogModulesEnforceNetguardAndSecretCap(t *testing.T) {
+	// Default policy blocks loopback and cloud IMDS.
+	gm := &graphiteModule{}
+	if err := gm.Init(t.Context(), map[string]any{"addr": "127.0.0.1:2003"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gm.HandleBroks(t.Context(), perfBrok(t, samplePoints()[1])); !errors.Is(err, netguard.ErrBlockedAddress) {
+		t.Fatalf("expected netguard.ErrBlockedAddress for graphite loopback, got %v", err)
+	}
+
+	im := &influxModule{}
+	if err := im.Init(t.Context(), map[string]any{"url": "http://169.254.169.254:8086", "bucket": "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := im.HandleBroks(t.Context(), perfBrok(t, samplePoints()[1])); !errors.Is(err, netguard.ErrBlockedAddress) {
+		t.Fatalf("expected netguard.ErrBlockedAddress for influxdb IMDS, got %v", err)
+	}
+
+	sm := &syslogModule{}
+	if err := sm.Init(t.Context(), map[string]any{"network": "tcp", "addr": "127.0.0.1:514"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.send(t.Context(), []byte("test\n")); !errors.Is(err, netguard.ErrBlockedAddress) {
+		t.Fatalf("expected netguard.ErrBlockedAddress for syslog loopback, got %v", err)
+	}
+
+	// cfgSecret enforces 64 KiB cap.
+	bigSecret := filepath.Join(t.TempDir(), "big.secret")
+	if err := os.WriteFile(bigSecret, make([]byte, maxModuleSecretBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfgSecret(map[string]any{"token_file": bigSecret}, "token"); err == nil {
+		t.Fatal("expected cfgSecret to reject file exceeding 64 KiB")
 	}
 }

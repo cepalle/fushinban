@@ -70,9 +70,9 @@ func parseFlexibleTime(raw string, now time.Time) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("invalid timestamp %q; expected RFC3339, Unix seconds, or relative duration", s)
 }
 
-func parseReportRange(r *http.Request) (sla.Period, error) {
+func (s *Server) parseReportRange(r *http.Request) (sla.Period, error) {
 	q := r.URL.Query()
-	now := time.Now().UTC()
+	now := s.nowTime().UTC()
 	to, err := parseReportTime(q.Get("to"), now, now)
 	if err != nil {
 		return sla.Period{}, fmt.Errorf("invalid 'to': %w", err)
@@ -123,7 +123,9 @@ type measuring struct {
 	includeSoft bool
 	// ofHosts has the downtimes of a host count for its services too, as Nagios does.
 	ofHosts bool
-	prepare func(*sla.Meter) // sets the meter up, unless it is nil
+	// hostOnly skips loading services when measuring a host-only SLA target.
+	hostOnly bool
+	prepare  func(*sla.Meter) // sets the meter up, unless it is nil
 }
 
 // measureAvailability computes the availability of the objects within reach that are monitored at
@@ -143,12 +145,14 @@ func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, 
 		initial   []domain.StateHistoryEntry
 	)
 	g, gCtx := errgroup.WithContext(ctx)
-	g.Go(func() (err error) {
-		services, err = s.stateStore.ListServices(gCtx, store.ServiceFilter{
-			HostName: target.host, AllowedHosts: scope.Hosts(), AllowedServices: scope.Services(), OmitLongOutput: true,
+	if !how.hostOnly {
+		g.Go(func() (err error) {
+			services, err = s.stateStore.ListServices(gCtx, store.ServiceFilter{
+				HostName: target.host, AllowedHosts: scope.Hosts(), AllowedServices: scope.Services(), OmitLongOutput: true,
+			})
+			return err
 		})
-		return err
-	})
+	}
 	if target.service == "" && (target.host == "" || scope.AllowsHost(target.host)) {
 		allowed := scope.Hosts()
 		if target.host != "" {
@@ -231,7 +235,7 @@ func (s *Server) handleReportAvailability(w http.ResponseWriter, r *http.Request
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
 		return
 	}
-	period, err := parseReportRange(r)
+	period, err := s.parseReportRange(r)
 	if err != nil {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", err.Error())
 		return
@@ -259,7 +263,7 @@ func (s *Server) handleReportSummary(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
 		return
 	}
-	period, err := parseReportRange(r)
+	period, err := s.parseReportRange(r)
 	if err != nil {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", err.Error())
 		return
@@ -289,7 +293,7 @@ func (s *Server) handleReportHistogram(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
 		return
 	}
-	period, err := parseReportRange(r)
+	period, err := s.parseReportRange(r)
 	if err != nil {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", err.Error())
 		return

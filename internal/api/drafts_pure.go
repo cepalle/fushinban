@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/store"
 )
 
@@ -124,20 +125,7 @@ func applyDraftTransition(existing store.ConfigDraft, op draftOp, actor draftAct
 }
 
 func normalizeDraftChanges(in []store.ConfigDraftChange) []store.ConfigDraftChange {
-	out := make([]store.ConfigDraftChange, 0, len(in))
-	for _, ch := range in {
-		ch.Path = strings.TrimSpace(ch.Path)
-		if ch.Path == "" {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(ch.Action), "delete") {
-			ch.Action = "delete"
-		} else {
-			ch.Action = "upsert"
-		}
-		out = append(out, ch)
-	}
-	return out
+	return domain.NormalizeDraftChanges(in)
 }
 
 // redactProvenance hides the secrets that come from files that a delegated user cannot read: those of

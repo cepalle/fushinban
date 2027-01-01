@@ -266,10 +266,8 @@ func (c *cgiStateCache) load(ctx context.Context, read func(context.Context, []s
 	if state != nil {
 		return state, nil
 	}
-	loaded := c.flight.DoChan("state", func() (any, error) {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightQueryTimeout)
-		defer cancel()
-		snapshot, err := read(ctx, nil)
+	return doSingleflight(ctx, &c.flight, "state", func(sfCtx context.Context) (*domain.RetentionSnapshot, error) {
+		snapshot, err := read(sfCtx, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -283,16 +281,6 @@ func (c *cgiStateCache) load(ctx context.Context, read func(context.Context, []s
 		c.mu.Unlock()
 		return &snapshot, nil
 	})
-	select {
-	case res := <-loaded:
-		if res.Err != nil {
-			return nil, res.Err
-		}
-		state, _ := res.Val.(*domain.RetentionSnapshot)
-		return state, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 }
 
 func (c *cgiStateCache) forget() {

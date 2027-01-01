@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cepalle/fushinban/internal/daemon/satellite"
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/rpc"
 )
@@ -44,7 +45,7 @@ func (d *Daemon) Handler() http.Handler {
 func (d *Daemon) handleSatelliteCheckin(w http.ResponseWriter, r *http.Request) {
 	var req rpc.SatelliteCheckinRequest
 	if err := rpc.DecodeJSON(r, &req); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		satellite.WriteDecodeError(w, err)
 		return
 	}
 	name := strings.TrimSpace(req.Info.Name)
@@ -144,14 +145,7 @@ func (d *Daemon) handleSatelliteCheckin(w http.ResponseWriter, r *http.Request) 
 }
 
 func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
-	info := d.Info()
-	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
-		Info:           info,
-		ConfigHash:     info.ConfigHash,
-		Stats:          info.Stats,
-		LeaderEpoch:    d.leaderEpoch.Load(),
-		SchedulerEpoch: d.schedulerEpoch.Load(),
-	})
+	satellite.WritePing(w, d.Info(), d.leaderEpoch.Load(), d.schedulerEpoch.Load())
 }
 
 func (d *Daemon) handleTopology(w http.ResponseWriter, _ *http.Request) {
@@ -186,7 +180,17 @@ func (d *Daemon) handleDiscoveryRules(w http.ResponseWriter, _ *http.Request) {
 func (d *Daemon) handleGetFiles(w http.ResponseWriter, r *http.Request) {
 	relPath := r.URL.Query().Get("path")
 	if relPath == "" {
-		files, err := d.ListConfigFiles()
+		q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("include_content")))
+		includeContent := q == "true" || q == "1"
+		var (
+			files []domain.ConfigFileEntry
+			err   error
+		)
+		if includeContent {
+			files, err = d.ListConfigFilesWithContent()
+		} else {
+			files, err = d.ListConfigFiles()
+		}
 		if err != nil {
 			rpc.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -202,28 +206,35 @@ func (d *Daemon) handleGetFiles(w http.ResponseWriter, r *http.Request) {
 	rpc.WriteJSON(w, http.StatusOK, entry)
 }
 
+func writeConfigFileError(w http.ResponseWriter, err error, fallbackMsg string) {
+	status := configFileErrorStatus(err)
+	if valErr, ok := errors.AsType[*ValidationError](err); ok {
+		rpc.WriteJSON(w, status, rpc.ValidationErrorResponse{
+			Error:  valErr.Error(),
+			Code:   "validation_failed",
+			Issues: valErr.Issues,
+		})
+		return
+	}
+	msg := fallbackMsg
+	if msg == "" {
+		msg = err.Error()
+	}
+	rpc.WriteJSON(w, status, rpc.ValidationErrorResponse{
+		Error: msg,
+		Code:  configFileErrorCode(err),
+	})
+}
+
 func (d *Daemon) handlePutFile(w http.ResponseWriter, r *http.Request) {
 	var req rpc.SaveConfigFileRequest
 	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeBodyLimit()); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		satellite.WriteDecodeError(w, err)
 		return
 	}
 	resp, err := d.SaveConfigFile(r.Context(), req)
 	if err != nil {
-		status := configFileErrorStatus(err)
-		if valErr, ok := errors.AsType[*ValidationError](err); ok {
-			rpc.WriteJSON(w, status, rpc.ValidationErrorResponse{
-				Error:  valErr.Error(),
-				Code:   "validation_failed",
-				Issues: valErr.Issues,
-			})
-			return
-		}
-		code := configFileErrorCode(err)
-		rpc.WriteJSON(w, status, rpc.ValidationErrorResponse{
-			Error: resp.Message,
-			Code:  code,
-		})
+		writeConfigFileError(w, err, resp.Message)
 		return
 	}
 	rpc.WriteJSON(w, http.StatusOK, resp)
@@ -232,16 +243,12 @@ func (d *Daemon) handlePutFile(w http.ResponseWriter, r *http.Request) {
 func (d *Daemon) handleChangeFiles(w http.ResponseWriter, r *http.Request) {
 	var req rpc.SaveConfigFilesRequest
 	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeBodyLimit()); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		satellite.WriteDecodeError(w, err)
 		return
 	}
 	resp, err := d.SaveConfigFiles(r.Context(), req)
 	if err != nil {
-		answer := rpc.ValidationErrorResponse{Error: err.Error(), Code: configFileErrorCode(err)}
-		if valErr, ok := errors.AsType[*ValidationError](err); ok {
-			answer.Code, answer.Issues = "validation_failed", valErr.Issues
-		}
-		rpc.WriteJSON(w, configFileErrorStatus(err), answer)
+		writeConfigFileError(w, err, "")
 		return
 	}
 	rpc.WriteJSON(w, http.StatusOK, resp)
@@ -251,7 +258,7 @@ func (d *Daemon) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	var req rpc.DeleteConfigFileRequest
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.SmallMaxRPCBodyBytes); err != nil && !errors.Is(err, io.EOF) {
-			rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			satellite.WriteDecodeError(w, err)
 			return
 		}
 	}
@@ -279,19 +286,7 @@ func (d *Daemon) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := d.DeleteConfigFileWithRequest(r.Context(), req)
 	if err != nil {
-		status := configFileErrorStatus(err)
-		if valErr, ok := errors.AsType[*ValidationError](err); ok {
-			rpc.WriteJSON(w, status, rpc.ValidationErrorResponse{
-				Error:  valErr.Error(),
-				Code:   "validation_failed",
-				Issues: valErr.Issues,
-			})
-			return
-		}
-		rpc.WriteJSON(w, status, rpc.ValidationErrorResponse{
-			Error: resp.Message,
-			Code:  configFileErrorCode(err),
-		})
+		writeConfigFileError(w, err, resp.Message)
 		return
 	}
 	rpc.WriteJSON(w, http.StatusOK, resp)

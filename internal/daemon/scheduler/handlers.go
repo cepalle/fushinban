@@ -199,7 +199,7 @@ func (d *Daemon) handleLeaseChecks(w http.ResponseWriter, r *http.Request) {
 	}
 	var req rpc.LeaseChecksRequest
 	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.SmallMaxRPCBodyBytes); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		satellite.WriteDecodeError(w, err)
 		return
 	}
 	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {
@@ -243,7 +243,7 @@ func (d *Daemon) handleLeaseActions(w http.ResponseWriter, r *http.Request) {
 	}
 	var req rpc.LeaseActionsRequest
 	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.SmallMaxRPCBodyBytes); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		satellite.WriteDecodeError(w, err)
 		return
 	}
 	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {
@@ -270,7 +270,7 @@ func (d *Daemon) handleLeaseActions(w http.ResponseWriter, r *http.Request) {
 func (d *Daemon) handleSubmitActionResults(w http.ResponseWriter, r *http.Request) {
 	var req rpc.SubmitActionResultsRequest
 	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.SmallMaxRPCBodyBytes); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		satellite.WriteDecodeError(w, err)
 		return
 	}
 	d.SubmitActionResults(req.Results)
@@ -350,7 +350,7 @@ func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {
 	}
 	var req rpc.CommandRequest
 	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.SmallMaxRPCBodyBytes); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		satellite.WriteDecodeError(w, err)
 		return
 	}
 	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {
@@ -382,7 +382,7 @@ func (d *Daemon) handlePassive(w http.ResponseWriter, r *http.Request) {
 	}
 	var req rpc.PassiveCheckRequest
 	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.SmallMaxRPCBodyBytes); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		satellite.WriteDecodeError(w, err)
 		return
 	}
 	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {

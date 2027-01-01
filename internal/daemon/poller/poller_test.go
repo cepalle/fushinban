@@ -881,13 +881,15 @@ func TestPoller_DecoupledPollingBlackholedScheduler(t *testing.T) {
 	}
 	bh, bp := hostPortOf(t, schedBlackhole)
 	hh, hp := hostPortOf(t, schedHealthy)
-	d.mu.Lock()
-	d.active = true
-	d.schedulers = []rpc.PeerEndpoint{
-		{Name: "bh", Role: domain.RoleScheduler, Realm: "All", Address: bh, Port: bp, Active: true},
-		{Name: "ok", Role: domain.RoleScheduler, Realm: "All", Address: hh, Port: hp, Active: true},
-	}
-	d.mu.Unlock()
+	d.ApplyConfig(rpc.PushConfigRequest{
+		Active: true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "bh", Role: domain.RoleScheduler, Realm: "All", Address: bh, Port: bp, Active: true},
+				{Name: "ok", Role: domain.RoleScheduler, Realm: "All", Address: hh, Port: hp, Active: true},
+			},
+		},
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
 	defer cancel()

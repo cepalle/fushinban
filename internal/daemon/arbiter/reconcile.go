@@ -109,7 +109,7 @@ func (d *Daemon) startLeaseRenewer(ctx context.Context, expectedEpoch int64) (co
 				return
 			case <-ticker.C:
 				rCtx, rCancel := context.WithTimeout(recCtx, renewTimeout)
-				lease, ok, err := d.leaseStore.AcquireOrRenewLease(rCtx, arbiterLeaderLeaseKey, d.opts.Name, d.opts.LeaseTTL)
+				lease, ok, err := d.leaseStore.AcquireOrRenewLease(rCtx, arbiterLeaderLeaseKey, d.leaseHolder(), d.opts.LeaseTTL)
 				rCancel()
 				if err == nil && ok && lease.Epoch > 0 && (expectedEpoch <= 0 || lease.Epoch == expectedEpoch) {
 					d.heldLease.Store(true)
@@ -162,7 +162,7 @@ func (d *Daemon) releaseLeaderLease(ctx context.Context) {
 
 	relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLeaseReleaseTime)
 	defer cancel()
-	if err := d.leaseStore.ReleaseLease(relCtx, arbiterLeaderLeaseKey, d.opts.Name); err != nil {
+	if err := d.leaseStore.ReleaseLease(relCtx, arbiterLeaderLeaseKey, d.leaseHolder()); err != nil {
 		d.logger.Warn("failed to release arbiter leader lease on shutdown", "err", err)
 	}
 }
@@ -171,7 +171,7 @@ func (d *Daemon) verifyLeaderLeaseBeforePush(ctx context.Context, expectedEpoch 
 	if d.leaseStore == nil {
 		return true
 	}
-	lease, ok, err := d.leaseStore.AcquireOrRenewLease(ctx, arbiterLeaderLeaseKey, d.opts.Name, d.opts.LeaseTTL)
+	lease, ok, err := d.leaseStore.AcquireOrRenewLease(ctx, arbiterLeaderLeaseKey, d.leaseHolder(), d.opts.LeaseTTL)
 	if err != nil || !ok || lease.Epoch <= 0 {
 		if err != nil {
 			d.logger.Warn("arbiter leader lease check failed before push; aborting push", "err", err)
@@ -209,9 +209,9 @@ func (d *Daemon) waitDrainBarrier(ctx context.Context, delay time.Duration, lead
 			renewStep = third
 		}
 	}
-	deadline := time.Now().Add(delay)
+	deadline := d.clk.Now().Add(delay)
 	for {
-		remaining := time.Until(deadline)
+		remaining := deadline.Sub(d.clk.Now())
 		if remaining <= 0 {
 			return true
 		}
@@ -223,7 +223,7 @@ func (d *Daemon) waitDrainBarrier(ctx context.Context, delay time.Duration, lead
 			return false
 		case <-timer.C:
 		}
-		if d.leaseStore != nil && time.Until(deadline) > 0 {
+		if d.leaseStore != nil && deadline.Sub(d.clk.Now()) > 0 {
 			if !d.verifyLeaderLeaseBeforePush(ctx, leaderEpoch) {
 				return false
 			}
@@ -276,7 +276,7 @@ func (d *Daemon) reconcileLeadership(ctx context.Context) (active, promotedToLea
 	// strictly from AcquireOrRenewLease (never fabricated locally). Standalone single-Arbiter
 	// mode (no LeaseStore, Spare=false) is always active.
 	if d.leaseStore != nil {
-		lease, ok, err := d.leaseStore.AcquireOrRenewLease(ctx, arbiterLeaderLeaseKey, d.opts.Name, d.opts.LeaseTTL)
+		lease, ok, err := d.leaseStore.AcquireOrRenewLease(ctx, arbiterLeaderLeaseKey, d.leaseHolder(), d.opts.LeaseTTL)
 		if err != nil || !ok || lease.Epoch <= 0 {
 			if err != nil {
 				d.logger.Warn("arbiter leader lease acquisition failed", "err", err)
@@ -338,9 +338,8 @@ func (d *Daemon) seedSchedulerEpoch(ctx context.Context) bool {
 // forgetAssignmentsLocked is called by a new leader: the previous one may have given the hosts
 // to other Schedulers.
 func (d *Daemon) forgetAssignmentsLocked() {
-	d.clearPushedMarkersLocked()
 	for _, sat := range d.satellites {
-		sat.epoch = 0
+		*sat = resetSatelliteAssignment(*sat)
 	}
 }
 
@@ -568,13 +567,9 @@ func (d *Daemon) logRoleChangeEvents(events []roleChangeEvent) {
 func (d *Daemon) assignEpochsLocked(failover failoverTransition) {
 	curEpoch := d.schedulerEpoch.Load()
 	res := assignSchedulerEpochsAt(snapshotSatStates(d.satellites), curEpoch, failover, d.clk.Now(), d.opts.HeartbeatInterval)
-	for name, ep := range res.updated {
+	for name := range res.updated {
 		if sat, ok := d.satellites[name]; ok {
-			nextSat := res.satellites[name]
-			sat.epoch = ep
-			sat.needsConfig = false
-			sat.needsConfigStreak = nextSat.needsConfigStreak
-			sat.needsConfigRetryAt = nextSat.needsConfigRetryAt
+			*sat = res.satellites[name]
 		}
 	}
 	if res.schedulerEpoch != curEpoch {
@@ -880,10 +875,7 @@ func (d *Daemon) recordSucceededPushes(jobs []pushJob, succeeded []bool) {
 			continue
 		}
 		if sat, ok := d.satellites[p.name]; ok {
-			sat.pushed = &p.want
-			sat.configHash = p.req.ConfigHash
-			sat.info.Active = p.req.Active
-			sat.info.ConfigHash = p.req.ConfigHash
+			*sat = applyPushSucceeded(*sat, p.want, p.req)
 		}
 		if p.role == domain.RoleScheduler {
 			newOwned := make(map[string]bool)

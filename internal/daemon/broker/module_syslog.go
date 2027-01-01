@@ -13,6 +13,7 @@ import (
 
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/nagfmt"
+	"github.com/cepalle/fushinban/internal/netguard"
 )
 
 const (
@@ -40,6 +41,7 @@ type syslogModule struct {
 	appName  string
 	hostname string
 	timeout  time.Duration
+	dialer   *netguard.SafeDialer
 	pid      int
 	conn     net.Conn
 	// bestEffort leaves out what cannot be sent, as the syslog function of the system does.
@@ -131,6 +133,11 @@ func (m *syslogModule) Init(_ context.Context, cfg map[string]any) error {
 	}
 	hostname = sanitizeSyslogToken(hostname, "localhost", 255)
 
+	policy, err := moduleNetPolicy(cfg, timeout, false)
+	if err != nil {
+		return fmt.Errorf("syslog module network policy: %w", err)
+	}
+
 	m.network = network
 	m.addr = addr
 	m.format = format
@@ -138,6 +145,7 @@ func (m *syslogModule) Init(_ context.Context, cfg map[string]any) error {
 	m.appName = appName
 	m.hostname = hostname
 	m.timeout = timeout
+	m.dialer = netguard.NewSafeDialer(policy)
 	m.pid = os.Getpid()
 	m.conn = nil
 	return nil
@@ -219,8 +227,22 @@ func (m *syslogModule) send(ctx context.Context, message []byte) error {
 			return nil
 		}
 	}
-	dialer := net.Dialer{Timeout: m.timeout}
-	conn, err := dialer.DialContext(ctx, m.network, m.addr)
+	var (
+		conn net.Conn
+		err  error
+	)
+	if m.network == "unixgram" || m.format == "local" {
+		dialer := net.Dialer{Timeout: m.timeout}
+		conn, err = dialer.DialContext(ctx, m.network, m.addr)
+	} else {
+		dialer := m.dialer
+		if dialer == nil {
+			p := netguard.MonitoringPolicy()
+			p.DialTimeout = m.timeout
+			dialer = netguard.NewSafeDialer(p)
+		}
+		conn, err = dialer.DialContext(ctx, m.network, m.addr)
+	}
 	if err != nil {
 		return err
 	}

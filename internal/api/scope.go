@@ -80,7 +80,7 @@ func (s *Server) resolveScope(ctx context.Context, claims *Claims) (*catalog.Sco
 // refreshScope resolves again the scope of a user who stays connected. The current one stays in
 // use when that fails.
 func (s *Server) refreshScope(ctx context.Context, claims *Claims, current *catalog.Scope) (*catalog.Scope, error) {
-	scope, err := s.resolveScope(ctx, claims)
+	scope, err := s.resolveScope(withoutRequestUserCache(ctx), claims)
 	if err != nil {
 		return current, err
 	}
@@ -90,15 +90,13 @@ func (s *Server) refreshScope(ctx context.Context, claims *Claims, current *cata
 // contactOf returns the contact assigned to a user. The user database prevails over the session,
 // which may be older.
 func (s *Server) contactOf(ctx context.Context, claims *Claims) (string, error) {
-	if s.authStore != nil && claims.Sub > 0 {
-		u, err := s.authStore.GetUserByID(ctx, claims.Sub)
-		switch {
-		case errors.Is(err, store.ErrNotFound):
-		case err != nil:
-			return "", err
-		case u != nil:
-			return strings.TrimSpace(u.ContactName), nil
-		}
+	u, err := s.requestUser(ctx, claims)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+	case err != nil:
+		return "", err
+	case u != nil:
+		return strings.TrimSpace(u.ContactName), nil
 	}
 	return strings.TrimSpace(claims.ContactName), nil
 }

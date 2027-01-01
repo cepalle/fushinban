@@ -23,48 +23,14 @@ import (
 // precompiledSlice holds all CPU-intensive compiled artifacts derived strictly from an
 // immutable RealmConfigSlice so they are constructed completely outside Daemon.mu.
 type precompiledSlice struct {
-	intervalLength   int
-	globalSettings   domain.GlobalSettings
-	userMacros       map[string]string
-	commands         map[string]domain.Command
-	compiledCmds     map[string]*macro.CompiledCommand
-	contacts         map[string]domain.Contact
-	contactGrps      map[string]domain.ContactGroup
-	contactGrpPtrs   map[string]*domain.ContactGroup
-	hostGroups       map[string]domain.HostGroup
-	svcGroups        map[string]domain.ServiceGroup
-	notificationWays map[string]domain.NotificationWay
-	triggers         map[string]domain.Trigger
-	compiledTriggers map[string]*trigger.CompiledTrigger
-	periods          *timeperiod.Evaluator
-	hostDeps         []domain.HostDependency
-	svcDeps          []domain.ServiceDependency
-	hostDepsByDep    map[string][]domain.HostDependency
-	svcDepsByDep     map[domain.ServiceKey][]domain.ServiceDependency
-	hostEscs         map[string][]domain.HostEscalation
-	svcEscs          map[domain.ServiceKey][]domain.ServiceEscalation
-	serviceParents   map[domain.ServiceKey][]domain.ServiceKey
-	hostChildren     map[string][]string
-	hostDepth        map[string]int
-	location         *time.Location
-	checkMods        map[string]domain.CheckModulation
-	resultMods       map[string]domain.ResultModulation
-	biMods           map[string]domain.BusinessImpactModulation
-	macroMods        map[string]domain.MacroModulation
-	hostCfg          map[string]domain.Host
-	svcCfg           map[domain.ServiceKey]domain.Service
-	sortedHosts      []string
-	hostServices     map[string][]string
-	biModHosts       []string
-	biModSvcs        []domain.ServiceKey
-	rules            ruleBook
-	maintenance      map[string][]checkKey
-	probed           []checkKey
-	depGraph         *graph.DependencyGraph
+	configCatalog
+	freshHosts      []string
+	freshSvcs       []domain.ServiceKey
+	activeFreshKeys map[checkKey]struct{}
 }
 
 // precompileSlice clones config objects and compiles commands, triggers, timeperiods, BP rules,
-// and the dependency graph completely outside Daemon.mu.
+// freshness indexes, and the dependency graph completely outside Daemon.mu.
 func (d *Daemon) precompileSlice(slice *domain.RealmConfigSlice) *precompiledSlice {
 	if slice == nil {
 		return nil
@@ -79,35 +45,38 @@ func (d *Daemon) precompileSlice(slice *domain.RealmConfigSlice) *precompiledSli
 		location = time.UTC
 	}
 	out := &precompiledSlice{
-		location:         location,
-		intervalLength:   il,
-		globalSettings:   slice.GlobalSettings.Clone(),
-		userMacros:       domain.CloneStringMap(slice.UserMacros),
-		commands:         make(map[string]domain.Command, len(slice.Commands)),
-		compiledCmds:     make(map[string]*macro.CompiledCommand, len(slice.Commands)),
-		contacts:         make(map[string]domain.Contact, len(slice.Contacts)),
-		contactGrps:      make(map[string]domain.ContactGroup, len(slice.ContactGroups)),
-		contactGrpPtrs:   make(map[string]*domain.ContactGroup, len(slice.ContactGroups)),
-		hostGroups:       make(map[string]domain.HostGroup, len(slice.HostGroups)),
-		svcGroups:        make(map[string]domain.ServiceGroup, len(slice.ServiceGroups)),
-		notificationWays: make(map[string]domain.NotificationWay, len(slice.NotificationWays)),
-		triggers:         make(map[string]domain.Trigger, len(slice.Triggers)),
-		compiledTriggers: make(map[string]*trigger.CompiledTrigger, len(slice.Triggers)),
-		periods:          timeperiod.NewEvaluatorIn(slice.TimePeriods, location),
-		hostDeps:         make([]domain.HostDependency, len(slice.HostDependencies)),
-		hostDepsByDep:    make(map[string][]domain.HostDependency, len(slice.HostDependencies)),
-		svcDeps:          make([]domain.ServiceDependency, len(slice.ServiceDependencies)),
-		svcDepsByDep:     make(map[domain.ServiceKey][]domain.ServiceDependency, len(slice.ServiceDependencies)),
-		hostEscs:         make(map[string][]domain.HostEscalation),
-		svcEscs:          make(map[domain.ServiceKey][]domain.ServiceEscalation),
-		checkMods:        make(map[string]domain.CheckModulation, len(slice.CheckModulations)),
-		resultMods:       make(map[string]domain.ResultModulation, len(slice.ResultModulations)),
-		biMods:           make(map[string]domain.BusinessImpactModulation, len(slice.BIModulations)),
-		macroMods:        make(map[string]domain.MacroModulation, len(slice.MacroModulations)),
-		hostCfg:          make(map[string]domain.Host, len(slice.Hosts)),
-		svcCfg:           make(map[domain.ServiceKey]domain.Service, len(slice.Services)),
-		sortedHosts:      make([]string, 0, len(slice.Hosts)),
-		hostServices:     make(map[string][]string, len(slice.Hosts)),
+		configCatalog: configCatalog{
+			location:         location,
+			intervalLength:   il,
+			globalSettings:   slice.GlobalSettings.Clone(),
+			userMacros:       domain.CloneStringMap(slice.UserMacros),
+			commands:         make(map[string]domain.Command, len(slice.Commands)),
+			compiledCmds:     make(map[string]*macro.CompiledCommand, len(slice.Commands)),
+			contacts:         make(map[string]domain.Contact, len(slice.Contacts)),
+			contactGrps:      make(map[string]domain.ContactGroup, len(slice.ContactGroups)),
+			contactGrpPtrs:   make(map[string]*domain.ContactGroup, len(slice.ContactGroups)),
+			hostGroups:       make(map[string]domain.HostGroup, len(slice.HostGroups)),
+			svcGroups:        make(map[string]domain.ServiceGroup, len(slice.ServiceGroups)),
+			notificationWays: make(map[string]domain.NotificationWay, len(slice.NotificationWays)),
+			triggers:         make(map[string]domain.Trigger, len(slice.Triggers)),
+			compiledTriggers: make(map[string]*trigger.CompiledTrigger, len(slice.Triggers)),
+			periods:          timeperiod.NewEvaluatorIn(slice.TimePeriods, location),
+			hostDeps:         make([]domain.HostDependency, len(slice.HostDependencies)),
+			hostDepsByDep:    make(map[string][]domain.HostDependency, len(slice.HostDependencies)),
+			svcDeps:          make([]domain.ServiceDependency, len(slice.ServiceDependencies)),
+			svcDepsByDep:     make(map[domain.ServiceKey][]domain.ServiceDependency, len(slice.ServiceDependencies)),
+			hostEscs:         make(map[string][]domain.HostEscalation),
+			svcEscs:          make(map[domain.ServiceKey][]domain.ServiceEscalation),
+			checkMods:        make(map[string]domain.CheckModulation, len(slice.CheckModulations)),
+			resultMods:       make(map[string]domain.ResultModulation, len(slice.ResultModulations)),
+			biMods:           make(map[string]domain.BusinessImpactModulation, len(slice.BIModulations)),
+			macroMods:        make(map[string]domain.MacroModulation, len(slice.MacroModulations)),
+			hostCfg:          make(map[string]domain.Host, len(slice.Hosts)),
+			svcCfg:           make(map[domain.ServiceKey]domain.Service, len(slice.Services)),
+			sortedHosts:      make([]string, 0, len(slice.Hosts)),
+			hostServices:     make(map[string][]string, len(slice.Hosts)),
+		},
+		activeFreshKeys: make(map[checkKey]struct{}),
 	}
 
 	for _, c := range slice.Commands {
@@ -189,6 +158,10 @@ func (d *Daemon) precompileSlice(slice *domain.RealmConfigSlice) *precompiledSli
 		if len(h.BIModulations) > 0 {
 			out.biModHosts = append(out.biModHosts, name)
 		}
+		if h.CheckFreshness && h.FreshnessThreshold > 0 && h.CheckCommand != "" && h.BPRule == "" {
+			out.freshHosts = append(out.freshHosts, name)
+			out.activeFreshKeys[makeCheckKey(domain.ObjectHost, name, "")] = struct{}{}
+		}
 	}
 
 	svcsList := make([]domain.Service, 0, len(slice.Services))
@@ -211,22 +184,40 @@ func (d *Daemon) precompileSlice(slice *domain.RealmConfigSlice) *precompiledSli
 			if len(s.BIModulations) > 0 {
 				out.biModSvcs = append(out.biModSvcs, k)
 			}
+			if s.CheckFreshness && s.FreshnessThreshold > 0 && s.CheckCommand != "" && s.BPRule == "" {
+				out.freshSvcs = append(out.freshSvcs, k)
+				out.activeFreshKeys[makeCheckKey(domain.ObjectService, k.HostName, k.Description)] = struct{}{}
+			}
 		}
 	}
 	// Include any services whose HostName wasn't in sortedHosts (defensive).
+	var orphanFreshSvcs []domain.ServiceKey
 	for k, s := range out.svcCfg {
 		if _, inHosts := out.hostCfg[k.HostName]; !inHosts {
 			svcsList = append(svcsList, s)
 			if len(s.BIModulations) > 0 {
 				out.biModSvcs = append(out.biModSvcs, k)
 			}
+			if s.CheckFreshness && s.FreshnessThreshold > 0 && s.CheckCommand != "" && s.BPRule == "" {
+				orphanFreshSvcs = append(orphanFreshSvcs, k)
+				out.activeFreshKeys[makeCheckKey(domain.ObjectService, k.HostName, k.Description)] = struct{}{}
+			}
 		}
 	}
+	if len(orphanFreshSvcs) > 0 {
+		out.freshSvcs = append(out.freshSvcs, orphanFreshSvcs...)
+		sort.Slice(out.freshSvcs, func(i, j int) bool {
+			if out.freshSvcs[i].HostName != out.freshSvcs[j].HostName {
+				return out.freshSvcs[i].HostName < out.freshSvcs[j].HostName
+			}
+			return out.freshSvcs[i].Description < out.freshSvcs[j].Description
+		})
+	}
 
-	out.maintenance, out.probed = maintenanceObjects(out), maintenanceProbed(out)
-	out.rules = d.compileRules(out)
-	bpDeps := make(map[domain.ServiceKey][]bprule.NodeID, len(out.rules.bpCompiled))
-	for k, rule := range out.rules.bpCompiled {
+	out.maintenanceObjects, out.maintenanceProbed = maintenanceObjects(out), maintenanceProbed(out)
+	out.ruleBook = d.compileRules(out)
+	bpDeps := make(map[domain.ServiceKey][]bprule.NodeID, len(out.bpCompiled))
+	for k, rule := range out.bpCompiled {
 		bpDeps[k] = rule.Dependencies
 	}
 	out.serviceParents = buildServiceParentsIndex(out.svcCfg)
@@ -391,16 +382,13 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	if !wasActive || d.activatedAt.IsZero() {
 		d.activatedAt = fx.now
 	}
-	d.lastBIModMinute = fx.now.Unix() / 60
-
 	d.owned = taken.ownership
 	d.disowned = false
 	d.forgetHostsLocked(taken.regained)
 
-	d.configHash = req.ConfigHash
 	d.configHashVal.Store(req.ConfigHash)
 	ld.previousHosts, ld.previousSvcs = d.hostCfg, d.svcCfg
-	d.swapCompiledCatalogLocked(compiled)
+	d.swapCompiledCatalogLocked(compiled, req.ConfigHash, fx.now.Unix()/60)
 	if hydrated != nil {
 		d.adoptOverridesLocked(hydrated.Overrides, func(host string) bool { return fullHydrate || newlyAcquiredHosts[host] }, fx)
 	}
@@ -419,13 +407,12 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 		d.adoptAnnotationsLocked(hydrated, ld, fx)
 	}
 	d.syncOutputMetaLocked(compiled.hostCfg, compiled.svcCfg)
-	d.rebuildFreshnessIndexLocked(compiled.hostCfg, compiled.svcCfg)
+	d.applyFreshnessIndexLocked(compiled)
 	d.settleStatusesLocked(ld, fx)
-	d.syncDirtyGraphSetsLocked()
 	if hydrated != nil {
 		graph.AnalyzeAt(d.depGraph, d.hosts, d.svcs, d.periods, fx.now)
-		d.syncDirtyGraphSetsLocked()
 	}
+	d.syncDirtyGraphSetsLocked()
 	d.recountStatesLocked()
 	d.replayLocked(ld.replays, fx)
 	d.markChangedRulesLocked(ld, fx)
@@ -463,45 +450,10 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	return nil
 }
 
-func (d *Daemon) swapCompiledCatalogLocked(c *precompiledSlice) {
-	d.intervalLength = c.intervalLength
-	d.globalSettings = c.globalSettings
-	d.userMacros = c.userMacros
-	d.commands = c.commands
-	d.compiledCmds = c.compiledCmds
-	d.contacts = c.contacts
-	d.contactGrps = c.contactGrps
-	d.contactGrpPtrs = c.contactGrpPtrs
-	d.contactSums = contactSummaries{}
-	d.hostGroups = c.hostGroups
-	d.svcGroups = c.svcGroups
-	d.notificationWays = c.notificationWays
-	d.triggers = c.triggers
-	d.compiledTriggers = c.compiledTriggers
-	d.periods = c.periods
-	d.hostDeps = c.hostDeps
-	d.svcDeps = c.svcDeps
-	d.hostDepsByDep = c.hostDepsByDep
-	d.svcDepsByDep = c.svcDepsByDep
-	d.hostEscs = c.hostEscs
-	d.svcEscs = c.svcEscs
-	d.serviceParents = c.serviceParents
-	d.hostChildren = c.hostChildren
-	d.hostDepth = c.hostDepth
-	d.location = c.location
-	d.checkMods = c.checkMods
-	d.resultMods = c.resultMods
-	d.biMods = c.biMods
-	d.macroMods = c.macroMods
-	d.hostCfg = c.hostCfg
-	d.svcCfg = c.svcCfg
-	d.sortedHosts = c.sortedHosts
-	d.hostServices = c.hostServices
-	d.biModHosts = c.biModHosts
-	d.biModSvcs = c.biModSvcs
-	d.ruleBook = c.rules
-	d.maintenanceObjects, d.maintenanceProbed = c.maintenance, c.probed
-	d.depGraph = c.depGraph
+func (d *Daemon) swapCompiledCatalogLocked(c *precompiledSlice, configHash string, lastBIModMinute int64) {
+	c.configHash = configHash
+	c.lastBIModMinute = lastBIModMinute
+	d.configCatalog = c.configCatalog
 	maps.DeleteFunc(d.lastSnapshots, func(key checkKey, _ time.Time) bool {
 		cfg, _ := d.configLocked(key)
 		return cfg.snapshot == nil
@@ -566,33 +518,11 @@ func (d *Daemon) planHydrationHostsLocked(req rpc.PushConfigRequest) (fullHydrat
 	return fullHydrate, allSliceHosts, hostsToHydrate, newlyAcquiredHosts
 }
 
-func (d *Daemon) rebuildFreshnessIndexLocked(newHostCfg map[string]domain.Host, newSvcCfg map[domain.ServiceKey]domain.Service) {
-	var freshHosts []string
-	var freshSvcs []domain.ServiceKey
-	activeFreshKeys := make(map[checkKey]struct{})
-	for name, h := range newHostCfg {
-		if h.CheckFreshness && h.FreshnessThreshold > 0 && h.CheckCommand != "" && h.BPRule == "" {
-			freshHosts = append(freshHosts, name)
-			activeFreshKeys[makeCheckKey(domain.ObjectHost, name, "")] = struct{}{}
-		}
-	}
-	sort.Strings(freshHosts)
-	for k, s := range newSvcCfg {
-		if s.CheckFreshness && s.FreshnessThreshold > 0 && s.CheckCommand != "" && s.BPRule == "" {
-			freshSvcs = append(freshSvcs, k)
-			activeFreshKeys[makeCheckKey(domain.ObjectService, k.HostName, k.Description)] = struct{}{}
-		}
-	}
-	sort.Slice(freshSvcs, func(i, j int) bool {
-		if freshSvcs[i].HostName != freshSvcs[j].HostName {
-			return freshSvcs[i].HostName < freshSvcs[j].HostName
-		}
-		return freshSvcs[i].Description < freshSvcs[j].Description
-	})
-	d.freshHosts = freshHosts
-	d.freshSvcs = freshSvcs
+func (d *Daemon) applyFreshnessIndexLocked(c *precompiledSlice) {
+	d.freshHosts = c.freshHosts
+	d.freshSvcs = c.freshSvcs
 	for key := range d.lastFreshnessTrigger {
-		if _, ok := activeFreshKeys[key]; !ok {
+		if _, ok := c.activeFreshKeys[key]; !ok {
 			delete(d.lastFreshnessTrigger, key)
 		}
 	}

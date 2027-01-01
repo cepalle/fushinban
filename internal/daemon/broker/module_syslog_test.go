@@ -35,12 +35,13 @@ func TestSyslogModule_UDPAndTCP(t *testing.T) {
 
 	udpMod := &syslogModule{}
 	if err := udpMod.Init(context.Background(), map[string]any{
-		"network":  "udp",
-		"addr":     pc.LocalAddr().String(),
-		"format":   "rfc5424",
-		"facility": 16,
-		"app_name": "fushinban-test",
-		"hostname": "broker-1",
+		"network":        "udp",
+		"addr":           pc.LocalAddr().String(),
+		"format":         "rfc5424",
+		"facility":       16,
+		"app_name":       "fushinban-test",
+		"hostname":       "broker-1",
+		"allow_loopback": true,
 	}); err != nil {
 		t.Fatalf("init syslog udp: %v", err)
 	}
@@ -82,12 +83,13 @@ func TestSyslogModule_UDPAndTCP(t *testing.T) {
 
 	tcpMod := &syslogModule{}
 	if err := tcpMod.Init(context.Background(), map[string]any{
-		"network":  "tcp",
-		"addr":     ln.Addr().String(),
-		"format":   "rfc3164",
-		"facility": 16,
-		"app_name": "fushinban-tcp",
-		"hostname": "broker-2",
+		"network":        "tcp",
+		"addr":           ln.Addr().String(),
+		"format":         "rfc3164",
+		"facility":       16,
+		"app_name":       "fushinban-tcp",
+		"hostname":       "broker-2",
+		"allow_loopback": true,
 	}); err != nil {
 		t.Fatalf("init syslog tcp: %v", err)
 	}

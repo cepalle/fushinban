@@ -20,22 +20,86 @@ import (
 	"github.com/cepalle/fushinban/internal/store"
 )
 
-func (s *Server) loadAllConfigFileContents(ctx context.Context, cf ConfigFileBroker) (map[string]string, map[string]string, error) {
-	entries, err := cf.ListConfigFiles(ctx)
+// loadConfigFileEntries fetches all config files with their contents. When the
+// broker supports BulkConfigFileBroker it performs a single bulk RPC round-trip,
+// falling back to per-file GetConfigFile only when needed (e.g., older mock
+// brokers or entries without inline content). When strict is true, any per-file
+// read error fails the call.
+func (s *Server) loadConfigFileEntries(ctx context.Context, cf ConfigFileBroker, strict bool) ([]domain.ConfigFileEntry, error) {
+	var (
+		entries  []domain.ConfigFileEntry
+		err      error
+		usedBulk bool
+	)
+	if s.bulkConfigFiles != nil && cf == s.configFiles {
+		entries, err = s.bulkConfigFiles.ListConfigFilesWithContent(ctx)
+		usedBulk = true
+	} else {
+		entries, err = cf.ListConfigFiles(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.ConfigFileEntry, 0, len(entries))
+	for _, f := range entries {
+		if !usedBulk || (f.Content == "" && (f.Size > 0 || f.SHA256 == "")) {
+			entry, getErr := cf.GetConfigFile(ctx, f.Path)
+			if getErr != nil {
+				if strict {
+					return nil, fmt.Errorf("read %s: %w", f.Path, getErr)
+				}
+				continue
+			}
+			if entry == nil {
+				continue
+			}
+			f = *entry
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+func (s *Server) loadAllConfigFileContents(ctx context.Context, cf ConfigFileBroker, strict bool) (map[string]string, map[string]string, error) {
+	entries, err := s.loadConfigFileEntries(ctx, cf, strict)
 	if err != nil {
 		return nil, nil, err
 	}
 	contents := make(map[string]string, len(entries))
 	shas := make(map[string]string, len(entries))
 	for _, f := range entries {
-		entry, getErr := cf.GetConfigFile(ctx, f.Path)
-		if getErr != nil || entry == nil {
-			continue
-		}
-		contents[f.Path] = entry.Content
-		shas[f.Path] = entry.SHA256
+		contents[f.Path] = f.Content
+		shas[f.Path] = f.SHA256
 	}
 	return contents, shas, nil
+}
+
+// loadAuthorizedDraft loads the draft referenced by {id}, maps store errors to
+// HTTP Problem responses, and enforces owner/admin access when actionVerb is non-empty.
+func (s *Server) loadAuthorizedDraft(w http.ResponseWriter, r *http.Request, actionVerb string) (*store.ConfigDraft, bool) {
+	ds := s.configDraftStore
+	if ds == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store is not available")
+		return nil, false
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	d, err := ds.GetConfigDraft(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config draft not found")
+			return nil, false
+		}
+		s.writeInternalError(w, r, "get config draft failed", err)
+		return nil, false
+	}
+	if actionVerb != "" {
+		claims := currentClaims(r)
+		if !isAdminRole(claims.Role) && d.Author != claims.Username {
+			writeProblemReq(w, r, http.StatusForbidden, "forbidden", fmt.Sprintf("you may only %s your own drafts", actionVerb))
+			return nil, false
+		}
+	}
+	return d, true
 }
 
 func (s *Server) handleConfigObjectSchema(w http.ResponseWriter, r *http.Request) {
@@ -45,7 +109,7 @@ func (s *Server) handleConfigObjectSchema(w http.ResponseWriter, r *http.Request
 	var hostTemplates, svcTemplates, contactTemplates, timePeriods, contacts, contactGroups, realms []string
 
 	if cf != nil {
-		if files, _, err := s.loadAllConfigFileContents(r.Context(), cf); err == nil {
+		if files, _, err := s.loadAllConfigFileContents(r.Context(), cf, false); err == nil {
 			if raw, pErr := config.ParseFiles(files); pErr == nil {
 				if delegated == "" {
 					hostTemplates = config.ListTemplates(raw, "host")
@@ -135,7 +199,7 @@ func (s *Server) handleConfigProvenance(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	files, _, err := s.loadAllConfigFileContents(r.Context(), cf)
+	files, _, err := s.loadAllConfigFileContents(r.Context(), cf, false)
 	if err != nil {
 		s.writeBadGatewayError(w, r, "load config files failed", err)
 		return
@@ -256,24 +320,8 @@ func (s *Server) handleListConfigDrafts(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleGetConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore
-	if ds == nil {
-		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store is not available")
-		return
-	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	d, err := ds.GetConfigDraft(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config draft not found")
-			return
-		}
-		s.writeInternalError(w, r, "get config draft failed", err)
-		return
-	}
-	claims := currentClaims(r)
-	if !isAdminRole(claims.Role) && d.Author != claims.Username {
-		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "you may only access your own drafts")
+	d, ok := s.loadAuthorizedDraft(w, r, "access")
+	if !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, d)
@@ -320,19 +368,8 @@ func (s *Server) handleCreateConfigDraft(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleUpdateConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore
-	if ds == nil {
-		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store is not available")
-		return
-	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	existing, err := ds.GetConfigDraft(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config draft not found")
-			return
-		}
-		s.writeInternalError(w, r, "get config draft failed", err)
+	existing, ok := s.loadAuthorizedDraft(w, r, "edit")
+	if !ok {
 		return
 	}
 	claims := currentClaims(r)
@@ -364,7 +401,7 @@ func (s *Server) handleUpdateConfigDraft(w http.ResponseWriter, r *http.Request)
 		writeProblemReq(w, r, status, code, detail)
 		return
 	}
-	saved, err := ds.SaveConfigDraft(r.Context(), next)
+	saved, err := s.configDraftStore.SaveConfigDraft(r.Context(), next)
 	if err != nil {
 		s.writeInternalError(w, r, "update config draft failed", err)
 		return
@@ -373,27 +410,11 @@ func (s *Server) handleUpdateConfigDraft(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleDeleteConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore
-	if ds == nil {
-		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store is not available")
+	existing, ok := s.loadAuthorizedDraft(w, r, "delete")
+	if !ok {
 		return
 	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	existing, err := ds.GetConfigDraft(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config draft not found")
-			return
-		}
-		s.writeInternalError(w, r, "get config draft failed", err)
-		return
-	}
-	claims := currentClaims(r)
-	if !isAdminRole(claims.Role) && existing.Author != claims.Username {
-		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "you may only delete your own drafts")
-		return
-	}
-	if err := ds.DeleteConfigDraft(r.Context(), id); err != nil {
+	if err := s.configDraftStore.DeleteConfigDraft(r.Context(), existing.ID); err != nil {
 		s.writeInternalError(w, r, "delete config draft failed", err)
 		return
 	}
@@ -416,10 +437,10 @@ func fromConfigDraftChanges(in []config.DraftFileChange) []store.ConfigDraftChan
 	return out
 }
 
-func (s *Server) validateDraftBundle(ctx context.Context, cf ConfigFileBroker, d *store.ConfigDraft, delegated string, scope *catalog.Scope) (config.ValidationResult, []config.FileDiff, error) {
-	baseFiles, _, err := s.loadAllConfigFileContents(ctx, cf)
+func (s *Server) validateDraftBundle(ctx context.Context, cf ConfigFileBroker, d *store.ConfigDraft, delegated string, scope *catalog.Scope) (config.ValidationResult, []config.FileDiff, map[string]string, error) {
+	baseFiles, _, err := s.loadAllConfigFileContents(ctx, cf, false)
 	if err != nil {
-		return config.ValidationResult{}, nil, err
+		return config.ValidationResult{}, nil, nil, err
 	}
 	var canRead func(path, content string) bool
 	if delegated != "" {
@@ -428,33 +449,21 @@ func (s *Server) validateDraftBundle(ctx context.Context, cf ConfigFileBroker, d
 		}
 	}
 	val, diffs := config.ValidateDraftOverlay(baseFiles, toConfigDraftChanges(d.Changes), delegated, canRead)
-	return val, diffs, nil
+	return val, diffs, baseFiles, nil
 }
 
 func (s *Server) handleValidateConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore
 	cf := s.configFileClient()
-	if ds == nil || cf == nil {
+	if s.configDraftStore == nil || cf == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store or config broker unavailable")
 		return
 	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	d, err := ds.GetConfigDraft(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config draft not found")
-			return
-		}
-		s.writeInternalError(w, r, "get config draft failed", err)
-		return
-	}
-	claims := currentClaims(r)
-	if !isAdminRole(claims.Role) && d.Author != claims.Username {
-		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "you may only validate your own drafts")
+	d, ok := s.loadAuthorizedDraft(w, r, "validate")
+	if !ok {
 		return
 	}
 	delegated := delegatedContact(r)
-	val, diffs, err := s.validateDraftBundle(r.Context(), cf, d, delegated, scopeOf(r))
+	val, diffs, _, err := s.validateDraftBundle(r.Context(), cf, d, delegated, scopeOf(r))
 	if err != nil {
 		s.writeBadGatewayError(w, r, "validate draft failed", err)
 		return
@@ -470,19 +479,8 @@ func (s *Server) handleValidateConfigDraft(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleSubmitConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore
-	if ds == nil {
-		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store is not available")
-		return
-	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	d, err := ds.GetConfigDraft(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config draft not found")
-			return
-		}
-		s.writeInternalError(w, r, "get config draft failed", err)
+	d, ok := s.loadAuthorizedDraft(w, r, "submit")
+	if !ok {
 		return
 	}
 	claims := currentClaims(r)
@@ -495,7 +493,7 @@ func (s *Server) handleSubmitConfigDraft(w http.ResponseWriter, r *http.Request)
 		writeProblemReq(w, r, status, code, detail)
 		return
 	}
-	saved, err := ds.SaveConfigDraft(r.Context(), next)
+	saved, err := s.configDraftStore.SaveConfigDraft(r.Context(), next)
 	if err != nil {
 		s.writeInternalError(w, r, "submit config draft failed", err)
 		return
@@ -505,20 +503,13 @@ func (s *Server) handleSubmitConfigDraft(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) {
-	ds := s.configDraftStore
 	cf := s.configFileClient()
-	if ds == nil || cf == nil {
+	if s.configDraftStore == nil || cf == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "draft store or config broker unavailable")
 		return
 	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	d, err := ds.GetConfigDraft(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config draft not found")
-			return
-		}
-		s.writeInternalError(w, r, "get config draft failed", err)
+	d, ok := s.loadAuthorizedDraft(w, r, "apply")
+	if !ok {
 		return
 	}
 	claims := currentClaims(r)
@@ -540,7 +531,7 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 	}
 
 	delegated := delegatedContact(r)
-	val, _, vErr := s.validateDraftBundle(r.Context(), cf, d, delegated, scopeOf(r))
+	val, _, baseFiles, vErr := s.validateDraftBundle(r.Context(), cf, d, delegated, scopeOf(r))
 	if vErr != nil {
 		s.writeBadGatewayError(w, r, "draft pre-apply validation failed", vErr)
 		return
@@ -560,11 +551,7 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 		}
 		isDelete := ch.Action == "delete"
 		if delegated != "" && !isDelete {
-			var existingContent string
-			if cur, getErr := cf.GetConfigFile(r.Context(), p); getErr == nil && cur != nil {
-				existingContent = cur.Content
-			}
-			if !s.checkDelegatedWrite(w, r, p, existingContent, ch.Content) {
+			if !s.checkDelegatedWrite(w, r, p, baseFiles[p], ch.Content) {
 				return
 			}
 		}
@@ -620,7 +607,7 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 		writeProblemReq(w, r, status, code, detail)
 		return
 	}
-	saved, err := ds.SaveConfigDraft(r.Context(), next)
+	saved, err := s.configDraftStore.SaveConfigDraft(r.Context(), next)
 	if err != nil {
 		s.writeInternalError(w, r, "mark draft applied failed", err)
 		return
@@ -666,7 +653,7 @@ func (s *Server) handleBulkConfigDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	files, shas, err := s.loadAllConfigFileContents(r.Context(), cf)
+	files, shas, err := s.loadAllConfigFileContents(r.Context(), cf, false)
 	if err != nil {
 		s.writeBadGatewayError(w, r, "load config files failed", err)
 		return

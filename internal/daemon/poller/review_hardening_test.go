@@ -88,10 +88,10 @@ func TestPoller_OutboundRoleTokenAndWaitMsHint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("poller.New: %v", err)
 	}
-	d.mu.Lock()
-	d.active = true
-	d.schedulers = []rpc.PeerEndpoint{ep}
-	d.mu.Unlock()
+	d.ApplyConfig(rpc.PushConfigRequest{
+		Active: true,
+		Peers:  rpc.PeerDirectory{Schedulers: []rpc.PeerEndpoint{ep}},
+	})
 
 	d.leaseFrom(context.Background(), sched.URL, 8)
 
@@ -110,10 +110,10 @@ func TestPoller_OutboundRoleTokenAndWaitMsHint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("poller.New fast: %v", err)
 	}
-	dFast.mu.Lock()
-	dFast.active = true
-	dFast.schedulers = []rpc.PeerEndpoint{ep}
-	dFast.mu.Unlock()
+	dFast.ApplyConfig(rpc.PushConfigRequest{
+		Active: true,
+		Peers:  rpc.PeerDirectory{Schedulers: []rpc.PeerEndpoint{ep}},
+	})
 	dFast.leaseFrom(context.Background(), sched.URL, 8)
 
 	if gotLeaseReq.Load() != 2 {

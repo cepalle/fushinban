@@ -24,7 +24,7 @@ func (s *Server) userCanManageConfig(ctx context.Context, claims *Claims) bool {
 	if s.authStore == nil || claims.Sub <= 0 {
 		return claims.CanManageConfig && strings.TrimSpace(claims.ContactName) != ""
 	}
-	u, err := s.authStore.GetUserByID(ctx, claims.Sub)
+	u, err := s.requestUser(ctx, claims)
 	if err != nil || u == nil {
 		return false
 	}

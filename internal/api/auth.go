@@ -42,7 +42,8 @@ func init() {
 type ctxKey string
 
 const (
-	claimsKey ctxKey = "auth_claims"
+	claimsKey           ctxKey = "auth_claims"
+	requestUserCacheKey ctxKey = "request_user_cache"
 
 	// SessionCookieName is the HttpOnly session cookie carrying the signed JWT.
 	SessionCookieName = "fushinban_session"
@@ -485,6 +486,51 @@ func (s *Server) verifyCookieCSRF(r *http.Request) error {
 	return fmt.Errorf("CSRF check failed: missing Origin or Sec-Fetch-Site header")
 }
 
+type requestUserCache struct {
+	mu     sync.Mutex
+	loaded bool
+	userID int64
+	user   *store.User
+	err    error
+}
+
+func withRequestUserCache(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requestUserCacheKey, &requestUserCache{})
+}
+
+func withoutRequestUserCache(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requestUserCacheKey, (*requestUserCache)(nil))
+}
+
+// requestUser returns the persisted user record for claims.Sub, memoizing the
+// result per HTTP request so auth/scope/delegation/session checks share one DB
+// query instead of hitting the users table multiple times.
+func (s *Server) requestUser(ctx context.Context, claims *Claims) (*store.User, error) {
+	if s.authStore == nil || claims == nil || claims.Sub <= 0 {
+		return nil, nil
+	}
+	cache, _ := ctx.Value(requestUserCacheKey).(*requestUserCache)
+	if cache != nil {
+		cache.mu.Lock()
+		if cache.loaded && cache.userID == claims.Sub {
+			u, err := cache.user, cache.err
+			cache.mu.Unlock()
+			return u, err
+		}
+		cache.mu.Unlock()
+	}
+	u, err := s.authStore.GetUserByID(ctx, claims.Sub)
+	if cache != nil {
+		cache.mu.Lock()
+		cache.loaded = true
+		cache.userID = claims.Sub
+		cache.user = u
+		cache.err = err
+		cache.mu.Unlock()
+	}
+	return u, err
+}
+
 func (s *Server) verifyTokenVersion(ctx context.Context, claims *Claims) error {
 	if claims == nil {
 		return nil
@@ -498,14 +544,10 @@ func (s *Server) verifyTokenVersion(ctx context.Context, claims *Claims) error {
 		}
 		return nil
 	}
-	if s.authStore == nil {
+	if s.tokenVersionReader == nil {
 		return nil
 	}
-	tvr, ok := s.authStore.(TokenVersionReader)
-	if !ok {
-		return nil
-	}
-	ver, err := tvr.GetUserTokenVersion(ctx, claims.Sub)
+	ver, err := s.tokenVersionReader.GetUserTokenVersion(ctx, claims.Sub)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return errTokenRevoked
@@ -529,14 +571,12 @@ func (s *Server) writeVerifyTokenVersionError(w http.ResponseWriter, r *http.Req
 
 func (s *Server) issueSessionToken(ctx context.Context, u *store.User) (string, time.Time, error) {
 	var ver int64
-	if u.AuthSource != htpasswdAuthSource && s.authStore != nil {
-		if tvr, ok := s.authStore.(TokenVersionReader); ok {
-			v, err := tvr.GetUserTokenVersion(ctx, u.ID)
-			if err != nil {
-				return "", time.Time{}, fmt.Errorf("read user token version: %w", err)
-			}
-			ver = v
+	if u.AuthSource != htpasswdAuthSource && s.tokenVersionReader != nil {
+		v, err := s.tokenVersionReader.GetUserTokenVersion(ctx, u.ID)
+		if err != nil {
+			return "", time.Time{}, fmt.Errorf("read user token version: %w", err)
 		}
+		ver = v
 	}
 	return s.auth.IssueTokenWithVersion(u, ver)
 }
@@ -563,7 +603,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			s.writeVerifyTokenVersionError(w, r, err)
 			return
 		}
-		ctx := context.WithValue(r.Context(), claimsKey, claims)
+		ctx := withRequestUserCache(context.WithValue(r.Context(), claimsKey, claims))
 		next(w, r.WithContext(ctx))
 	}
 }
@@ -758,15 +798,13 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if tok != "" {
 		if claims, err := s.auth.VerifyToken(tok); err == nil {
 			if tvErr := s.verifyTokenVersion(r.Context(), claims); tvErr == nil {
-				if claims.AuthSource != htpasswdAuthSource {
-					if bumper, ok := s.authStore.(TokenVersionBumper); ok {
-						if bumpErr := bumper.BumpUserTokenVersion(r.Context(), claims.Sub); bumpErr != nil && !errors.Is(bumpErr, store.ErrNotFound) {
-							s.logger.Warn("logout token version bump failed",
-								"request_id", RequestIDFromContext(r.Context()),
-								"user_id", claims.Sub,
-								"err", bumpErr,
-							)
-						}
+				if claims.AuthSource != htpasswdAuthSource && s.tokenVersionBumper != nil {
+					if bumpErr := s.tokenVersionBumper.BumpUserTokenVersion(r.Context(), claims.Sub); bumpErr != nil && !errors.Is(bumpErr, store.ErrNotFound) {
+						s.logger.Warn("logout token version bump failed",
+							"request_id", RequestIDFromContext(r.Context()),
+							"user_id", claims.Sub,
+							"err", bumpErr,
+						)
 					}
 				}
 				s.audit(r.Context(), claims.Username, "LOGOUT", claims.Username, mustJSON(map[string]any{"user_id": claims.Sub}))
@@ -801,6 +839,23 @@ func (s *Server) handleCreateStreamTicket(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (s *Server) sessionUserSummary(ctx context.Context, claims *Claims) map[string]any {
+	contactName := strings.TrimSpace(claims.ContactName)
+	canManageConfig := isAdminRole(claims.Role) || claims.CanManageConfig
+	if u, uErr := s.requestUser(ctx, claims); uErr == nil && u != nil {
+		contactName = strings.TrimSpace(u.ContactName)
+		canManageConfig = isAdminRole(u.Role) || u.CanManageConfig
+	}
+	return map[string]any{
+		"id":                claims.Sub,
+		"username":          claims.Username,
+		"role":              claims.Role,
+		"display_name":      claims.DisplayName,
+		"contact_name":      contactName,
+		"can_manage_config": canManageConfig,
+	}
+}
+
 // handleAuthSession returns the current session status without emitting HTTP 401
 // on unauthenticated visits, keeping browser console logs clean on /login and logout.
 func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
@@ -822,46 +877,15 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"authenticated": false, "user": nil})
 		return
 	}
-	contactName := strings.TrimSpace(claims.ContactName)
-	canManageConfig := isAdminRole(claims.Role) || claims.CanManageConfig
-	if s.authStore != nil && claims.Sub > 0 {
-		if u, uErr := s.authStore.GetUserByID(r.Context(), claims.Sub); uErr == nil && u != nil {
-			contactName = strings.TrimSpace(u.ContactName)
-			canManageConfig = isAdminRole(u.Role) || u.CanManageConfig
-		}
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
-		"user": map[string]any{
-			"id":                claims.Sub,
-			"username":          claims.Username,
-			"role":              claims.Role,
-			"display_name":      claims.DisplayName,
-			"contact_name":      contactName,
-			"can_manage_config": canManageConfig,
-		},
+		"user":          s.sessionUserSummary(r.Context(), claims),
 	})
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	claims := currentClaims(r)
-	contactName := strings.TrimSpace(claims.ContactName)
-	canManageConfig := isAdminRole(claims.Role) || claims.CanManageConfig
-	if s.authStore != nil && claims.Sub > 0 {
-		if u, uErr := s.authStore.GetUserByID(r.Context(), claims.Sub); uErr == nil && u != nil {
-			contactName = strings.TrimSpace(u.ContactName)
-			canManageConfig = isAdminRole(u.Role) || u.CanManageConfig
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":                claims.Sub,
-		"username":          claims.Username,
-		"role":              claims.Role,
-		"display_name":      claims.DisplayName,
-		"contact_name":      contactName,
-		"can_manage_config": canManageConfig,
-	})
+	writeJSON(w, http.StatusOK, s.sessionUserSummary(r.Context(), currentClaims(r)))
 }
 
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
@@ -1094,15 +1118,13 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			contactChanged = true
 		}
 	}
-	if contactChanged {
-		if bumper, ok := s.authStore.(TokenVersionBumper); ok {
-			if bumpErr := bumper.BumpUserTokenVersion(r.Context(), id); bumpErr != nil && !errors.Is(bumpErr, store.ErrNotFound) {
-				s.logger.Warn("contact scope change token version bump failed",
-					"request_id", RequestIDFromContext(r.Context()),
-					"user_id", id,
-					"err", bumpErr,
-				)
-			}
+	if contactChanged && s.tokenVersionBumper != nil {
+		if bumpErr := s.tokenVersionBumper.BumpUserTokenVersion(r.Context(), id); bumpErr != nil && !errors.Is(bumpErr, store.ErrNotFound) {
+			s.logger.Warn("contact scope change token version bump failed",
+				"request_id", RequestIDFromContext(r.Context()),
+				"user_id", id,
+				"err", bumpErr,
+			)
 		}
 	}
 	updated.PasswordHash = ""

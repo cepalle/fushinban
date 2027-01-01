@@ -69,12 +69,15 @@ func expect(t *testing.T, v any, want string, path ...any) {
 
 func cgiServer(t *testing.T) (*Server, map[string]string) {
 	t.Helper()
-	return cgiServerAt(t, time.Now().UTC())
+	return cgiServerAt(t, time.Time{})
 }
 
 func cgiServerAt(t *testing.T, now time.Time) (*Server, map[string]string) {
 	t.Helper()
 	srv, st, br, tokens := setupContactScopeTestServer(t)
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	srv.nowFunc = func() time.Time { return now }
 	ctx := context.Background()
 	checked := now.Add(-2 * time.Minute)

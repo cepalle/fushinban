@@ -55,7 +55,13 @@ func TestReactionner_PushConfigTracksConfigGenAndPrune(t *testing.T) {
 	if !hub.HasQueue("http://127.0.0.1:7772") {
 		t.Fatal("expected s1 queue preserved")
 	}
-	if d.configGen != 1 || d.prunedGen != 1 {
-		t.Fatalf("expected configGen=1 prunedGen=1, got configGen=%d prunedGen=%d", d.configGen, d.prunedGen)
+	if d.peers.LeaderEpoch() != 1 || d.peers.SchedulerEpoch() != 3 {
+		t.Fatalf("expected leaderEpoch=1 schedulerEpoch=3, got leader=%d sched=%d", d.peers.LeaderEpoch(), d.peers.SchedulerEpoch())
+	}
+	if !d.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h2", Active: true, LeaderEpoch: 2}) {
+		t.Fatal("expected LeaderEpoch=2 config accepted")
+	}
+	if hub.HasQueue("http://127.0.0.1:7772") {
+		t.Fatal("expected s1 queue pruned after removal from active schedulers")
 	}
 }

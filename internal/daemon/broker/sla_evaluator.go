@@ -159,64 +159,11 @@ func (d *Daemon) measureSLA(ctx context.Context, t sla.ConfiguredTarget, win sla
 	if err != nil {
 		return nil, nil, fmt.Errorf("list rollups: %w", err)
 	}
-	storedRollups := make([]sla.DailyRollup, len(stored))
-	for i, r := range stored {
-		storedRollups[i] = sla.DailyRollup(r)
-	}
-
 	obj := t.Object()
-	plan := sla.PlanWindowRollups(win, now, storedRollups, obj, t.Period, true)
-
-	var added []store.SLADailyRollup
-	var days []sla.DailyRollup
-	for _, day := range plan.MissingRollupDays {
-		a, err := d.measureOneObject(ctx, t, sla.Period{From: day, To: day.Add(24 * time.Hour)}, tpEval)
-		if err != nil {
-			return nil, added, err
-		}
-		if a == nil {
-			return nil, added, nil // the object has no state yet
-		}
-		r := sla.RollupFromAvailability(day, t.Period, *a)
-		added = append(added, store.SLADailyRollup(r))
-		if !day.Before(plan.WindowFullStart) && day.Before(plan.WindowFullEnd) {
-			days = append(days, r)
-		}
-	}
-
-	if plan.LeadSegment != nil {
-		lead, err := d.measureOneObject(ctx, t, *plan.LeadSegment, tpEval)
-		if err != nil {
-			return nil, added, err
-		}
-		if lead != nil {
-			days = append(days, sla.RollupFromAvailability(plan.LeadSegment.From, t.Period, *lead))
-		}
-	}
-
-	days = append(days, plan.CoveredRollups...)
-
-	for _, gap := range plan.GapSegments {
-		g, err := d.measureOneObject(ctx, t, gap, tpEval)
-		if err != nil {
-			return nil, added, err
-		}
-		if g != nil {
-			days = append(days, sla.RollupFromAvailability(gap.From, t.Period, *g))
-		}
-	}
-
-	var live *sla.Availability
-	if plan.LiveSegment != nil {
-		if live, err = d.measureOneObject(ctx, t, *plan.LiveSegment, tpEval); err != nil {
-			return nil, added, err
-		}
-	}
-	if len(days) == 0 && live == nil {
-		return nil, added, nil
-	}
-	measured := sla.MergeRollupsAndLive(obj, days, live)
-	return &measured, added, nil
+	plan := sla.PlanWindowRollups(win, now, stored, obj, t.Period, true)
+	return sla.ExecuteRollupPlan(obj, t.Period, plan, func(seg sla.Period) (*sla.Availability, error) {
+		return d.measureOneObject(ctx, t, seg, tpEval)
+	})
 }
 
 func (d *Daemon) loadSLATargetConfigs(ctx context.Context) ([]sla.ConfiguredTarget, *timeperiod.Evaluator, error) {

@@ -1627,3 +1627,35 @@ func TestExpirePassiveSatellites(t *testing.T) {
 		})
 	}
 }
+
+func TestResetSatelliteAssignmentAndApplyPushSucceeded(t *testing.T) {
+	pushed := &pushedConfig{hash: "h1", active: true, leaderEpoch: 2, schedEpoch: 7}
+	prev := satState{
+		cfg:        domain.SatelliteConfig{Name: "sched-1", Role: domain.RoleScheduler},
+		epoch:      7,
+		pushed:     pushed,
+		configHash: "h1",
+		info:       domain.DaemonInfo{Name: "sched-1", Active: true, ConfigHash: "h1"},
+	}
+
+	reset := resetSatelliteAssignment(prev)
+	if reset.pushed != nil || reset.epoch != 0 {
+		t.Fatalf("resetSatelliteAssignment = (pushed=%v, epoch=%d), want (nil, 0)", reset.pushed, reset.epoch)
+	}
+	if prev.pushed == nil || prev.epoch != 7 {
+		t.Fatalf("resetSatelliteAssignment mutated input: %+v", prev)
+	}
+
+	want := pushedConfig{hash: "h2", peersHash: "p2", active: false, leaderEpoch: 3, schedEpoch: 9}
+	req := rpc.PushConfigRequest{ConfigHash: "h2", Active: false}
+	applied := applyPushSucceeded(reset, want, req)
+	if applied.pushed == nil || *applied.pushed != want {
+		t.Fatalf("applyPushSucceeded pushed = %+v, want %+v", applied.pushed, want)
+	}
+	if applied.configHash != "h2" || applied.info.ConfigHash != "h2" || applied.info.Active {
+		t.Fatalf("applyPushSucceeded state mismatch: %+v", applied)
+	}
+	if reset.pushed != nil {
+		t.Fatalf("applyPushSucceeded mutated input: %+v", reset)
+	}
+}

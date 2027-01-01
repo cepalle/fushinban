@@ -49,7 +49,7 @@ func (s *Server) sendCommand(ctx context.Context, scope *catalog.Scope, actor st
 	}
 	cmd.Author = actor // always the authenticated user, whatever the command says
 	if cmd.Timestamp.IsZero() {
-		cmd.Timestamp = time.Now().UTC()
+		cmd.Timestamp = s.nowTime().UTC()
 	}
 	if err := s.dispatchCommand(ctx, cmd); err != nil {
 		return err
@@ -158,7 +158,7 @@ func (s *Server) saveConfigRevisionBestEffort(r *http.Request, rev domain.Config
 		return
 	}
 	if rev.CreatedAt.IsZero() {
-		rev.CreatedAt = time.Now().UTC()
+		rev.CreatedAt = s.nowTime().UTC()
 	}
 	if _, revErr := s.configRevStore.SaveConfigRevision(r.Context(), rev); revErr != nil {
 		s.logger.Warn("save "+label+" revision failed", "request_id", RequestIDFromContext(r.Context()), "path", rev.Path, "err", revErr)
@@ -381,7 +381,7 @@ func (s *Server) handleScheduleContactDowntime(w http.ResponseWriter, r *http.Re
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "contact_name is required")
 		return
 	}
-	now := time.Now().UTC()
+	now := s.nowTime().UTC()
 	start := now
 	if req.StartTime != nil {
 		start = req.StartTime.UTC()

@@ -671,11 +671,15 @@ func (d *Daemon) tick() {
 		d.checkNotificationTimersLocked(fx)
 		d.refreshBIModulationsLocked(fx)
 		d.refreshRuleMacrosLocked(fx)
-		d.smoothScheduleLocked(fx.now)
 		unserved = d.findUnservedTagsLocked(fx.now)
 	}
+	active := d.active
 	d.shrinkHighChurnLocked()
 	d.concludeAndUnlock(fx)
+
+	if active {
+		d.smoothSchedule(fx.now)
+	}
 
 	d.logArbiterSilence(arbiterLog)
 	d.logUnconfirmedAlerts(unconfirmedLogs)

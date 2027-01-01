@@ -46,9 +46,7 @@ func (c *stateSnapshotCache) load(ctx context.Context, st store.StateStore, now 
 		return cur, nil
 	}
 
-	ch := c.sf.DoChan("snapshot", func() (any, error) {
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightQueryTimeout)
-		defer cancel()
+	return doSingleflight(ctx, &c.sf, "snapshot", func(sfCtx context.Context) (*liveStateSnapshot, error) {
 		var (
 			hosts []domain.HostStatus
 			svcs  []domain.ServiceStatus
@@ -71,15 +69,6 @@ func (c *stateSnapshotCache) load(ctx context.Context, st store.StateStore, now 
 		c.mu.Unlock()
 		return snap, nil
 	})
-	select {
-	case res := <-ch:
-		if res.Err != nil {
-			return nil, res.Err
-		}
-		return res.Val.(*liveStateSnapshot), nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 }
 
 // parsedConfigObjects caches lazily-unmarshaled typed sub-collections from an

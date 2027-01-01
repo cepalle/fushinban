@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/cepalle/fushinban/internal/daemon/satellite"
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/rpc"
 )
@@ -43,35 +44,35 @@ func TestClassifyHostRouteFailure(t *testing.T) {
 	errNet := errors.New("dial tcp: connection refused")
 
 	t.Run("all active schedulers returned 421 maps to ErrNotFound", func(t *testing.T) {
-		got := classifyHostRouteFailure("ghost-host", 2, []error{err421, err421})
+		got := satellite.ClassifyHostRouteFailure("ghost-host", 2, []error{err421, err421})
 		if !errors.Is(got, domain.ErrNotFound) {
 			t.Fatalf("got %v, want domain.ErrNotFound", got)
 		}
 	})
 
 	t.Run("mixed 421 and 503 preserves 503", func(t *testing.T) {
-		got := classifyHostRouteFailure("moving-host", 2, []error{err421, err503})
+		got := satellite.ClassifyHostRouteFailure("moving-host", 2, []error{err421, err503})
 		if errors.Is(got, domain.ErrNotFound) || !rpc.IsHTTPStatus(got, http.StatusServiceUnavailable) {
 			t.Fatalf("got %v, want 503 HTTPError", got)
 		}
 	})
 
 	t.Run("mixed 421 and transport error preserves transport error", func(t *testing.T) {
-		got := classifyHostRouteFailure("moving-host", 2, []error{err421, errNet})
+		got := satellite.ClassifyHostRouteFailure("moving-host", 2, []error{err421, errNet})
 		if errors.Is(got, domain.ErrNotFound) || !errors.Is(got, errNet) {
 			t.Fatalf("got %v, want %v", got, errNet)
 		}
 	})
 
 	t.Run("incomplete probe count does not map to ErrNotFound", func(t *testing.T) {
-		got := classifyHostRouteFailure("ghost-host", 2, []error{err421})
+		got := satellite.ClassifyHostRouteFailure("ghost-host", 2, []error{err421})
 		if errors.Is(got, domain.ErrNotFound) || !rpc.IsHTTPStatus(got, http.StatusMisdirectedRequest) {
 			t.Fatalf("got %v, want 421 HTTPError", got)
 		}
 	})
 
 	t.Run("zero errors returns nil", func(t *testing.T) {
-		if got := classifyHostRouteFailure("ghost-host", 1, nil); got != nil {
+		if got := satellite.ClassifyHostRouteFailure("ghost-host", 1, nil); got != nil {
 			t.Fatalf("got %v, want nil", got)
 		}
 	})

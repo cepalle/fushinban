@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
 )
 
 const (
@@ -29,6 +30,7 @@ type graphiteModule struct {
 	prefix     string
 	thresholds bool
 	timeout    time.Duration
+	dialer     *netguard.SafeDialer
 	conn       net.Conn
 	out        *metricsExporter
 }
@@ -71,7 +73,13 @@ func (m *graphiteModule) Init(_ context.Context, cfg map[string]any) error {
 	if prefix != "" {
 		prefix += "."
 	}
-	m.network, m.addr, m.prefix, m.thresholds, m.timeout = network, addr, prefix, thresholds, max(timeout, time.Second)
+	effectiveTimeout := max(timeout, time.Second)
+	policy, err := moduleNetPolicy(cfg, effectiveTimeout, false)
+	if err != nil {
+		return fmt.Errorf("graphite module network policy: %w", err)
+	}
+	m.network, m.addr, m.prefix, m.thresholds, m.timeout = network, addr, prefix, thresholds, effectiveTimeout
+	m.dialer = netguard.NewSafeDialer(policy)
 	m.out = newMetricsExporter(m.Name(), m.write)
 	return nil
 }
@@ -165,7 +173,12 @@ func (m *graphiteModule) writeDatagrams(ctx context.Context, lines []byte) error
 
 func (m *graphiteModule) connect(ctx context.Context) error {
 	if m.conn == nil {
-		dialer := net.Dialer{Timeout: m.timeout}
+		dialer := m.dialer
+		if dialer == nil {
+			p := netguard.MonitoringPolicy()
+			p.DialTimeout = m.timeout
+			dialer = netguard.NewSafeDialer(p)
+		}
 		conn, err := dialer.DialContext(ctx, m.network, m.addr)
 		if err != nil {
 			return err

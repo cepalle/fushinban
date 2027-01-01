@@ -78,8 +78,10 @@ func TestReactionner_SameAlertOfferedAgainIsSentOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	host, port := hostPortOf(t, sched)
-	d.schedulers = []rpc.PeerEndpoint{{Name: "s", Address: host, Port: port, Active: true}}
-	d.active, d.configured = true, true
+	d.ApplyConfig(rpc.PushConfigRequest{
+		Active: true,
+		Peers:  rpc.PeerDirectory{Schedulers: []rpc.PeerEndpoint{{Name: "s", Address: host, Port: port, Active: true}}},
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

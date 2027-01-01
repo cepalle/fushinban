@@ -4,7 +4,6 @@ package api
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -26,13 +25,15 @@ func (s *Server) effectiveDiscoveryPolicy() netguard.Policy {
 }
 
 func (s *Server) collectorsRegistry() *collectors.Registry {
-	if s.collectorReg != nil {
-		return s.collectorReg
+	s.collectorRegMu.Lock()
+	defer s.collectorRegMu.Unlock()
+	if s.collectorReg == nil {
+		pol := s.effectiveDiscoveryPolicy()
+		reg := collectors.NewDefaultRegistry(pol)
+		reg.HTTPClient = netguard.NewHTTPClient(pol, 30*time.Second, false)
+		s.collectorReg = reg
 	}
-	pol := s.effectiveDiscoveryPolicy()
-	reg := collectors.NewDefaultRegistry(pol)
-	reg.HTTPClient = netguard.NewHTTPClient(pol, 30*time.Second, false)
-	return reg
+	return s.collectorReg
 }
 
 func (s *Server) loadCompiledSourcesAndRules(ctx context.Context) ([]domain.CollectorSource, []domain.DiscoveryRule, error) {
@@ -97,25 +98,6 @@ func (s *Server) handleListCollectorRuns(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, nonNilSlice(runs))
 }
 
-// loadWholeConfig fails when a file cannot be read: a source would propose its hosts a second time.
-func loadWholeConfig(ctx context.Context, cf ConfigFileBroker) (map[string]string, error) {
-	entries, err := cf.ListConfigFiles(ctx)
-	if err != nil {
-		return nil, err
-	}
-	files := make(map[string]string, len(entries))
-	for _, f := range entries {
-		entry, err := cf.GetConfigFile(ctx, f.Path)
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", f.Path, err)
-		}
-		if entry != nil {
-			files[f.Path] = entry.Content
-		}
-	}
-	return files, nil
-}
-
 // handleRunSource triggers an immediate sync for one named `define fushinban_source`,
 // persists its CollectorRun, and stages a Lot 4 ConfigDraft when additions/changes exist.
 func (s *Server) handleRunSource(w http.ResponseWriter, r *http.Request) {
@@ -150,7 +132,7 @@ func (s *Server) handleRunSource(w http.ResponseWriter, r *http.Request) {
 
 	files := make(map[string]string)
 	if cf := s.configFileClient(); cf != nil {
-		loaded, lErr := loadWholeConfig(r.Context(), cf)
+		loaded, _, lErr := s.loadAllConfigFileContents(r.Context(), cf, true)
 		if lErr != nil {
 			s.writeBadGatewayError(w, r, "load the current configuration failed", lErr)
 			return

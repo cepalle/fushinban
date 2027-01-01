@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cepalle/fushinban/internal/catalog"
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/memlimit"
 )
@@ -325,6 +326,169 @@ func (h *sseHub) SubscribeWithRole(username, role string, includePerfdata bool) 
 	return cli, unsubscribe, ""
 }
 
+type sseStreamSession struct {
+	server                    *Server
+	w                         http.ResponseWriter
+	r                         *http.Request
+	rc                        *http.ResponseController
+	flusher                   http.Flusher
+	cli                       *sseClient
+	claims                    *Claims
+	scope                     *catalog.Scope
+	isAdmin                   bool
+	isOperator                bool
+	lastEmitted               uint64
+	consecutiveVerifyFailures int
+}
+
+func (sess *sseStreamSession) writeFrame(format string, args ...any) bool {
+	_ = sess.rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if _, err := fmt.Fprintf(sess.w, format, args...); err != nil { // #nosec G705 -- text/event-stream SSE frame (non-HTML) with constant/quoted fields
+		return false
+	}
+	sess.flusher.Flush()
+	return true
+}
+
+func (sess *sseStreamSession) writeRecordNoFlush(rec *sseRecord) bool {
+	var payload []byte
+	switch {
+	case sess.isAdmin:
+		payload = rec.Raw
+	case sess.isOperator:
+		payload = rec.OperatorRedactedRaw()
+	default:
+		payload = rec.RedactedRaw()
+	}
+	if rec.Perfdata || rec.ID == 0 {
+		// Omit id: on unbuffered live perfdata so the browser's Last-Event-ID
+		// stays pinned to the latest replayable state event.
+		_, err := fmt.Fprintf(sess.w, "event: update\ndata: %s\n\n", payload) // #nosec G705 -- text/event-stream SSE frame (non-HTML) with JSON-encoded payload
+		return err == nil
+	}
+	_, err := fmt.Fprintf(sess.w, "id: %s\nevent: update\ndata: %s\n\n", sess.server.sseHub.formatEventID(rec.ID), payload) // #nosec G705 -- text/event-stream SSE frame (non-HTML) with JSON-encoded payload
+	return err == nil
+}
+
+func (sess *sseStreamSession) emitRecord(rec *sseRecord) bool {
+	_ = sess.rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if !sess.writeRecordNoFlush(rec) {
+		return false
+	}
+	sess.flusher.Flush()
+	return true
+}
+
+// emitPending writes a single queued SSE record if it has not already been
+// emitted and falls within the caller's contact scope, updating lastEmitted.
+func (sess *sseStreamSession) emitPending(rec *sseRecord) (wrote, ok bool) {
+	if !rec.Perfdata && rec.ID <= sess.lastEmitted {
+		return false, true
+	}
+	if eventInScope(sess.scope, rec.Type, rec.Raw) {
+		if !sess.writeRecordNoFlush(rec) {
+			return false, false
+		}
+		wrote = true
+	}
+	if !rec.Perfdata {
+		sess.lastEmitted = rec.ID
+	}
+	return wrote, true
+}
+
+func (sess *sseStreamSession) emitBatch(first *sseRecord) bool {
+	_ = sess.rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	wrote, ok := sess.emitPending(first)
+	if !ok {
+		return false
+	}
+drainBatch:
+	for range 31 {
+		select {
+		case next := <-sess.cli.ch:
+			w, ok := sess.emitPending(next)
+			if !ok {
+				return false
+			}
+			wrote = wrote || w
+		default:
+			break drainBatch
+		}
+	}
+	if wrote {
+		sess.flusher.Flush()
+	}
+	return true
+}
+
+func (sess *sseStreamSession) replaySince(lastIDHeader string) bool {
+	if lastIDHeader == "" {
+		return true
+	}
+	replayed, needResync, reason, oldestID, latestID := sess.server.sseHub.Replay(lastIDHeader)
+	if needResync {
+		return sess.writeFrame("event: resync\ndata: {\"reason\":%q,\"oldest_id\":%d,\"latest_id\":%d}\n\n", reason, oldestID, latestID)
+	}
+	for _, rec := range replayed {
+		if !eventInScope(sess.scope, rec.Type, rec.Raw) {
+			sess.lastEmitted = rec.ID
+			continue
+		}
+		if !sess.emitRecord(rec) {
+			return false
+		}
+		sess.lastEmitted = rec.ID
+	}
+	return true
+}
+
+func (sess *sseStreamSession) emitSlowConsumerResync() bool {
+	sess.cli.needsResync.Store(false)
+	select {
+	case <-sess.cli.resyncCh:
+	default:
+	}
+drainLoop:
+	for range cap(sess.cli.ch) {
+		select {
+		case <-sess.cli.ch:
+		default:
+			break drainLoop
+		}
+	}
+	return sess.writeFrame("event: resync\ndata: {\"reason\":\"slow_consumer\",\"latest_id\":%d}\n\n", sess.server.sseHub.LatestID())
+}
+
+func (sess *sseStreamSession) handleHeartbeat() bool {
+	if sess.claims != nil {
+		err := sess.server.verifyTokenVersion(sess.r.Context(), sess.claims)
+		if err == nil {
+			// The contact of the user or the configuration may have changed.
+			sess.scope, err = sess.server.refreshScope(sess.r.Context(), sess.claims, sess.scope)
+		}
+		if err != nil {
+			if errors.Is(err, errTokenRevoked) {
+				_ = sess.writeFrame("event: session_expired\ndata: {\"reason\":\"token_revoked\"}\n\n")
+				return false
+			}
+			sess.consecutiveVerifyFailures++
+			sess.server.logger.Warn("SSE heartbeat token version check failed",
+				"request_id", RequestIDFromContext(sess.r.Context()),
+				"consecutive_failures", sess.consecutiveVerifyFailures,
+				"err", err,
+			)
+			if sess.consecutiveVerifyFailures >= maxSSEHeartbeatVerifyFailures {
+				_ = sess.writeFrame("event: session_expired\ndata: {\"reason\":\"auth_verification_unavailable\"}\n\n")
+				return false
+			}
+		} else {
+			sess.consecutiveVerifyFailures = 0
+		}
+	}
+	return sess.writeFrame(": ping\n\n")
+}
+
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -345,8 +509,6 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			sessionExp = time.Unix(claims.Exp, 0).UTC()
 		}
 	}
-	isAdmin := isAdminRole(role)
-	isOperator := isOperatorRole(role)
 
 	scope, sErr := s.resolveScope(r.Context(), claims)
 	if sErr != nil {
@@ -370,45 +532,21 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	rc := http.NewResponseController(w)
-	writeFrame := func(format string, args ...any) bool {
-		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if _, err := fmt.Fprintf(w, format, args...); err != nil { // #nosec G705 -- text/event-stream SSE frame (non-HTML) with constant/quoted fields
-			return false
-		}
-		flusher.Flush()
-		return true
-	}
-	writeRecordNoFlush := func(rec *sseRecord) bool {
-		var payload []byte
-		switch {
-		case isAdmin:
-			payload = rec.Raw
-		case isOperator:
-			payload = rec.OperatorRedactedRaw()
-		default:
-			payload = rec.RedactedRaw()
-		}
-		if rec.Perfdata || rec.ID == 0 {
-			// Omit id: on unbuffered live perfdata so the browser's Last-Event-ID
-			// stays pinned to the latest replayable state event.
-			_, err := fmt.Fprintf(w, "event: update\ndata: %s\n\n", payload) // #nosec G705 -- text/event-stream SSE frame (non-HTML) with JSON-encoded payload
-			return err == nil
-		}
-		_, err := fmt.Fprintf(w, "id: %s\nevent: update\ndata: %s\n\n", s.sseHub.formatEventID(rec.ID), payload) // #nosec G705 -- text/event-stream SSE frame (non-HTML) with JSON-encoded payload
-		return err == nil
-	}
-	emitRecord := func(rec *sseRecord) bool {
-		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if !writeRecordNoFlush(rec) {
-			return false
-		}
-		flusher.Flush()
-		return true
+	sess := &sseStreamSession{
+		server:     s,
+		w:          w,
+		r:          r,
+		rc:         http.NewResponseController(w),
+		flusher:    flusher,
+		cli:        cli,
+		claims:     claims,
+		scope:      scope,
+		isAdmin:    isAdminRole(role),
+		isOperator: isOperatorRole(role),
 	}
 
 	// Send retry hint and immediate connected frame so clients transition to LIVE right away.
-	if !writeFrame("retry: %d\nevent: connected\ndata: {\"status\":\"live\"}\n\n", sseRetryMs) {
+	if !sess.writeFrame("retry: %d\nevent: connected\ndata: {\"status\":\"live\"}\n\n", sseRetryMs) {
 		return
 	}
 
@@ -417,25 +555,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if lastIDHeader == "" {
 		lastIDHeader = strings.TrimSpace(q.Get("last_event_id"))
 	}
-	var lastEmitted uint64
-	if lastIDHeader != "" {
-		replayed, needResync, reason, oldestID, latestID := s.sseHub.Replay(lastIDHeader)
-		if needResync {
-			if !writeFrame("event: resync\ndata: {\"reason\":%q,\"oldest_id\":%d,\"latest_id\":%d}\n\n", reason, oldestID, latestID) {
-				return
-			}
-		} else {
-			for _, rec := range replayed {
-				if !eventInScope(scope, rec.Type, rec.Raw) {
-					lastEmitted = rec.ID
-					continue
-				}
-				if !emitRecord(rec) {
-					return
-				}
-				lastEmitted = rec.ID
-			}
-		}
+	if !sess.replaySince(lastIDHeader) {
+		return
 	}
 
 	// Terminate the SSE stream cleanly when the user's JWT expires.
@@ -444,7 +565,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if !sessionExp.IsZero() {
 		remaining := time.Until(sessionExp)
 		if remaining <= 0 {
-			_ = writeFrame("event: session_expired\ndata: {\"reason\":\"token_expired\"}\n\n")
+			_ = sess.writeFrame("event: session_expired\ndata: {\"reason\":\"token_expired\"}\n\n")
 			return
 		}
 		expTimer = time.NewTimer(remaining)
@@ -459,26 +580,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	heartbeat := time.NewTicker(hbInterval)
 	defer heartbeat.Stop()
 
-	emitSlowConsumerResync := func() bool {
-		cli.needsResync.Store(false)
-		select {
-		case <-cli.resyncCh:
-		default:
-		}
-	drainLoop:
-		for range cap(cli.ch) {
-			select {
-			case <-cli.ch:
-			default:
-				break drainLoop
-			}
-		}
-		return writeFrame("event: resync\ndata: {\"reason\":\"slow_consumer\",\"latest_id\":%d}\n\n", s.sseHub.LatestID())
-	}
-
-	consecutiveVerifyFailures := 0
 	for {
-		if cli.needsResync.Load() && !emitSlowConsumerResync() {
+		if cli.needsResync.Load() && !sess.emitSlowConsumerResync() {
 			return
 		}
 		select {
@@ -487,77 +590,19 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		case <-cli.done:
 			return
 		case <-expCh:
-			_ = writeFrame("event: session_expired\ndata: {\"reason\":\"token_expired\"}\n\n")
+			_ = sess.writeFrame("event: session_expired\ndata: {\"reason\":\"token_expired\"}\n\n")
 			return
 		case <-cli.resyncCh:
-			if !emitSlowConsumerResync() {
+			if !sess.emitSlowConsumerResync() {
 				return
 			}
 		case <-heartbeat.C:
-			if claims != nil {
-				err := s.verifyTokenVersion(r.Context(), claims)
-				if err == nil {
-					// The contact of the user or the configuration may have changed.
-					scope, err = s.refreshScope(r.Context(), claims, scope)
-				}
-				if err != nil {
-					if errors.Is(err, errTokenRevoked) {
-						_ = writeFrame("event: session_expired\ndata: {\"reason\":\"token_revoked\"}\n\n")
-						return
-					}
-					consecutiveVerifyFailures++
-					s.logger.Warn("SSE heartbeat token version check failed",
-						"request_id", RequestIDFromContext(r.Context()),
-						"consecutive_failures", consecutiveVerifyFailures,
-						"err", err,
-					)
-					if consecutiveVerifyFailures >= maxSSEHeartbeatVerifyFailures {
-						_ = writeFrame("event: session_expired\ndata: {\"reason\":\"auth_verification_unavailable\"}\n\n")
-						return
-					}
-				} else {
-					consecutiveVerifyFailures = 0
-				}
-			}
-			if !writeFrame(": ping\n\n") {
+			if !sess.handleHeartbeat() {
 				return
 			}
 		case rec := <-cli.ch:
-			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			wrote := false
-			if rec.Perfdata || rec.ID > lastEmitted {
-				if eventInScope(scope, rec.Type, rec.Raw) {
-					if !writeRecordNoFlush(rec) {
-						return
-					}
-					wrote = true
-				}
-				if !rec.Perfdata {
-					lastEmitted = rec.ID
-				}
-			}
-			for range 31 {
-				select {
-				case next := <-cli.ch:
-					if !next.Perfdata && next.ID <= lastEmitted {
-						continue
-					}
-					if eventInScope(scope, next.Type, next.Raw) {
-						if !writeRecordNoFlush(next) {
-							return
-						}
-						wrote = true
-					}
-					if !next.Perfdata {
-						lastEmitted = next.ID
-					}
-				default:
-					goto flushBatch
-				}
-			}
-		flushBatch:
-			if wrote {
-				flusher.Flush()
+			if !sess.emitBatch(rec) {
+				return
 			}
 		}
 	}

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/store"
 )
@@ -53,14 +55,6 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 
 	var fromPtr, toPtr *time.Time
 	now := s.nowTime().UTC()
-	if rawFrom := strings.TrimSpace(r.URL.Query().Get("from")); rawFrom != "" {
-		t, pErr := parseFlexibleTime(rawFrom, now)
-		if pErr != nil {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", pErr.Error())
-			return
-		}
-		fromPtr = &t
-	}
 	if rawTo := strings.TrimSpace(r.URL.Query().Get("to")); rawTo != "" {
 		t, pErr := parseFlexibleTime(rawTo, now)
 		if pErr != nil {
@@ -68,6 +62,22 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		toPtr = &t
+	}
+	if rawFrom := strings.TrimSpace(r.URL.Query().Get("from")); rawFrom != "" {
+		ref := now
+		if toPtr != nil {
+			ref = *toPtr
+		}
+		t, pErr := parseFlexibleTime(rawFrom, ref)
+		if pErr != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", pErr.Error())
+			return
+		}
+		fromPtr = &t
+	}
+	if fromPtr != nil && toPtr != nil && toPtr.Before(*fromPtr) {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", "'to' must not be before 'from'")
+		return
 	}
 
 	filter := EventConsoleFilter{
@@ -77,16 +87,6 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 		Realm:         realmFilter,
 		UnhandledOnly: unhandledOnly,
 		Limit:         limit,
-	}
-
-	var openProblems []ConsoleEvent
-	if cur.Page == 0 && (kindFilter == "" || kindFilter == "problem") {
-		problems, pErr := s.stateStore.ListRootProblems(r.Context())
-		if pErr != nil {
-			s.writeInternalError(w, r, "list root problems for event console failed", pErr)
-			return
-		}
-		openProblems = buildProblemConsoleEvents(problemsInScope(scope, problems), filter, role, now)
 	}
 
 	nextCur := eventConsoleCursor{Page: cur.Page + 1}
@@ -104,27 +104,38 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 	hasKeyset := keysetStore != nil
 
 	var (
-		hist   []domain.StateHistoryEntry
-		notifs []store.NotificationLogEntry
+		openProblems []ConsoleEvent
+		hist         []domain.StateHistoryEntry
+		histNext     string
+		notifs       []store.NotificationLogEntry
+		notifNext    string
 	)
+	g, gCtx := errgroup.WithContext(r.Context())
+
+	if cur.Page == 0 && (kindFilter == "" || kindFilter == "problem") {
+		g.Go(func() error {
+			problems, pErr := s.stateStore.ListRootProblems(gCtx)
+			if pErr != nil {
+				return pErr
+			}
+			openProblems = buildProblemConsoleEvents(problemsInScope(scope, problems), filter, role, now)
+			return nil
+		})
+	}
+
 	if !unhandledOnly && (kindFilter == "" || kindFilter == "state_change") {
 		if cur.Page == 0 || cur.HistCursor != "" {
 			f := histFilter
 			f.Cursor = cur.HistCursor
-			var (
-				next string
-				hErr error
-			)
-			if hasKeyset {
-				hist, next, hErr = keysetStore.ListStateHistoryKeyset(r.Context(), f)
-			} else {
-				hist, hErr = s.historyStore.ListStateHistory(r.Context(), f)
-			}
-			if hErr != nil {
-				s.writeInternalError(w, r, "list state history for event console failed", hErr)
-				return
-			}
-			nextCur.HistCursor = next
+			g.Go(func() error {
+				var hErr error
+				if hasKeyset {
+					hist, histNext, hErr = keysetStore.ListStateHistoryKeyset(gCtx, f)
+				} else {
+					hist, hErr = s.historyStore.ListStateHistory(gCtx, f)
+				}
+				return hErr
+			})
 		}
 	}
 
@@ -132,22 +143,24 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 		if cur.Page == 0 || cur.NotifCursor != "" {
 			f := histFilter
 			f.Cursor = cur.NotifCursor
-			var (
-				next string
-				nErr error
-			)
-			if hasKeyset {
-				notifs, next, nErr = keysetStore.ListNotificationsKeyset(r.Context(), f)
-			} else {
-				notifs, nErr = s.historyStore.ListNotifications(r.Context(), f)
-			}
-			if nErr != nil {
-				s.writeInternalError(w, r, "list notifications for event console failed", nErr)
-				return
-			}
-			nextCur.NotifCursor = next
+			g.Go(func() error {
+				var nErr error
+				if hasKeyset {
+					notifs, notifNext, nErr = keysetStore.ListNotificationsKeyset(gCtx, f)
+				} else {
+					notifs, nErr = s.historyStore.ListNotifications(gCtx, f)
+				}
+				return nErr
+			})
 		}
 	}
+
+	if err := g.Wait(); err != nil {
+		s.writeInternalError(w, r, "event console query failed", err)
+		return
+	}
+	nextCur.HistCursor = histNext
+	nextCur.NotifCursor = notifNext
 
 	historyEvents, nextCur := mergeConsoleHistoryPage(hist, notifs, nextCur, hasKeyset, role, filter)
 

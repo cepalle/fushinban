@@ -17,10 +17,10 @@ import (
 	"github.com/cepalle/fushinban/internal/store"
 )
 
-// checkConfigPrecondition enforces optimistic concurrency checks via expected_sha256 / If-Match.
+// verifyConfigPrecondition enforces optimistic concurrency checks via expected_sha256 / If-Match
+// against an already-fetched config file entry.
 // Returns (currentEntry, found, ok); when ok is false the HTTP response has already been written.
-func (s *Server) checkConfigPrecondition(w http.ResponseWriter, r *http.Request, cf ConfigFileBroker, relPath, expectedSHA string, fromHeader, strictRPCError bool, actionVerb string) (*domain.ConfigFileEntry, bool, bool) {
-	current, getErr := cf.GetConfigFile(r.Context(), relPath)
+func (s *Server) verifyConfigPrecondition(w http.ResponseWriter, r *http.Request, relPath, expectedSHA string, fromHeader, strictRPCError bool, actionVerb string, current *domain.ConfigFileEntry, getErr error) (*domain.ConfigFileEntry, bool, bool) {
 	if getErr == nil && current != nil {
 		if expectedSHA != "" && expectedSHA != "*" && !strings.EqualFold(strings.TrimSpace(current.SHA256), expectedSHA) {
 			status := http.StatusConflict
@@ -55,27 +55,42 @@ func (s *Server) checkConfigPrecondition(w http.ResponseWriter, r *http.Request,
 	return nil, false, true
 }
 
+// checkConfigPrecondition fetches relPath and enforces optimistic concurrency checks via expected_sha256 / If-Match.
+// Returns (currentEntry, found, ok); when ok is false the HTTP response has already been written.
+func (s *Server) checkConfigPrecondition(w http.ResponseWriter, r *http.Request, cf ConfigFileBroker, relPath, expectedSHA string, fromHeader, strictRPCError bool, actionVerb string) (*domain.ConfigFileEntry, bool, bool) {
+	current, getErr := cf.GetConfigFile(r.Context(), relPath)
+	return s.verifyConfigPrecondition(w, r, relPath, expectedSHA, fromHeader, strictRPCError, actionVerb, current, getErr)
+}
+
 func (s *Server) handleListConfigFiles(w http.ResponseWriter, r *http.Request) {
 	cf := s.configFileClient()
 	if cf == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
 		return
 	}
+	if contact := delegatedContact(r); contact != "" {
+		entries, err := s.loadConfigFileEntries(r.Context(), cf, false)
+		if err != nil {
+			s.writeBadGatewayError(w, r, "list config files failed", err)
+			return
+		}
+		scope := scopeOf(r)
+		filtered := make([]domain.ConfigFileEntry, 0, len(entries))
+		for _, f := range entries {
+			if canDelegatedReadFile(f.Path, f.Content, scope) {
+				f.Content = ""
+				filtered = append(filtered, f)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"files": nonNilSlice(filtered),
+		})
+		return
+	}
 	files, err := cf.ListConfigFiles(r.Context())
 	if err != nil {
 		s.writeBadGatewayError(w, r, "list config files failed", err)
 		return
-	}
-	if contact := delegatedContact(r); contact != "" {
-		scope := scopeOf(r)
-		filtered := make([]domain.ConfigFileEntry, 0, len(files))
-		for _, f := range files {
-			entry, getErr := cf.GetConfigFile(r.Context(), f.Path)
-			if getErr == nil && entry != nil && canDelegatedReadFile(f.Path, entry.Content, scope) {
-				filtered = append(filtered, f)
-			}
-		}
-		files = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"files": nonNilSlice(files),
@@ -199,14 +214,23 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "path is required")
 		return
 	}
-	var existingContent string
+	expectedSHA, fromHeader := extractExpectedSHA256(r, req.ExpectedSHA256)
+	skipPrecondition := false
 	if delegatedContact(r) != "" {
-		if cur, getErr := cf.GetConfigFile(r.Context(), req.Path); getErr == nil && cur != nil {
+		cur, getErr := cf.GetConfigFile(r.Context(), req.Path)
+		var existingContent string
+		if getErr == nil && cur != nil {
 			existingContent = cur.Content
 		}
-	}
-	if !s.checkDelegatedWrite(w, r, req.Path, existingContent, req.Content) {
-		return
+		if !s.checkDelegatedWrite(w, r, req.Path, existingContent, req.Content) {
+			return
+		}
+		if expectedSHA != "" && expectedSHA != "*" {
+			if _, _, ok := s.verifyConfigPrecondition(w, r, req.Path, expectedSHA, fromHeader, false, "saving", cur, getErr); !ok {
+				return
+			}
+		}
+		skipPrecondition = true
 	}
 
 	actor := currentActor(r)
@@ -223,6 +247,9 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 		BodyExpectedSHA256: req.ExpectedSHA256,
 		ActionVerb:         "saving",
 		RevisionLabel:      "config",
+		SkipPrecondition:   skipPrecondition,
+		ExplicitSHA256:     expectedSHA,
+		FromHeader:         fromHeader,
 	})
 	if !ok {
 		return
@@ -271,16 +298,16 @@ func (s *Server) handleDeleteConfigFile(w http.ResponseWriter, r *http.Request) 
 
 	actor := currentActor(r)
 	var delErr error
-	switch ext := cf.(type) {
-	case DeleteConfigFileRequestBroker:
-		delErr = ext.DeleteConfigFileWithRequest(r.Context(), rpc.DeleteConfigFileRequest{
+	switch {
+	case s.deleteConfigFileReq != nil && cf == s.configFiles:
+		delErr = s.deleteConfigFileReq.DeleteConfigFileWithRequest(r.Context(), rpc.DeleteConfigFileRequest{
 			Path:             relPath,
 			Author:           actor,
 			ExpectedSHA256:   expectedSHA,
 			DelegatedContact: delegatedContact(r),
 		})
-	case SHAProtectedConfigFileBroker:
-		delErr = ext.DeleteConfigFileExpected(r.Context(), relPath, actor, expectedSHA)
+	case s.shaConfigFiles != nil && cf == s.configFiles:
+		delErr = s.shaConfigFiles.DeleteConfigFileExpected(r.Context(), relPath, actor, expectedSHA)
 	default:
 		delErr = cf.DeleteConfigFile(r.Context(), relPath)
 	}
@@ -365,50 +392,37 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	if delegated != "" {
-		// Authorize revision file/content scope BEFORE checking preconditions so ETag/SHA
-		// mismatches cannot leak existence or hashes of out-of-scope configuration files.
-		curContent := ""
-		if cur, getErr := cf.GetConfigFile(r.Context(), rev.Path); getErr == nil && cur != nil {
-			curContent = cur.Content
-		}
-		previewTarget := rev.Content
-		if curContent != "" && curContent == rev.Content && rev.PreviousContent != "" {
-			previewTarget = rev.PreviousContent
-		} else if curContent == "" && rev.Content == "" && rev.PreviousContent != "" {
-			previewTarget = rev.PreviousContent
-		}
-		if status, _, _ := s.validateDelegatedWrite(r.Context(), rev.Path, curContent, previewTarget, delegated, scopeOf(r)); status != 0 {
-			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "config revision is not accessible")
-			return
-		}
+	cur, getErr := cf.GetConfigFile(r.Context(), rev.Path)
+	curFound := getErr == nil && cur != nil
+	curContent := ""
+	if curFound {
+		curContent = cur.Content
 	}
-
 	targetContent := rev.Content
-	current, foundCurrent, ok := s.checkConfigPrecondition(w, r, cf, rev.Path, expectedSHA, fromHeader, true, "rollback")
-	if !ok {
-		return
-	}
-	if foundCurrent {
-		if expectedSHA == "" {
-			expectedSHA = strings.TrimSpace(current.SHA256)
-		}
-		if current.Content == rev.Content && rev.PreviousContent != "" {
+	if curFound {
+		if cur.Content == rev.Content && rev.PreviousContent != "" {
 			targetContent = rev.PreviousContent
 		}
 	} else if rev.Content == "" && rev.PreviousContent != "" {
 		// The revision deleted the file: bring it back.
 		targetContent = rev.PreviousContent
 	}
+
 	if delegated != "" {
-		curContent := ""
-		if foundCurrent {
-			curContent = current.Content
-		}
+		// Authorize revision file/content scope BEFORE checking preconditions so ETag/SHA
+		// mismatches cannot leak existence or hashes of out-of-scope configuration files.
 		if status, _, _ := s.validateDelegatedWrite(r.Context(), rev.Path, curContent, targetContent, delegated, scopeOf(r)); status != 0 {
 			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "config revision is not accessible")
 			return
 		}
+	}
+
+	current, foundCurrent, ok := s.verifyConfigPrecondition(w, r, rev.Path, expectedSHA, fromHeader, true, "rollback", cur, getErr)
+	if !ok {
+		return
+	}
+	if foundCurrent && expectedSHA == "" {
+		expectedSHA = strings.TrimSpace(current.SHA256)
 	}
 
 	actor := currentActor(r)

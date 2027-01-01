@@ -36,7 +36,7 @@ func (s *Server) handleReportSLACompliance(w http.ResponseWriter, r *http.Reques
 		}
 		explicitRange = true
 	} else {
-		period, err = parseReportRange(r)
+		period, err = s.parseReportRange(r)
 		if err != nil {
 			writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", err.Error())
 			return
@@ -138,17 +138,17 @@ func (s *Server) measureWithRollupsAndPeriod(
 			s.logger.Warn("sla daily rollups lookup failed; falling back to live calculation",
 				"request_id", RequestIDFromContext(ctx), "host", obj.HostName, "service", obj.ServiceDesc, "err", err)
 		} else {
-			stored = make([]sla.DailyRollup, len(rollups))
-			for i, r := range rollups {
-				stored[i] = sla.DailyRollup(r)
-			}
+			stored = rollups
 		}
 	}
 
 	plan := sla.PlanWindowRollups(win, now, stored, obj, tpName, false)
 
 	measureSeg := func(seg sla.Period) (*sla.Availability, error) {
-		how := measuring{includeSoft: includeSoft}
+		how := measuring{
+			includeSoft: includeSoft,
+			hostOnly:    obj.Type == domain.ObjectHost,
+		}
 		if tpName != "" && tpEval != nil {
 			how.prepare = func(m *sla.Meter) {
 				m.Within(sla.Parts(tpEval, tpName, seg))
@@ -167,43 +167,8 @@ func (s *Server) measureWithRollupsAndPeriod(
 		return nil, nil
 	}
 
-	if len(plan.CoveredRollups) == 0 {
-		if plan.LiveSegment == nil {
-			return nil, nil
-		}
-		return measureSeg(*plan.LiveSegment)
-	}
-
-	rollups := make([]sla.DailyRollup, 0, len(plan.CoveredRollups)+len(plan.GapSegments)+1)
-	if plan.LeadSegment != nil {
-		lead, err := measureSeg(*plan.LeadSegment)
-		if err != nil {
-			return nil, err
-		}
-		if lead != nil {
-			rollups = append(rollups, sla.RollupFromAvailability(plan.LeadSegment.From, tpName, *lead))
-		}
-	}
-	rollups = append(rollups, plan.CoveredRollups...)
-	for _, gap := range plan.GapSegments {
-		g, err := measureSeg(gap)
-		if err != nil {
-			return nil, err
-		}
-		if g != nil {
-			rollups = append(rollups, sla.RollupFromAvailability(gap.From, tpName, *g))
-		}
-	}
-	var liveAvail *sla.Availability
-	if plan.LiveSegment != nil {
-		var err error
-		liveAvail, err = measureSeg(*plan.LiveSegment)
-		if err != nil {
-			return nil, err
-		}
-	}
-	merged := sla.MergeRollupsAndLive(obj, rollups, liveAvail)
-	return &merged, nil
+	avail, _, err := sla.ExecuteRollupPlan(obj, tpName, plan, measureSeg)
+	return avail, err
 }
 
 // handleReportSLATrend returns daily SLA rollups and error budget burn-down points.

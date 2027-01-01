@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/cepalle/fushinban/internal/bprule"
 	"github.com/cepalle/fushinban/internal/catalog"
 	"github.com/cepalle/fushinban/internal/domain"
@@ -87,22 +89,57 @@ func (s *Server) buildBPRulePreviewLookup(ctx context.Context, scope *catalog.Sc
 	topo := s.buildScopedBPTopology(ctx, scope)
 	if topo != nil {
 		compiled := bprule.CompileFor(ownerHost, node, topo)
-		// Only fetch the exact dependencies resolved by the rule!
+		// Only fetch the exact dependencies resolved by the rule in at most 2 batched DB calls.
 		if len(compiled.Dependencies) > 0 && len(compiled.Dependencies) <= 64 {
+			var hostNames []string
+			var svcKeys []domain.ServiceKey
 			for _, dep := range compiled.Dependencies {
 				if dep.IsService() {
-					if !scope.AllowsService(dep.HostName, dep.ServiceDesc) {
-						continue
+					if scope.AllowsService(dep.HostName, dep.ServiceDesc) {
+						svcKeys = append(svcKeys, domain.ServiceKey{HostName: dep.HostName, Description: dep.ServiceDesc})
 					}
-					if svc, err := s.stateStore.GetService(ctx, dep.HostName, dep.ServiceDesc); err == nil && svc != nil {
-						svcsMap[domain.ServiceKey{HostName: svc.HostName, Description: svc.Description}] = svc
-					}
-				} else {
-					if !scope.AllowsHost(dep.HostName) {
-						continue
-					}
-					if h, err := s.stateStore.GetHost(ctx, dep.HostName); err == nil && h != nil {
+				} else if scope.AllowsHost(dep.HostName) {
+					hostNames = append(hostNames, dep.HostName)
+				}
+			}
+			if s.store != nil {
+				var (
+					fetchedHosts []domain.HostStatus
+					fetchedSvcs  []domain.ServiceStatus
+				)
+				g, gCtx := errgroup.WithContext(ctx)
+				if len(hostNames) > 0 {
+					g.Go(func() (err error) {
+						fetchedHosts, err = s.store.GetHostsByNames(gCtx, hostNames, true)
+						return err
+					})
+				}
+				if len(svcKeys) > 0 {
+					g.Go(func() (err error) {
+						fetchedSvcs, err = s.store.GetServicesByKeys(gCtx, svcKeys, true)
+						return err
+					})
+				}
+				if err := g.Wait(); err != nil {
+					return bprule.HardStateLookup{}, nil, err
+				}
+				for i := range fetchedHosts {
+					h := fetchedHosts[i]
+					hostsMap[h.Name] = &h
+				}
+				for i := range fetchedSvcs {
+					svc := fetchedSvcs[i]
+					svcsMap[domain.ServiceKey{HostName: svc.HostName, Description: svc.Description}] = &svc
+				}
+			} else {
+				for _, name := range hostNames {
+					if h, err := s.stateStore.GetHost(ctx, name); err == nil && h != nil {
 						hostsMap[h.Name] = h
+					}
+				}
+				for _, key := range svcKeys {
+					if svc, err := s.stateStore.GetService(ctx, key.HostName, key.Description); err == nil && svc != nil {
+						svcsMap[domain.ServiceKey{HostName: svc.HostName, Description: svc.Description}] = svc
 					}
 				}
 			}

@@ -29,7 +29,10 @@ import (
 	"github.com/cepalle/fushinban/internal/textenc"
 )
 
-const maxSymlinkDepth = 40
+const (
+	maxSymlinkDepth                = 40
+	maxExternalSatellitesFileBytes = 16 << 20
+)
 
 type canonicalExclusions struct {
 	exact     map[string]bool
@@ -88,9 +91,6 @@ func isExcludedCanonicalPath(relPath string, ex canonicalExclusions) bool {
 func (d *Daemon) isExcludedCanonicalPath(relPath string) bool {
 	return isExcludedCanonicalPath(relPath, d.excludedCanonical)
 }
-
-// mainFileNames are the names of the main file, the first one found being used.
-var mainFileNames = []string{"shinken.cfg", "nagios.cfg"}
 
 // loadOptions tell what to add to the files of the configuration.
 type loadOptions struct {
@@ -155,7 +155,12 @@ func appendExternalSatellitesFile(dir, satFile string, raw *config.RawConfig) er
 			}
 		}
 	}
-	satBytes, readErr := os.ReadFile(satAbs) // #nosec G304 -- operator-configured external satellites file path
+	satFileHandle, openErr := os.Open(satAbs) // #nosec G304 -- operator-configured external satellites file path
+	if openErr != nil {
+		return fmt.Errorf("read satellites file %q: %w", satFile, openErr)
+	}
+	defer func() { _ = satFileHandle.Close() }()
+	satBytes, readErr := fsutil.ReadBounded(satFileHandle, maxExternalSatellitesFileBytes, fmt.Sprintf("satellites file %q", satFile))
 	if readErr != nil {
 		return fmt.Errorf("read satellites file %q: %w", satFile, readErr)
 	}
@@ -241,6 +246,14 @@ func (d *Daemon) ListConfigFiles() ([]domain.ConfigFileEntry, error) {
 	d.fileMu.RLock()
 	defer d.fileMu.RUnlock()
 	return listConfigFilesLocked(d.opts.ConfigDir, false, d.excludedCanonical)
+}
+
+// ListConfigFilesWithContent lists all .cfg files recursively under ConfigDir
+// sorted by relative forward-slash path, including decoded file contents.
+func (d *Daemon) ListConfigFilesWithContent() ([]domain.ConfigFileEntry, error) {
+	d.fileMu.RLock()
+	defer d.fileMu.RUnlock()
+	return listConfigFilesLocked(d.opts.ConfigDir, true, d.excludedCanonical)
 }
 
 func listConfigFilesLocked(configDir string, includeContent bool, excluded canonicalExclusions) ([]domain.ConfigFileEntry, error) {
@@ -366,31 +379,46 @@ func (d *Daemon) GetConfigFile(relPath string) (*domain.ConfigFileEntry, error) 
 	}, nil
 }
 
+func (d *Daemon) checkMutationLeaderPreconditions(leaderEpoch int64) error {
+	if !d.Active() {
+		return errNotActiveLeader
+	}
+	if leaderEpoch > 0 && leaderEpoch < d.LeaderEpoch() {
+		return fmt.Errorf("%w: stale leader epoch %d < %d", ErrConflict, leaderEpoch, d.LeaderEpoch())
+	}
+	return nil
+}
+
+func (d *Daemon) prepareSingleConfigMutation(relPath string, leaderEpoch int64, isDelete bool) (absBase, cleaned string, err error) {
+	if d.opts.ReadOnlyConfig {
+		return "", relPath, ErrReadOnly
+	}
+	if err := d.checkMutationLeaderPreconditions(leaderEpoch); err != nil {
+		return "", relPath, err
+	}
+	absBase, err = filepath.Abs(d.opts.ConfigDir)
+	if err != nil {
+		return "", relPath, err
+	}
+	cleaned, err = confineConfigPath(absBase, relPath)
+	if err != nil {
+		return "", relPath, err
+	}
+	if isDelete && isMainConfigFile(cleaned) {
+		return "", cleaned, fmt.Errorf("%w: cannot delete %s", errInvalidConfigPath, cleaned)
+	}
+	if d.isExcludedCanonicalPath(cleaned) {
+		return "", cleaned, fmt.Errorf("%w: %s is excluded from canonical config management", errInvalidConfigPath, cleaned)
+	}
+	return absBase, cleaned, nil
+}
+
 // SaveConfigFile validates a new/updated .cfg file in memory via config.ParseFiles,
 // persists to canonical storage without holding fileMu across DB RPCs, atomically writes
 // to disk (confined via os.OpenRoot), promotes the already-compiled config, and reconciles.
 func (d *Daemon) SaveConfigFile(ctx context.Context, req rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error) {
-	if d.opts.ReadOnlyConfig {
-		return rpc.SaveConfigFileResponse{OK: false, Path: req.Path, Message: ErrReadOnly.Error()}, ErrReadOnly
-	}
-	if !d.Active() {
-		return rpc.SaveConfigFileResponse{OK: false, Path: req.Path, Message: errNotActiveLeader.Error()}, errNotActiveLeader
-	}
-	if req.LeaderEpoch > 0 && req.LeaderEpoch < d.LeaderEpoch() {
-		err := fmt.Errorf("%w: stale leader epoch %d < %d", ErrConflict, req.LeaderEpoch, d.LeaderEpoch())
-		return rpc.SaveConfigFileResponse{OK: false, Path: req.Path, Message: err.Error()}, err
-	}
-
-	absBase, err := filepath.Abs(d.opts.ConfigDir)
+	absBase, cleaned, err := d.prepareSingleConfigMutation(req.Path, req.LeaderEpoch, false)
 	if err != nil {
-		return rpc.SaveConfigFileResponse{OK: false, Path: req.Path, Message: err.Error()}, err
-	}
-	cleaned, err := confineConfigPath(absBase, req.Path)
-	if err != nil {
-		return rpc.SaveConfigFileResponse{OK: false, Path: req.Path, Message: err.Error()}, err
-	}
-	if d.isExcludedCanonicalPath(cleaned) {
-		err := fmt.Errorf("%w: %s is excluded from canonical config management", errInvalidConfigPath, cleaned)
 		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
 	}
 
@@ -483,11 +511,8 @@ func (d *Daemon) commitConfigFiles(ctx context.Context, absBase string, req rpc.
 	fail := func(err error) ([]rpc.SavedConfigFile, rpc.ReloadResponse, error) {
 		return nil, rpc.ReloadResponse{OK: false, Message: err.Error()}, err
 	}
-	if !d.Active() {
-		return fail(errNotActiveLeader)
-	}
-	if req.LeaderEpoch > 0 && req.LeaderEpoch < d.LeaderEpoch() {
-		return fail(fmt.Errorf("%w: stale leader epoch %d < %d", ErrConflict, req.LeaderEpoch, d.LeaderEpoch()))
+	if err := d.checkMutationLeaderPreconditions(req.LeaderEpoch); err != nil {
+		return fail(err)
 	}
 	for _, ch := range req.Changes {
 		if _, err := confineConfigPath(absBase, ch.Path); err != nil {
@@ -603,6 +628,20 @@ func readBeforeChanges(absBase string, changes []rpc.ConfigFileChange) ([]fileBe
 	return before, files, nil
 }
 
+func (d *Daemon) mapCanonicalStoreErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, store.ErrLeaseNotHeld):
+		d.handleLostLeaseOnConfigWrite()
+		return fmt.Errorf("%w: %w", ErrConflict, err)
+	case errors.Is(err, store.ErrConflict):
+		return fmt.Errorf("%w: %w", ErrConflict, err)
+	default:
+		return fmt.Errorf("%w: %w", ErrStoreUnavailable, err)
+	}
+}
+
 // writeCanonicalChanges writes one or more configuration changes to the shared database.
 // Multi-file batches use store.CanonicalConfigBatchStore when available so all puts and deletes
 // commit atomically in a single fenced transaction ("all of them, or none").
@@ -635,18 +674,7 @@ func (d *Daemon) writeCanonicalChanges(ctx context.Context, changes []rpc.Config
 				leaseKey = arbiterLeaderLeaseKey
 				leaseEpoch = d.LeaderEpoch()
 			}
-			err := batchStore.ApplyCanonicalConfigBatchFenced(ctx, leaseKey, leaseEpoch, puts, deletes)
-			switch {
-			case err == nil:
-				return nil
-			case errors.Is(err, store.ErrLeaseNotHeld):
-				d.handleLostLeaseOnConfigWrite()
-				return fmt.Errorf("%w: %w", ErrConflict, err)
-			case errors.Is(err, store.ErrConflict):
-				return fmt.Errorf("%w: %w", ErrConflict, err)
-			default:
-				return fmt.Errorf("%w: %w", ErrStoreUnavailable, err)
-			}
+			return d.mapCanonicalStoreErr(batchStore.ApplyCanonicalConfigBatchFenced(ctx, leaseKey, leaseEpoch, puts, deletes))
 		}
 	}
 	for i, ch := range changes {
@@ -681,17 +709,7 @@ func (d *Daemon) writeCanonicalChange(ctx context.Context, ch rpc.ConfigFileChan
 			UpdatedAt: d.clk.Now().UTC(),
 		}, expected)
 	}
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, store.ErrLeaseNotHeld):
-		d.handleLostLeaseOnConfigWrite()
-		return fmt.Errorf("%w: %w", ErrConflict, err)
-	case errors.Is(err, store.ErrConflict):
-		return fmt.Errorf("%w: %w", ErrConflict, err)
-	default:
-		return fmt.Errorf("%w: %w", ErrStoreUnavailable, err)
-	}
+	return d.mapCanonicalStoreErr(err)
 }
 
 // restoreCanonical puts files back in the database as they were before changes that failed.
@@ -773,31 +791,8 @@ func (d *Daemon) DeleteConfigFile(ctx context.Context, relPath string) (rpc.Relo
 // DeleteConfigFileWithRequest validates removing a .cfg file with optional
 // ExpectedSHA256 and LeaderEpoch fencing before deleting and promoting the compiled config.
 func (d *Daemon) DeleteConfigFileWithRequest(ctx context.Context, req rpc.DeleteConfigFileRequest) (rpc.ReloadResponse, error) {
-	if d.opts.ReadOnlyConfig {
-		return rpc.ReloadResponse{OK: false, Message: ErrReadOnly.Error()}, ErrReadOnly
-	}
-	if !d.Active() {
-		return rpc.ReloadResponse{OK: false, Message: errNotActiveLeader.Error()}, errNotActiveLeader
-	}
-	if req.LeaderEpoch > 0 && req.LeaderEpoch < d.LeaderEpoch() {
-		err := fmt.Errorf("%w: stale leader epoch %d < %d", ErrConflict, req.LeaderEpoch, d.LeaderEpoch())
-		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
-	}
-
-	absBase, err := filepath.Abs(d.opts.ConfigDir)
+	absBase, cleaned, err := d.prepareSingleConfigMutation(req.Path, req.LeaderEpoch, true)
 	if err != nil {
-		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
-	}
-	cleaned, err := confineConfigPath(absBase, req.Path)
-	if err != nil {
-		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
-	}
-	if strings.EqualFold(cleaned, "shinken.cfg") {
-		err := fmt.Errorf("%w: cannot delete shinken.cfg", errInvalidConfigPath)
-		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
-	}
-	if d.isExcludedCanonicalPath(cleaned) {
-		err := fmt.Errorf("%w: %s is excluded from canonical config management", errInvalidConfigPath, cleaned)
 		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
 	}
 
@@ -1039,13 +1034,6 @@ func isWithinResolvedBase(resolvedBase, resolvedTarget string) bool {
 	return isWithinBase(resolvedBase, resolvedTarget)
 }
 
-func isUNCOrDevicePath(raw string) bool {
-	if len(raw) < 2 {
-		return false
-	}
-	return (raw[0] == '\\' || raw[0] == '/') && (raw[1] == '\\' || raw[1] == '/')
-}
-
 // extractIncludeDirectives extracts top-level cfg_file, cfg_dir, and resource_file
 // directives from config file content while ignoring comments and define blocks.
 func extractIncludeDirectives(content string) []virtualInclude {
@@ -1100,7 +1088,7 @@ func confineVirtualIncludeTarget(absBase, baseRelDir, kind, rawTarget string) (s
 	if v == "" {
 		return "", fmt.Errorf("%s has empty include path", kind)
 	}
-	if isUNCOrDevicePath(v) {
+	if fsutil.IsUNCOrDevicePath(v) {
 		return "", fmt.Errorf("%s references UNC/device path %q outside config directory", kind, v)
 	}
 	normV := path.Clean(strings.ReplaceAll(v, "\\", "/"))
@@ -1142,6 +1130,299 @@ func confineVirtualIncludeTarget(absBase, baseRelDir, kind, rawTarget string) (s
 	return childRel, nil
 }
 
+type virtualDirEntry struct {
+	rel   string
+	isDir bool
+}
+
+type virtualConfigFS interface {
+	fileExists(norm string) (bool, error)
+	readFile(norm string) (string, error)
+	resolveInclude(baseDir, rawTarget, childRel string) (string, error)
+	wrapIncludeErr(err error) error
+	listDirEntries(normDir string) ([]virtualDirEntry, error)
+}
+
+func collectVirtualConfig(absBase string, vfs virtualConfigFS) (map[string]string, error) {
+	files := make(map[string]string)
+	visitedFiles := make(map[string]bool)
+	visitedDirs := make(map[string]bool)
+
+	var visitFile func(relPath string) error
+	var visitDir func(relDir string) error
+
+	visitFile = func(relPath string) error {
+		norm := path.Clean(strings.ReplaceAll(relPath, "\\", "/"))
+		if visitedFiles[norm] {
+			return nil
+		}
+		visitedFiles[norm] = true
+
+		content, err := vfs.readFile(norm)
+		if err != nil {
+			return err
+		}
+		files[norm] = content
+
+		baseDir := path.Dir(norm)
+		for _, inc := range extractIncludeDirectives(content) {
+			childRel, cErr := confineVirtualIncludeTarget(absBase, baseDir, inc.kind, inc.target)
+			if cErr != nil {
+				return vfs.wrapIncludeErr(cErr)
+			}
+			childRel, rErr := vfs.resolveInclude(baseDir, inc.target, childRel)
+			if rErr != nil {
+				return rErr
+			}
+			if inc.kind == "cfg_dir" {
+				if err := visitDir(childRel); err != nil {
+					return err
+				}
+			} else if err := visitFile(childRel); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	visitDir = func(relDir string) error {
+		normDir := path.Clean(strings.ReplaceAll(relDir, "\\", "/"))
+		if normDir == "" {
+			normDir = "."
+		}
+		if visitedDirs[normDir] {
+			return nil
+		}
+		visitedDirs[normDir] = true
+
+		entries, err := vfs.listDirEntries(normDir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if e.isDir {
+				if err := visitDir(e.rel); err != nil {
+					return err
+				}
+			} else if err := visitFile(e.rel); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	for _, mainFile := range mainFileNames {
+		exists, exErr := vfs.fileExists(mainFile)
+		if exErr != nil {
+			return nil, exErr
+		}
+		if exists {
+			if err := visitFile(mainFile); err != nil {
+				return nil, err
+			}
+			return files, nil
+		}
+	}
+
+	if err := visitDir("."); err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+type diskOverlayFS struct {
+	absBase      string
+	resolvedBase string
+	root         *os.Root
+	overlays     []fileOverlay
+}
+
+func (f *diskOverlayFS) resolveDiskRel(relPath string) (string, error) {
+	if relPath == "." || relPath == "" {
+		return ".", nil
+	}
+	absTarget := filepath.Join(f.absBase, filepath.FromSlash(relPath))
+	if !isWithinBase(f.absBase, absTarget) {
+		return "", fmt.Errorf("%w: path %s escapes config directory", errInvalidConfigPath, relPath)
+	}
+	resolvedTarget, rErr := evalSymlinksWithMissingTail(absTarget, 0)
+	if rErr != nil {
+		return "", fmt.Errorf("%w: invalid symlink %s: %w", errInvalidConfigPath, relPath, rErr)
+	}
+	if !isWithinResolvedBase(f.resolvedBase, resolvedTarget) {
+		return "", fmt.Errorf("%w: symlink %s escapes config directory", errInvalidConfigPath, relPath)
+	}
+	targetRel, relErr := filepath.Rel(f.resolvedBase, resolvedTarget)
+	if relErr != nil || targetRel == ".." || strings.HasPrefix(targetRel, ".."+string(filepath.Separator)) || filepath.IsAbs(targetRel) {
+		return "", fmt.Errorf("%w: symlink %s escapes config directory", errInvalidConfigPath, relPath)
+	}
+	return targetRel, nil
+}
+
+func (f *diskOverlayFS) statDisk(relPath string) (fs.FileInfo, string, error) {
+	openRel, rErr := f.resolveDiskRel(relPath)
+	if rErr != nil {
+		return nil, "", rErr
+	}
+	info, sErr := f.root.Stat(openRel)
+	return info, openRel, sErr
+}
+
+func (f *diskOverlayFS) fileExists(relPath string) (bool, error) {
+	if overlay := findOverlay(f.overlays, relPath); overlay != nil {
+		return !overlay.delete, nil
+	}
+	info, _, sErr := f.statDisk(relPath)
+	if sErr != nil {
+		if errors.Is(sErr, os.ErrNotExist) {
+			return false, nil //nolint:nilerr // non-existent file simply does not exist
+		}
+		return false, sErr
+	}
+	return !info.IsDir(), nil
+}
+
+func (f *diskOverlayFS) readFile(norm string) (string, error) {
+	if overlay := findOverlay(f.overlays, norm); overlay != nil {
+		if overlay.delete {
+			return "", fmt.Errorf("read %s: %w", norm, os.ErrNotExist)
+		}
+		return overlay.content, nil
+	}
+	openRel, rErr := f.resolveDiskRel(norm)
+	if rErr != nil {
+		return "", rErr
+	}
+	data, rdErr := f.root.ReadFile(openRel)
+	if rdErr != nil {
+		return "", fmt.Errorf("read %s: %w", norm, rdErr)
+	}
+	return textenc.DecodeBytes(data), nil
+}
+
+func (f *diskOverlayFS) resolveInclude(baseDir, rawTarget, childRel string) (string, error) {
+	// If baseDir != "." and the target doesn't exist relative to baseDir, check root-relative
+	// if the raw target was relative (matching legacy include resolution behavior).
+	if baseDir != "." && !filepath.IsAbs(rawTarget) && !strings.HasPrefix(strings.ReplaceAll(rawTarget, "\\", "/"), "/") {
+		rootCand := path.Clean(strings.ReplaceAll(strings.TrimSpace(rawTarget), "\\", "/"))
+		if rootCand != childRel && rootCand != ".." && !strings.HasPrefix(rootCand, "../") && !hasStateDirSegment(rootCand) {
+			exists, exErr := f.fileExists(childRel)
+			if exErr == nil && !exists {
+				if _, _, stErr := f.statDisk(childRel); errors.Is(stErr, os.ErrNotExist) {
+					if _, _, rootStErr := f.statDisk(rootCand); rootStErr == nil {
+						childRel = rootCand
+					}
+				}
+			}
+		}
+	}
+	if _, rErr := f.resolveDiskRel(childRel); rErr != nil {
+		return "", rErr
+	}
+	return childRel, nil
+}
+
+func (f *diskOverlayFS) wrapIncludeErr(err error) error {
+	return &ValidationError{Message: err.Error()}
+}
+
+func (f *diskOverlayFS) listDirEntries(normDir string) ([]virtualDirEntry, error) {
+	info, openRel, sErr := f.statDisk(normDir)
+	inside := slices.DeleteFunc(slices.Clone(f.overlays), func(o fileOverlay) bool {
+		return o.delete || o.path == "" || !isPathUnderDir(o.path, normDir)
+	})
+	appendInside := func(out []virtualDirEntry) []virtualDirEntry {
+		for _, o := range inside {
+			if strings.HasSuffix(strings.ToLower(o.path), ".cfg") {
+				out = append(out, virtualDirEntry{rel: o.path})
+			}
+		}
+		return out
+	}
+	if sErr != nil {
+		if errors.Is(sErr, os.ErrNotExist) && len(inside) > 0 {
+			return appendInside(nil), nil // to write the files creates the directory
+		}
+		return nil, sErr
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", normDir)
+	}
+
+	dirFile, openErr := f.root.Open(openRel)
+	if openErr != nil {
+		return nil, openErr
+	}
+	entries, rdErr := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if rdErr != nil {
+		return nil, rdErr
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+
+	out := make([]virtualDirEntry, 0, len(entries)+len(inside))
+	for _, e := range entries {
+		if formername.IsStateDir(e.Name()) {
+			continue
+		}
+		childRel := e.Name()
+		if normDir != "." {
+			childRel = path.Join(normDir, e.Name())
+		}
+		childInfo, _, cErr := f.statDisk(childRel)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if childInfo.IsDir() {
+			out = append(out, virtualDirEntry{rel: childRel, isDir: true})
+			continue
+		}
+		if !strings.EqualFold(filepath.Ext(e.Name()), ".cfg") {
+			continue
+		}
+		if overlay := findOverlay(f.overlays, childRel); overlay != nil && overlay.delete {
+			continue
+		}
+		out = append(out, virtualDirEntry{rel: childRel})
+	}
+	return appendInside(out), nil
+}
+
+type mapConfigFS struct {
+	all map[string]string
+}
+
+func (f mapConfigFS) fileExists(norm string) (bool, error) {
+	_, ok := f.all[norm]
+	return ok, nil
+}
+
+func (f mapConfigFS) readFile(norm string) (string, error) {
+	content, ok := f.all[norm]
+	if !ok {
+		return "", fmt.Errorf("read %s: %w", norm, os.ErrNotExist)
+	}
+	return content, nil
+}
+
+func (f mapConfigFS) resolveInclude(_, _, childRel string) (string, error) { return childRel, nil }
+func (f mapConfigFS) wrapIncludeErr(err error) error                       { return err }
+
+func (f mapConfigFS) listDirEntries(normDir string) ([]virtualDirEntry, error) {
+	keys := make([]string, 0, len(f.all))
+	for k := range f.all {
+		if !hasStateDirSegment(k) && isPathUnderDir(k, normDir) && strings.HasSuffix(strings.ToLower(k), ".cfg") {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	out := make([]virtualDirEntry, len(keys))
+	for i, k := range keys {
+		out[i] = virtualDirEntry{rel: k}
+	}
+	return out, nil
+}
+
 // collectVirtualConfigFiles collects the exact set of config files (with overlay applied)
 // confined within absBase for in-memory parsing via config.ParseFiles — avoiding any /tmp copy.
 func collectVirtualConfigFiles(absBase string, overlays ...fileOverlay) (map[string]string, error) {
@@ -1161,292 +1442,18 @@ func collectVirtualConfigFiles(absBase string, overlays ...fileOverlay) (map[str
 	}
 	defer func() { _ = root.Close() }()
 
-	// resolveDiskRel verifies relPath (including any symlink/junction) stays inside absBase
-	// and returns an intra-root relative path safe to open via os.Root.
-	resolveDiskRel := func(relPath string) (string, error) {
-		if relPath == "." || relPath == "" {
-			return ".", nil
-		}
-		absTarget := filepath.Join(absBase, filepath.FromSlash(relPath))
-		if !isWithinBase(absBase, absTarget) {
-			return "", fmt.Errorf("%w: path %s escapes config directory", errInvalidConfigPath, relPath)
-		}
-		resolvedTarget, rErr := evalSymlinksWithMissingTail(absTarget, 0)
-		if rErr != nil {
-			return "", fmt.Errorf("%w: invalid symlink %s: %w", errInvalidConfigPath, relPath, rErr)
-		}
-		if !isWithinResolvedBase(resolvedBase, resolvedTarget) {
-			return "", fmt.Errorf("%w: symlink %s escapes config directory", errInvalidConfigPath, relPath)
-		}
-		targetRel, relErr := filepath.Rel(resolvedBase, resolvedTarget)
-		if relErr != nil || targetRel == ".." || strings.HasPrefix(targetRel, ".."+string(filepath.Separator)) || filepath.IsAbs(targetRel) {
-			return "", fmt.Errorf("%w: symlink %s escapes config directory", errInvalidConfigPath, relPath)
-		}
-		return targetRel, nil
-	}
-
-	statDisk := func(relPath string) (fs.FileInfo, string, error) {
-		openRel, rErr := resolveDiskRel(relPath)
-		if rErr != nil {
-			return nil, "", rErr
-		}
-		info, sErr := root.Stat(openRel)
-		return info, openRel, sErr
-	}
-
-	fileExistsVirtual := func(relPath string) (bool, error) {
-		if overlay := findOverlay(overlays, relPath); overlay != nil {
-			return !overlay.delete, nil
-		}
-		info, _, sErr := statDisk(relPath)
-		if sErr != nil {
-			if errors.Is(sErr, os.ErrNotExist) {
-				return false, nil //nolint:nilerr // non-existent file simply does not exist
-			}
-			return false, sErr
-		}
-		return !info.IsDir(), nil
-	}
-
-	files := make(map[string]string)
-	visitedFiles := make(map[string]bool)
-	visitedDirs := make(map[string]bool)
-
-	var visitFile func(relPath string) error
-	var visitDir func(relDir string) error
-
-	visitFile = func(relPath string) error {
-		norm := path.Clean(strings.ReplaceAll(relPath, "\\", "/"))
-		if visitedFiles[norm] {
-			return nil
-		}
-		visitedFiles[norm] = true
-
-		var content string
-		if overlay := findOverlay(overlays, norm); overlay != nil {
-			if overlay.delete {
-				return fmt.Errorf("read %s: %w", norm, os.ErrNotExist)
-			}
-			content = overlay.content
-		} else {
-			openRel, rErr := resolveDiskRel(norm)
-			if rErr != nil {
-				return rErr
-			}
-			data, rdErr := root.ReadFile(openRel)
-			if rdErr != nil {
-				return fmt.Errorf("read %s: %w", norm, rdErr)
-			}
-			content = textenc.DecodeBytes(data)
-		}
-		files[norm] = content
-
-		baseDir := path.Dir(norm)
-		for _, inc := range extractIncludeDirectives(content) {
-			childRel, cErr := confineVirtualIncludeTarget(absBase, baseDir, inc.kind, inc.target)
-			if cErr != nil {
-				return &ValidationError{Message: cErr.Error()}
-			}
-			// If baseDir != "." and the target doesn't exist relative to baseDir, check root-relative
-			// if the raw target was relative (matching legacy include resolution behavior).
-			if baseDir != "." && !filepath.IsAbs(inc.target) && !strings.HasPrefix(strings.ReplaceAll(inc.target, "\\", "/"), "/") {
-				rootCand := path.Clean(strings.ReplaceAll(strings.TrimSpace(inc.target), "\\", "/"))
-				if rootCand != childRel && rootCand != ".." && !strings.HasPrefix(rootCand, "../") && !hasStateDirSegment(rootCand) {
-					exists, exErr := fileExistsVirtual(childRel)
-					if exErr == nil && !exists {
-						if _, _, stErr := statDisk(childRel); errors.Is(stErr, os.ErrNotExist) {
-							if _, _, rootStErr := statDisk(rootCand); rootStErr == nil {
-								childRel = rootCand
-							}
-						}
-					}
-				}
-			}
-			if _, rErr := resolveDiskRel(childRel); rErr != nil {
-				return rErr
-			}
-			if inc.kind == "cfg_dir" {
-				if err := visitDir(childRel); err != nil {
-					return err
-				}
-			} else if err := visitFile(childRel); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	visitDir = func(relDir string) error {
-		normDir := path.Clean(strings.ReplaceAll(relDir, "\\", "/"))
-		if normDir == "" {
-			normDir = "."
-		}
-		if visitedDirs[normDir] {
-			return nil
-		}
-		visitedDirs[normDir] = true
-
-		info, openRel, sErr := statDisk(normDir)
-		inside := slices.DeleteFunc(slices.Clone(overlays), func(o fileOverlay) bool {
-			return o.delete || o.path == "" || !isPathUnderDir(o.path, normDir)
-		})
-		visitInside := func() error {
-			for _, o := range inside {
-				if strings.HasSuffix(strings.ToLower(o.path), ".cfg") {
-					if err := visitFile(o.path); err != nil {
-						return err
-					}
-				}
-			}
-			return nil
-		}
-		if sErr != nil {
-			if errors.Is(sErr, os.ErrNotExist) && len(inside) > 0 {
-				return visitInside() // to write the files creates the directory
-			}
-			return sErr
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("%s is not a directory", normDir)
-		}
-
-		dirFile, openErr := root.Open(openRel)
-		if openErr != nil {
-			return openErr
-		}
-		entries, rdErr := dirFile.ReadDir(-1)
-		_ = dirFile.Close()
-		if rdErr != nil {
-			return rdErr
-		}
-		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-
-		for _, e := range entries {
-			if formername.IsStateDir(e.Name()) {
-				continue
-			}
-			childRel := e.Name()
-			if normDir != "." {
-				childRel = path.Join(normDir, e.Name())
-			}
-			childInfo, _, cErr := statDisk(childRel)
-			if cErr != nil {
-				return cErr
-			}
-			if childInfo.IsDir() {
-				if err := visitDir(childRel); err != nil {
-					return err
-				}
-				continue
-			}
-			if !strings.EqualFold(filepath.Ext(e.Name()), ".cfg") {
-				continue
-			}
-			if overlay := findOverlay(overlays, childRel); overlay != nil && overlay.delete {
-				continue
-			}
-			if err := visitFile(childRel); err != nil {
-				return err
-			}
-		}
-
-		return visitInside()
-	}
-
-	// Follow shinken.cfg (or nagios.cfg) if present, otherwise walk ConfigDir recursively.
-	for _, mainFile := range []string{"shinken.cfg", "nagios.cfg"} {
-		exists, exErr := fileExistsVirtual(mainFile)
-		if exErr != nil {
-			return nil, exErr
-		}
-		if exists {
-			if err := visitFile(mainFile); err != nil {
-				return nil, err
-			}
-			return files, nil
-		}
-	}
-
-	if err := visitDir("."); err != nil {
-		return nil, err
-	}
-	return files, nil
+	return collectVirtualConfig(absBase, &diskOverlayFS{
+		absBase:      absBase,
+		resolvedBase: resolvedBase,
+		root:         root,
+		overlays:     overlays,
+	})
 }
 
 // collectVirtualConfigFromMap selects the active config files from an in-memory map
 // (e.g. canonical DB snapshot), enforcing include confinement without touching disk.
 func collectVirtualConfigFromMap(absBase string, all map[string]string) (map[string]string, error) {
-	selected := make(map[string]string, len(all))
-	visitedFiles := make(map[string]bool)
-	visitedDirs := make(map[string]bool)
-
-	var visitFile func(relPath string) error
-	var visitDir func(relDir string) error
-
-	visitFile = func(relPath string) error {
-		norm := path.Clean(strings.ReplaceAll(relPath, "\\", "/"))
-		if visitedFiles[norm] {
-			return nil
-		}
-		visitedFiles[norm] = true
-		content, ok := all[norm]
-		if !ok {
-			return fmt.Errorf("read %s: %w", norm, os.ErrNotExist)
-		}
-		selected[norm] = content
-		baseDir := path.Dir(norm)
-		for _, inc := range extractIncludeDirectives(content) {
-			childRel, err := confineVirtualIncludeTarget(absBase, baseDir, inc.kind, inc.target)
-			if err != nil {
-				return err
-			}
-			if inc.kind == "cfg_dir" {
-				if err := visitDir(childRel); err != nil {
-					return err
-				}
-			} else if err := visitFile(childRel); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	visitDir = func(relDir string) error {
-		normDir := path.Clean(strings.ReplaceAll(relDir, "\\", "/"))
-		if normDir == "" {
-			normDir = "."
-		}
-		if visitedDirs[normDir] {
-			return nil
-		}
-		visitedDirs[normDir] = true
-		keys := make([]string, 0, len(all))
-		for k := range all {
-			if !hasStateDirSegment(k) && isPathUnderDir(k, normDir) && strings.HasSuffix(strings.ToLower(k), ".cfg") {
-				keys = append(keys, k)
-			}
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			if err := visitFile(k); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	for _, mainFile := range mainFileNames {
-		if _, ok := all[mainFile]; ok {
-			if err := visitFile(mainFile); err != nil {
-				return nil, err
-			}
-			return selected, nil
-		}
-	}
-	if err := visitDir("."); err != nil {
-		return nil, err
-	}
-	return selected, nil
+	return collectVirtualConfig(absBase, mapConfigFS{all: all})
 }
 
 // virtual parses an in-memory map of config files via config.ParseFiles,

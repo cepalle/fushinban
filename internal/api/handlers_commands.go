@@ -234,7 +234,7 @@ func (s *Server) handleScheduleDowntime(w http.ResponseWriter, r *http.Request) 
 	if !s.decodeTargetCommand(w, r, &req, &req.targetRequest) {
 		return
 	}
-	now := time.Now().UTC()
+	now := s.nowTime().UTC()
 	start := now
 	if req.StartTime != nil {
 		start = req.StartTime.UTC()
@@ -395,9 +395,13 @@ func (s *Server) handlePassive(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "output is required")
 		return
 	}
+	objType := domain.ObjectHost
+	if req.ServiceDesc != "" {
+		objType = domain.ObjectService
+	}
 	passiveCmd := domain.ExternalCommand{
 		Kind:        domain.CmdPassiveCheckResult,
-		ObjectType:  domain.ObjectHost,
+		ObjectType:  objType,
 		HostName:    req.HostName,
 		ServiceDesc: req.ServiceDesc,
 	}
@@ -405,12 +409,13 @@ func (s *Server) handlePassive(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "target is outside your contact scope")
 		return
 	}
-	actor := currentClaims(r).Username
+	actor := currentActor(r)
 	req.Author = actor
 	if err := s.commands.SubmitPassive(r.Context(), req); err != nil {
 		s.writeCommandError(w, r, "passive check submission failed", err)
 		return
 	}
+	s.cgiState.forget()
 	target := req.HostName
 	if req.ServiceDesc != "" {
 		target += "/" + req.ServiceDesc

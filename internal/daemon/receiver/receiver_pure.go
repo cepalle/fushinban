@@ -3,7 +3,6 @@
 package receiver
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -215,34 +214,6 @@ func isPermanentClientErr(err error) bool {
 	default:
 		return false
 	}
-}
-
-func isMisdirectedErr(err error) bool {
-	return rpc.IsHTTPStatus(err, http.StatusMisdirectedRequest)
-}
-
-func isRetryableRouteErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	code := rpc.HTTPStatusCode(err)
-	if code == 0 {
-		return !errors.Is(err, context.Canceled)
-	}
-	return code == http.StatusMisdirectedRequest ||
-		code == http.StatusServiceUnavailable ||
-		code == http.StatusConflict ||
-		code == http.StatusBadGateway ||
-		code == http.StatusGatewayTimeout
-}
-
-func isTransientRouteErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	code := rpc.HTTPStatusCode(err)
-	return code == 0 || code >= http.StatusInternalServerError ||
-		code == http.StatusRequestTimeout || code == http.StatusTooManyRequests
 }
 
 func isInvalidStatusErr(err error) bool {

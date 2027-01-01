@@ -110,6 +110,114 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ov)
 }
 
+// servePagedList handles shared keyset-vs-offset pagination, invalid-cursor
+// mapping, role-based redaction, and JSON response formatting for host and
+// service collection endpoints.
+func servePagedList[T any](
+	s *Server,
+	w http.ResponseWriter,
+	r *http.Request,
+	errLabel string,
+	keysetFn func(ctx context.Context, limit int, cursor string, skipCount bool) ([]T, string, int, error),
+	pageFn func(ctx context.Context, limit, offset int) ([]T, int, error),
+	redactFn func([]T, string) []T,
+) {
+	q := r.URL.Query()
+	role := currentRole(r)
+	rawCursor := strings.TrimSpace(q.Get("cursor"))
+	rawOffset := strings.TrimSpace(q.Get("offset"))
+
+	isOffsetCursor := parseLegacyOffsetCursor(rawCursor)
+	useKeyset := !isOffsetCursor && (rawCursor != "" || rawOffset == "")
+
+	if useKeyset {
+		limit, err := parseLimitParam(r, defaultPageLimit)
+		if err != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
+			return
+		}
+		items, nextCursor, total, err := keysetFn(r.Context(), limit, rawCursor, rawCursor != "")
+		if err != nil {
+			if isInvalidCursorErr(err) {
+				writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
+				return
+			}
+			s.writeInternalError(w, r, errLabel, err)
+			return
+		}
+		items = redactFn(items, role)
+		writeKeysetJSON(w, r, items, nextCursor, total, true, limit)
+		return
+	}
+
+	limit, offset, err := parsePaginationParams(r, defaultPageLimit)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
+		return
+	}
+	items, total, err := pageFn(r.Context(), limit, offset)
+	if err != nil {
+		s.writeInternalError(w, r, errLabel, err)
+		return
+	}
+	items = redactFn(items, role)
+	// Do not emit an incompatible o:<offset> cursor on keyset-capable stores.
+	writePrePaginatedJSONOpt(w, r, items, total, limit, offset, false)
+}
+
+type objectDetailBundle struct {
+	services  []domain.ServiceStatus
+	downtimes []domain.Downtime
+	acks      []domain.Acknowledgement
+	comments  []domain.Comment
+	history   []domain.StateHistoryEntry
+	metrics   []string
+}
+
+// loadObjectDetailBundle fans out the independent detail sub-queries for a host
+// (including its services) or service concurrently, failing closed on any error.
+func (s *Server) loadObjectDetailBundle(ctx context.Context, hostName, serviceDesc string, includeServices, includeLong bool, role string) (objectDetailBundle, error) {
+	var b objectDetailBundle
+	g, gCtx := errgroup.WithContext(ctx)
+	if includeServices {
+		g.Go(func() (err error) {
+			b.services, err = s.stateStore.ListServices(gCtx, store.ServiceFilter{HostName: hostName, OmitLongOutput: !includeLong})
+			return err
+		})
+	}
+	g.Go(func() (err error) {
+		b.downtimes, err = s.opStore.ListDowntimes(gCtx, hostName, serviceDesc, false)
+		return err
+	})
+	g.Go(func() (err error) {
+		b.acks, err = s.opStore.ListAcknowledgements(gCtx, hostName, serviceDesc, true)
+		return err
+	})
+	g.Go(func() (err error) {
+		b.comments, err = s.opStore.ListComments(gCtx, hostName, serviceDesc)
+		return err
+	})
+	g.Go(func() (err error) {
+		b.history, err = s.historyStore.ListStateHistory(gCtx, store.HistoryFilter{HostName: hostName, ServiceDesc: serviceDesc, Limit: 30})
+		return err
+	})
+	g.Go(func() (err error) {
+		b.metrics, err = s.perfdataStore.ListPerfdataMetrics(gCtx, hostName, serviceDesc)
+		return err
+	})
+	if err := g.Wait(); err != nil {
+		return objectDetailBundle{}, err
+	}
+	if includeServices {
+		b.services = redactServicesForRole(b.services, role)
+	}
+	b.downtimes = redactDowntimesForRole(b.downtimes, role)
+	b.acks = redactAcknowledgementsForRole(b.acks, role)
+	b.comments = redactCommentsForRole(b.comments, role)
+	b.history = redactStateHistoryForRole(b.history, role)
+	return b, nil
+}
+
 func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
@@ -129,51 +237,19 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		AllowedHosts:   scope.Hosts(),
 		OmitLongOutput: !includeLong,
 	}
-	role := currentRole(r)
-	rawCursor := strings.TrimSpace(q.Get("cursor"))
-	rawOffset := strings.TrimSpace(q.Get("offset"))
-
-	isOffsetCursor := parseLegacyOffsetCursor(rawCursor)
-	useKeyset := !isOffsetCursor && (rawCursor != "" || rawOffset == "")
-
-	if useKeyset {
-		limit, err := parseLimitParam(r, defaultPageLimit)
-		if err != nil {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
-			return
-		}
-		filter.Limit = limit
-		filter.Cursor = rawCursor
-		filter.SkipCount = rawCursor != ""
-		items, nextCursor, total, err := s.store.ListHostsKeyset(r.Context(), filter)
-		if err != nil {
-			if isInvalidCursorErr(err) {
-				writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
-				return
-			}
-			s.writeInternalError(w, r, "list hosts failed", err)
-			return
-		}
-		items = redactHostsForRole(items, role)
-		writeKeysetJSON(w, r, items, nextCursor, total, true, limit)
-		return
-	}
-
-	limit, offset, err := parsePaginationParams(r, defaultPageLimit)
-	if err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
-		return
-	}
-	filter.Limit = limit
-	filter.Offset = offset
-	items, total, err := s.store.ListHostsPage(r.Context(), filter)
-	if err != nil {
-		s.writeInternalError(w, r, "list hosts failed", err)
-		return
-	}
-	items = redactHostsForRole(items, role)
-	// Do not emit an incompatible o:<offset> cursor on keyset-capable stores.
-	writePrePaginatedJSONOpt(w, r, items, total, limit, offset, false)
+	servePagedList(s, w, r, "list hosts failed",
+		func(ctx context.Context, limit int, cursor string, skipCount bool) ([]domain.HostStatus, string, int, error) {
+			f := filter
+			f.Limit, f.Cursor, f.SkipCount = limit, cursor, skipCount
+			return s.store.ListHostsKeyset(ctx, f)
+		},
+		func(ctx context.Context, limit, offset int) ([]domain.HostStatus, int, error) {
+			f := filter
+			f.Limit, f.Offset = limit, offset
+			return s.store.ListHostsPage(ctx, f)
+		},
+		redactHostsForRole,
+	)
 }
 
 func parseLegacyOffsetCursor(raw string) bool {
@@ -204,69 +280,24 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 		s.writeInternalError(w, r, "get host failed", err)
 		return
 	}
-	// Fan out the 6 independent detail sub-queries concurrently and fail closed on any DB error.
-	var (
-		services  []domain.ServiceStatus
-		downtimes []domain.Downtime
-		acks      []domain.Acknowledgement
-		comments  []domain.Comment
-		history   []domain.StateHistoryEntry
-		metrics   []string
-	)
 	q := r.URL.Query()
 	includeLong := q.Get("include_long_output") == "true" || q.Get("include_long_output") == "1"
-	g, gCtx := errgroup.WithContext(r.Context())
-	g.Go(func() error {
-		var qErr error
-		services, qErr = s.stateStore.ListServices(gCtx, store.ServiceFilter{HostName: name, OmitLongOutput: !includeLong})
-		return qErr
-	})
-	g.Go(func() error {
-		var qErr error
-		downtimes, qErr = s.opStore.ListDowntimes(gCtx, name, "", false)
-		return qErr
-	})
-	g.Go(func() error {
-		var qErr error
-		acks, qErr = s.opStore.ListAcknowledgements(gCtx, name, "", true)
-		return qErr
-	})
-	g.Go(func() error {
-		var qErr error
-		comments, qErr = s.opStore.ListComments(gCtx, name, "")
-		return qErr
-	})
-	g.Go(func() error {
-		var qErr error
-		history, qErr = s.historyStore.ListStateHistory(gCtx, store.HistoryFilter{HostName: name, Limit: 30})
-		return qErr
-	})
-	g.Go(func() error {
-		var qErr error
-		metrics, qErr = s.perfdataStore.ListPerfdataMetrics(gCtx, name, "")
-		return qErr
-	})
-	if err := g.Wait(); err != nil {
+	role := currentRole(r)
+	bundle, err := s.loadObjectDetailBundle(r.Context(), name, "", true, includeLong, role)
+	if err != nil {
 		s.writeInternalError(w, r, "host detail sub-query failed", err)
 		return
 	}
 
-	role := currentRole(r)
 	hostCopy := redactHostForRole(*host, role)
-	services = redactServicesForRole(services, role)
-	downtimes = redactDowntimesForRole(downtimes, role)
-	acks = redactAcknowledgementsForRole(acks, role)
-	comments = redactCommentsForRole(comments, role)
-	history = redactStateHistoryForRole(history, role)
-
 	writeJSON(w, http.StatusOK, map[string]any{
 		"host":             &hostCopy,
-		"services":         nonNilSlice(services),
-		"downtimes":        nonNilSlice(downtimes),
-		"acknowledgements": nonNilSlice(acks),
-		"comments":         nonNilSlice(comments),
-		"history":          nonNilSlice(history),
-		"metrics":          nonNilSlice(metrics),
+		"services":         nonNilSlice(bundle.services),
+		"downtimes":        nonNilSlice(bundle.downtimes),
+		"acknowledgements": nonNilSlice(bundle.acks),
+		"comments":         nonNilSlice(bundle.comments),
+		"history":          nonNilSlice(bundle.history),
+		"metrics":          nonNilSlice(bundle.metrics),
 	})
 }
 
@@ -292,50 +323,19 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 		AllowedServices: scope.Services(),
 		OmitLongOutput:  !includeLong,
 	}
-	role := currentRole(r)
-	rawCursor := strings.TrimSpace(q.Get("cursor"))
-	rawOffset := strings.TrimSpace(q.Get("offset"))
-
-	isOffsetCursor := parseLegacyOffsetCursor(rawCursor)
-	useKeyset := !isOffsetCursor && (rawCursor != "" || rawOffset == "")
-
-	if useKeyset {
-		limit, err := parseLimitParam(r, defaultPageLimit)
-		if err != nil {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
-			return
-		}
-		filter.Limit = limit
-		filter.Cursor = rawCursor
-		filter.SkipCount = rawCursor != ""
-		items, nextCursor, total, err := s.store.ListServicesKeyset(r.Context(), filter)
-		if err != nil {
-			if isInvalidCursorErr(err) {
-				writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
-				return
-			}
-			s.writeInternalError(w, r, "list services failed", err)
-			return
-		}
-		items = redactServicesForRole(items, role)
-		writeKeysetJSON(w, r, items, nextCursor, total, true, limit)
-		return
-	}
-
-	limit, offset, err := parsePaginationParams(r, defaultPageLimit)
-	if err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
-		return
-	}
-	filter.Limit = limit
-	filter.Offset = offset
-	items, total, err := s.store.ListServicesPage(r.Context(), filter)
-	if err != nil {
-		s.writeInternalError(w, r, "list services failed", err)
-		return
-	}
-	items = redactServicesForRole(items, role)
-	writePrePaginatedJSONOpt(w, r, items, total, limit, offset, false)
+	servePagedList(s, w, r, "list services failed",
+		func(ctx context.Context, limit int, cursor string, skipCount bool) ([]domain.ServiceStatus, string, int, error) {
+			f := filter
+			f.Limit, f.Cursor, f.SkipCount = limit, cursor, skipCount
+			return s.store.ListServicesKeyset(ctx, f)
+		},
+		func(ctx context.Context, limit, offset int) ([]domain.ServiceStatus, int, error) {
+			f := filter
+			f.Limit, f.Offset = limit, offset
+			return s.store.ListServicesPage(ctx, f)
+		},
+		redactServicesForRole,
+	)
 }
 
 func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
@@ -359,58 +359,21 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 		s.writeInternalError(w, r, "get service failed", err)
 		return
 	}
-	// Fan out the 5 independent service detail sub-queries concurrently and fail closed on any DB error.
-	var (
-		downtimes []domain.Downtime
-		acks      []domain.Acknowledgement
-		comments  []domain.Comment
-		history   []domain.StateHistoryEntry
-		metrics   []string
-	)
-	g, gCtx := errgroup.WithContext(r.Context())
-	g.Go(func() error {
-		var qErr error
-		downtimes, qErr = s.opStore.ListDowntimes(gCtx, hostName, desc, false)
-		return qErr
-	})
-	g.Go(func() error {
-		var qErr error
-		acks, qErr = s.opStore.ListAcknowledgements(gCtx, hostName, desc, true)
-		return qErr
-	})
-	g.Go(func() error {
-		var qErr error
-		comments, qErr = s.opStore.ListComments(gCtx, hostName, desc)
-		return qErr
-	})
-	g.Go(func() error {
-		var qErr error
-		history, qErr = s.historyStore.ListStateHistory(gCtx, store.HistoryFilter{HostName: hostName, ServiceDesc: desc, Limit: 30})
-		return qErr
-	})
-	g.Go(func() error {
-		var qErr error
-		metrics, qErr = s.perfdataStore.ListPerfdataMetrics(gCtx, hostName, desc)
-		return qErr
-	})
-	if err := g.Wait(); err != nil {
+	role := currentRole(r)
+	bundle, err := s.loadObjectDetailBundle(r.Context(), hostName, desc, false, false, role)
+	if err != nil {
 		s.writeInternalError(w, r, "service detail sub-query failed", err)
 		return
 	}
 
-	role := currentRole(r)
 	svcCopy := redactServiceForRole(*svc, role)
-	downtimes = redactDowntimesForRole(downtimes, role)
-	acks = redactAcknowledgementsForRole(acks, role)
-	comments = redactCommentsForRole(comments, role)
-	history = redactStateHistoryForRole(history, role)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"service":          &svcCopy,
-		"downtimes":        nonNilSlice(downtimes),
-		"acknowledgements": nonNilSlice(acks),
-		"comments":         nonNilSlice(comments),
-		"history":          nonNilSlice(history),
-		"metrics":          nonNilSlice(metrics),
+		"downtimes":        nonNilSlice(bundle.downtimes),
+		"acknowledgements": nonNilSlice(bundle.acks),
+		"comments":         nonNilSlice(bundle.comments),
+		"history":          nonNilSlice(bundle.history),
+		"metrics":          nonNilSlice(bundle.metrics),
 	})
 }
 
@@ -477,7 +440,7 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 		metric = metrics[0]
 	}
 
-	to := time.Now().UTC()
+	to := s.nowTime().UTC()
 	from := to.Add(-1 * time.Hour)
 	if v := strings.TrimSpace(q.Get("to")); v != "" {
 		parsed, err := time.Parse(time.RFC3339, v)
@@ -678,7 +641,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	if histType != "audit" { // for administrators only, and not about objects
 		filter.AllowedHosts, filter.AllowedServices = scope.Hosts(), scope.Services()
 	}
-	now := time.Now().UTC()
+	now := s.nowTime().UTC()
 	if rawTo := strings.TrimSpace(q.Get("to")); rawTo != "" {
 		parsed, pErr := parseFlexibleTime(rawTo, now)
 		if pErr != nil {

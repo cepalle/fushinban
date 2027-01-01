@@ -60,14 +60,16 @@ func TestPoller_PushConfigTracksConfigGenAndPrune(t *testing.T) {
 		t.Fatal("expected s1 queue preserved")
 	}
 
-	// Simulate an older stale configGen attempt being skipped when prunedGen is already newer.
-	d.pruneMu.Lock()
-	d.prunedGen = 10
-	gen := d.configGen
-	if gen >= d.prunedGen {
-		t.Fatalf("expected gen < prunedGen, got gen=%d prunedGen=%d", gen, d.prunedGen)
+	// Pushing a newer config without s1 prunes its queue; a stale leader epoch is rejected.
+	if !d.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h2", Active: true, LeaderEpoch: 2}) {
+		t.Fatal("expected LeaderEpoch=2 config accepted")
 	}
-	d.pruneMu.Unlock()
+	if hub.HasQueue("http://127.0.0.1:7771") {
+		t.Fatal("expected s1 queue pruned after removal from active schedulers")
+	}
+	if d.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h1", Active: true, LeaderEpoch: 1}) {
+		t.Fatal("expected stale LeaderEpoch=1 config rejected")
+	}
 }
 
 // When the Scheduler of a spooled batch was replaced, every active one gets the batch, once.

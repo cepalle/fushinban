@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -214,7 +215,7 @@ func TestArbiter_LeaseRenewerKeepsLeaseAliveDuringSlowConfigCommitAndReload(t *t
 	}
 
 	// Acquire initial leader lease so SaveConfigFile and Reload run as leader.
-	lease, ok, err := st.AcquireOrRenewLease(context.Background(), arbiterLeaderLeaseKey, d.opts.Name, d.opts.LeaseTTL)
+	lease, ok, err := st.AcquireOrRenewLease(context.Background(), arbiterLeaderLeaseKey, d.leaseHolder(), d.opts.LeaseTTL)
 	if err != nil || !ok {
 		t.Fatalf("acquire initial lease: ok=%v err=%v", ok, err)
 	}
@@ -465,7 +466,7 @@ func TestArbiter_SaveConfigFiles_UsesAtomicBatchStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lease, ok, err := st.AcquireOrRenewLease(context.Background(), arbiterLeaderLeaseKey, d.opts.Name, d.opts.LeaseTTL)
+	lease, ok, err := st.AcquireOrRenewLease(context.Background(), arbiterLeaderLeaseKey, d.leaseHolder(), d.opts.LeaseTTL)
 	if err != nil || !ok {
 		t.Fatalf("acquire lease: ok=%v err=%v", ok, err)
 	}
@@ -505,5 +506,156 @@ func TestArbiter_SaveConfigFiles_UsesAtomicBatchStore(t *testing.T) {
 	}
 	if d.Active() {
 		t.Fatal("expected arbiter to step down after ErrLeaseNotHeld during atomic batch write")
+	}
+}
+
+func TestArbiter_SameNameInstancesDoNotShareLeaseEpoch(t *testing.T) {
+	st := newHAMemoryStore()
+	dir1 := writeMinimalCfgDir(t)
+	dir2 := writeMinimalCfgDir(t)
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	arb1, err := New(Options{
+		Name:              "arbiter-same",
+		ConfigDir:         dir1,
+		Store:             st,
+		HeartbeatInterval: 30 * time.Millisecond,
+		LeaseTTL:          200 * time.Millisecond,
+		Logger:            discard,
+	})
+	if err != nil {
+		t.Fatalf("New arb1: %v", err)
+	}
+	arb2, err := New(Options{
+		Name:              "arbiter-same",
+		ConfigDir:         dir2,
+		Store:             st,
+		HeartbeatInterval: 30 * time.Millisecond,
+		LeaseTTL:          200 * time.Millisecond,
+		Logger:            discard,
+	})
+	if err != nil {
+		t.Fatalf("New arb2: %v", err)
+	}
+	if arb1.instanceID == "" || arb2.instanceID == "" || arb1.instanceID == arb2.instanceID {
+		t.Fatalf("expected distinct non-empty instanceIDs, got %q and %q", arb1.instanceID, arb2.instanceID)
+	}
+
+	ctx := context.Background()
+	arb1.Reconcile(ctx)
+	if !arb1.Active() || arb1.LeaderEpoch() != 1 {
+		t.Fatalf("expected arb1 active at epoch 1, got active=%v epoch=%d", arb1.Active(), arb1.LeaderEpoch())
+	}
+
+	// Second process with identical --name MUST NOT renew arb1's lease or share epoch 1.
+	arb2.Reconcile(ctx)
+	if arb2.Active() {
+		t.Fatalf("expected arb2 with same --name NOT to acquire/renew arb1's active lease (epoch=%d)", arb2.LeaderEpoch())
+	}
+
+	// After arb1 releases the lease, arb2 acquires it under a strictly higher epoch (2).
+	arb1.releaseLeaderLease(ctx)
+	arb2.Reconcile(ctx)
+	if !arb2.Active() || arb2.LeaderEpoch() <= arb1.LeaderEpoch() {
+		t.Fatalf("expected arb2 active at epoch > %d after release, got active=%v epoch=%d",
+			arb1.LeaderEpoch(), arb2.Active(), arb2.LeaderEpoch())
+	}
+}
+
+func TestArbiter_ProtectNagiosCfgAndBulkGetFiles(t *testing.T) {
+	dir := t.TempDir()
+	nagiosContent := "cfg_file=objects.cfg\n"
+	objContent := `
+define timeperiod {
+	timeperiod_name 24x7
+	sunday 00:00-24:00
+	monday 00:00-24:00
+	tuesday 00:00-24:00
+	wednesday 00:00-24:00
+	thursday 00:00-24:00
+	friday 00:00-24:00
+	saturday 00:00-24:00
+}
+define command {
+	command_name check_ok
+	command_line builtin://check_dummy -s 0
+}
+define host {
+	host_name h1
+	address 127.0.0.1
+	check_command check_ok
+	check_period 24x7
+	notification_period 24x7
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "nagios.cfg"), []byte(nagiosContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "objects.cfg"), []byte(objContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	arb, err := New(Options{
+		Name:      "arb-nagios",
+		ConfigDir: dir,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// 1. DeleteConfigFileWithRequest must reject nagios.cfg deletion.
+	if _, err := arb.DeleteConfigFileWithRequest(context.Background(), rpc.DeleteConfigFileRequest{Path: "nagios.cfg"}); !errors.Is(err, errInvalidConfigPath) {
+		t.Fatalf("expected errInvalidConfigPath deleting nagios.cfg, got %v", err)
+	}
+
+	// 2. SaveConfigFiles batch must reject nagios.cfg deletion.
+	if _, err := arb.SaveConfigFiles(context.Background(), rpc.SaveConfigFilesRequest{
+		Changes: []rpc.ConfigFileChange{{Path: "nagios.cfg", Delete: true}},
+	}); !errors.Is(err, errInvalidConfigPath) {
+		t.Fatalf("expected errInvalidConfigPath batch-deleting nagios.cfg, got %v", err)
+	}
+
+	// 3. GET /rpc/files without include_content omits Content; with include_content=true returns full contents.
+	reqMeta := httptest.NewRequest(http.MethodGet, "/rpc/files", nil)
+	reqMeta.RemoteAddr = "127.0.0.1:1234"
+	recMeta := httptest.NewRecorder()
+	arb.Handler().ServeHTTP(recMeta, reqMeta)
+	if recMeta.Code != http.StatusOK {
+		t.Fatalf("GET /rpc/files: status=%d body=%s", recMeta.Code, recMeta.Body.String())
+	}
+	var metaResp rpc.ConfigFilesResponse
+	if err := json.Unmarshal(recMeta.Body.Bytes(), &metaResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(metaResp.Files) != 2 {
+		t.Fatalf("expected 2 files, got %d", len(metaResp.Files))
+	}
+	for _, f := range metaResp.Files {
+		if f.Content != "" {
+			t.Fatalf("expected empty content without include_content, got %q for %s", f.Content, f.Path)
+		}
+	}
+
+	reqBulk := httptest.NewRequest(http.MethodGet, "/rpc/files?include_content=true", nil)
+	reqBulk.RemoteAddr = "127.0.0.1:1234"
+	recBulk := httptest.NewRecorder()
+	arb.Handler().ServeHTTP(recBulk, reqBulk)
+	if recBulk.Code != http.StatusOK {
+		t.Fatalf("GET /rpc/files?include_content=true: status=%d body=%s", recBulk.Code, recBulk.Body.String())
+	}
+	var bulkResp rpc.ConfigFilesResponse
+	if err := json.Unmarshal(recBulk.Body.Bytes(), &bulkResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(bulkResp.Files) != 2 {
+		t.Fatalf("expected 2 files with content, got %d", len(bulkResp.Files))
+	}
+	byPath := map[string]string{}
+	for _, f := range bulkResp.Files {
+		byPath[f.Path] = f.Content
+	}
+	if byPath["nagios.cfg"] != nagiosContent || !strings.Contains(byPath["objects.cfg"], "host_name h1") {
+		t.Fatalf("unexpected bulk contents: %+v", byPath)
 	}
 }
