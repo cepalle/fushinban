@@ -178,12 +178,12 @@ func TestValidator_RejectsNegativeDurationsAndUnknownDiscoveryHostGroups(t *test
 	all := strings.Join(joined, "\n")
 	for _, want := range []string{
 		"host:h1: retry_interval must be >= 0",
-		"host:h1: check_timeout must be >= 0",
+		"host:h1: fushinban_check_timeout must be >= 0",
 		"host:h1: notification_interval must be >= 0",
 		"host:h1: first_notification_delay must be >= 0",
 		"host:h1: freshness_threshold must be >= 0",
 		"service:h1/s1: retry_interval must be >= 0",
-		"service:h1/s1: check_timeout must be >= 0",
+		"service:h1/s1: fushinban_check_timeout must be >= 0",
 		"service:h1/s1: notification_interval must be >= 0",
 		"service:h1/s1: first_notification_delay must be >= 0",
 		"service:h1/s1: freshness_threshold must be >= 0",

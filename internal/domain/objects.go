@@ -458,7 +458,7 @@ type DiscoveryRule struct {
 	UseTemplates  []string `json:"use_templates,omitempty"`
 }
 
-// CollectorSource declares a scheduled inventory collector (`define source { ... }`)
+// CollectorSource declares a scheduled inventory collector (`define fushinban_source { ... }`)
 // for VMware, clouds, Kubernetes, CSV/HTTP APIs, chunked networks, or LDAP/AD inventory.
 type CollectorSource struct {
 	Name            string            `json:"name"`

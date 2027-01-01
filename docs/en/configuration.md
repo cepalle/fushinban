@@ -87,13 +87,13 @@ Hosts linked this way are monitored by the same Scheduler. See [scale](./scaling
 
 ## Business services
 
-`bp_rule` computes a state from others, with `&` (and), `|` (or), `!` (not), `N of:` and patterns:
+`check_command bp_rule!...` computes a state from others, with `&` (and), `|` (or), `!` (not), `N of:` and patterns:
 
 ```cfg
 define service {
     host_name           business-services
     service_description Online shop
-    bp_rule             (web-01,HTTP | web-02,HTTP) & db-primary,PostgreSQL
+    check_command       bp_rule!(web-01,HTTP | web-02,HTTP) & db-primary,PostgreSQL
     business_impact     5
     check_interval      15s
 }
@@ -116,7 +116,7 @@ A rule can also be given to a host, which is then DOWN when the rule is not OK. 
 define service {
     host_name                         business-services
     service_description               Web farm
-    bp_rule                           -1 of: g:web-servers,HTTP
+    check_command                     bp_rule!-1 of: g:web-servers,HTTP
     business_rule_smart_notifications 1
     business_rule_output_template     $STATUS$: $($FULLNAME$ is $SHORTSTATUS$ )$
 }
@@ -283,9 +283,9 @@ define resultmodulation {
 }
 
 define businessimpactmodulation {
-    businessimpactmodulation_name daytime-critical
-    business_impact               5
-    modulation_period             workhours
+    business_impact_modulation_name  daytime-critical
+    business_impact                  5
+    modulation_period                workhours
 }
 
 define macromodulation {
@@ -296,7 +296,7 @@ define macromodulation {
 }
 ```
 
-Attach them to a host or a service with `check_modulations`, `result_modulations`, `business_impact_modulations` and `macro_modulations`.
+Attach them to a host or a service with `checkmodulations`, `resultmodulations`, `business_impact_modulations` and `macromodulations`.
 
 ## Links and notes for operators
 

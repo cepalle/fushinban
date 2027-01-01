@@ -89,8 +89,6 @@ func (b *objectBuilder) applyServiceExtInfo() {
 		actionURL := getStr(blk, "action_url")
 		iconImg := getStr(blk, "icon_image")
 		iconAlt := getStr(blk, "icon_image_alt")
-		statusMapImg := getStr(blk, "statusmap_image")
-		coords2D := getStr(blk, "2d_coords")
 
 		applySvcExt := func(key domain.ServiceKey) {
 			svc := b.cfg.Services[key]
@@ -108,12 +106,6 @@ func (b *objectBuilder) applyServiceExtInfo() {
 			}
 			if svc.IconImageAlt == "" && iconAlt != "" {
 				svc.IconImageAlt = iconAlt
-			}
-			if svc.StatusMapImage == "" && statusMapImg != "" {
-				svc.StatusMapImage = statusMapImg
-			}
-			if svc.Coords2D == "" && coords2D != "" {
-				svc.Coords2D = coords2D
 			}
 			b.cfg.Services[key] = svc
 		}

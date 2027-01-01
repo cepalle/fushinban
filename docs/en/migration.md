@@ -109,7 +109,6 @@ To go back, stop Fushinban and start the old service: nothing was changed there.
 | Your own plugins | Kept, with a reminder to [allow them](./checks.md#your-own-plugins) |
 | `normal_check_interval`, `retry_check_interval` | `check_interval`, `retry_interval`, in explicit durations |
 | `criticity` | `business_impact` |
-| `check_command bp_rule!...` | `bp_rule` |
 | `resource_file` | `$USERn$` macros in `shinken.cfg` |
 
 ## What replaces the Shinken modules
@@ -134,22 +133,55 @@ To go back, stop Fushinban and start the old service: nothing was changed there.
 
 ## Coming from Shinken-Go
 
-Fushinban is the new name of Shinken-Go. Your configuration files, your database and the record of the alerts already sent keep working as they are. Roles of both names work together, so you can upgrade one server at a time.
+Fushinban is the new name of Shinken-Go. Your database and the record of the alerts already sent are kept. The rest has to be renamed: a name of Shinken or Nagios is now only accepted for what Shinken or Nagios do with it.
+
+1. Stop Shinken-Go on **every** server. Roles of the two versions refuse each other, and two engines at once would both send alerts.
+2. Rename the variables. Fushinban names at startup those that are left, and does not start if the one of the database or of the state directory is among them.
+3. Convert the configuration, and check it. `migrate-config` renames the directives below; `check-config` names those that are left.
+4. Start Fushinban.
+
+```bash
+fushinban migrate-config --from /etc/shinken --to /etc/fushinban --convert-plugins=false --target-mode=cluster
+fushinban check-config --config-dir /etc/fushinban
+```
+
+If you keep the same directory instead, rename the directives by hand, with the help of `check-config`.
 
 | What changed | Before | Now | If you change nothing |
 | --- | --- | --- | --- |
-| Variables | `SHINKEN_*` | `FUSHINBAN_*` | The old names work, with a warning at startup |
+| Variables | `SHINKEN_*` | `FUSHINBAN_*` | The old names are not read |
 | Binary | `shinken` | `fushinban` | Change your scripts and your units |
 | Images | `ghcr.io/cepalle/shinken-go` | `ghcr.io/cepalle/fushinban` | The old images get no new version |
-| Metrics | `shinken_*` | `fushinban_*` | Both are published |
-| Signature of webhooks | `X-Shinken-Signature-256` | `X-Fushinban-Signature-256` | Both are sent |
+| Metrics | `shinken_*` | `fushinban_*` | Change your dashboards and alerts |
+| Signature of webhooks | `X-Shinken-Signature-256` | `X-Fushinban-Signature-256` | Change the receivers that check it |
+| Headers between roles | `X-Shinken-*` | `X-Fushinban-*` | Upgrade all the servers together |
 | State directory, in that of the configuration | `.shinken` | `.fushinban` | The old one is used when it exists |
 | Demonstration password | `shinken-admin` | `fushinban-admin` | Both are refused outside `--dev-mode` |
 | Subject of mails, name in syslog | `Shinken` | `Fushinban` | Change the filters that look for it |
 
-Everyone has to sign in to the Web Console again, once.
+Directives and objects that neither Nagios nor Shinken has:
 
-**systemd.** Your units still work with the new binary: change the path in `ExecStart`, and keep the directories. To use the units of Fushinban instead, stop and disable the old one first, then move `/etc/shinken` to `/etc/fushinban` and `/var/lib/shinken` to `/var/lib/fushinban`, and give them to the `fushinban` user.
+| Before | Now |
+| --- | --- |
+| `sla_target`, `sla_window`, `sla_period`, `sla_warning_margin`, `check_timeout`, `triggers` | The same, after [`fushinban_`](./compatibility.md#names-of-fushinban) |
+| `check_interval`, `retry_interval`, `max_check_attempts` of a `checkmodulation` | The same, after `fushinban_` |
+| `critical_is_warning`, `exit_codes_translate` of a `resultmodulation` | The same, after `fushinban_` |
+| `matches_*`, `host_pattern`, `host_template`, `add_host_groups`, `add_services` of a `discoveryrule` | The same, after `fushinban_` |
+| `define trigger`, `define snmptrap`, `define source` | `define fushinban_trigger`, `define fushinban_snmptrap`, `define fushinban_source` |
+| `bp_rule ...` | `check_command bp_rule!...` |
+| `check_modulations`, `result_modulations`, `macro_modulations`, `criticity_modulations` | `checkmodulations`, `resultmodulations`, `macromodulations`, `business_impact_modulations` |
+| `contactgroups`, except on a contact | `contact_groups` |
+| `hostgroup_name` on a host | `hostgroups` |
+| `stalk_on`, `obsess_over`, `process_performance_data` on an object | `stalking_options`, `obsess_over_host` or `obsess_over_service`, `process_perf_data` |
+| `businessimpactmodulation_name` | `business_impact_modulation_name` |
+| `poller_tag`, `reactionner_tag` of a daemon | `poller_tags`, `reactionner_tags` |
+| `realm` on a service | Nothing: a service is in the realm of its host |
+| `$HOSTVALUE$`, `$SERVICEVALUE$`, `$HOSTLASTCHECK$`, `$SERVICELASTCHECK$` | `$HOSTIMPORTANCE$`, `$SERVICEIMPORTANCE$`, `$LASTHOSTCHECK$`, `$LASTSERVICECHECK$` |
+| `$LASTHOSTHARDSTATE$`, `$LASTSERVICEHARDSTATE$`, and with `ID` | Nothing |
+
+Everyone has to sign in to the Web Console again, once. What holds data keeps its name: the `shinken_` prefix of the tables, and the volumes of Docker Compose.
+
+**systemd.** Your units still work with the new binary: change the path in `ExecStart` and the names of the variables, and keep the directories. To use the units of Fushinban instead, stop and disable the old one first, then move `/etc/shinken` to `/etc/fushinban` and `/var/lib/shinken` to `/var/lib/fushinban`, and give them to the `fushinban` user.
 
 **Docker Compose.** Stop the old containers before you update the files: the old engine and the new one would both send alerts. The volumes stay. Keep the same directory, or set `COMPOSE_PROJECT_NAME` to its former name, because Compose names the volumes after it.
 

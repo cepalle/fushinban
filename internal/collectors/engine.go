@@ -251,7 +251,7 @@ func SyncSource(
 			case "host":
 				hn := strings.TrimSpace(blk.Directives["host_name"].Value)
 				addr := strings.TrimSpace(blk.Directives["address"].Value)
-				ext := directive(blk, "_EXTERNAL_ID")
+				ext := directive(blk, config.VarExternalID)
 				if ext != "" {
 					existingByExtID[strings.ToLower(ext)] = blk
 				}
@@ -299,9 +299,9 @@ func SyncSource(
 				continue
 			}
 			dirs := map[string]string{
-				"contact_name": cname,
-				"alias":        cleanCfgVal(firstNonEmpty(asset.Alias, cname)),
-				"_SOURCE":      src.Name,
+				"contact_name":   cname,
+				"alias":          cleanCfgVal(firstNonEmpty(asset.Alias, cname)),
+				config.VarSource: src.Name,
 			}
 			if asset.Email != "" {
 				dirs["email"] = cleanCfgVal(asset.Email)
@@ -313,7 +313,7 @@ func SyncSource(
 				dirs["contactgroups"] = strings.Join(cleanIdentList(asset.Groups), ",")
 			}
 			if asset.ExternalID != "" {
-				dirs["_EXTERNAL_ID"] = cleanCfgVal(asset.ExternalID)
+				dirs[config.VarExternalID] = cleanCfgVal(asset.ExternalID)
 			}
 			prevBlk := existingContacts[strings.ToLower(cname)]
 			if prevBlk != nil && (!ownedBySource(prevBlk, src.Name, outPath) || !assetBlockChanged(prevBlk, dirs)) {
@@ -346,7 +346,7 @@ func SyncSource(
 			continue
 		}
 
-		// Stable match order: _EXTERNAL_ID -> host_name -> address.
+		// Stable match order: external ID -> host_name -> address.
 		var existing *config.RawBlock
 		if asset.ExternalID != "" {
 			existing = existingByExtID[strings.ToLower(asset.ExternalID)]
@@ -374,9 +374,9 @@ func SyncSource(
 		realm := firstNonEmpty(matched.Realm, asset.Realm, src.Realm)
 
 		dirs := map[string]string{
-			"host_name": hostName,
-			"address":   addr,
-			"_SOURCE":   src.Name,
+			"host_name":      hostName,
+			"address":        addr,
+			config.VarSource: src.Name,
 		}
 		if asset.Alias != "" {
 			dirs["alias"] = cleanCfgVal(asset.Alias)
@@ -391,10 +391,10 @@ func SyncSource(
 			dirs["realm"] = cleanCfgVal(realm)
 		}
 		if asset.ExternalID != "" {
-			dirs["_EXTERNAL_ID"] = cleanCfgVal(asset.ExternalID)
+			dirs[config.VarExternalID] = cleanCfgVal(asset.ExternalID)
 		}
 		if asset.Folder != "" {
-			dirs["_FOLDER"] = cleanCfgVal(asset.Folder)
+			dirs[config.VarFolder] = cleanCfgVal(asset.Folder)
 		}
 		if asset.OS != "" {
 			dirs["_OS"] = cleanCfgVal(asset.OS)
@@ -582,7 +582,7 @@ func expectedSHA(content string, exists bool) string {
 // ownedBySource reports whether the source may change this object: it wrote it, or the object is in
 // the file of the source and names no other one.
 func ownedBySource(blk *config.RawBlock, sourceName, outPath string) bool {
-	if owner := directive(blk, "_SOURCE"); owner != "" {
+	if owner := directive(blk, config.VarSource); owner != "" {
 		return strings.EqualFold(owner, sourceName)
 	}
 	return blk.File == outPath
@@ -624,7 +624,7 @@ func addService(
 		"host_name":           hostName,
 		"service_description": desc,
 		"check_command":       check,
-		"_SOURCE":             sourceName,
+		config.VarSource:      sourceName,
 	}
 	if known[serviceTemplateKey("generic-service")] {
 		dirs["use"] = "generic-service"

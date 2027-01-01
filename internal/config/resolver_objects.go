@@ -33,9 +33,9 @@ func (b *objectBuilder) buildCoreObjects(blocks []*RawBlock) {
 			b.buildContact(blk)
 		case "notificationway":
 			b.buildNotificationWay(blk)
-		case "trigger":
+		case "fushinban_trigger":
 			b.buildTrigger(blk)
-		case "snmptrap":
+		case "fushinban_snmptrap":
 			b.buildSNMPTrap(blk)
 		case "contactgroup":
 			b.buildContactGroup(blk)
@@ -55,7 +55,7 @@ func (b *objectBuilder) buildCoreObjects(blocks []*RawBlock) {
 			b.buildMacroModulation(blk)
 		case "discoveryrule":
 			b.buildDiscoveryRule(blk)
-		case "source":
+		case "fushinban_source":
 			b.buildCollectorSource(blk)
 		case "host":
 			b.hostBlocks = append(b.hostBlocks, blk)
@@ -76,7 +76,9 @@ func (b *objectBuilder) buildCoreObjects(blocks []*RawBlock) {
 		case "serviceextinfo":
 			b.svcExtBlocks = append(b.svcExtBlocks, blk)
 		default:
-			if spec, ok := LookupObjectSpec(blk.Type); ok && spec.LegacyOnly {
+			if name, renamed := CurrentType(blk); renamed {
+				b.addErr(blk.Type, blk, fmt.Sprintf("define %s is called define %s: rename it, or run migrate-config", blk.Type, name))
+			} else if spec, ok := LookupObjectSpec(blk.Type); ok && spec.LegacyOnly {
 				object := blk.Type
 				if name := getStr(blk, blk.Type+"_name"); name != "" {
 					object += ":" + name
@@ -229,11 +231,11 @@ func (b *objectBuilder) buildNotificationWay(blk *RawBlock) {
 func (b *objectBuilder) buildTrigger(blk *RawBlock) {
 	name := getStr(blk, "trigger_name")
 	if name == "" {
-		b.addErr("trigger", blk, "missing trigger_name")
+		b.addErr(typeTrigger, blk, "missing trigger_name")
 		return
 	}
 	if _, dup := b.cfg.Triggers[name]; dup {
-		b.addErr("trigger:"+name, blk, fmt.Sprintf("duplicate trigger %q", name))
+		b.addErr(typeTrigger+":"+name, blk, fmt.Sprintf("duplicate trigger %q", name))
 		return
 	}
 	b.cfg.Triggers[name] = domain.Trigger{
@@ -242,7 +244,7 @@ func (b *objectBuilder) buildTrigger(blk *RawBlock) {
 		Action:    getStr(blk, "action"),
 		Target:    getStr(blk, "target"),
 		Value:     getStr(blk, "value"),
-		Enabled:   getBool(blk, "enabled", true, func(msg string) { b.addErr("trigger:"+name, blk, msg) }),
+		Enabled:   getBool(blk, "enabled", true, func(msg string) { b.addErr(typeTrigger+":"+name, blk, msg) }),
 	}
 }
 
@@ -378,9 +380,9 @@ func (b *objectBuilder) buildCheckModulation(blk *RawBlock) {
 		Name:             name,
 		CheckCommand:     checkCmd,
 		CheckPeriod:      getStr(blk, "check_period"),
-		CheckInterval:    parseDurationDirAny(blk, []string{"check_interval", "normal_check_interval"}, 0, b.intervalUnit, cmErr),
-		RetryInterval:    parseDurationDirAny(blk, []string{"retry_interval", "retry_check_interval"}, 0, b.intervalUnit, cmErr),
-		MaxCheckAttempts: parseIntDir(blk, "max_check_attempts", 0, cmErr),
+		CheckInterval:    parseDurationDirAny(blk, []string{"fushinban_check_interval"}, 0, b.intervalUnit, cmErr),
+		RetryInterval:    parseDurationDirAny(blk, []string{"fushinban_retry_interval"}, 0, b.intervalUnit, cmErr),
+		MaxCheckAttempts: parseIntDir(blk, "fushinban_max_check_attempts", 0, cmErr),
 	}
 }
 
@@ -422,17 +424,17 @@ func (b *objectBuilder) buildResultModulation(blk *RawBlock) {
 		return
 	}
 	rmErr := func(msg string) { b.addErr("resultmodulation:"+name, blk, msg) }
-	rawTranslate := getStr(blk, "exit_codes_translate")
+	rawTranslate := getStr(blk, "fushinban_exit_codes_translate")
 	var translate map[int]int
 	if rawTranslate != "" {
 		parsed, err := parseExitCodeMap(rawTranslate)
 		if err != nil {
-			b.addErr("resultmodulation:"+name, blk, fmt.Sprintf("invalid exit_codes_translate %q: %v", rawTranslate, err))
+			b.addErr("resultmodulation:"+name, blk, fmt.Sprintf("invalid fushinban_exit_codes_translate %q: %v", rawTranslate, err))
 			return
 		}
 		translate = parsed
 	}
-	critIsWarn := getBool(blk, "critical_is_warning", false, rmErr)
+	critIsWarn := getBool(blk, "fushinban_critical_is_warning", false, rmErr)
 
 	rawMatch := getStr(blk, "exit_codes_match")
 	var matchCodes []int
@@ -470,9 +472,9 @@ func (b *objectBuilder) buildResultModulation(blk *RawBlock) {
 }
 
 func (b *objectBuilder) buildBusinessImpactModulation(blk *RawBlock) {
-	name := defaultStr(getStr(blk, "businessimpactmodulation_name"), getStr(blk, "business_impact_modulation_name"))
+	name := getStr(blk, "business_impact_modulation_name")
 	if name == "" {
-		b.addErr("businessimpactmodulation", blk, "missing businessimpactmodulation_name")
+		b.addErr("businessimpactmodulation", blk, "missing business_impact_modulation_name")
 		return
 	}
 	if _, dup := b.cfg.BIMods[name]; dup {
@@ -529,7 +531,7 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 	}
 	var ports []int
 	portsPattern := ""
-	rawPorts := getStr(blk, "matches_ports")
+	rawPorts := getStr(blk, "fushinban_matches_ports")
 	if rawPorts == "" {
 		rawPorts = getStr(blk, "openports")
 	}
@@ -537,7 +539,7 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 		parsedPorts, err := parseIntList(rawPorts)
 		if err != nil {
 			if _, reErr := regexp.Compile(rawPorts); reErr != nil || !strings.ContainsAny(rawPorts, `^$[(|.*\`) {
-				b.addErr("discoveryrule:"+name, blk, fmt.Sprintf("invalid matches_ports %q: %v", rawPorts, err))
+				b.addErr("discoveryrule:"+name, blk, fmt.Sprintf("invalid open ports %q: %v", rawPorts, err))
 				return
 			}
 			portsPattern = rawPorts
@@ -551,7 +553,7 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 		ports = parsedPorts
 	}
 	drErr := func(msg string) { b.addErr("discoveryrule:"+name, blk, msg) }
-	useTemplates := getList(blk, "use_templates")
+	useTemplates := getList(blk, "fushinban_use_templates")
 	if len(useTemplates) == 0 {
 		useTemplates = getList(blk, "+use")
 	}
@@ -560,13 +562,13 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 		Name:          name,
 		MatchesPorts:  ports,
 		PortsPattern:  portsPattern,
-		MatchesBanner: getStr(blk, "matches_banner"),
-		MatchesLabels: getList(blk, "matches_labels"),
-		MatchesFolder: getStr(blk, "matches_folder"),
-		HostPattern:   getStr(blk, "host_pattern"),
-		HostTemplate:  getStr(blk, "host_template"),
-		AddHostGroups: getList(blk, "add_host_groups"),
-		AddServices:   getList(blk, "add_services"),
+		MatchesBanner: getStr(blk, "fushinban_matches_banner"),
+		MatchesLabels: getList(blk, "fushinban_matches_labels"),
+		MatchesFolder: getStr(blk, "fushinban_matches_folder"),
+		HostPattern:   getStr(blk, "fushinban_host_pattern"),
+		HostTemplate:  getStr(blk, "fushinban_host_template"),
+		AddHostGroups: getList(blk, "fushinban_add_host_groups"),
+		AddServices:   getList(blk, "fushinban_add_services"),
 		Realm:         getStr(blk, "realm"),
 		CreationType:  strings.ToLower(getStr(blk, "creation_type")),
 		OS:            getStr(blk, "os"),
@@ -588,28 +590,28 @@ func (b *objectBuilder) buildCollectorSource(blk *RawBlock) {
 		name = getStr(blk, "name")
 	}
 	if name == "" {
-		b.addErr("source", blk, "missing source_name")
+		b.addErr(typeSource, blk, "missing source_name")
 		return
 	}
 	if b.seenCollectorSources[name] {
-		b.addErr("source:"+name, blk, fmt.Sprintf("duplicate source %q", name))
+		b.addErr(typeSource+":"+name, blk, fmt.Sprintf("duplicate source %q", name))
 		return
 	}
 	srcType := strings.ToLower(strings.TrimSpace(getStr(blk, "source_type")))
 	if !validCollectorSourceTypes[srcType] {
-		b.addErr("source:"+name, blk, fmt.Sprintf("unsupported source_type %q (supported: vmware, aws, azure, gcp, ovh, scaleway, kubernetes, csv, http_json, network, ldap)", srcType))
+		b.addErr(typeSource+":"+name, blk, fmt.Sprintf("unsupported source_type %q (supported: vmware, aws, azure, gcp, ovh, scaleway, kubernetes, csv, http_json, network, ldap)", srcType))
 		return
 	}
 	addr := strings.TrimSpace(getStr(blk, "address"))
 	if addr == "" {
-		b.addErr("source:"+name, blk, "missing address for collector source")
+		b.addErr(typeSource+":"+name, blk, "missing address for collector source")
 		return
 	}
 	interval := time.Hour
 	if rawInt := strings.TrimSpace(getStr(blk, "interval")); rawInt != "" {
 		d, err := time.ParseDuration(rawInt)
 		if err != nil || d < time.Minute {
-			b.addErr("source:"+name, blk, fmt.Sprintf("invalid interval %q (must be a Go duration >= 1m, e.g. 15m, 1h)", rawInt))
+			b.addErr(typeSource+":"+name, blk, fmt.Sprintf("invalid interval %q (must be a Go duration >= 1m, e.g. 15m, 1h)", rawInt))
 			return
 		}
 		interval = d
@@ -765,13 +767,13 @@ func (b *objectBuilder) buildHost(
 		Alias:                      defaultStr(getStr(blk, "alias"), name),
 		Address:                    defaultStr(getStr(blk, "address"), name),
 		Parents:                    getList(blk, "parents"),
-		HostGroups:                 mergeUniqueLists(getList(blk, "hostgroups"), getList(blk, "hostgroup_name")),
+		HostGroups:                 getList(blk, "hostgroups"),
 		CheckCommand:               getStr(blk, "check_command"),
 		CheckPeriod:                defaultStr(getStr(blk, "check_period"), b.defaultTP),
 		CheckInterval:              parseDurationDirAny(blk, []string{"check_interval", "normal_check_interval"}, 60*time.Second, b.intervalUnit, hostErr),
 		RetryInterval:              parseDurationDirAny(blk, []string{"retry_interval", "retry_check_interval"}, 15*time.Second, b.intervalUnit, hostErr),
 		MaxCheckAttempts:           parseIntDir(blk, "max_check_attempts", 3, hostErr),
-		CheckTimeout:               parseDurationSecDir(blk, "check_timeout", 10*time.Second, hostErr),
+		CheckTimeout:               parseDurationSecDir(blk, "fushinban_check_timeout", 10*time.Second, hostErr),
 		CheckFreshness:             getBool(blk, "check_freshness", false, hostErr),
 		FreshnessThreshold:         parseDurationSecDir(blk, "freshness_threshold", 0, hostErr),
 		ActiveChecksEnabled:        getBool(blk, "active_checks_enabled", true, hostErr),
@@ -782,27 +784,27 @@ func (b *objectBuilder) buildHost(
 		NotificationOptions:        defaultSlice(getList(blk, "notification_options"), []string{"d", "u", "r"}),
 		FirstNotifDelay:            parseDurationDirAny(blk, []string{"first_notification_delay"}, 0, b.intervalUnit, hostErr),
 		Contacts:                   getList(blk, "contacts"),
-		ContactGroups:              mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups")),
+		ContactGroups:              getList(blk, "contact_groups"),
 		FlapDetectionEnabled:       getBool(blk, "flap_detection_enabled", true, hostErr),
 		FlapDetectionOptions:       getList(blk, "flap_detection_options"),
-		StalkingOptions:            mergeUniqueLists(getList(blk, "stalking_options"), getList(blk, "stalk_on")),
+		StalkingOptions:            getList(blk, "stalking_options"),
 		InitialState:               strings.ToLower(getStr(blk, "initial_state")),
 		LowFlapThreshold:           parseFloatDir(blk, "low_flap_threshold", b.flap.hostLow, hostErr),
 		HighFlapThreshold:          parseFloatDir(blk, "high_flap_threshold", b.flap.hostHigh, hostErr),
 		BusinessImpact:             domain.BusinessImpact(biVal).Clamp(),
 		Importance:                 parseIntDirAny(blk, []string{"importance", "hourly_value"}, 0, hostErr),
-		SLATarget:                  parseFloatDir(blk, "sla_target", 0, hostErr),
-		SLAWarningMargin:           parseFloatDir(blk, "sla_warning_margin", 0, hostErr),
-		SLAWindow:                  strings.TrimSpace(getStr(blk, "sla_window")),
-		SLAPeriod:                  strings.TrimSpace(getStr(blk, "sla_period")),
+		SLATarget:                  parseFloatDir(blk, "fushinban_sla_target", 0, hostErr),
+		SLAWarningMargin:           parseFloatDir(blk, "fushinban_sla_warning_margin", 0, hostErr),
+		SLAWindow:                  strings.TrimSpace(getStr(blk, "fushinban_sla_window")),
+		SLAPeriod:                  strings.TrimSpace(getStr(blk, "fushinban_sla_period")),
 		Realm:                      getStr(blk, "realm"),
 		EventHandler:               eventHandler,
 		EventHandlerEnabled:        getBool(blk, "event_handler_enabled", eventHandler != "", hostErr),
-		CheckModulations:           getAnyList(blk, "check_modulations", "checkmodulations"),
-		ResultModulations:          getAnyList(blk, "result_modulations", "resultmodulations"),
-		BIModulations:              mergeUniqueLists(getList(blk, "business_impact_modulations"), getList(blk, "criticity_modulations")),
-		MacroModulations:           getAnyList(blk, "macro_modulations", "macromodulations"),
-		Triggers:                   getList(blk, "triggers"),
+		CheckModulations:           getList(blk, "checkmodulations"),
+		ResultModulations:          getList(blk, "resultmodulations"),
+		BIModulations:              getList(blk, "business_impact_modulations"),
+		MacroModulations:           getList(blk, "macromodulations"),
+		Triggers:                   getList(blk, "fushinban_triggers"),
 		Notes:                      getStr(blk, "notes"),
 		NotesURL:                   getStr(blk, "notes_url"),
 		ActionURL:                  getStr(blk, "action_url"),
@@ -814,17 +816,16 @@ func (b *objectBuilder) buildHost(
 		VRMLImage:                  getStr(blk, "vrml_image"),
 		PollerTag:                  getStr(blk, "poller_tag"),
 		ReactionnerTag:             getStr(blk, "reactionner_tag"),
-		ObsessOver:                 getBool(blk, "obsess_over_host", getBool(blk, "obsess_over", true, hostErr), hostErr),
+		ObsessOver:                 getBool(blk, "obsess_over_host", true, hostErr),
 		ProcessPerformanceData:     processPerfData(blk, hostErr),
 		RetainStatusInformation:    getBoolPtr(blk, "retain_status_information", hostErr),
 		RetainNonStatusInformation: getBoolPtr(blk, "retain_nonstatus_information", hostErr),
 		CustomVars:                 getCustomVars(blk),
-		BPRule:                     getStr(blk, "bp_rule"),
 		Labels:                     getList(blk, "labels"),
 		ObjectOptions:              b.objectOptions(blk, []string{"d", "u"}, hostErr),
 	}
-	h.CheckCommand, h.BPRule = splitRuleCommand(h.CheckCommand, h.BPRule)
-	b.applyCommandDefaults(h.CheckCommand, &h.PollerTag, getStr(blk, "check_timeout") == "", &h.CheckTimeout)
+	h.CheckCommand, h.BPRule = splitRuleCommand(h.CheckCommand)
+	b.applyCommandDefaults(h.CheckCommand, &h.PollerTag, getStr(blk, "fushinban_check_timeout") == "", &h.CheckTimeout)
 	b.cfg.Hosts[name] = h
 	if rules := b.readServiceRules(name, blk); rules != nil {
 		b.serviceRules[name] = rules
@@ -1195,7 +1196,7 @@ func parseSatelliteBlock(b *RawBlock, onErr func(msg string)) (domain.SatelliteC
 		Modules:         getList(b, "modules"),
 		ManageSubRealms: getBool(b, "manage_sub_realms", false, onErr),
 		DataTimeout:     parseDurationSecDir(b, "data_timeout", 0, onErr),
-		PollerTags:      mergeUniqueLists(getList(b, "poller_tags"), getList(b, "poller_tag")),
-		ReactionnerTags: mergeUniqueLists(getList(b, "reactionner_tags"), getList(b, "reactionner_tag")),
+		PollerTags:      getList(b, "poller_tags"),
+		ReactionnerTags: getList(b, "reactionner_tags"),
 	}, nil
 }

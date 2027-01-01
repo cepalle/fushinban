@@ -368,6 +368,19 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 	}
 
 	for _, b := range raw.Blocks {
+		if name, renamed := config.CurrentType(b); renamed {
+			report.Conversions = append(report.Conversions, MigrationItem{
+				Severity: "converted",
+				Category: "directive",
+				Object:   blockLabel(b),
+				Before:   "define " + b.Type,
+				After:    "define " + name,
+				Message:  fmt.Sprintf("Renamed `define %s`: this object only exists in Fushinban.", b.Type),
+			})
+			own := *b
+			own.Type = name
+			b = &own
+		}
 		spec, known := config.LookupObjectSpec(b.Type)
 		if !known {
 			report.Warnings = append(report.Warnings, MigrationItem{
@@ -380,8 +393,18 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 		}
 
 		if spec.LegacyOnly {
-			if b.Type == "module" {
+			switch b.Type {
+			case "module":
 				handleLegacyModule(b, report)
+			case "trigger":
+				report.Warnings = append(report.Warnings, MigrationItem{
+					Severity: "warning",
+					Category: "trigger",
+					Object:   blockLabel(b),
+					Before:   "define trigger (Python)",
+					After:    "define fushinban_trigger",
+					Message:  "Code in Python cannot run here: write a declarative `define fushinban_trigger { condition ...; action ... }` instead.",
+				})
 			}
 			continue
 		}

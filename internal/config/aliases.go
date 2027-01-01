@@ -12,8 +12,8 @@ const (
 
 // directiveAliases are the other names that Nagios accepts for directives, by type of object.
 var directiveAliases = map[string]map[string]string{
-	"host": aliases("checks_enabled=active_checks_enabled obsess=obsess_over host_groups=hostgroups gd2_image=statusmap_image"),
-	"service": aliases(targetAliases, `hosts=host_name description=service_description obsess=obsess_over
+	"host": aliases("checks_enabled=active_checks_enabled obsess=obsess_over_host host_groups=hostgroups hostgroup=hostgroups gd2_image=statusmap_image"),
+	"service": aliases(targetAliases, `hosts=host_name description=service_description obsess=obsess_over_service
 		checks_enabled=active_checks_enabled`),
 	"hostdependency": aliases(masterAliases),
 	"servicedependency": aliases(masterAliases, `description=service_description master_description=service_description

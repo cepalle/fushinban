@@ -25,7 +25,6 @@ import (
 
 	"github.com/cepalle/fushinban/internal/collectors"
 	"github.com/cepalle/fushinban/internal/discovery"
-	"github.com/cepalle/fushinban/internal/formername"
 	"github.com/cepalle/fushinban/internal/memlimit"
 	"github.com/cepalle/fushinban/internal/netguard"
 	"github.com/cepalle/fushinban/internal/packs"
@@ -842,7 +841,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	s.writeHTTPMetrics(&b)
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	_, _ = w.Write([]byte(formername.Metrics(b.String()))) //nolint:errcheck // best-effort HTTP metrics body write
+	_, _ = w.Write([]byte(b.String())) //nolint:errcheck // best-effort HTTP metrics body write
 }
 
 func writeOverviewMetrics(b *strings.Builder, ov store.OverviewStats) {

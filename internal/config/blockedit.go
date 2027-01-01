@@ -124,7 +124,7 @@ func (b blockSpan) matches(key BlockKey) bool {
 		return key.Name != "" && (strings.EqualFold(b.directives["command_name"], key.Name) || strings.EqualFold(b.directives["name"], key.Name))
 	case "timeperiod":
 		return key.Name != "" && (strings.EqualFold(b.directives["timeperiod_name"], key.Name) || strings.EqualFold(b.directives["name"], key.Name))
-	case "source":
+	case typeSource:
 		return key.Name != "" && (strings.EqualFold(b.directives["source_name"], key.Name) || strings.EqualFold(b.directives["name"], key.Name))
 	default:
 		if key.Name == "" {

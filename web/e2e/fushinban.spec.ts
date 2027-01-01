@@ -53,8 +53,8 @@ test.describe('Authentication & Cookie Session Lifecycle', () => {
     await expect(page.getByText('LIVE SSE')).toBeVisible({ timeout: 15_000 });
 
     // Security invariant: ZERO JWT stored in localStorage.
-    const storedToken = await page.evaluate(() => window.localStorage.getItem('shinken_token'));
-    expect(storedToken).toBeNull();
+    const storedKeys = await page.evaluate(() => Object.keys(window.localStorage));
+    expect(storedKeys.filter((key) => /token|user/i.test(key))).toEqual([]);
 
     // Reload restores authenticated session via GET /api/v1/auth/me cookie session.
     await page.reload();

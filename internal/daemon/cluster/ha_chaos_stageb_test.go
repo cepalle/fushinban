@@ -882,7 +882,7 @@ func TestHAChaos_StageB_SharedTokenMissingRoleRejected(t *testing.T) {
 		rec := httptest.NewRecorder()
 		tc.handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
-			t.Errorf("%s %s %s with shared token and omitted X-Shinken-Role returned %d, want 401/403",
+			t.Errorf("%s %s %s with shared token and omitted X-Fushinban-Role returned %d, want 401/403",
 				tc.daemon, tc.method, tc.path, rec.Code)
 		}
 	}

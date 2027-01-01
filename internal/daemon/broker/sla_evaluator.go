@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/cepalle/fushinban/internal/config"
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/rpc"
 	"github.com/cepalle/fushinban/internal/sla"
@@ -39,7 +40,7 @@ type slaObjectConfig struct {
 }
 
 // runSLAEvaluator periodically computes daily SLA rollups and evaluates every
-// host/service that defines sla_target > 0, emitting passive check results to
+// host/service that defines fushinban_sla_target > 0, emitting passive check results to
 // the synthesized "SLA" / "SLA: <service>" service on the Scheduler.
 func (d *Daemon) runSLAEvaluator(ctx context.Context) {
 	ticker := time.NewTicker(defaultSLAEvalInterval)
@@ -65,7 +66,7 @@ func (d *Daemon) runSLAEvaluator(ctx context.Context) {
 }
 
 // EvaluateSLAOnce computes daily rollups for completed days, evaluates every
-// configured sla_target object over its sla_window and sla_period, and submits
+// configured fushinban_sla_target object over its fushinban_sla_window and fushinban_sla_period, and submits
 // passive check results (0=OK, 1=WARNING, 2=CRITICAL) to the Scheduler so all
 // notifications, escalations, acks, downtimes, and at-most-once guarantees come
 // from the existing Scheduler engine.
@@ -292,7 +293,7 @@ func (d *Daemon) loadSLATargetConfigs(ctx context.Context) ([]slaObjectConfig, *
 		}
 	}
 	for _, s := range parsed.Services {
-		if s.SLATarget > 0 && s.CustomVars["_SLA_MANAGED"] != "1" {
+		if s.SLATarget > 0 && s.CustomVars[config.VarSLAManaged] != "1" {
 			targets = append(targets, slaObjectConfig{
 				ObjectType: domain.ObjectService, HostName: s.HostName, ServiceDesc: s.Description,
 				TargetPct: s.SLATarget, WarningMargin: s.SLAWarningMargin,

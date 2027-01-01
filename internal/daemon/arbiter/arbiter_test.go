@@ -262,7 +262,7 @@ define resultmodulation {
 	modulation_period 24x7
 }
 define businessimpactmodulation {
-	businessimpactmodulation_name bi-mod
+	business_impact_modulation_name bi-mod
 	business_impact 5
 	modulation_period 24x7
 }
@@ -273,15 +273,15 @@ define macromodulation {
 }
 define discoveryrule {
 	discoveryrule_name redis-cache
-	matches_ports 6379
-	host_template linux-server
-	add_services Redis
+	fushinban_matches_ports 6379
+	fushinban_host_template linux-server
+	fushinban_add_services Redis
 }
 define discoveryrule {
 	discoveryrule_name http-web
-	matches_ports 80,443
-	host_template linux-server
-	add_services HTTP
+	fushinban_matches_ports 80,443
+	fushinban_host_template linux-server
+	fushinban_add_services HTTP
 }
 define host {
 	use linux-server
@@ -445,14 +445,14 @@ define notificationway {
 	host_notification_commands notify_log
 	min_business_impact 4
 }
-define trigger {
+define fushinban_trigger {
 	trigger_name z-trig
 	condition exit_code == 2
 	action set_output
 	value $OUTPUT$ [z]
 	enabled 1
 }
-define trigger {
+define fushinban_trigger {
 	trigger_name a-trig
 	condition exit_code == 1
 	action set_output

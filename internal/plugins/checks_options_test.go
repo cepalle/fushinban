@@ -431,7 +431,7 @@ func TestNotifier_WebhookHeadersHMAC_SMTPLoginHTML(t *testing.T) {
 	var gotBody []byte
 	wh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotHeader = r.Header.Get("X-Tenant")
-		gotSig = r.Header.Get("X-Shinken-Signature-256")
+		gotSig = r.Header.Get("X-Fushinban-Signature-256")
 		gotBody, _ = io.ReadAll(r.Body)
 		w.WriteHeader(http.StatusOK)
 	}))

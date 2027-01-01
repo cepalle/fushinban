@@ -13,11 +13,11 @@ const (
 	// ProtocolVersion identifies the Fushinban inter-daemon RPC wire protocol version.
 	ProtocolVersion = "1"
 	// ProtocolVersionHeader carries the RPC wire protocol version on every request.
-	ProtocolVersionHeader = "X-Shinken-RPC-Version"
+	ProtocolVersionHeader = "X-Fushinban-RPC-Version"
 	// RoleHeader carries the caller daemon role for RPC authorization checks.
-	RoleHeader = "X-Shinken-Role"
+	RoleHeader = "X-Fushinban-Role"
 	// CapabilitiesHeader advertises optional wire capabilities supported by the caller.
-	CapabilitiesHeader = "X-Shinken-Capabilities"
+	CapabilitiesHeader = "X-Fushinban-Capabilities"
 	// CapabilityOutputSidecar indicates support for dictionary-compressed/unchanged long_output sidecars.
 	CapabilityOutputSidecar = "output-sidecar-v1"
 )

@@ -99,7 +99,7 @@ func rawBlockMatchesKey(b *RawBlock, key BlockKey) bool {
 		return key.Name != "" && (strings.EqualFold(get("command_name"), key.Name) || strings.EqualFold(get("name"), key.Name))
 	case "timeperiod":
 		return key.Name != "" && (strings.EqualFold(get("timeperiod_name"), key.Name) || strings.EqualFold(get("name"), key.Name))
-	case "source":
+	case typeSource:
 		return key.Name != "" && (strings.EqualFold(get("source_name"), key.Name) || strings.EqualFold(get("name"), key.Name))
 	default:
 		return key.Name != "" && strings.EqualFold(get("name"), key.Name)

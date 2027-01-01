@@ -2206,7 +2206,7 @@ func TestLegacyBrokerRollingUpgradeMaterialization(t *testing.T) {
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()
 
-	// Legacy Broker client omits X-Shinken-Capabilities header.
+	// Legacy Broker client omits X-Fushinban-Capabilities header.
 	legacyCli, err := rpc.NewClientWithOptions(rpc.ClientOptions{
 		Token: "tok-leg", Timeout: 5 * time.Second, Role: string(domain.RoleBroker), DisableOutputSidecar: true,
 	})
@@ -2370,8 +2370,8 @@ func TestScheduler_CommandUnknownDowntimeReturns404(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("X-Shinken-Token", "tok-404")
-	req.Header.Set("X-Shinken-Role", string(domain.RoleBroker))
+	req.Header.Set("X-Fushinban-Token", "tok-404")
+	req.Header.Set("X-Fushinban-Role", string(domain.RoleBroker))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

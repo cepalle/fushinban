@@ -32,7 +32,7 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
   const [provHost, setProvHost] = useState('');
   const [provenance, setProvenance] = useState<ObjectProvenance | null>(null);
   const [bulkTargets, setBulkTargets] = useState('');
-  const [bulkKey, setBulkKey] = useState('sla_target');
+  const [bulkKey, setBulkKey] = useState('fushinban_sla_target');
   const [bulkVal, setBulkVal] = useState('99.9');
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
@@ -416,7 +416,7 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
                 value={bulkKey}
                 onChange={(e) => setBulkKey(e.target.value)}
                 aria-label="Bulk directive key"
-                placeholder="sla_target"
+                placeholder="fushinban_sla_target"
                 className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono"
               />
               <input

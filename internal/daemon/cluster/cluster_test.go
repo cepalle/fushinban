@@ -161,7 +161,7 @@ define service {
 define service {
 	host_name web-01
 	service_description Revenue BP
-	bp_rule core-gw & web-01,HTTP
+	check_command bp_rule!core-gw & web-01,HTTP
 	max_check_attempts 1
 	check_period 24x7
 	notification_period 24x7

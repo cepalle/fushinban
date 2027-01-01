@@ -51,7 +51,7 @@ func (s *Server) loadCompiledSourcesAndRules(ctx context.Context) ([]domain.Coll
 	return parsed.Sources, parsed.Rules, nil
 }
 
-// handleListSources lists compiled `define source` collectors paired with their last run status.
+// handleListSources lists compiled `define fushinban_source` collectors paired with their last run status.
 func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 	sources, _, err := s.loadCompiledSourcesAndRules(r.Context())
 	if err != nil {
@@ -117,7 +117,7 @@ func loadWholeConfig(ctx context.Context, cf ConfigFileBroker) (map[string]strin
 	return files, nil
 }
 
-// handleRunSource triggers an immediate sync for one named `define source`,
+// handleRunSource triggers an immediate sync for one named `define fushinban_source`,
 // persists its CollectorRun, and stages a Lot 4 ConfigDraft when additions/changes exist.
 func (s *Server) handleRunSource(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.PathValue("name"))

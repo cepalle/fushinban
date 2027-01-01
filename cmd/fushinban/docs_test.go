@@ -17,7 +17,7 @@ import (
 // English ones, and the references of the skills are copies of them: site/scripts/build.mjs checks it.
 
 var (
-	reVariable     = regexp.MustCompile(`FUSHINBAN_[A-Z0-9_]*[A-Z0-9]\b[_*]?`)
+	reVariable     = regexp.MustCompile(`\bFUSHINBAN_[A-Z0-9_]*[A-Z0-9]\b[_*]?`)
 	reCodeSpan     = regexp.MustCompile("(?s)```.*?```|`[^`\n]+`")
 	reDocFlag      = regexp.MustCompile(`(?:^|[\s` + "`" + `])--([a-z][a-z0-9-]*)`)
 	reFlagSet      = regexp.MustCompile(`flag\.NewFlagSet\("?(\w+)`)

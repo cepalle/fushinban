@@ -77,7 +77,7 @@ type ConfigDraftStore interface {
 	DeleteConfigDraft(ctx context.Context, id string) error
 }
 
-// CollectorRun records one execution of a scheduled discovery source (`define source`).
+// CollectorRun records one execution of a scheduled discovery source (`define fushinban_source`).
 type CollectorRun struct {
 	ID           string          `json:"id"`
 	SourceName   string          `json:"source_name"`

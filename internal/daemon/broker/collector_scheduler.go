@@ -19,7 +19,7 @@ const (
 	collectorLeaseTTL            = 45 * time.Second
 )
 
-// runCollectorScheduler periodically runs enabled `define source` collectors
+// runCollectorScheduler periodically runs enabled `define fushinban_source` collectors
 // whose interval has elapsed, persisting CollectorRun records and staging Lot 4
 // ConfigDraft proposals without ever auto-deleting missing hosts.
 func (d *Daemon) runCollectorScheduler(ctx context.Context) {
@@ -45,7 +45,7 @@ func (d *Daemon) runCollectorScheduler(ctx context.Context) {
 	}
 }
 
-// RunDueCollectorsOnce checks all compiled `define source` objects under a cluster
+// RunDueCollectorsOnce checks all compiled `define fushinban_source` objects under a cluster
 // lease and runs those due since their last CollectorRun.
 func (d *Daemon) RunDueCollectorsOnce(ctx context.Context, now time.Time, reg *collectors.Registry) error {
 	if d.store == nil {

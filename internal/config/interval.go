@@ -20,6 +20,7 @@ type assumedInterval struct {
 // scaledDirectives are those a number without a unit multiplies by interval_length.
 var scaledDirectives = []string{
 	"check_interval", "normal_check_interval", "retry_interval", "retry_check_interval",
+	"fushinban_check_interval", "fushinban_retry_interval",
 	"notification_interval", "first_notification_delay",
 }
 
@@ -51,7 +52,8 @@ func assumeInterval(rc *RawConfig, mainFile string) assumedInterval {
 		native = native || strings.HasPrefix(v, "builtin://")
 	}
 	for _, b := range rc.Blocks {
-		if spec, ok := LookupObjectSpec(b.Type); ok && spec.LegacyOnly {
+		_, renamed := CurrentType(b)
+		if spec, ok := LookupObjectSpec(b.Type); ok && spec.LegacyOnly && !renamed {
 			legacy = true
 		}
 		for _, key := range []string{"criticity", "normal_check_interval", "retry_check_interval"} {

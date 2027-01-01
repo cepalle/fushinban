@@ -32,7 +32,7 @@ Dans **Utilisateurs**, un administrateur peut autoriser un compte lié à un con
 - ne lit et ne modifie que les fichiers dont tous les objets sont à son contact ;
 - ne peut pas toucher aux objets partagés : modèles, commandes, contacts, groupes, périodes, dépendances et escalades des autres ;
 - choisit un `check_command` parmi les commandes qui contrôlent déjà quelque chose. Pour en ouvrir une nouvelle, utilisez-la d'abord vous-même. Ses arguments restent libres : n'utilisez pas comme contrôle une commande dont les arguments peuvent nuire ;
-- ne peut ni changer `event_handler`, `snapshot_command`, `maintenance_check_command`, `triggers`, `poller_tag`, `service_overrides` et les modulations, ni utiliser les macros `$USERn$`, qui contiennent souvent des mots de passe.
+- ne peut ni changer `event_handler`, `snapshot_command`, `maintenance_check_command`, `fushinban_triggers`, `poller_tag`, `service_overrides` et les modulations, ni utiliser les macros `$USERn$`, qui contiennent souvent des mots de passe.
 
 ## Connexion unique
 

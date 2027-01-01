@@ -565,15 +565,6 @@ func getRawList(b *RawBlock, key string) []string {
 	return items
 }
 
-// getAnyList merges the lists of a directive that has several names.
-func getAnyList(b *RawBlock, keys ...string) []string {
-	out := getList(b, keys[0])
-	for _, k := range keys[1:] {
-		out = mergeUniqueLists(out, getList(b, k))
-	}
-	return out
-}
-
 func parseIntDir(b *RawBlock, key string, fallback int, onErr func(msg string)) int {
 	v := getStr(b, key)
 	if v == "" {

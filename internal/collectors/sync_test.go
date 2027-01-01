@@ -50,7 +50,7 @@ func TestSyncSource_LeavesObjectsOfOthersAlone(t *testing.T) {
 
 func TestSyncSource_ChangesItsHostWhereItLives(t *testing.T) {
 	files := map[string]string{
-		"moved.cfg": "define host {\n    host_name web-1\n    address 10.0.0.1\n    _SOURCE cmdb\n}\n",
+		"moved.cfg": "define host {\n    host_name web-1\n    address 10.0.0.1\n    _FUSHINBAN_SOURCE cmdb\n}\n",
 	}
 	out := syncOnce(t, files, nil, CollectedAsset{HostName: "web-1", Address: "10.0.0.9"})
 	if out.Draft == nil || len(out.Draft.Changes) != 1 || out.Draft.Changes[0].Path != "moved.cfg" {

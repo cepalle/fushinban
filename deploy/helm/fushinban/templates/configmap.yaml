@@ -407,7 +407,7 @@ data:
         use                 critical-service
         host_name           business-services
         service_description Platform Core Health
-        bp_rule             web-01,HTTP Latency & db-primary,PostgreSQL Connections
+        check_command       bp_rule!web-01,HTTP Latency & db-primary,PostgreSQL Connections
         notes               Composite business process monitoring storefront and database.
     }
   dependencies.cfg: |
@@ -420,18 +420,18 @@ data:
     }
   modulations.cfg: |
     define businessimpactmodulation {
-        businessimpactmodulation_name peak-hours-critical
-        business_impact               5
-        modulation_period             workhours
+        business_impact_modulation_name  peak-hours-critical
+        business_impact                  5
+        modulation_period                workhours
     }
 
     define discoveryrule {
-        discoveryrule_name http-web
-        matches_ports      80,443,8080,8090
-        host_template      linux-server
-        add_host_groups    web-servers
-        add_services       HTTP,HTTPS
-        realm              Europe
+        discoveryrule_name         http-web
+        fushinban_matches_ports    80,443,8080,8090
+        fushinban_host_template    linux-server
+        fushinban_add_host_groups  web-servers
+        fushinban_add_services     HTTP,HTTPS
+        realm                      Europe
     }
   {{- end }}
   {{- range $filename, $content := .Values.config.extraFiles }}

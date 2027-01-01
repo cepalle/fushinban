@@ -102,7 +102,7 @@ export const SourcesAndAnalyzerPanel: React.FC = () => {
           <div>
             <h2 className="inline-flex items-center gap-2 text-base font-semibold">
               <Database className="h-4 w-4 text-sky-500" aria-hidden="true" />
-              Scheduled Inventory Sources (<code className="font-mono text-xs">define source</code>)
+              Scheduled Inventory Sources (<code className="font-mono text-xs">define fushinban_source</code>)
             </h2>
             <p className="text-xs text-slate-500">
               VMware vSphere, AWS/Azure/GCP/OVH/Scaleway, Kubernetes, CSV/HTTP CMDB, chunked CIDR networks, and LDAP/AD inventory. Proposals stage into Change Drafts and never auto-delete missing hosts.
@@ -119,7 +119,7 @@ export const SourcesAndAnalyzerPanel: React.FC = () => {
 
         {sources.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-4 text-xs text-slate-500">
-            No <code className="font-mono">define source</code> blocks compiled yet. Add one in your configuration (e.g. <code className="font-mono">source_type vmware</code>, <code className="font-mono">aws</code>, <code className="font-mono">kubernetes</code>, <code className="font-mono">csv</code>, <code className="font-mono">ldap</code>) to schedule automated discovery.
+            No <code className="font-mono">define fushinban_source</code> blocks compiled yet. Add one in your configuration (e.g. <code className="font-mono">source_type vmware</code>, <code className="font-mono">aws</code>, <code className="font-mono">kubernetes</code>, <code className="font-mono">csv</code>, <code className="font-mono">ldap</code>) to schedule automated discovery.
           </div>
         ) : (
           <div className="overflow-x-auto">

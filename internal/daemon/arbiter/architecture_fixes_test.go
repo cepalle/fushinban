@@ -1037,7 +1037,7 @@ func TestArbiter_HealthEndpointsAndPerRoleOutboundToken(t *testing.T) {
 		t.Fatalf("expected outbound RPC token=arbiter-role-secret, got ping=%q push=%q", gotPingTok, gotPushTok)
 	}
 	if gotPushRole != string(domain.RoleArbiter) {
-		t.Fatalf("expected outbound X-Shinken-Role=arbiter, got %q", gotPushRole)
+		t.Fatalf("expected outbound X-Fushinban-Role=arbiter, got %q", gotPushRole)
 	}
 	if !strings.EqualFold(gotGzip, "gzip") {
 		t.Fatalf("expected GzipRequests=true on Arbiter RPC client, got Content-Encoding=%q", gotGzip)

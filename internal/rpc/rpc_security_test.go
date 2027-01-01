@@ -210,7 +210,7 @@ func TestRoleAuthMiddleware_TokensHeadersAndMTLS(t *testing.T) {
 			t.Fatalf("expected 200 for arbiter role token, got %d", rec1.Code)
 		}
 
-		// Poller token rejected with 403 even if spoofing X-Shinken-Role: arbiter.
+		// Poller token rejected with 403 even if spoofing X-Fushinban-Role: arbiter.
 		req2 := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
 		req2.Header.Set(TokenHeader, "tok-poller")
 		req2.Header.Set(RoleHeader, "arbiter")
@@ -855,13 +855,13 @@ func TestDaemonAuthMiddleware_FailClosedWithSharedToken(t *testing.T) {
 
 	h := DaemonAuthMiddleware("shared-secret", AuthOptions{}, "arbiter")(okHandler)
 
-	// Shared token with omitted X-Shinken-Role MUST fail closed (403).
+	// Shared token with omitted X-Fushinban-Role MUST fail closed (403).
 	reqNoRole := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
 	reqNoRole.Header.Set(TokenHeader, "shared-secret")
 	recNoRole := httptest.NewRecorder()
 	h.ServeHTTP(recNoRole, reqNoRole)
 	if recNoRole.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 when X-Shinken-Role omitted with shared token, got %d (%s)", recNoRole.Code, recNoRole.Body.String())
+		t.Fatalf("expected 403 when X-Fushinban-Role omitted with shared token, got %d (%s)", recNoRole.Code, recNoRole.Body.String())
 	}
 
 	// Shared token with wrong role -> 403.
@@ -1182,7 +1182,7 @@ func TestRoleTokens_PreventSpoofingWithSharedFallbackAndBearer(t *testing.T) {
 		AllowedRoles: []string{"arbiter", "poller"},
 	}, okHandler)
 
-	// Shared token CANNOT spoof X-Shinken-Role: arbiter when arbiter has a RoleToken.
+	// Shared token CANNOT spoof X-Fushinban-Role: arbiter when arbiter has a RoleToken.
 	reqSpoofShared := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
 	reqSpoofShared.Header.Set(TokenHeader, "shared-secret")
 	reqSpoofShared.Header.Set(RoleHeader, "arbiter")
@@ -1192,14 +1192,14 @@ func TestRoleTokens_PreventSpoofingWithSharedFallbackAndBearer(t *testing.T) {
 		t.Fatalf("expected 403 when shared token tries to spoof protected role arbiter, got %d", rec.Code)
 	}
 
-	// Poller token CANNOT spoof X-Shinken-Role: arbiter even on an endpoint allowing both roles.
+	// Poller token CANNOT spoof X-Fushinban-Role: arbiter even on an endpoint allowing both roles.
 	reqSpoofRole := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
 	reqSpoofRole.Header.Set(TokenHeader, "tok-poller")
 	reqSpoofRole.Header.Set(RoleHeader, "arbiter")
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, reqSpoofRole)
 	if rec2.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 when poller token spoofs X-Shinken-Role: arbiter, got %d", rec2.Code)
+		t.Fatalf("expected 403 when poller token spoofs X-Fushinban-Role: arbiter, got %d", rec2.Code)
 	}
 
 	// Bearer token matching RoleTokens["arbiter"] with matching role succeeds.

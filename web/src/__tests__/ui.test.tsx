@@ -113,8 +113,7 @@ describe('api client & error handling', () => {
     setBearerToken('tok-123');
     expect(getBearerToken()).toBe('tok-123');
     expect(getSessionUser()?.username).toBe('admin');
-    expect(localStorage.getItem('shinken_token')).toBeNull();
-    expect(localStorage.getItem('shinken_user')).toBeNull();
+    expect(Object.keys(localStorage).filter((key) => /token|user/i.test(key))).toEqual([]);
 
     const unauthEvents: Event[] = [];
     const listener = (e: Event) => unauthEvents.push(e);

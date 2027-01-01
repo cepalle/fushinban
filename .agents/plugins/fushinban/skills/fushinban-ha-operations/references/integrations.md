@@ -70,14 +70,14 @@ FUSHINBAN_SNMP_TRAP_ALLOWED_CIDRS=10.0.0.0/8
 Then say, in the configuration, what each trap means:
 
 ```cfg
-define snmptrap {
+define fushinban_snmptrap {
     snmptrap_name       link-down
     trap_oid            1.3.6.1.6.3.1.1.5.3
     service_description Network
     state               critical
     output              Port $1 is down
 }
-define snmptrap {
+define fushinban_snmptrap {
     snmptrap_name       link-up
     trap_oid            1.3.6.1.6.3.1.1.5.4
     service_description Network

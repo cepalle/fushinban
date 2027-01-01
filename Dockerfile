@@ -16,8 +16,7 @@ FROM alpine:3.25 AS runtime
 RUN apk upgrade --no-cache && \
     apk add --no-cache ca-certificates tzdata && \
     adduser -D -H -u 1000 -s /sbin/nologin fushinban && \
-    install -d -o fushinban -g fushinban /app/state && \
-    ln -s fushinban /app/shinken # the former name of the program
+    install -d -o fushinban -g fushinban /app/state
 WORKDIR /app
 COPY --from=builder /out/fushinban /app/fushinban
 COPY --chown=fushinban:fushinban configs /app/configs

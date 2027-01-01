@@ -778,7 +778,6 @@ func postWebhookWithOptions(ctx context.Context, client *http.Client, rawURL str
 		mac.Write(body)
 		signature := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 		req.Header.Set("X-Fushinban-Signature-256", signature)
-		req.Header.Set("X-Shinken-Signature-256", signature) // the former name, which receivers may still check
 	}
 	resp, err := client.Do(req) // #nosec G704 -- same as above
 	if err != nil {

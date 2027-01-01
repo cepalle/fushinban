@@ -1592,7 +1592,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List compiled scheduled collector sources (define source) with latest run status (admin) */
+        /** List compiled scheduled collector sources (define fushinban_source) with latest run status (admin) */
         get: operations["listCollectorSources"];
         put?: never;
         post?: never;

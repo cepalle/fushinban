@@ -77,7 +77,7 @@ func startTrapReceiver(t *testing.T, allowed []netip.Prefix, decide func(n int64
 	}
 	req := httptest.NewRequest(http.MethodPost, "/rpc/config", bytes.NewReader(push))
 	req.Header.Set("Authorization", "Bearer tok")
-	req.Header.Set("X-Shinken-Role", "arbiter")
+	req.Header.Set("X-Fushinban-Role", "arbiter")
 	rec := httptest.NewRecorder()
 	d.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

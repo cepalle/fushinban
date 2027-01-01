@@ -49,7 +49,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8090/api/v1/problems
 
 ## Variables
 
-Variables that start with `SHINKEN_`, the former name of the project, [still work](https://cepalle.github.io/fushinban/docs/migration/#coming-from-shinken-go).
+Variables that start with `SHINKEN_`, the former name of the project, [are no longer read](https://cepalle.github.io/fushinban/docs/migration/#coming-from-shinken-go).
 
 Except for `FUSHINBAN_SMTP_*`, `FUSHINBAN_AUTO_MEMLIMIT` and `FUSHINBAN_MEMLIMIT_RATIO`, each variable has a command-line option.
 

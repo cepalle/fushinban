@@ -18,6 +18,24 @@ Ce que Fushinban comprend de Nagios 3/4 et de Shinken 2.x. Les deux sortes de co
 | Contacts | `pager`, `address1` à `address6`, `notificationway`, `minimum_importance` |
 | Notes et liens | `notes`, `notes_url`, `action_url`, `icon_image` sur les hôtes, services et groupes |
 
+## Noms propres à Fushinban
+
+Une directive garde le nom que Nagios ou Shinken lui a donné. Ce que seul Fushinban sait faire porte un nom qui commence par `fushinban_` : vous voyez tout de suite ce qu'un autre programme ne comprendrait pas.
+
+| Écrit dans | Nom | Usage |
+| --- | --- | --- |
+| Hôtes et services | `fushinban_sla_target` | Disponibilité à atteindre, en pourcentage : `99.9`. Crée un service `SLA`, qui alerte en dessous |
+| | `fushinban_sla_window` | Sur quelle durée : `24h`, `7d`, `30d`, `month`, `quarter`, `year` |
+| | `fushinban_sla_period` | Période de temps qui compte |
+| | `fushinban_sla_warning_margin` | À quelle distance au-dessus de l'objectif l'avertissement commence |
+| | `fushinban_check_timeout` | Durée maximale d'un contrôle, en secondes. Pour tous les usages d'une commande, écrivez `timeout` dans la commande, comme dans Shinken |
+| | `fushinban_triggers` | Les [triggers](./extend.md#triggers) à appliquer |
+| `checkmodulation` | `fushinban_check_interval`, `fushinban_retry_interval`, `fushinban_max_check_attempts` | Un autre rythme pendant la période |
+| `resultmodulation` | `fushinban_critical_is_warning` | `1` : un CRITICAL devient un WARNING |
+| | `fushinban_exit_codes_translate` | Plusieurs codes à la fois : `2:1,3:0` |
+| `discoveryrule` | `fushinban_matches_*`, `fushinban_host_*`, `fushinban_add_*`, `fushinban_use_templates` | [Découverte](./extend.md#découverte) |
+| Objets | `fushinban_trigger`, `fushinban_snmptrap`, `fushinban_source` | [Triggers](./extend.md#triggers), [traps SNMP](./integrations.md#traps-snmp), [sources d'inventaire](./extend.md#sources-planifiées-et-analyseur-dhôte) |
+
 ## Macros
 
 | Sorte | Exemples |
@@ -36,7 +54,7 @@ Ce que Fushinban comprend de Nagios 3/4 et de Shinken 2.x. Les deux sortes de co
 | Dépendances | `parents` des hôtes et des services, `hostdependency`, `servicedependency`, `soft_state_dependencies`. Quand un hôte change d'état, ses parents et ses enfants sont contrôlés aussitôt ; les objets dont un autre dépend le sont avant que ses contacts soient prévenus |
 | Résultats | Contrôles passifs, `check_freshness`, `is_volatile`, `stalking_options`, oscillations |
 | Alertes | Escalades, `notification_options`, `first_notification_delay`, acquittements normaux et persistants, maintenances |
-| Shinken | `bp_rule`, `business_impact`, royaumes et `manage_sub_realms`, `poller_tag` et `reactionner_tag`, les quatre modulations |
+| Shinken | `check_command bp_rule!...`, `business_impact`, royaumes et `manage_sub_realms`, `poller_tag` et `reactionner_tag`, les quatre modulations |
 | Services de Shinken | Services des modèles d'hôte, `service_excludes`, `service_includes`, `service_overrides`, `duplicate_foreach`, `definition_order`, expressions de groupes |
 | Règles métier | Sur les hôtes et les services, tous les sélecteurs, `business_rule_smart_notifications`, `business_rule_downtime_as_ack`, `business_rule_output_template` |
 | Temps | Objets `escalation` fondés sur la durée, `maintenance_period`, `maintenance_check_command`, captures (`snapshot_command`) |
@@ -50,7 +68,7 @@ Ce que Fushinban comprend de Nagios 3/4 et de Shinken 2.x. Les deux sortes de co
 | Livestatus | 18 tables, dont `statehist` et `log` |
 | NRPE | v2, v3 et v4 |
 | NSCA | v2 et v3 |
-| Traps SNMP | v1, v2c et v3, décrits par des objets `snmptrap` |
+| Traps SNMP | v1, v2c et v3, décrits par des objets `fushinban_snmptrap` |
 | Pages de Nagios | [Les CGI](./integrations.md#pages-de-nagios), avec `cgi.cfg` |
 | Nagios 4 | CGI JSON, Query Handler, workers, `check_result_path` |
 
@@ -107,10 +125,12 @@ Ces directives sont acceptées pour que vos fichiers se chargent, mais n'ont auc
 
 - `min_workers`, `max_workers`, `processes_by_worker` et `max_concurrent_checks` : un Poller [n'a pas de workers](./scaling.md#les-contrôles-exécutés-en-même-temps) ;
 - `manage_arbiters` et `max_check_age` des démons ;
-- `log_long_plugin_output`, et `escape_html_tags=0` hors de `cgi.cfg` ;
+- `log_long_plugin_output` d'Icinga 1, et `escape_html_tags=0` hors de `cgi.cfg` ;
 - les directives de Shinken pour ce qui marche autrement ici, comme `time_to_orphanage` ou `custom_views`.
 
 `check-config` cite chacune de celles que vos fichiers utilisent, avec la raison. Il signale aussi les directives qu'il ne connaît pas, souvent des fautes de frappe.
+
+`keep_unknown_macros`, un réglage d'Icinga 1, est lu aussi.
 
 ## Ce qui se comporte autrement
 

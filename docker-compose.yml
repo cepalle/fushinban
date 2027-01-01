@@ -1,5 +1,5 @@
-# The names that start with shinken_ or SHINKEN_ date from before the project changed its name. The volumes
-# and the database keep theirs, because they hold data, and the variables of an existing .env still work.
+# The names that start with shinken date from before the project changed its name: the volumes and the
+# database keep them, because they hold data.
 x-backend-base: &backend-base
   build:
     context: .
@@ -14,18 +14,18 @@ x-cluster-db-env: &cluster-db-env
   FUSHINBAN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
 
 x-cluster-rpc-env: &cluster-rpc-env
-  FUSHINBAN_RPC_TOKEN: ${FUSHINBAN_CLUSTER_RPC_TOKEN:-${SHINKEN_CLUSTER_RPC_TOKEN:-}}
-  FUSHINBAN_RPC_ROLE_TOKENS: ${FUSHINBAN_CLUSTER_RPC_ROLE_TOKENS:-${SHINKEN_CLUSTER_RPC_ROLE_TOKENS:-}}
+  FUSHINBAN_RPC_TOKEN: ${FUSHINBAN_CLUSTER_RPC_TOKEN:-}
+  FUSHINBAN_RPC_ROLE_TOKENS: ${FUSHINBAN_CLUSTER_RPC_ROLE_TOKENS:-}
 
 x-cluster-broker-env: &cluster-broker-env
   <<: [*cluster-db-env, *cluster-rpc-env]
-  FUSHINBAN_DEV_MODE: ${FUSHINBAN_CLUSTER_DEV_MODE:-${SHINKEN_CLUSTER_DEV_MODE:-false}}
-  FUSHINBAN_ALLOW_INSECURE_COOKIES: ${FUSHINBAN_CLUSTER_ALLOW_INSECURE_COOKIES:-${SHINKEN_CLUSTER_ALLOW_INSECURE_COOKIES:-false}}
-  FUSHINBAN_TRUSTED_PROXIES: ${FUSHINBAN_CLUSTER_TRUSTED_PROXIES:-${SHINKEN_CLUSTER_TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32,::1/128,fc00::/7}}
-  FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS: ${FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS:-${SHINKEN_LIVESTATUS_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}}
-  FUSHINBAN_JWT_SECRET: ${FUSHINBAN_CLUSTER_JWT_SECRET:-${SHINKEN_CLUSTER_JWT_SECRET:-}}
-  FUSHINBAN_ADMIN_USER: ${FUSHINBAN_CLUSTER_ADMIN_USER:-${SHINKEN_CLUSTER_ADMIN_USER:-admin}}
-  FUSHINBAN_ADMIN_PASSWORD: ${FUSHINBAN_CLUSTER_ADMIN_PASSWORD:-${SHINKEN_CLUSTER_ADMIN_PASSWORD:-}}
+  FUSHINBAN_DEV_MODE: ${FUSHINBAN_CLUSTER_DEV_MODE:-false}
+  FUSHINBAN_ALLOW_INSECURE_COOKIES: ${FUSHINBAN_CLUSTER_ALLOW_INSECURE_COOKIES:-false}
+  FUSHINBAN_TRUSTED_PROXIES: ${FUSHINBAN_CLUSTER_TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32,::1/128,fc00::/7}
+  FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS: ${FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+  FUSHINBAN_JWT_SECRET: ${FUSHINBAN_CLUSTER_JWT_SECRET:-}
+  FUSHINBAN_ADMIN_USER: ${FUSHINBAN_CLUSTER_ADMIN_USER:-admin}
+  FUSHINBAN_ADMIN_PASSWORD: ${FUSHINBAN_CLUSTER_ADMIN_PASSWORD:-}
 
 services:
   postgres:
@@ -50,18 +50,18 @@ services:
     command: ["all-in-one", "--config-dir", "/app/configs/demo", "--api-addr", ":8090", "--livestatus-addr", ":6557", "--nsca-addr", ":5667"]
     env_file: *cloud-credentials
     environment:
-      FUSHINBAN_DEV_MODE: ${FUSHINBAN_DEV_MODE:-${SHINKEN_DEV_MODE:-true}}
-      FUSHINBAN_ALLOW_INSECURE_RPC: ${FUSHINBAN_ALLOW_INSECURE_RPC:-${SHINKEN_ALLOW_INSECURE_RPC:-true}}
+      FUSHINBAN_DEV_MODE: ${FUSHINBAN_DEV_MODE:-true}
+      FUSHINBAN_ALLOW_INSECURE_RPC: ${FUSHINBAN_ALLOW_INSECURE_RPC:-true}
       FUSHINBAN_STATE_DIR: /app/state
       FUSHINBAN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
-      FUSHINBAN_RPC_TOKEN: ${FUSHINBAN_RPC_TOKEN:-${SHINKEN_RPC_TOKEN:-dev-cluster-token}}
-      FUSHINBAN_JWT_SECRET: ${FUSHINBAN_JWT_SECRET:-${SHINKEN_JWT_SECRET:-dev-jwt-secret-change-in-production}}
-      FUSHINBAN_ADMIN_USER: ${FUSHINBAN_ADMIN_USER:-${SHINKEN_ADMIN_USER:-admin}}
-      FUSHINBAN_ADMIN_PASSWORD: ${FUSHINBAN_ADMIN_PASSWORD:-${SHINKEN_ADMIN_PASSWORD:-fushinban-admin}}
-      FUSHINBAN_NSCA_PASSWORD: ${FUSHINBAN_NSCA_PASSWORD:-${SHINKEN_NSCA_PASSWORD:-fushinban-nsca-dev}}
-      FUSHINBAN_NSCA_ALLOWED_CIDRS: ${FUSHINBAN_NSCA_ALLOWED_CIDRS:-${SHINKEN_NSCA_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}}
-      FUSHINBAN_ALLOW_INSECURE_NSCA: ${FUSHINBAN_ALLOW_INSECURE_NSCA:-${SHINKEN_ALLOW_INSECURE_NSCA:-true}}
-      FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS: ${FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS:-${SHINKEN_LIVESTATUS_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}}
+      FUSHINBAN_RPC_TOKEN: ${FUSHINBAN_RPC_TOKEN:-dev-cluster-token}
+      FUSHINBAN_JWT_SECRET: ${FUSHINBAN_JWT_SECRET:-dev-jwt-secret-change-in-production}
+      FUSHINBAN_ADMIN_USER: ${FUSHINBAN_ADMIN_USER:-admin}
+      FUSHINBAN_ADMIN_PASSWORD: ${FUSHINBAN_ADMIN_PASSWORD:-fushinban-admin}
+      FUSHINBAN_NSCA_PASSWORD: ${FUSHINBAN_NSCA_PASSWORD:-fushinban-nsca-dev}
+      FUSHINBAN_NSCA_ALLOWED_CIDRS: ${FUSHINBAN_NSCA_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      FUSHINBAN_ALLOW_INSECURE_NSCA: ${FUSHINBAN_ALLOW_INSECURE_NSCA:-true}
+      FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS: ${FUSHINBAN_LIVESTATUS_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
     ports:
       - "127.0.0.1:8090:8090"
       - "127.0.0.1:6557:6557"
@@ -84,7 +84,7 @@ services:
     environment:
       API_UPSTREAM: fushinban:8090
     ports:
-      - "127.0.0.1:${FUSHINBAN_WEB_PORT:-${SHINKEN_WEB_PORT:-8085}}:8080"
+      - "127.0.0.1:${FUSHINBAN_WEB_PORT:-8085}:8080"
     depends_on:
       fushinban:
         condition: service_healthy
@@ -102,7 +102,7 @@ services:
     command: ["arbiter", "--name", "arbiter-1", "--config-dir", "/app/configs/cluster", "--listen", ":7770", "--advertise", "arbiter", "--port", "7770"]
     environment:
       <<: [*cluster-db-env, *cluster-rpc-env]
-      FUSHINBAN_DEV_MODE: ${FUSHINBAN_CLUSTER_DEV_MODE:-${SHINKEN_CLUSTER_DEV_MODE:-false}}
+      FUSHINBAN_DEV_MODE: ${FUSHINBAN_CLUSTER_DEV_MODE:-false}
     volumes:
       - shinken_arbiter_config:/app/configs/cluster
     depends_on:
@@ -120,7 +120,7 @@ services:
     command: ["arbiter", "--name", "arbiter-spare", "--config-dir", "/app/configs/cluster", "--listen", ":7770", "--advertise", "arbiter-spare", "--port", "7770", "--spare"]
     environment:
       <<: [*cluster-db-env, *cluster-rpc-env]
-      FUSHINBAN_DEV_MODE: ${FUSHINBAN_CLUSTER_DEV_MODE:-${SHINKEN_CLUSTER_DEV_MODE:-false}}
+      FUSHINBAN_DEV_MODE: ${FUSHINBAN_CLUSTER_DEV_MODE:-false}
     volumes:
       - shinken_arbiter_spare_config:/app/configs/cluster
     depends_on:
@@ -208,10 +208,10 @@ services:
       - "127.0.0.1:5668:5667"
     environment:
       <<: *cluster-rpc-env
-      FUSHINBAN_NSCA_PASSWORD: ${FUSHINBAN_CLUSTER_NSCA_PASSWORD:-${SHINKEN_CLUSTER_NSCA_PASSWORD:-}}
-      FUSHINBAN_NSCA_ENCRYPTION: ${FUSHINBAN_CLUSTER_NSCA_ENCRYPTION:-${SHINKEN_CLUSTER_NSCA_ENCRYPTION:-1}}
-      FUSHINBAN_NSCA_ALLOWED_CIDRS: ${FUSHINBAN_NSCA_ALLOWED_CIDRS:-${SHINKEN_NSCA_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}}
-      FUSHINBAN_ALLOW_INSECURE_NSCA: ${FUSHINBAN_ALLOW_INSECURE_NSCA:-${SHINKEN_ALLOW_INSECURE_NSCA:-true}}
+      FUSHINBAN_NSCA_PASSWORD: ${FUSHINBAN_CLUSTER_NSCA_PASSWORD:-}
+      FUSHINBAN_NSCA_ENCRYPTION: ${FUSHINBAN_CLUSTER_NSCA_ENCRYPTION:-1}
+      FUSHINBAN_NSCA_ALLOWED_CIDRS: ${FUSHINBAN_NSCA_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      FUSHINBAN_ALLOW_INSECURE_NSCA: ${FUSHINBAN_ALLOW_INSECURE_NSCA:-true}
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 7773"]
       interval: 5s
@@ -266,7 +266,7 @@ services:
       - source: nginx_cluster_upstream
         target: /etc/nginx/conf.d/00-brokers-upstream.conf
     ports:
-      - "127.0.0.1:${FUSHINBAN_WEB_CLUSTER_PORT:-${SHINKEN_WEB_CLUSTER_PORT:-8086}}:8080"
+      - "127.0.0.1:${FUSHINBAN_WEB_CLUSTER_PORT:-8086}:8080"
     depends_on:
       broker-1:
         condition: service_healthy

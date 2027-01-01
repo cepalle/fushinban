@@ -83,10 +83,9 @@ func scopeForContact(cfg *CompiledConfig, contact string) *contactScope {
 // adminOnlyDirectives are the directives of hosts and services that only administrators may set.
 // They choose a command other than the check, where commands run, or reach past the object itself:
 // name makes a template that others may inherit from, and service_overrides sets any directive.
-var adminOnlyDirectives = words(`name service_overrides event_handler triggers
+var adminOnlyDirectives = words(`name service_overrides event_handler fushinban_triggers
 	poller_tag reactionner_tag maintenance_check_command snapshot_command
-	check_modulations checkmodulations result_modulations resultmodulations
-	macro_modulations macromodulations business_impact_modulations criticity_modulations`)
+	checkmodulations resultmodulations macromodulations business_impact_modulations`)
 
 var (
 	// userMacroRe finds $USERn$, which hold passwords: a check could print them.
@@ -179,7 +178,7 @@ func CheckDelegatedRawContent(content, previous, contactName string, allowedComm
 // delegatedCommands are the commands that a delegated user may choose: those that already check
 // something. It leaves out what administrators wrote to notify, to repair, or for later.
 func delegatedCommands(cfg *CompiledConfig) map[string]bool {
-	out := make(map[string]bool)
+	out := map[string]bool{RuleCommand: true}
 	for _, h := range cfg.Hosts {
 		out[commandNameOf(h.CheckCommand)] = true
 	}

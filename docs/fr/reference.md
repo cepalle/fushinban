@@ -47,7 +47,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8090/api/v1/problems
 
 ## Variables
 
-Les variables qui commencent par `SHINKEN_`, ancien nom du projet, [marchent encore](./migration.md#venir-de-shinken-go).
+Les variables qui commencent par `SHINKEN_`, ancien nom du projet, [ne sont plus lues](./migration.md#venir-de-shinken-go).
 
 Sauf `FUSHINBAN_SMTP_*`, `FUSHINBAN_AUTO_MEMLIMIT` et `FUSHINBAN_MEMLIMIT_RATIO`, chaque variable a une option de ligne de commande.
 

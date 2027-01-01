@@ -234,7 +234,7 @@ func TestWSArbiterEndpoints(t *testing.T) {
 	post := func(path, contentType, body string) int {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer tok")
-		req.Header.Set("X-Shinken-Role", "broker")
+		req.Header.Set("X-Fushinban-Role", "broker")
 		req.Header.Set("Content-Type", contentType)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)

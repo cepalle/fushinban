@@ -113,10 +113,6 @@ const sessionState: SessionState = {
   bearerToken: null,
 };
 
-// The former versions used these names.
-const LEGACY_TOKEN_KEY = 'shinken_token';
-const LEGACY_USER_KEY = 'shinken_user';
-
 export class ApiError extends Error {
   status: number;
   code?: string;
@@ -188,13 +184,6 @@ export function clearSession(): void {
   sessionState.user = null;
   sessionState.expiresAt = null;
   sessionState.bearerToken = null;
-  // Clean up any legacy keys left over from earlier versions.
-  try {
-    localStorage.removeItem(LEGACY_TOKEN_KEY);
-    localStorage.removeItem(LEGACY_USER_KEY);
-  } catch {
-    // ignore storage access errors
-  }
 }
 
 export interface HostQueryParams {

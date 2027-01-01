@@ -219,7 +219,7 @@ define hostgroup {
 define host {
     host_name           web-a
     address             10.0.0.1
-    hostgroup_name      web-prod
+    hostgroups          web-prod
     check_command       check_ok
     check_freshness     1
     freshness_threshold 2m
@@ -227,13 +227,13 @@ define host {
 define host {
     host_name      web-b
     address        10.0.0.2
-    hostgroup_name web-staging
+    hostgroups     web-staging
     check_command  check_ok
 }
 define host {
     host_name      db-a
     address        10.0.0.3
-    hostgroup_name db-prod
+    hostgroups     db-prod
     check_command  check_ok
 }
 define service {

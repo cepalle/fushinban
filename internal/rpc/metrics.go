@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/cepalle/fushinban/internal/domain"
-	"github.com/cepalle/fushinban/internal/formername"
 	"github.com/cepalle/fushinban/internal/runtimemetrics"
 )
 
@@ -97,7 +96,7 @@ func FormatMetrics(info domain.DaemonInfo) string {
 			strconv.FormatFloat(m.value(info), 'f', -1, 64))
 	}
 	runtimemetrics.WritePrometheus(&b)
-	return formername.Metrics(b.String())
+	return b.String()
 }
 
 // MetricsHandler serves GET /metrics from the memory of a daemon, so that it answers when the

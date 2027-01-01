@@ -34,7 +34,7 @@ In **Users**, an administrator can let an account linked to a contact change the
 - only reads and changes files whose objects all belong to its contact;
 - cannot touch shared objects: templates, commands, contacts, groups, time periods, and the dependencies and escalations of others;
 - picks a `check_command` among the commands that already check something. To open a new one, use it yourself first. Its arguments remain free: do not use as a check a command whose arguments can do harm;
-- can neither change `event_handler`, `snapshot_command`, `maintenance_check_command`, `triggers`, `poller_tag`, `service_overrides` and modulations, nor use `$USERn$` macros, which often hold passwords.
+- can neither change `event_handler`, `snapshot_command`, `maintenance_check_command`, `fushinban_triggers`, `poller_tag`, `service_overrides` and modulations, nor use `$USERn$` macros, which often hold passwords.
 
 ## Single sign-on
 

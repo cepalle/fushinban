@@ -287,7 +287,7 @@ func (c *Client) SetGzipRequests(enabled bool) {
 	c.mu.Unlock()
 }
 
-// SetRole sets the X-Shinken-Role header transmitted on outgoing RPC calls.
+// SetRole sets the X-Fushinban-Role header transmitted on outgoing RPC calls.
 func (c *Client) SetRole(role string) {
 	c.mu.Lock()
 	c.role = strings.TrimSpace(role)

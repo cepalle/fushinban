@@ -414,13 +414,13 @@ define host {
 define host {
 	host_name h2
 	check_command chk
+	realm missing_realm
 	max_check_attempts notanint
 }
 define service {
 	host_name h1
 	service_description S1
 	check_command chk
-	realm missing_realm
 	notification_options c,y
 }
 define hostdependency {

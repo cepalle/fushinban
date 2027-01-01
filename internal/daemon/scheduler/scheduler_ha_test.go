@@ -206,7 +206,7 @@ func TestScheduler_EpochFencingSelfFencingAndInactiveGuards(t *testing.T) {
 		t.Fatal("expected the arbiter to be reported silent after 20s, without stopping checks")
 	}
 
-	// Verify DaemonAuthMiddleware fails closed when shared token is configured and X-Shinken-Role is omitted.
+	// Verify DaemonAuthMiddleware fails closed when shared token is configured and X-Fushinban-Role is omitted.
 	sAuth, err := New(Options{Name: "sched-auth", Token: "shared-secret", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatalf("New sAuth: %v", err)
@@ -216,7 +216,7 @@ func TestScheduler_EpochFencingSelfFencingAndInactiveGuards(t *testing.T) {
 	authReq.Header.Set(rpc.TokenHeader, "shared-secret")
 	sAuth.Handler().ServeHTTP(authRec, authReq)
 	if authRec.Code != http.StatusUnauthorized && authRec.Code != http.StatusForbidden {
-		t.Fatalf("expected 401/403 when X-Shinken-Role omitted with shared token, got %d", authRec.Code)
+		t.Fatalf("expected 401/403 when X-Fushinban-Role omitted with shared token, got %d", authRec.Code)
 	}
 
 	// Verify live handlers reject requests with 503 when inactive. Reports about alerts are the

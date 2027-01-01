@@ -29,7 +29,7 @@ define host {
 define service {
     host_name           api-edge-01
     service_description Edge BP
-    bp_rule             api-edge-01
+    check_command       bp_rule!api-edge-01
     check_period        24x7
     notification_period 24x7
 }`;
@@ -82,7 +82,7 @@ export const ValidatorSandbox: React.FC = () => {
         {!valResult ? (
           <div className="py-16 text-center text-sm text-slate-500">
             Click <strong>Validate</strong> to compile and verify inheritance, parent cycles, and
-            bp_rule syntax.
+            check_command bp_rule!syntax.
           </div>
         ) : (
           <div className="space-y-3">

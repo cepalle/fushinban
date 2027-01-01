@@ -3204,7 +3204,7 @@ paths:
     get:
       tags:
         - Discovery
-      summary: List compiled scheduled collector sources (define source) with latest run status (admin)
+      summary: List compiled scheduled collector sources (define fushinban_source) with latest run status (admin)
       operationId: listCollectorSources
       responses:
         "200":

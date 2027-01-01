@@ -38,7 +38,10 @@ func newUsageError(format string, args ...any) error {
 }
 
 func main() {
-	formername.ImportEnv(slog.Default())
+	if err := formername.CheckEnv(slog.Default()); err != nil {
+		slog.Default().Error("fatal error", "err", err)
+		os.Exit(1)
+	}
 	args := calledAs(os.Args[0], os.Args[1:])
 	if handled, err := runAsWindowsServiceIfNeeded(args, os.Stdout, os.Stderr); handled {
 		if err != nil {

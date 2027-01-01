@@ -122,8 +122,7 @@ describe('LoginPage OIDC SSO', () => {
     expect(loginSpy).toHaveBeenCalledWith('admin', 's3cr3t-pass');
     expect(onLogin).toHaveBeenCalledWith(adminUser);
     expect(getSessionUser()?.username).toBe('admin');
-    expect(localStorage.getItem('shinken_token')).toBeNull();
-    expect(localStorage.getItem('shinken_user')).toBeNull();
+    expect(Object.keys(localStorage).filter((key) => /token|user/i.test(key))).toEqual([]);
   });
 
   it('displays OIDC callback errors from URL query params and redirects back to deep link after login', async () => {
@@ -211,7 +210,7 @@ describe('PacksPage (Monitoring Packs)', () => {
       tags: ['http', 'tls', 'trigger'],
       files: {
         'commands.cfg': 'define command {\n  command_name check_http_pack\n}',
-        'triggers.cfg': 'define trigger {\n  trigger_name http_slow\n}',
+        'triggers.cfg': 'define fushinban_trigger {\n  trigger_name http_slow\n}',
       },
       installed: false,
     },

@@ -7,14 +7,14 @@ Correct results with triggers, package your checks, discover a network, and choo
 A trigger changes a result before Fushinban decides on the state. It replaces the Python triggers of Shinken with simple conditions that cannot run code.
 
 ```cfg
-define trigger {
+define fushinban_trigger {
     trigger_name slow-is-serious
     condition    metric("time") > 300 && state != "OK"
     action       set_business_impact
     value        5
 }
 
-define trigger {
+define fushinban_trigger {
     trigger_name mark-timeouts
     condition    exit_code == 2 && contains(lower(output), "timeout")
     action       set_output
@@ -22,7 +22,7 @@ define trigger {
 }
 ```
 
-Attach them to a host or a service with `triggers slow-is-serious,mark-timeouts`. They run in this order, and each one sees the changes of the previous one.
+Attach them to a host or a service with `fushinban_triggers slow-is-serious,mark-timeouts`. They run in this order, and each one sees the changes of the previous one.
 
 | Element | Values |
 | --- | --- |
@@ -111,24 +111,24 @@ Rules decide which template goes to which machine:
 
 ```cfg
 define discoveryrule {
-    discoveryrule_name web-servers
-    matches_ports      80,443
-    matches_banner     nginx|apache
-    matches_labels     env=prod
-    matches_folder     Production/Web
-    host_pattern       web-*
-    host_template      pack-http-host
-    add_host_groups    web-servers
-    realm              All
+    discoveryrule_name         web-servers
+    fushinban_matches_ports    80,443
+    fushinban_matches_banner   nginx|apache
+    fushinban_matches_labels   env=prod
+    fushinban_matches_folder   Production/Web
+    fushinban_host_pattern     web-*
+    fushinban_host_template    pack-http-host
+    fushinban_add_host_groups  web-servers
+    realm                      All
 }
 ```
 
 ### Scheduled sources and Host Analyzer
 
-Declare scheduled inventory collectors with `define source` (`vmware`, `aws`, `azure`, `gcp`, `ovh`, `scaleway`, `kubernetes`, `csv`, `http_json`, `network`, or `ldap` for inventory only):
+Declare scheduled inventory collectors with `define fushinban_source` (`vmware`, `aws`, `azure`, `gcp`, `ovh`, `scaleway`, `kubernetes`, `csv`, `http_json`, `network`, or `ldap` for inventory only):
 
 ```cfg
-define source {
+define fushinban_source {
     source_name     vcenter-prod
     source_type     vmware
     address         https://vcenter.internal
@@ -141,9 +141,9 @@ define source {
 
 Collectors match assets by stable identity, apply discovery rules, stage additions or updates as Change Drafts in the Web Console, and flag missing hosts without ever auto-deleting them.
 
-- A source changes its own objects only: those that carry its `_SOURCE` variable, or that are in its `output_file` without another `_SOURCE`. A host already written elsewhere stays as it is.
+- A source changes its own objects only: those that carry its `_FUSHINBAN_SOURCE` variable, or that are in its `output_file` without another `_FUSHINBAN_SOURCE`. A host already written elsewhere stays as it is.
 - A source has one open draft at a time. A new proposal replaces the previous one, unless someone edited or submitted it. A draft whose file changed in the meantime is refused when you apply it.
-- The services of `add_services` are proposed with a new host, not for a host already known.
+- The services of `fushinban_add_services` are proposed with a new host, not for a host already known.
 - An incomplete or unreadable answer is an error, never an empty inventory: no host is then reported as missing.
 - Private addresses are refused unless they are in `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS`. Set this variable on the `broker`, or on `all-in-one`.
 

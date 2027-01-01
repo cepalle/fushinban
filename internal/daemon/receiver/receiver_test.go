@@ -224,7 +224,7 @@ func TestReceiver_RoutingPassiveBatchAndCommands(t *testing.T) {
 	}
 	for _, role := range capA.roles {
 		if role != "receiver" {
-			t.Fatalf("expected X-Shinken-Role=receiver on sched-a, got %q", role)
+			t.Fatalf("expected X-Fushinban-Role=receiver on sched-a, got %q", role)
 		}
 	}
 	capA.mu.Unlock()
@@ -235,7 +235,7 @@ func TestReceiver_RoutingPassiveBatchAndCommands(t *testing.T) {
 	}
 	for _, role := range capB.roles {
 		if role != "receiver" {
-			t.Fatalf("expected X-Shinken-Role=receiver on sched-b, got %q", role)
+			t.Fatalf("expected X-Fushinban-Role=receiver on sched-b, got %q", role)
 		}
 	}
 	capB.mu.Unlock()
@@ -1093,13 +1093,13 @@ func TestReceiver_AuthFailClosedAndLeaderEpochZeroRejected(t *testing.T) {
 
 	noRoleCli := rpc.NewClient(tok, 3*time.Second)
 	if err := noRoleCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{ConfigHash: "h1", Active: true, LeaderEpoch: 2}); !rpc.IsHTTPStatus(err, http.StatusForbidden) {
-		t.Fatalf("expected 403 without X-Shinken-Role on /rpc/config, got %v", err)
+		t.Fatalf("expected 403 without X-Fushinban-Role on /rpc/config, got %v", err)
 	}
 	if err := noRoleCli.SubmitPassive(context.Background(), srv.URL, rpc.PassiveCheckRequest{HostName: "h", ExitCode: 0}); !rpc.IsHTTPStatus(err, http.StatusForbidden) {
-		t.Fatalf("expected 403 without X-Shinken-Role on /rpc/passive, got %v", err)
+		t.Fatalf("expected 403 without X-Fushinban-Role on /rpc/passive, got %v", err)
 	}
 	if err := noRoleCli.SendCommandRequest(context.Background(), srv.URL, rpc.CommandRequest{Kind: domain.CmdForceCheck, HostName: "h"}); !rpc.IsHTTPStatus(err, http.StatusForbidden) {
-		t.Fatalf("expected 403 without X-Shinken-Role on /rpc/command, got %v", err)
+		t.Fatalf("expected 403 without X-Fushinban-Role on /rpc/command, got %v", err)
 	}
 
 	arbCli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 3 * time.Second, Role: string(domain.RoleArbiter)})

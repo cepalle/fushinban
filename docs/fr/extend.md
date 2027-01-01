@@ -7,14 +7,14 @@ Corrigez des résultats avec des triggers, regroupez vos contrôles, découvrez 
 Un trigger modifie un résultat avant que Fushinban décide de l'état. Il remplace les triggers Python de Shinken par des conditions simples, incapables d'exécuter du code.
 
 ```cfg
-define trigger {
+define fushinban_trigger {
     trigger_name slow-is-serious
     condition    metric("time") > 300 && state != "OK"
     action       set_business_impact
     value        5
 }
 
-define trigger {
+define fushinban_trigger {
     trigger_name mark-timeouts
     condition    exit_code == 2 && contains(lower(output), "timeout")
     action       set_output
@@ -22,7 +22,7 @@ define trigger {
 }
 ```
 
-Attachez-les à un hôte ou à un service avec `triggers slow-is-serious,mark-timeouts`. Ils s'exécutent dans cet ordre, et chacun voit les changements du précédent.
+Attachez-les à un hôte ou à un service avec `fushinban_triggers slow-is-serious,mark-timeouts`. Ils s'exécutent dans cet ordre, et chacun voit les changements du précédent.
 
 | Élément | Valeurs |
 | --- | --- |
@@ -111,24 +111,24 @@ Des règles décident quel modèle va à quelle machine :
 
 ```cfg
 define discoveryrule {
-    discoveryrule_name web-servers
-    matches_ports      80,443
-    matches_banner     nginx|apache
-    matches_labels     env=prod
-    matches_folder     Production/Web
-    host_pattern       web-*
-    host_template      pack-http-host
-    add_host_groups    web-servers
-    realm              All
+    discoveryrule_name         web-servers
+    fushinban_matches_ports    80,443
+    fushinban_matches_banner   nginx|apache
+    fushinban_matches_labels   env=prod
+    fushinban_matches_folder   Production/Web
+    fushinban_host_pattern     web-*
+    fushinban_host_template    pack-http-host
+    fushinban_add_host_groups  web-servers
+    realm                      All
 }
 ```
 
 ### Sources planifiées et analyseur d'hôte
 
-Déclarez des collecteurs d'inventaire planifiés avec `define source` (`vmware`, `aws`, `azure`, `gcp`, `ovh`, `scaleway`, `kubernetes`, `csv`, `http_json`, `network`, ou `ldap` uniquement pour l'inventaire) :
+Déclarez des collecteurs d'inventaire planifiés avec `define fushinban_source` (`vmware`, `aws`, `azure`, `gcp`, `ovh`, `scaleway`, `kubernetes`, `csv`, `http_json`, `network`, ou `ldap` uniquement pour l'inventaire) :
 
 ```cfg
-define source {
+define fushinban_source {
     source_name     vcenter-prod
     source_type     vmware
     address         https://vcenter.internal
@@ -141,9 +141,9 @@ define source {
 
 Les collecteurs associent les actifs par identité stable, appliquent les règles de découverte, créent des brouillons de configuration dans la Console web et signalent les hôtes disparus sans jamais les supprimer automatiquement.
 
-- Une source ne modifie que ses propres objets : ceux qui portent sa variable `_SOURCE`, ou qui sont dans son fichier `output_file` sans autre `_SOURCE`. Un hôte déjà écrit ailleurs reste tel quel.
+- Une source ne modifie que ses propres objets : ceux qui portent sa variable `_FUSHINBAN_SOURCE`, ou qui sont dans son fichier `output_file` sans autre `_FUSHINBAN_SOURCE`. Un hôte déjà écrit ailleurs reste tel quel.
 - Une source a un seul brouillon ouvert à la fois. Une nouvelle proposition remplace la précédente, sauf si quelqu'un l'a modifiée ou soumise. Un brouillon dont le fichier a changé entre-temps est refusé au moment de l'appliquer.
-- Les services de `add_services` sont proposés avec le nouvel hôte, pas pour un hôte déjà connu.
+- Les services de `fushinban_add_services` sont proposés avec le nouvel hôte, pas pour un hôte déjà connu.
 - Une réponse incomplète ou illisible est une erreur, jamais un inventaire vide : aucun hôte n'est alors signalé comme disparu.
 - Les adresses privées sont refusées tant qu'elles ne sont pas dans `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS`. Donnez cette variable au `broker`, ou à `all-in-one`.
 

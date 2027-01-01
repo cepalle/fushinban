@@ -19,7 +19,7 @@ const RANGES: ReadonlyArray<{ value: string; label: string }> = [
 ];
 
 const SLA_WINDOWS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: '', label: 'Object default (sla_window)' },
+  { value: '', label: 'Object default (fushinban_sla_window)' },
   { value: '24h', label: 'Rolling 24h' },
   { value: '7d', label: 'Rolling 7d' },
   { value: '30d', label: 'Rolling 30d' },
@@ -373,7 +373,7 @@ export const ReportsPage: React.FC = () => {
                       {complianceQuery.data.items.length === 0 ? (
                         <tr>
                           <td colSpan={7} className="py-10 text-center text-slate-500">
-                            No hosts or services declare an explicit <code className="font-mono">sla_target</code>. Enable simulation above or add <code className="font-mono">sla_target</code> in configuration.
+                            No hosts or services declare an explicit <code className="font-mono">fushinban_sla_target</code>. Enable simulation above or add <code className="font-mono">fushinban_sla_target</code> in configuration.
                           </td>
                         </tr>
                       ) : (

@@ -180,7 +180,7 @@ func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIs
 			pushErr("host:"+name, "retry_interval must be >= 0")
 		}
 		if h.CheckTimeout < 0 {
-			pushErr("host:"+name, "check_timeout must be >= 0")
+			pushErr("host:"+name, "fushinban_check_timeout must be >= 0")
 		}
 		if h.NotificationInterval < 0 {
 			pushErr("host:"+name, "notification_interval must be >= 0")
@@ -195,17 +195,17 @@ func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIs
 			pushErr("host:"+name, fmt.Sprintf("invalid flap thresholds (low=%g, high=%g): require 0 <= low <= high", h.LowFlapThreshold, h.HighFlapThreshold))
 		}
 		if h.SLATarget < 0 || h.SLATarget > 100 {
-			pushErr("host:"+name, fmt.Sprintf("invalid sla_target %g: must be between 0 and 100", h.SLATarget))
+			pushErr("host:"+name, fmt.Sprintf("invalid fushinban_sla_target %g: must be between 0 and 100", h.SLATarget))
 		}
 		if h.SLAWarningMargin < 0 || h.SLAWarningMargin > 100 {
-			pushErr("host:"+name, fmt.Sprintf("invalid sla_warning_margin %g: must be between 0 and 100", h.SLAWarningMargin))
+			pushErr("host:"+name, fmt.Sprintf("invalid fushinban_sla_warning_margin %g: must be between 0 and 100", h.SLAWarningMargin))
 		}
 		if err := sla.ValidateWindow(h.SLAWindow); err != nil {
 			pushErr("host:"+name, err.Error())
 		}
 		if h.SLAPeriod != "" {
 			if _, ok := cfg.TimePeriod[h.SLAPeriod]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown sla_period %q", h.SLAPeriod))
+				pushErr("host:"+name, fmt.Sprintf("unknown fushinban_sla_period %q", h.SLAPeriod))
 			}
 		}
 		validateOptionLetters(h.NotificationOptions, validHostNotifOpts, "notification_options", func() string { return "host:" + name }, pushErr)
@@ -340,20 +340,20 @@ func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]Validatio
 				pushErr(getObj(), fmt.Sprintf("unknown check_command %q", cmdName))
 			}
 		} else if s.ActiveChecksEnabled {
-			pushWarn(getObj(), "active service has neither check_command nor bp_rule")
+			pushWarn(getObj(), "active service has no check_command")
 		}
 		if s.SLATarget < 0 || s.SLATarget > 100 {
-			pushErr(getObj(), fmt.Sprintf("invalid sla_target %g: must be between 0 and 100", s.SLATarget))
+			pushErr(getObj(), fmt.Sprintf("invalid fushinban_sla_target %g: must be between 0 and 100", s.SLATarget))
 		}
 		if s.SLAWarningMargin < 0 || s.SLAWarningMargin > 100 {
-			pushErr(getObj(), fmt.Sprintf("invalid sla_warning_margin %g: must be between 0 and 100", s.SLAWarningMargin))
+			pushErr(getObj(), fmt.Sprintf("invalid fushinban_sla_warning_margin %g: must be between 0 and 100", s.SLAWarningMargin))
 		}
 		if err := sla.ValidateWindow(s.SLAWindow); err != nil {
 			pushErr(getObj(), err.Error())
 		}
 		if s.SLAPeriod != "" {
 			if _, ok := cfg.TimePeriod[s.SLAPeriod]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown sla_period %q", s.SLAPeriod))
+				pushErr(getObj(), fmt.Sprintf("unknown fushinban_sla_period %q", s.SLAPeriod))
 			}
 		}
 		if s.CheckPeriod != "" {
@@ -387,7 +387,7 @@ func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]Validatio
 			pushErr(getObj(), "retry_interval must be >= 0")
 		}
 		if s.CheckTimeout < 0 {
-			pushErr(getObj(), "check_timeout must be >= 0")
+			pushErr(getObj(), "fushinban_check_timeout must be >= 0")
 		}
 		if s.NotificationInterval < 0 {
 			pushErr(getObj(), "notification_interval must be >= 0")
@@ -662,7 +662,7 @@ func validateCommandsAndRules(cfg *CompiledConfig, addErr, addWarn func(obj, msg
 	for _, dr := range cfg.DiscoveryRules {
 		obj := "discoveryrule:" + dr.Name
 		if dr.HostTemplate != "" && !cfg.HostTemplates[dr.HostTemplate] {
-			addErr(obj, fmt.Sprintf("unknown host_template %q", dr.HostTemplate))
+			addErr(obj, fmt.Sprintf("unknown fushinban_host_template %q", dr.HostTemplate))
 		}
 		if dr.Realm != "" {
 			if _, ok := cfg.Realms[dr.Realm]; !ok {
@@ -676,7 +676,7 @@ func validateCommandsAndRules(cfg *CompiledConfig, addErr, addWarn func(obj, msg
 		}
 		for _, svcName := range dr.AddServices {
 			if strings.TrimSpace(svcName) == "" {
-				addErr(obj, "empty service name in add_services")
+				addErr(obj, "empty service name fushinban_in add_services")
 				continue
 			}
 			if len(cfg.Services) > 0 {
@@ -688,7 +688,7 @@ func validateCommandsAndRules(cfg *CompiledConfig, addErr, addWarn func(obj, msg
 					}
 				}
 				if !found {
-					addWarn(obj, fmt.Sprintf("add_services entry %q does not match any existing service description", svcName))
+					addWarn(obj, fmt.Sprintf("fushinban_add_services entry %q does not match any existing service description", svcName))
 				}
 			}
 		}

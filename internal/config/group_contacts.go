@@ -22,7 +22,7 @@ func (n *notified) add(o notified) {
 func groupContacts(blk *RawBlock) notified {
 	return notified{
 		contacts: getList(blk, "contacts"),
-		groups:   mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups")),
+		groups:   getList(blk, "contact_groups"),
 	}
 }
 
