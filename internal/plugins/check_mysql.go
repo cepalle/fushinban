@@ -4,12 +4,9 @@ package plugins
 
 import (
 	"context"
-	"crypto/tls"
 	"database/sql"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -28,26 +25,10 @@ type silentMySQLLogger struct{}
 
 func (silentMySQLLogger) Print(...any) {}
 
-func mysqlTLSConfig(mode, host string) (cfg *tls.Config, fallback bool, err error) {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "disable":
-		return nil, false, nil
-	case "prefer":
-		return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}, true, nil // #nosec G402 -- same meaning as --ssl-mode=PREFERRED
-	case "require":
-		return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}, false, nil // #nosec G402 -- same meaning as --ssl-mode=REQUIRED
-	case "verify-full":
-		return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}, false, nil
-	default:
-		return nil, false, fmt.Errorf("unsupported --sslmode %q (disable|prefer|require|verify-full)", mode)
-	}
-}
-
 // checkMySQL also tests MariaDB, which speaks the same protocol.
 func checkMySQL(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	const check, label = "check_mysql", "MYSQL"
-	fs := flag.NewFlagSet(check, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet(check)
 	host := fs.String("H", "", "MySQL hostname")
 	port := fs.Int("p", 3306, "MySQL port")
 	dbName := fs.String("d", "", "database name")
@@ -67,7 +48,7 @@ func checkMySQL(ctx context.Context, env PluginEnv, args []string) (int, string)
 	if strings.TrimSpace(*host) == "" || *port < 1 || *port > 65535 {
 		return probeResultf(3, "", "UNKNOWN - %s requires -H and -p (1..65535)", check)
 	}
-	tlsCfg, fallback, err := mysqlTLSConfig(*sslMode, *host)
+	tlsCfg, fallback, err := buildDBTLSConfig(*sslMode, *host, false)
 	if err != nil {
 		return probeResultf(3, "", "UNKNOWN - %s %v", check, err)
 	}

@@ -7,9 +7,7 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"path"
@@ -210,7 +208,9 @@ func (c *vmwareClient) list(ctx context.Context, kind string, properties ...stri
 	objects, err := c.retrieve(ctx, vmwarePropertySpec(kind, append([]string{"name"}, properties...))+
 		"<objectSet>"+view.Ref.element("obj")+`<skip>true</skip><selectSet xsi:type="TraversalSpec"><name>view</name><type>ContainerView</type><path>view</path><skip>false</skip></selectSet></objectSet>`)
 	// The session is kept for the next checks: a view left behind would stay in the memory of the server.
-	_ = c.call(context.WithoutCancel(ctx), "DestroyView", view.Ref.element("_this"), nil) //nolint:errcheck // the session timeout is the fallback
+	dCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_ = c.call(dCtx, "DestroyView", view.Ref.element("_this"), nil) //nolint:errcheck // the session timeout is the fallback
 	return objects, err
 }
 
@@ -236,8 +236,7 @@ func (c *vmwareClient) names(ctx context.Context, kind, property string, refs []
 
 func checkVMware(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	const check, label = "check_vmware", "VMWARE"
-	fs := flag.NewFlagSet(check, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet(check)
 	host := fs.String("H", "", "vCenter or ESXi hostname")
 	port := fs.Int("p", 443, "port")
 	insecure := fs.Bool("k", false, "skip TLS verification")
@@ -271,17 +270,18 @@ func checkVMware(ctx context.Context, env PluginEnv, args []string) (int, string
 		return probeResultf(2, "", "%s CRITICAL - %s does not answer: %v", label, *host, err)
 	}
 	// One session serves every check of the same server: opening one each time would flood its event log.
-	sessions := env.vmwareSessions()
+	cache := env.cloudCacheOrInit()
+	sessions := cache.vmwareSessions
 	key := tokenCacheKey(client.url, *user, *password)
 	cached, reused := sessions.get(key, probe.now)
 	if reused {
 		client.cookie = cached
-	} else if fail := client.signIn(ctx, *user, *password); fail != nil {
+	} else if fail := client.signInCached(ctx, cache, key, "", *user, *password); fail != nil {
 		return fail.code, fail.output
 	}
 	err := run(ctx, client)
 	if fault, ok := errors.AsType[*vmwareFault](err); ok && reused && fault.is("NotAuthenticated") {
-		if fail := client.signIn(ctx, *user, *password); fail != nil {
+		if fail := client.signInCached(ctx, cache, key, cached, *user, *password); fail != nil {
 			return fail.code, fail.output
 		}
 		probe.report = gaugeReport{check: check, label: label, warn: *warnRaw, crit: *critRaw}
@@ -303,19 +303,30 @@ func checkVMware(ctx context.Context, env PluginEnv, args []string) (int, string
 	return probe.report.result()
 }
 
-func (e PluginEnv) vmwareSessions() *oauthTokenCache {
-	if e.cloudCache == nil {
-		return newOAuthTokenCache()
+// signInCached serializes concurrent vSphere logins for the same target/user via
+// singleflight so cold checks or expired sessions do not race to open duplicate sessions.
+func (c *vmwareClient) signInCached(ctx context.Context, cache *cloudPluginCache, key, staleCookie, user, password string) *probeFailure {
+	sfKey := key
+	if staleCookie != "" {
+		sfKey = "relogin:" + key + ":" + staleCookie
 	}
-	return e.cloudCache.vmwareSessions
-}
-
-func (c *vmwareClient) signIn(ctx context.Context, user, password string) *probeFailure {
-	err := c.login(ctx, user, password)
-	if err == nil {
-		return nil
+	cookie, err := singleflightDo(ctx, &cache.vmwareSF, sfKey, func(sfCtx context.Context) (string, error) {
+		reqNow := c.env.clockOrReal().Now()
+		if cur, ok := cache.vmwareSessions.get(key, reqNow); ok && cur != staleCookie {
+			return cur, nil
+		}
+		loginClient := *c
+		if err := loginClient.login(sfCtx, user, password); err != nil {
+			return "", err
+		}
+		cache.vmwareSessions.set(key, loginClient.cookie, reqNow.Add(vmwareSessionTTL), reqNow)
+		return loginClient.cookie, nil
+	})
+	if err != nil {
+		return newProbeFailure(probeResultf(2, "", "VMWARE CRITICAL - %s cannot sign in: %v", user, err))
 	}
-	return newProbeFailure(probeResultf(2, "", "VMWARE CRITICAL - %s cannot sign in: %v", user, err))
+	c.cookie = cookie
+	return nil
 }
 
 type vmwareProbe struct {

@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"html"
 	"io"
@@ -613,8 +612,7 @@ func parseWebhookChannelArgs(name string, args []string) (rawURL string, opts we
 	if len(args) == 0 {
 		return "", opts, fmt.Errorf("%s URL missing", name)
 	}
-	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet(name)
 	var hdrs multiStringFlag
 	fs.Var(&hdrs, "header", "extra HTTP header 'Key: Value' (repeatable)")
 	secret := fs.String("secret", "", "HMAC-SHA256 signing secret (sets X-Fushinban-Signature-256)")
@@ -637,14 +635,14 @@ func parseWebhookChannelArgs(name string, args []string) (rawURL string, opts we
 	if rawURL == "" {
 		return "", opts, fmt.Errorf("%s URL missing", name)
 	}
-	if len(hdrs) > 0 {
-		opts.headers = make(map[string]string, len(hdrs))
-		for _, h := range hdrs {
-			k, v, ok := strings.Cut(h, ":")
-			if !ok || strings.TrimSpace(k) == "" {
-				return "", opts, fmt.Errorf("%s invalid --header format (expected Key: Value)", name)
-			}
-			opts.headers[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	parsedHeaders, err := parseHeaderFlags(hdrs)
+	if err != nil {
+		return "", opts, fmt.Errorf("%s %w", name, err)
+	}
+	if len(parsedHeaders) > 0 {
+		opts.headers = make(map[string]string, len(parsedHeaders))
+		for _, kv := range parsedHeaders {
+			opts.headers[kv.key] = kv.value
 		}
 	}
 	opts.secret = strings.TrimSpace(*secret)
@@ -801,11 +799,22 @@ func writeMIMEPart(mw *multipart.Writer, contentType string, body []byte) error 
 	return err
 }
 
-func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
-	// Until the final dot is sent, the server must not deliver anything (RFC 5321 section 4.1.1.4).
-	res := domain.NotificationResult{NotSent: true}
-	fs := flag.NewFlagSet("notify_smtp", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+type smtpSendParams struct {
+	host       string
+	port       int
+	from       string
+	recipients []string
+	subject    string
+	user       string
+	pass       string
+	authMech   string
+	tlsMode    string
+	useHTML    bool
+	extraBody  string
+}
+
+func parseSMTPChannelArgs(env NotifierEnv, args []string, req domain.NotificationRequest) (smtpSendParams, error) {
+	fs := newCheckFlagSet("notify_smtp")
 	hostFlag := fs.String("H", "", "SMTP server host")
 	portFlag := fs.String("p", "", "SMTP server port")
 	fromFlag := fs.String("f", "", "sender email address")
@@ -817,15 +826,11 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	htmlFlag := fs.Bool("html", false, "send multipart/alternative email with HTML body")
 	tlsModeFlag := fs.String("tls-mode", "", "SMTP TLS mode: opportunistic, require, implicit, or none")
 	if err := fs.Parse(args); err != nil {
-		res.Error = fmt.Sprintf("notify_smtp args: %v", err)
-		res.Output = res.Error
-		return res
+		return smtpSendParams{}, fmt.Errorf("notify_smtp args: %w", err)
 	}
 	authMech := strings.ToUpper(strings.TrimSpace(*authFlag))
 	if authMech != "" && authMech != "PLAIN" && authMech != "LOGIN" {
-		res.Error = fmt.Sprintf("invalid SMTP auth mechanism %q (must be PLAIN or LOGIN)", *authFlag)
-		res.Output = res.Error
-		return res
+		return smtpSendParams{}, fmt.Errorf("invalid SMTP auth mechanism %q (must be PLAIN or LOGIN)", *authFlag)
 	}
 
 	host := firstNonEmpty(*hostFlag, env.SMTPConfig.Host)
@@ -838,33 +843,24 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	switch tlsMode {
 	case "", "opportunistic", "require", "implicit", "none":
 	default:
-		res.Error = fmt.Sprintf("invalid SMTP TLS mode %q (must be opportunistic, require, implicit, or none)", tlsMode)
-		res.Output = res.Error
-		return res
+		return smtpSendParams{}, fmt.Errorf("invalid SMTP TLS mode %q (must be opportunistic, require, implicit, or none)", tlsMode)
 	}
 
 	if host == "" {
-		res.Error = "SMTP host missing (provide -H or FUSHINBAN_SMTP_HOST)"
-		res.Output = res.Error
-		return res
+		return smtpSendParams{}, errors.New("SMTP host missing (provide -H or FUSHINBAN_SMTP_HOST)")
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		res.Error = fmt.Sprintf("invalid SMTP port %q", portStr)
-		res.Output = res.Error
-		return res
+		return smtpSendParams{}, fmt.Errorf("invalid SMTP port %q", portStr)
 	}
 	var recipients []string
 	for r := range strings.SplitSeq(toRaw, ",") {
-		r = sanitizeHeader(strings.TrimSpace(r))
-		if r != "" {
+		if r = sanitizeHeader(strings.TrimSpace(r)); r != "" {
 			recipients = append(recipients, r)
 		}
 	}
 	if len(recipients) == 0 {
-		res.Error = "SMTP recipient missing (provide -t or contact email)"
-		res.Output = res.Error
-		return res
+		return smtpSendParams{}, errors.New("SMTP recipient missing (provide -t or contact email)")
 	}
 
 	targetLabel := req.HostName
@@ -880,7 +876,33 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		subject = fmt.Sprintf("[Fushinban %s] %s is %s", notifType, targetLabel, req.State)
 	}
 
-	clk := env.clockOrReal()
+	if tlsMode == "" {
+		switch {
+		case port == 465:
+			tlsMode = "implicit"
+		case user != "" && !isLoopbackHost(host):
+			tlsMode = "require"
+		default:
+			tlsMode = "opportunistic"
+		}
+	}
+
+	return smtpSendParams{
+		host:       host,
+		port:       port,
+		from:       from,
+		recipients: recipients,
+		subject:    subject,
+		user:       user,
+		pass:       pass,
+		authMech:   authMech,
+		tlsMode:    tlsMode,
+		useHTML:    *htmlFlag,
+		extraBody:  strings.TrimSpace(strings.Join(fs.Args(), " ")),
+	}, nil
+}
+
+func buildSMTPMessage(p smtpSendParams, req domain.NotificationRequest, now time.Time) ([]byte, error) {
 	var plainBuf bytes.Buffer
 	fmt.Fprintf(&plainBuf, "Notification Type: %s\r\n", req.NotificationType)
 	fmt.Fprintf(&plainBuf, "Host: %s\r\n", req.HostName)
@@ -895,67 +917,172 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	if req.Comment != "" {
 		fmt.Fprintf(&plainBuf, "Comment: %s\r\n", req.Comment)
 	}
-	extraBody := strings.TrimSpace(strings.Join(fs.Args(), " "))
-	if extraBody != "" {
-		fmt.Fprintf(&plainBuf, "\r\n%s\r\n", extraBody)
+	if p.extraBody != "" {
+		fmt.Fprintf(&plainBuf, "\r\n%s\r\n", p.extraBody)
 	}
 
-	useHTML := *htmlFlag
 	var msg bytes.Buffer
-	fmt.Fprintf(&msg, "From: %s\r\n", from)
-	fmt.Fprintf(&msg, "To: %s\r\n", strings.Join(recipients, ", "))
-	fmt.Fprintf(&msg, "Subject: %s\r\n", mime.QEncoding.Encode("UTF-8", textenc.SanitizeUTF8(subject)))
-	fmt.Fprintf(&msg, "Date: %s\r\n", clk.Now().UTC().Format(time.RFC1123Z))
+	fmt.Fprintf(&msg, "From: %s\r\n", p.from)
+	fmt.Fprintf(&msg, "To: %s\r\n", strings.Join(p.recipients, ", "))
+	fmt.Fprintf(&msg, "Subject: %s\r\n", mime.QEncoding.Encode("UTF-8", textenc.SanitizeUTF8(p.subject)))
+	fmt.Fprintf(&msg, "Date: %s\r\n", now.UTC().Format(time.RFC1123Z))
 	fmt.Fprintf(&msg, "MIME-Version: 1.0\r\n")
-	if !useHTML {
-		fmt.Fprintf(&msg, "Content-Type: text/plain; charset=UTF-8\r\n")
-		fmt.Fprintf(&msg, "\r\n")
+	if !p.useHTML {
+		fmt.Fprintf(&msg, "Content-Type: text/plain; charset=UTF-8\r\n\r\n")
 		msg.Write(plainBuf.Bytes())
-	} else {
-		var altBuf bytes.Buffer
-		mw := multipart.NewWriter(&altBuf)
-		fmt.Fprintf(&msg, "Content-Type: multipart/alternative; boundary=%q\r\n", mw.Boundary())
-		fmt.Fprintf(&msg, "\r\n")
-		if err := writeMIMEPart(mw, "text/plain; charset=UTF-8", plainBuf.Bytes()); err != nil {
-			res.Error = fmt.Sprintf("build email: %v", err)
-			res.Output = res.Error
-			return res
-		}
-		var hb strings.Builder
-		hb.WriteString("<!DOCTYPE html><html><body>")
-		fmt.Fprintf(&hb, "<h3>%s</h3><ul>", html.EscapeString(subject))
-		fmt.Fprintf(&hb, "<li><strong>Type:</strong> %s</li>", html.EscapeString(req.NotificationType))
-		fmt.Fprintf(&hb, "<li><strong>Host:</strong> %s</li>", html.EscapeString(req.HostName))
-		if req.ServiceDesc != "" {
-			fmt.Fprintf(&hb, "<li><strong>Service:</strong> %s</li>", html.EscapeString(req.ServiceDesc))
-		}
-		fmt.Fprintf(&hb, "<li><strong>State:</strong> %s</li>", html.EscapeString(req.State))
-		fmt.Fprintf(&hb, "<li><strong>Output:</strong> %s</li>", html.EscapeString(req.Output))
-		if req.Author != "" {
-			fmt.Fprintf(&hb, "<li><strong>Author:</strong> %s</li>", html.EscapeString(req.Author))
-		}
-		if req.Comment != "" {
-			fmt.Fprintf(&hb, "<li><strong>Comment:</strong> %s</li>", html.EscapeString(req.Comment))
-		}
-		hb.WriteString("</ul>")
-		if extraBody != "" {
-			fmt.Fprintf(&hb, "<pre>%s</pre>", html.EscapeString(extraBody))
-		}
-		hb.WriteString("</body></html>")
-		htmlBody := hb.String()
-		if err := writeMIMEPart(mw, "text/html; charset=UTF-8", []byte(htmlBody)); err != nil {
-			res.Error = fmt.Sprintf("build email: %v", err)
-			res.Output = res.Error
-			return res
-		}
-		if err := mw.Close(); err != nil {
-			res.Error = fmt.Sprintf("build email: %v", err)
-			res.Output = res.Error
-			return res
-		}
-		msg.Write(altBuf.Bytes())
+		return msg.Bytes(), nil
 	}
 
+	var altBuf bytes.Buffer
+	mw := multipart.NewWriter(&altBuf)
+	fmt.Fprintf(&msg, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", mw.Boundary())
+	if err := writeMIMEPart(mw, "text/plain; charset=UTF-8", plainBuf.Bytes()); err != nil {
+		return nil, err
+	}
+	var hb strings.Builder
+	hb.WriteString("<!DOCTYPE html><html><body>")
+	fmt.Fprintf(&hb, "<h3>%s</h3><ul>", html.EscapeString(p.subject))
+	fmt.Fprintf(&hb, "<li><strong>Type:</strong> %s</li>", html.EscapeString(req.NotificationType))
+	fmt.Fprintf(&hb, "<li><strong>Host:</strong> %s</li>", html.EscapeString(req.HostName))
+	if req.ServiceDesc != "" {
+		fmt.Fprintf(&hb, "<li><strong>Service:</strong> %s</li>", html.EscapeString(req.ServiceDesc))
+	}
+	fmt.Fprintf(&hb, "<li><strong>State:</strong> %s</li>", html.EscapeString(req.State))
+	fmt.Fprintf(&hb, "<li><strong>Output:</strong> %s</li>", html.EscapeString(req.Output))
+	if req.Author != "" {
+		fmt.Fprintf(&hb, "<li><strong>Author:</strong> %s</li>", html.EscapeString(req.Author))
+	}
+	if req.Comment != "" {
+		fmt.Fprintf(&hb, "<li><strong>Comment:</strong> %s</li>", html.EscapeString(req.Comment))
+	}
+	hb.WriteString("</ul>")
+	if p.extraBody != "" {
+		fmt.Fprintf(&hb, "<pre>%s</pre>", html.EscapeString(p.extraBody))
+	}
+	hb.WriteString("</body></html>")
+	if err := writeMIMEPart(mw, "text/html; charset=UTF-8", []byte(hb.String())); err != nil {
+		return nil, err
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
+	}
+	msg.Write(altBuf.Bytes())
+	return msg.Bytes(), nil
+}
+
+func deliverSMTPMessage(ctx context.Context, env NotifierEnv, p smtpSendParams, msg []byte, timeout time.Duration) domain.NotificationResult {
+	// Until the final dot is sent, the server must not deliver anything (RFC 5321 section 4.1.1.4).
+	res := domain.NotificationResult{NotSent: true}
+	fail := func(format string, args ...any) domain.NotificationResult {
+		res.Error = fmt.Sprintf(format, args...)
+		res.Output = res.Error
+		return res
+	}
+
+	sendCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Enforce the notifier's configured netguard.Policy on SMTP connections.
+	smtpPolicy := env.Policy
+	smtpPolicy.DialTimeout = timeout
+	addr := net.JoinHostPort(p.host, strconv.Itoa(p.port))
+	conn, err := netguard.NewSafeDialer(smtpPolicy).DialContext(sendCtx, "tcp", addr)
+	if err != nil {
+		return fail("SMTP dial %s failed: %v", addr, err)
+	}
+	if dl, ok := sendCtx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+
+	implicitTLS := p.tlsMode == "implicit"
+	requireTLS := p.tlsMode == "require"
+	disableTLS := p.tlsMode == "none"
+	if implicitTLS {
+		tlsConn, tlsErr := wrapImplicitSMTPTLS(sendCtx, conn, p.host, nil)
+		if tlsErr != nil {
+			_ = conn.Close()
+			return fail("SMTP TLS handshake failed: %v", tlsErr)
+		}
+		conn = tlsConn
+	}
+
+	client, err := smtp.NewClient(conn, p.host)
+	if err != nil {
+		_ = conn.Close()
+		return fail("SMTP handshake failed: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if !implicitTLS && !disableTLS {
+		if ok, _ := client.Extension("STARTTLS"); ok {
+			tlsCfg := &tls.Config{ServerName: p.host, MinVersion: tls.VersionTLS12}
+			if err := client.StartTLS(tlsCfg); err != nil {
+				return fail("SMTP STARTTLS failed: %v", err)
+			}
+		} else if requireTLS {
+			return fail("SMTP server %s does not advertise STARTTLS (required by TLS policy)", addr)
+		}
+	}
+
+	if p.user != "" {
+		if ok, _ := client.Extension("AUTH"); ok {
+			var auth smtp.Auth
+			if p.authMech == "LOGIN" {
+				auth = smtpLoginAuth{
+					username:       p.user,
+					password:       p.pass,
+					host:           p.host,
+					allowPlaintext: disableTLS,
+				}
+			} else {
+				auth = smtp.PlainAuth("", p.user, p.pass, p.host)
+			}
+			if err := client.Auth(auth); err != nil {
+				return fail("SMTP auth failed: %v", err)
+			}
+		}
+	}
+
+	if err := client.Mail(p.from); err != nil {
+		return fail("SMTP MAIL FROM failed: %v", err)
+	}
+	for _, rcpt := range p.recipients {
+		if err := client.Rcpt(rcpt); err != nil {
+			return fail("SMTP RCPT TO %q failed: %v", rcpt, err)
+		}
+	}
+	w, err := client.Data()
+	if err != nil {
+		return fail("SMTP DATA failed: %v", err)
+	}
+	if _, err := w.Write(msg); err != nil {
+		// Closing w would send the final dot and deliver a truncated message.
+		return fail("SMTP write body failed: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		// A reply means the server refused the message. No reply means nobody knows.
+		var reply *textproto.Error
+		res.NotSent = errors.As(err, &reply)
+		return fail("SMTP finish DATA failed: %v", err)
+	}
+	_ = client.Quit() //nolint:errcheck // best-effort SMTP QUIT after DATA already succeeded; defer closes connection
+
+	res.Success = true
+	res.NotSent = false
+	res.Output = fmt.Sprintf("SMTP sent to %s via %s", strings.Join(p.recipients, ","), addr)
+	return res
+}
+
+func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
+	params, err := parseSMTPChannelArgs(env, args, req)
+	if err != nil {
+		return domain.NotificationResult{NotSent: true, Error: err.Error(), Output: err.Error()}
+	}
+	msg, err := buildSMTPMessage(params, req, env.clockOrReal().Now())
+	if err != nil {
+		e := fmt.Sprintf("build email: %v", err)
+		return domain.NotificationResult{NotSent: true, Error: e, Output: e}
+	}
 	timeout := req.Timeout
 	if timeout <= 0 {
 		timeout = env.DefaultTimeout
@@ -963,131 +1090,7 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	sendCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	// Enforce the notifier's configured netguard.Policy on SMTP connections.
-	smtpPolicy := env.Policy
-	smtpPolicy.DialTimeout = timeout
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	conn, err := netguard.NewSafeDialer(smtpPolicy).DialContext(sendCtx, "tcp", addr)
-	if err != nil {
-		res.Error = fmt.Sprintf("SMTP dial %s failed: %v", addr, err)
-		res.Output = res.Error
-		return res
-	}
-	if dl, ok := sendCtx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
-	}
-
-	if tlsMode == "" {
-		if port == 465 {
-			tlsMode = "implicit"
-		} else if user != "" && !isLoopbackHost(host) {
-			tlsMode = "require"
-		} else {
-			tlsMode = "opportunistic"
-		}
-	}
-	implicitTLS := tlsMode == "implicit"
-	requireTLS := tlsMode == "require"
-	disableTLS := tlsMode == "none"
-	if implicitTLS {
-		tlsConn, tlsErr := wrapImplicitSMTPTLS(sendCtx, conn, host, nil)
-		if tlsErr != nil {
-			_ = conn.Close()
-			res.Error = fmt.Sprintf("SMTP TLS handshake failed: %v", tlsErr)
-			res.Output = res.Error
-			return res
-		}
-		conn = tlsConn
-	}
-
-	client, err := smtp.NewClient(conn, host)
-	if err != nil {
-		_ = conn.Close()
-		res.Error = fmt.Sprintf("SMTP handshake failed: %v", err)
-		res.Output = res.Error
-		return res
-	}
-	defer func() {
-		_ = client.Close()
-	}()
-
-	if !implicitTLS && !disableTLS {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			tlsCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
-			if err := client.StartTLS(tlsCfg); err != nil {
-				res.Error = fmt.Sprintf("SMTP STARTTLS failed: %v", err)
-				res.Output = res.Error
-				return res
-			}
-		} else if requireTLS {
-			res.Error = fmt.Sprintf("SMTP server %s does not advertise STARTTLS (required by TLS policy)", addr)
-			res.Output = res.Error
-			return res
-		}
-	}
-
-	if user != "" {
-		if ok, _ := client.Extension("AUTH"); ok {
-			var auth smtp.Auth
-			if authMech == "LOGIN" {
-				auth = smtpLoginAuth{
-					username:       user,
-					password:       pass,
-					host:           host,
-					allowPlaintext: disableTLS,
-				}
-			} else {
-				auth = smtp.PlainAuth("", user, pass, host)
-			}
-			if err := client.Auth(auth); err != nil {
-				res.Error = fmt.Sprintf("SMTP auth failed: %v", err)
-				res.Output = res.Error
-				return res
-			}
-		}
-	}
-
-	if err := client.Mail(from); err != nil {
-		res.Error = fmt.Sprintf("SMTP MAIL FROM failed: %v", err)
-		res.Output = res.Error
-		return res
-	}
-	for _, rcpt := range recipients {
-		if err := client.Rcpt(rcpt); err != nil {
-			res.Error = fmt.Sprintf("SMTP RCPT TO %q failed: %v", rcpt, err)
-			res.Output = res.Error
-			return res
-		}
-	}
-	w, err := client.Data()
-	if err != nil {
-		res.Error = fmt.Sprintf("SMTP DATA failed: %v", err)
-		res.Output = res.Error
-		return res
-	}
-	if _, err := w.Write(msg.Bytes()); err != nil {
-		// Closing w would send the final dot and deliver a truncated message.
-		res.Error = fmt.Sprintf("SMTP write body failed: %v", err)
-		res.Output = res.Error
-		return res
-	}
-	if err := w.Close(); err != nil {
-		// A reply means the server refused the message. No reply means nobody knows.
-		var reply *textproto.Error
-		res.NotSent = errors.As(err, &reply)
-		res.Error = fmt.Sprintf("SMTP finish DATA failed: %v", err)
-		res.Output = res.Error
-		return res
-	}
-	_ = client.Quit() //nolint:errcheck // best-effort SMTP QUIT after DATA already succeeded; defer closes connection
-
-	res.Success = true
-	res.NotSent = false
-	res.Output = fmt.Sprintf("SMTP sent to %s via %s", strings.Join(recipients, ","), addr)
-	return res
+	return deliverSMTPMessage(ctx, env, params, msg, timeout)
 }
 
 // exitTempFail is EX_TEMPFAIL from sysexits.h: the only exit code by which an external command

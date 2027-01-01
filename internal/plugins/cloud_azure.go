@@ -4,11 +4,7 @@ package plugins
 
 import (
 	"context"
-	"encoding/json"
-	"flag"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -40,8 +36,8 @@ func resolveAzureBearerToken(
 	hasExplicitSP := strings.TrimSpace(tenantID) != "" || strings.TrimSpace(clientID) != "" || strings.TrimSpace(clientSecret) != ""
 	if !hasExplicitSP {
 		if tok, tokFromEnv := envFallbackWithSource("", "AZURE_ACCESS_TOKEN"); tok != "" {
-			if tokFromEnv && (customEndpoint || customAuthEndpoint) {
-				return "", fmt.Errorf("custom --endpoint/--auth-endpoint forbidden when using ambient environment credentials")
+			if guardErr := checkCustomEndpointCredGuard("", tokFromEnv, customEndpoint || customAuthEndpoint, "--endpoint/--auth-endpoint"); guardErr != nil {
+				return "", guardErr
 			}
 			return tok, nil
 		}
@@ -55,52 +51,20 @@ func resolveAzureBearerToken(
 	if tenant == "" || cid == "" || csec == "" {
 		return "", fmt.Errorf("requires --access-token or --tenant-id/--client-id/--client-secret")
 	}
-	if fromEnv && (customEndpoint || customAuthEndpoint) {
-		return "", fmt.Errorf("custom --endpoint/--auth-endpoint forbidden when using ambient environment credentials")
+	if guardErr := checkCustomEndpointCredGuard("", fromEnv, customEndpoint || customAuthEndpoint, "--endpoint/--auth-endpoint"); guardErr != nil {
+		return "", guardErr
 	}
 
 	cache := env.cloudCacheOrInit()
-	now := env.clockOrReal().Now().UTC()
 	tokURL := fmt.Sprintf("%s/%s/oauth2/v2.0/token", strings.TrimRight(authBase, "/"), url.PathEscape(tenant))
 	cacheKey := tokenCacheKey("azure", tokURL, cid, csec)
-	if cached, ok := cache.azureTokens.get(cacheKey, now); ok {
-		return cached, nil
-	}
-
-	sfKey := cacheKey + ":" + strconv.FormatBool(insecure)
-	return singleflightString(ctx, &cache.tokenSF, sfKey, func(sfCtx context.Context) (string, error) {
-		reqNow := env.clockOrReal().Now().UTC()
-		if cached, ok := cache.azureTokens.get(cacheKey, reqNow); ok {
-			return cached, nil
-		}
-		form := url.Values{
+	return exchangeOAuthToken(ctx, env, insecure, cache.azureTokens, &cache.tokenSF, cacheKey, tokURL, func(time.Time) (url.Values, error) {
+		return url.Values{
 			"grant_type":    {"client_credentials"},
 			"client_id":     {cid},
 			"client_secret": {csec},
 			"scope":         {"https://management.azure.com/.default"},
-		}.Encode()
-		code, _, body, _, err := doCloudRequest(sfCtx, env, insecure, http.MethodPost, tokURL, map[string]string{
-			"Content-Type": "application/x-www-form-urlencoded",
-			"Accept":       "application/json",
-		}, []byte(form))
-		if err != nil {
-			return "", fmt.Errorf("token exchange: %w", err)
-		}
-		if code != http.StatusOK {
-			return "", fmt.Errorf("token endpoint HTTP %d: %s", code, shortHTTPBodyMsg(body))
-		}
-		var resp struct {
-			AccessToken string `json:"access_token"`
-			ExpiresIn   int64  `json:"expires_in"`
-		}
-		if err := json.Unmarshal(body, &resp); err != nil || resp.AccessToken == "" {
-			return "", fmt.Errorf("token response missing access_token")
-		}
-		if resp.ExpiresIn <= 0 {
-			resp.ExpiresIn = 3600
-		}
-		cache.azureTokens.set(cacheKey, resp.AccessToken, reqNow.Add(time.Duration(resp.ExpiresIn)*time.Second), reqNow)
-		return resp.AccessToken, nil
+		}, nil
 	})
 }
 
@@ -136,8 +100,7 @@ func azureTimespan(raw string, now time.Time) (string, error) {
 }
 
 func checkAzure(ctx context.Context, env PluginEnv, args []string) (int, string) {
-	fs := flag.NewFlagSet("check_azure", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet("check_azure")
 	mode := fs.String("mode", "resource-health", "api|resource-health|vm|monitor|aks")
 	tenantID := fs.String("tenant-id", "", "Entra ID tenant ID (env AZURE_TENANT_ID)")
 	clientID := fs.String("client-id", "", "Entra ID client ID (env AZURE_CLIENT_ID)")

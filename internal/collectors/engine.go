@@ -5,10 +5,8 @@ package collectors
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +14,7 @@ import (
 	"uuid"
 
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/fsutil"
 	"github.com/cepalle/fushinban/internal/netguard"
 	"github.com/cepalle/fushinban/internal/store"
 )
@@ -206,95 +205,6 @@ func (r *Registry) For(sourceType string) (SourceCollector, error) {
 	}
 }
 
-func isUNCOrDevicePath(raw string) bool {
-	if len(raw) < 2 {
-		return false
-	}
-	return (raw[0] == '\\' || raw[0] == '/') && (raw[1] == '\\' || raw[1] == '/')
-}
-
-// readConfinedFile opens filePath strictly confined inside rootDir via os.OpenRoot,
-// rejecting symlinks/traversals escaping rootDir and capping the read to maxBytes.
-// Fails closed when rootDir is empty.
-func readConfinedFile(rootDir, filePath string, maxBytes int64, kind string) ([]byte, error) {
-	rootTrim := strings.TrimSpace(rootDir)
-	if rootTrim == "" {
-		return nil, fmt.Errorf("%s local file reads disabled: allowed root directory is not configured", kind)
-	}
-	rawPath := strings.TrimSpace(filePath)
-	if rawPath == "" {
-		return nil, fmt.Errorf("%s path is empty", kind)
-	}
-	if isUNCOrDevicePath(rawPath) {
-		return nil, fmt.Errorf("%s path %q rejected: UNC or device path", kind, rawPath)
-	}
-	cleaned := filepath.FromSlash(rawPath)
-	if isUNCOrDevicePath(cleaned) {
-		return nil, fmt.Errorf("%s path %q rejected: UNC or device path", kind, rawPath)
-	}
-
-	rootAbs, err := filepath.Abs(rootTrim)
-	if err != nil {
-		return nil, fmt.Errorf("resolve %s root: %w", kind, err)
-	}
-	rootCanonical, err := filepath.EvalSymlinks(rootAbs)
-	if err != nil {
-		return nil, fmt.Errorf("resolve %s root: %w", kind, err)
-	}
-	rootCanonical = filepath.Clean(rootCanonical)
-
-	var rel string
-	if filepath.IsAbs(cleaned) {
-		// Reject mismatched volume/drive letters up front before touching the filesystem.
-		if vol := filepath.VolumeName(cleaned); !strings.EqualFold(vol, filepath.VolumeName(rootAbs)) &&
-			!strings.EqualFold(vol, filepath.VolumeName(rootCanonical)) {
-			return nil, fmt.Errorf("%s path %q escapes root directory %q", kind, rawPath, rootCanonical)
-		}
-		var rErr error
-		rel, rErr = filepath.Rel(rootCanonical, filepath.Clean(cleaned))
-		if rErr != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			rel, rErr = filepath.Rel(rootAbs, filepath.Clean(cleaned))
-		}
-		if rErr != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return nil, fmt.Errorf("%s path %q escapes root directory %q", kind, rawPath, rootCanonical)
-		}
-	} else {
-		rel = filepath.Clean(cleaned)
-		if rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return nil, fmt.Errorf("%s path %q escapes root directory %q", kind, rawPath, rootCanonical)
-		}
-	}
-
-	root, err := os.OpenRoot(rootCanonical)
-	if err != nil {
-		return nil, fmt.Errorf("open %s root %q: %w", kind, rootCanonical, err)
-	}
-	defer func() { _ = root.Close() }()
-
-	f, err := root.Open(rel)
-	if err != nil {
-		return nil, fmt.Errorf("open %s %q: %w", kind, rawPath, err)
-	}
-	defer func() { _ = f.Close() }()
-
-	if info, statErr := f.Stat(); statErr == nil {
-		if info.IsDir() {
-			return nil, fmt.Errorf("%s path %q is a directory", kind, rawPath)
-		}
-		if info.Size() > maxBytes {
-			return nil, fmt.Errorf("%s file %q exceeds maximum size of %d bytes", kind, rawPath, maxBytes)
-		}
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read %s %q: %w", kind, rawPath, err)
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%s file %q exceeds maximum size of %d bytes", kind, rawPath, maxBytes)
-	}
-	return data, nil
-}
-
 // LoadCredentials reads credentials referenced by CredentialsEnv or CredentialsFile.
 // Local CredentialsFile reads fail closed unless a confined directory is supplied via
 // LoadCredentialsInDir or Registry.LoadCredentials.
@@ -319,7 +229,7 @@ func LoadCredentialsInDir(src domain.CollectorSource, credentialsDir string) (Cr
 		raw = strings.TrimSpace(os.Getenv(envName))
 	}
 	if raw == "" && strings.TrimSpace(src.CredentialsFile) != "" {
-		b, err := readConfinedFile(credentialsDir, src.CredentialsFile, maxCredentialsFileBytes, "credentials_file")
+		b, err := fsutil.ReadConfinedFile(credentialsDir, src.CredentialsFile, maxCredentialsFileBytes, "credentials_file")
 		if err != nil {
 			return Credentials{}, fmt.Errorf("read credentials_file: %w", err)
 		}

@@ -8,9 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"math"
 	"net"
 	"net/netip"
@@ -116,8 +114,7 @@ func parseICMPInterval(raw string) (time.Duration, error) {
 }
 
 func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) {
-	fs := flag.NewFlagSet("check_icmp", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet("check_icmp")
 	host := fs.String("H", "", "target hostname or IP")
 	count := fs.Int("n", icmpDefaultCount, "number of probes (1..10)")
 	port := fs.Int("p", 0, "TCP port for connect RTT probe (0 = raw ICMP)")
@@ -132,42 +129,42 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	intervalRaw := fs.String("i", "", "interval between probes (Go duration or ms)")
 	minReplies := fs.Int("m", 0, "minimum number of replies required (0 = default)")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid args: %v", err)
+		return probeResultf(3, "", "ICMP UNKNOWN - invalid args: %v", err)
 	}
 
 	target := strings.TrimSpace(*host)
 	if target == "" {
-		return 3, "ICMP UNKNOWN - check_icmp requires -H <host>"
+		return probeResultf(3, "", "ICMP UNKNOWN - check_icmp requires -H <host>")
 	}
 	if *useV4 && *useV6 {
-		return 3, "ICMP UNKNOWN - cannot combine -4 and -6"
+		return probeResultf(3, "", "ICMP UNKNOWN - cannot combine -4 and -6")
 	}
 	if *count < 1 {
-		return 3, "ICMP UNKNOWN - probe count -n must be >= 1"
+		return probeResultf(3, "", "ICMP UNKNOWN - probe count -n must be >= 1")
 	}
 	if *count > icmpMaxCount {
 		*count = icmpMaxCount
 	}
 	if *port < 0 || *port > 65535 {
-		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid port %d", *port)
+		return probeResultf(3, "", "ICMP UNKNOWN - invalid port %d", *port)
 	}
 	if *minReplies < 0 {
-		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid -m min replies %d (must be >= 0)", *minReplies)
+		return probeResultf(3, "", "ICMP UNKNOWN - invalid -m min replies %d (must be >= 0)", *minReplies)
 	}
 	if *dataSize < 1 || *dataSize > 1400 {
-		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid -s payload size %d (must be 1..1400)", *dataSize)
+		return probeResultf(3, "", "ICMP UNKNOWN - invalid -s payload size %d (must be 1..1400)", *dataSize)
 	}
 	payloadSize := max(*dataSize, 24)
 	var srcIP net.IP
 	if s := strings.TrimSpace(*srcIPRaw); s != "" {
 		srcIP = net.ParseIP(s)
 		if srcIP == nil {
-			return 3, fmt.Sprintf("ICMP UNKNOWN - invalid source IP -I %q", s)
+			return probeResultf(3, "", "ICMP UNKNOWN - invalid source IP -I %q", s)
 		}
 	}
 	interval, err := parseICMPInterval(*intervalRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid -i: %v", err)
+		return probeResultf(3, "", "ICMP UNKNOWN - invalid -i: %v", err)
 	}
 	ipFamily := 0
 	if *useV4 {
@@ -178,56 +175,40 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 
 	warnThr, err := parseICMPThreshold(*warnRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid -w threshold: %v", err)
+		return probeResultf(3, "", "ICMP UNKNOWN - invalid -w threshold: %v", err)
 	}
 	critThr, err := parseICMPThreshold(*critRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid -c threshold: %v", err)
+		return probeResultf(3, "", "ICMP UNKNOWN - invalid -c threshold: %v", err)
 	}
 
 	if math.IsNaN(*probeTimeoutSec) || math.IsInf(*probeTimeoutSec, 0) || *probeTimeoutSec <= 0 || *probeTimeoutSec > icmpMaxProbeTimeoutSec {
-		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid probe timeout -t %g (must be in (0, %g] seconds)", *probeTimeoutSec, icmpMaxProbeTimeoutSec)
+		return probeResultf(3, "", "ICMP UNKNOWN - invalid probe timeout -t %g (must be in (0, %g] seconds)", *probeTimeoutSec, icmpMaxProbeTimeoutSec)
 	}
 	perProbe := time.Duration(*probeTimeoutSec * float64(time.Second))
 
 	dialer := env.dialerOrDefault()
 	clk := env.clockOrReal()
+	failPerf := fmt.Sprintf("rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
+		warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
+
+	ip, resolveErr := resolveTargetIPFamily(ctx, dialer, target, ipFamily)
+	if resolveErr != nil {
+		if errors.Is(resolveErr, netguard.ErrBlockedAddress) {
+			return probeResultf(2, failPerf, "ICMP CRITICAL - %s blocked: %v", target, resolveErr)
+		}
+		return probeResultf(2, failPerf, "ICMP CRITICAL - %s resolve failed: %v", target, resolveErr)
+	}
 
 	var (
 		received int
 		totalMs  float64
 		mode     string
 	)
-
 	if *port > 0 {
 		mode = fmt.Sprintf("tcp:%d", *port)
-		ip, resolveErr := resolveTargetIPFamily(ctx, dialer, target, ipFamily)
-		if resolveErr != nil {
-			if errors.Is(resolveErr, netguard.ErrBlockedAddress) {
-				return 2, fmt.Sprintf("ICMP CRITICAL - %s blocked: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
-					target, resolveErr, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
-			}
-			return 2, fmt.Sprintf("ICMP CRITICAL - %s resolve failed: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
-				target, resolveErr, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
-		}
 		received, totalMs = probeTCPConnectInterval(ctx, dialer, clk, ip.String(), *port, *count, perProbe, interval)
 	} else {
-		ip, resolveErr := resolveTargetIPFamily(ctx, dialer, target, ipFamily)
-		if resolveErr != nil {
-			if errors.Is(resolveErr, netguard.ErrBlockedAddress) {
-				return 2, fmt.Sprintf("ICMP CRITICAL - %s blocked: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
-					target, resolveErr, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
-			}
-			return 2, fmt.Sprintf("ICMP CRITICAL - %s resolve failed: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
-				target, resolveErr, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
-		}
-		if addr, ok := netip.AddrFromSlice(ip); ok {
-			if polErr := dialer.Policy.ValidateIP(addr.Unmap()); polErr != nil {
-				return 2, fmt.Sprintf("ICMP CRITICAL - %s blocked: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
-					target, polErr, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
-			}
-		}
-
 		icmpRecv, icmpTotalMs, icmpErr := probeRawICMPOpts(ctx, clk, ip, srcIP, *count, perProbe, payloadSize, interval)
 		if icmpErr == nil {
 			mode = "icmp"
@@ -236,13 +217,12 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		} else if *tcpFallback {
 			fallbackPort, ok := selectFallbackTCPPort(ctx, dialer, ip.String(), perProbe)
 			if !ok {
-				return 2, fmt.Sprintf("ICMP CRITICAL - %s (tcp-fallback:80/443 unreachable): rta 0.000ms, lost 100%% (0/%d) | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
-					target, *count, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
+				return probeResultf(2, failPerf, "ICMP CRITICAL - %s (tcp-fallback:80/443 unreachable): rta 0.000ms, lost 100%% (0/%d)", target, *count)
 			}
 			mode = fmt.Sprintf("tcp-fallback:%d", fallbackPort)
 			received, totalMs = probeTCPConnectInterval(ctx, dialer, clk, ip.String(), fallbackPort, *count, perProbe, interval)
 		} else {
-			return 3, fmt.Sprintf("ICMP UNKNOWN - raw ICMP unavailable (%v); pass -p <port> or enable --tcp-fallback", icmpErr)
+			return probeResultf(3, "", "ICMP UNKNOWN - raw ICMP unavailable (%v); pass -p <port> or enable --tcp-fallback", icmpErr)
 		}
 	}
 
@@ -254,16 +234,15 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	perf := fmt.Sprintf("rta=%.3fms;%g;%g;0 pl=%.0f%%;%g;%g;0;100",
 		rtaMs, warnThr.rtaMs, critThr.rtaMs, plPct, warnThr.plPct, critThr.plPct)
 
-	if (*minReplies > 0 && received < *minReplies) || received == 0 || plPct >= critThr.plPct || (critThr.rtaMs > 0 && rtaMs >= critThr.rtaMs) {
-		return 2, fmt.Sprintf("ICMP CRITICAL - %s (%s): rta %.3fms, lost %.0f%% (%d/%d) | %s",
-			target, mode, rtaMs, plPct, received, *count, perf)
+	code := 0
+	switch {
+	case (*minReplies > 0 && received < *minReplies) || received == 0 || plPct >= critThr.plPct || (critThr.rtaMs > 0 && rtaMs >= critThr.rtaMs):
+		code = 2
+	case plPct >= warnThr.plPct || (warnThr.rtaMs > 0 && rtaMs >= warnThr.rtaMs):
+		code = 1
 	}
-	if plPct >= warnThr.plPct || (warnThr.rtaMs > 0 && rtaMs >= warnThr.rtaMs) {
-		return 1, fmt.Sprintf("ICMP WARNING - %s (%s): rta %.3fms, lost %.0f%% (%d/%d) | %s",
-			target, mode, rtaMs, plPct, received, *count, perf)
-	}
-	return 0, fmt.Sprintf("ICMP OK - %s (%s): rta %.3fms, lost %.0f%% (%d/%d) | %s",
-		target, mode, rtaMs, plPct, received, *count, perf)
+	return probeResultf(code, perf, "ICMP %s - %s (%s): rta %.3fms, lost %.0f%% (%d/%d)",
+		severityWord(code), target, mode, rtaMs, plPct, received, *count)
 }
 
 func resolveTargetIP(ctx context.Context, dialer *netguard.SafeDialer, host string) (net.IP, error) {

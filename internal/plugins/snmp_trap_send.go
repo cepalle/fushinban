@@ -2,6 +2,8 @@
 
 package plugins
 
+import "github.com/cepalle/fushinban/internal/wire/ber"
+
 // EncodeTrapV2 writes a trap of version 2c whose variables are texts, to try a Receiver.
 func EncodeTrapV2(community, oid string, variables []TrapVariable) ([]byte, error) {
 	return encodeTrapV2(community, snmpPDUTrapV2, oid, variables)
@@ -17,32 +19,32 @@ func encodeTrapV2(community string, tag byte, oid string, variables []TrapVariab
 	if err != nil {
 		return nil, err
 	}
-	trapOID, err := encodeBEROID(oid)
+	trapOID, err := ber.EncodeOID(oid)
 	if err != nil {
 		return nil, err
 	}
 	var list []byte
 	add := func(oid string, value []byte) error {
-		name, err := encodeBEROID(oid)
+		name, err := ber.EncodeOID(oid)
 		if err != nil {
 			return err
 		}
-		list = append(list, encodeBERTLV(asn1Sequence, append(name, value...))...)
+		list = append(list, ber.EncodeTLV(ber.TagSequence, append(name, value...))...)
 		return nil
 	}
-	if err := add("1.3.6.1.2.1.1.3.0", encodeBERTLV(asn1TimeTicks, []byte{0})); err != nil {
+	if err := add("1.3.6.1.2.1.1.3.0", ber.EncodeTLV(ber.TagTimeTicks, []byte{0})); err != nil {
 		return nil, err
 	}
 	if err := add(oidSNMPTrapOID, trapOID); err != nil {
 		return nil, err
 	}
 	for _, v := range variables {
-		if err := add(v.OID, encodeBERTLV(asn1OctetString, []byte(v.Value))); err != nil {
+		if err := add(v.OID, ber.EncodeTLV(ber.TagOctetString, []byte(v.Value))); err != nil {
 			return nil, err
 		}
 	}
-	pdu := append(encodeBERInt(int64(reqID)), encodeBERInt(0)...)
-	pdu = append(append(pdu, encodeBERInt(0)...), encodeBERTLV(asn1Sequence, list)...)
-	msg := append(encodeBERInt(snmpVersion2c), encodeBERTLV(asn1OctetString, []byte(community))...)
-	return encodeBERTLV(asn1Sequence, append(msg, encodeBERTLV(tag, pdu)...)), nil
+	pdu := append(ber.EncodeInt(int64(reqID)), ber.EncodeInt(0)...)
+	pdu = append(append(pdu, ber.EncodeInt(0)...), ber.EncodeTLV(ber.TagSequence, list)...)
+	msg := append(ber.EncodeInt(snmpVersion2c), ber.EncodeTLV(ber.TagOctetString, []byte(community))...)
+	return ber.EncodeTLV(ber.TagSequence, append(msg, ber.EncodeTLV(tag, pdu)...)), nil
 }

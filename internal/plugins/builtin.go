@@ -5,6 +5,7 @@ package plugins
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"flag"
@@ -180,9 +181,37 @@ func forcedTCPNetwork(useV4, useV6 bool) (string, error) {
 	return "tcp", nil
 }
 
-func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) {
-	fs := flag.NewFlagSet("check_http", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+type httpCheckConfig struct {
+	host            string
+	urlFlag         string
+	connectIP       string
+	sniOverride     string
+	port            int
+	httpMethod      string
+	postBody        string
+	contentType     string
+	basicAuth       string
+	proxyAuth       string
+	headers         []headerKV
+	expectedCodes   []int
+	expectedLabel   string
+	substring       string
+	matchRe         *regexp.Regexp
+	invertRegex     bool
+	noBody          bool
+	maxAge          time.Duration
+	verbose         bool
+	tcpNet          string
+	warnRange       perfdata.Range
+	critRange       perfdata.Range
+	insecure        bool
+	useTLS          bool
+	followMode      string
+	followRedirects bool
+}
+
+func parseHTTPCheckArgs(args []string) (httpCheckConfig, error) {
+	fs := newCheckFlagSet("check_http")
 	host := fs.String("H", "", "hostname, base URL, or Host header override when -I is set")
 	urlFlag := fs.String("u", "", "full URL or path")
 	ipOverride := fs.String("I", "", "connect IP override (validated by netguard; preserves Host & SNI)")
@@ -215,7 +244,7 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	fs.Var(&followFlag, "f", "redirect policy: follow|ok|warning|critical (or bool)")
 	followLong := fs.Bool("follow-redirects", true, "follow HTTP redirects")
 	if err := fs.Parse(normalizeHTTPFollowArgs(args)); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_http args: %v", err)
+		return httpCheckConfig{}, fmt.Errorf("args: %w", err)
 	}
 	followLongSet := false
 	fs.Visit(func(fl *flag.Flag) {
@@ -230,46 +259,47 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 			followFlag.mode = "nofol"
 		}
 	}
-	followMode := followFlag.mode
-	followRedirects := followMode == "follow"
 
 	tcpNet, err := forcedTCPNetwork(*useV4, *useV6)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_http %v", err)
+		return httpCheckConfig{}, err
 	}
 	maxAge, err := parseMaxAgeDuration(*maxAgeRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_http -M: %v", err)
+		return httpCheckConfig{}, fmt.Errorf("-M: %w", err)
 	}
-
 	expectedCodes, expectedLabel, err := parseExpectedHTTPStatuses(*expectedRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_http -e: %v", err)
+		return httpCheckConfig{}, fmt.Errorf("-e: %w", err)
 	}
 	warnRange, err := perfdata.ParseRange(*warnRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_http -w: %v", err)
+		return httpCheckConfig{}, fmt.Errorf("-w: %w", err)
 	}
 	critRange, err := perfdata.ParseRange(*critRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_http -c: %v", err)
+		return httpCheckConfig{}, fmt.Errorf("-c: %w", err)
+	}
+	headers, err := parseHeaderFlags(customHeaders)
+	if err != nil {
+		return httpCheckConfig{}, err
 	}
 
 	var matchRe *regexp.Regexp
 	if *regexRaw != "" || *regexIRaw != "" {
 		if *regexRaw != "" && *regexIRaw != "" {
-			return 3, "UNKNOWN - check_http cannot combine -r and -R"
+			return httpCheckConfig{}, errors.New("cannot combine -r and -R")
 		}
 		pat := *regexRaw
 		if *regexIRaw != "" {
 			pat = "(?i)" + *regexIRaw
 		}
 		if len(pat) > maxHTTPRegexLen {
-			return 3, fmt.Sprintf("UNKNOWN - check_http regex exceeds %d bytes", maxHTTPRegexLen)
+			return httpCheckConfig{}, fmt.Errorf("regex exceeds %d bytes", maxHTTPRegexLen)
 		}
 		matchRe, err = regexp.Compile(pat)
 		if err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_http invalid regex: %v", err)
+			return httpCheckConfig{}, fmt.Errorf("invalid regex: %w", err)
 		}
 	}
 
@@ -286,77 +316,74 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	switch httpMethod {
 	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodOptions:
 	default:
-		return 3, fmt.Sprintf("UNKNOWN - check_http invalid method %q", httpMethod)
+		return httpCheckConfig{}, fmt.Errorf("invalid method %q", httpMethod)
 	}
 
-	var headerHostOverride string
-	target := strings.TrimSpace(*urlFlag)
-	connectIP := strings.TrimSpace(*ipOverride)
-	if !hasHTTPPrefix(target) {
-		baseHost := strings.TrimSpace(*host)
-		if baseHost == "" {
-			baseHost = connectIP
-		}
-		if baseHost == "" {
-			return 3, "UNKNOWN - check_http requires -H, -I, or full URL in -u"
-		}
-		if hasHTTPPrefix(baseHost) {
-			if target != "" && !strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "?") && !strings.HasPrefix(target, "#") {
-				target = "/" + target
-			}
-			target = strings.TrimRight(baseHost, "/") + target
-		} else {
-			scheme := "http"
-			if *useTLS {
-				scheme = "https"
-			}
-			authority := baseHost
-			if *port > 0 {
-				authority = net.JoinHostPort(baseHost, strconv.Itoa(*port))
-			}
-			if target != "" && !strings.HasPrefix(target, "/") {
-				target = "/" + target
-			}
-			target = fmt.Sprintf("%s://%s%s", scheme, authority, target)
-		}
-	} else if strings.TrimSpace(*host) != "" && !hasHTTPPrefix(*host) {
-		headerHostOverride = strings.TrimSpace(*host)
-	}
+	return httpCheckConfig{
+		host:            strings.TrimSpace(*host),
+		urlFlag:         strings.TrimSpace(*urlFlag),
+		connectIP:       strings.TrimSpace(*ipOverride),
+		sniOverride:     strings.TrimSpace(*sniName),
+		port:            *port,
+		httpMethod:      httpMethod,
+		postBody:        *postBody,
+		contentType:     strings.TrimSpace(*contentType),
+		basicAuth:       *basicAuth,
+		proxyAuth:       *proxyAuth,
+		headers:         headers,
+		expectedCodes:   expectedCodes,
+		expectedLabel:   expectedLabel,
+		substring:       *substring,
+		matchRe:         matchRe,
+		invertRegex:     *invertRegex,
+		noBody:          *noBody,
+		maxAge:          maxAge,
+		verbose:         *verbose,
+		tcpNet:          tcpNet,
+		warnRange:       warnRange,
+		critRange:       critRange,
+		insecure:        *insecure,
+		useTLS:          *useTLS,
+		followMode:      followFlag.mode,
+		followRedirects: followFlag.mode == "follow",
+	}, nil
+}
 
-	parsedURL, err := env.Policy.ValidateURL(target)
-	safeTarget := sanitizeTargetURL(target)
-	if err != nil {
-		return 2, fmt.Sprintf("HTTP CRITICAL - %s: %s", safeTarget, sanitizeHTTPError(err))
-	}
-
-	var ipLiteral netip.Addr
-	if connectIP != "" {
-		ipLiteral, err = netip.ParseAddr(connectIP)
-		if err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_http -I invalid IP %q: %v", connectIP, err)
+func resolveCheckHTTPTarget(cfg httpCheckConfig) (target, headerHostOverride string, err error) {
+	if hasHTTPPrefix(cfg.urlFlag) {
+		if cfg.host != "" && !hasHTTPPrefix(cfg.host) {
+			headerHostOverride = cfg.host
 		}
-		if ipErr := env.Policy.ValidateIP(ipLiteral); ipErr != nil {
-			return 2, fmt.Sprintf("HTTP CRITICAL - %s (-I %s): %s", safeTarget, connectIP, sanitizeHTTPError(ipErr))
-		}
+		return cfg.urlFlag, headerHostOverride, nil
 	}
+	baseHost := firstNonEmpty(cfg.host, cfg.connectIP)
+	if baseHost == "" {
+		return "", "", errors.New("requires -H, -I, or full URL in -u")
+	}
+	target, err = resolveHTTPTarget(baseHost, cfg.urlFlag, cfg.port, cfg.useTLS)
+	return target, "", err
+}
 
-	sniOverride := strings.TrimSpace(*sniName)
-	var client *http.Client
-	if connectIP != "" || sniOverride != "" || tcpNet != "tcp" {
+func buildCheckHTTPClient(env PluginEnv, cfg httpCheckConfig, parsedURL *url.URL, ipLiteral netip.Addr) (*http.Client, func()) {
+	var (
+		client  *http.Client
+		cleanup = func() {}
+	)
+	if cfg.connectIP != "" || cfg.sniOverride != "" || cfg.tcpNet != "tcp" {
 		dialer := env.dialerOrDefault()
-		tr := netguard.NewTransport(env.Policy, *insecure)
+		tr := netguard.NewTransport(env.Policy, cfg.insecure)
 		if tr.TLSClientConfig != nil {
 			tr.TLSClientConfig.ClientSessionCache = env.TLSSessionCache
 		}
 		initialHost := strings.ToLower(strings.TrimSuffix(parsedURL.Hostname(), "."))
 		overrideHost := ""
-		if connectIP != "" {
+		if cfg.connectIP != "" {
 			overrideHost = ipLiteral.WithZone("").Unmap().String()
 		}
 		tr.DialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
 			dialNet := network
-			if tcpNet != "tcp" && strings.HasPrefix(network, "tcp") {
-				dialNet = tcpNet
+			if cfg.tcpNet != "tcp" && strings.HasPrefix(network, "tcp") {
+				dialNet = cfg.tcpNet
 			}
 			if overrideHost != "" {
 				h, p, spErr := net.SplitHostPort(addr)
@@ -369,7 +396,7 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 			}
 			return dialer.DialContext(dCtx, dialNet, addr)
 		}
-		if overrideHost != "" || sniOverride != "" {
+		if overrideHost != "" || cfg.sniOverride != "" {
 			baseTLSCfg := tr.TLSClientConfig
 			tr.DialTLSContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
 				h, _, spErr := net.SplitHostPort(addr)
@@ -386,13 +413,13 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 				} else {
 					tlsCfg = &tls.Config{
 						MinVersion:         tls.VersionTLS12,
-						InsecureSkipVerify: *insecure, // #nosec G402 -- explicit caller opt-in for probe -k flag
+						InsecureSkipVerify: cfg.insecure, // #nosec G402 -- explicit caller opt-in for probe -k flag
 					}
 				}
 				// Apply --sni override only to the initial target host; reset SNI to the
 				// redirected host on cross-host redirects.
-				if sniOverride != "" && strings.EqualFold(strings.TrimSuffix(h, "."), initialHost) {
-					tlsCfg.ServerName = sniOverride
+				if cfg.sniOverride != "" && strings.EqualFold(strings.TrimSuffix(h, "."), initialHost) {
+					tlsCfg.ServerName = cfg.sniOverride
 				} else {
 					tlsCfg.ServerName = h
 				}
@@ -406,19 +433,19 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		}
 		client = netguard.NewHTTPClientWithTransport(env.Policy, tr, 0)
 		client.Timeout = 0
-		defer client.CloseIdleConnections()
+		cleanup = client.CloseIdleConnections
 	} else {
 		client = env.HTTPClient
-		if *insecure {
+		if cfg.insecure {
 			client = env.InsecureHTTPClient
 		}
 		if client == nil {
-			client = netguard.NewHTTPClient(env.Policy, 0, *insecure)
+			client = netguard.NewHTTPClient(env.Policy, 0, cfg.insecure)
 			client.Timeout = 0
-			defer client.CloseIdleConnections()
+			cleanup = client.CloseIdleConnections
 		}
 	}
-	if !followRedirects {
+	if !cfg.followRedirects {
 		// Copy client value so disabling redirects never mutates the shared pooled client.
 		copied := *client
 		copied.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
@@ -426,57 +453,149 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		}
 		client = &copied
 	}
+	return client, cleanup
+}
+
+func evaluateHTTPResponse(cfg httpCheckConfig, resp *http.Response, bodyLen int, decodedBody string, elapsed time.Duration, safeTarget string, now time.Time) (int, string) {
+	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
+	verboseSuffix := ""
+	if cfg.verbose {
+		if loc := resp.Header.Get("Location"); loc != "" {
+			verboseSuffix = fmt.Sprintf(" [%s %s -> %d Location=%s]", cfg.httpMethod, safeTarget, resp.StatusCode, sanitizeTargetURL(loc))
+		} else {
+			verboseSuffix = fmt.Sprintf(" [%s %s -> %d]", cfg.httpMethod, safeTarget, resp.StatusCode)
+		}
+	}
+
+	perf := fmt.Sprintf("time=%.2fms;%s;%s;0 size=%dB;;;", elapsedMs, perfdata.FormatRangePerf(cfg.warnRange, 1000), perfdata.FormatRangePerf(cfg.critRange, 1000), bodyLen)
+	isRedirect := resp.StatusCode >= 300 && resp.StatusCode < 400
+	skipStatusCheck := false
+	if isRedirect {
+		switch cfg.followMode {
+		case "ok":
+			skipStatusCheck = true
+		case "warning":
+			return probeResultf(1, perf, "HTTP WARNING - %d redirect%s", resp.StatusCode, verboseSuffix)
+		case "critical":
+			return probeResultf(2, perf, "HTTP CRITICAL - %d redirect%s", resp.StatusCode, verboseSuffix)
+		}
+	}
+	if !skipStatusCheck && !slices.Contains(cfg.expectedCodes, resp.StatusCode) {
+		return probeResultf(2, perf, "HTTP CRITICAL - %d (expected %s) in %.1fms%s", resp.StatusCode, cfg.expectedLabel, elapsedMs, verboseSuffix)
+	}
+	if cfg.maxAge > 0 {
+		dateHdr := strings.TrimSpace(resp.Header.Get("Last-Modified"))
+		if dateHdr == "" {
+			dateHdr = strings.TrimSpace(resp.Header.Get("Date"))
+		}
+		if dateHdr == "" {
+			return probeResultf(2, perf, "HTTP CRITICAL - missing Last-Modified/Date header for -M check%s", verboseSuffix)
+		}
+		docTime, parseErr := http.ParseTime(dateHdr)
+		if parseErr != nil {
+			return probeResultf(2, perf, "HTTP CRITICAL - invalid Last-Modified/Date header %q%s", dateHdr, verboseSuffix)
+		}
+		age := now.Sub(docTime)
+		if age > cfg.maxAge {
+			return probeResultf(2, perf, "HTTP CRITICAL - document age %s exceeds max-age %s%s", age.Truncate(time.Second), cfg.maxAge, verboseSuffix)
+		}
+	}
+	if !cfg.noBody {
+		if cfg.substring != "" && !strings.Contains(decodedBody, cfg.substring) {
+			return probeResultf(2, perf, "HTTP CRITICAL - substring %q not found%s", cfg.substring, verboseSuffix)
+		}
+		if cfg.matchRe != nil {
+			matched := cfg.matchRe.MatchString(decodedBody)
+			if cfg.invertRegex {
+				if matched {
+					return probeResultf(2, perf, "HTTP CRITICAL - inverted pattern %q matched%s", cfg.matchRe.String(), verboseSuffix)
+				}
+			} else if !matched {
+				return probeResultf(2, perf, "HTTP CRITICAL - pattern %q not found%s", cfg.matchRe.String(), verboseSuffix)
+			}
+		}
+	}
+	elapsedSec := elapsed.Seconds()
+	if cfg.critRange.AlertsScalarOrRange(elapsedSec, true) {
+		return probeResultf(2, perf, "HTTP CRITICAL - %d in %.1fms (threshold %s)%s", resp.StatusCode, elapsedMs, cfg.critRange.Raw, verboseSuffix)
+	}
+	if cfg.warnRange.AlertsScalarOrRange(elapsedSec, true) {
+		return probeResultf(1, perf, "HTTP WARNING - %d in %.1fms (threshold %s)%s", resp.StatusCode, elapsedMs, cfg.warnRange.Raw, verboseSuffix)
+	}
+	return probeResultf(0, perf, "HTTP OK - %d %s (%d bytes in %.1fms)%s", resp.StatusCode, http.StatusText(resp.StatusCode), bodyLen, elapsedMs, verboseSuffix)
+}
+
+func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) {
+	cfg, err := parseHTTPCheckArgs(args)
+	if err != nil {
+		return probeResultf(3, "", "UNKNOWN - check_http %v", err)
+	}
+	target, headerHostOverride, err := resolveCheckHTTPTarget(cfg)
+	if err != nil {
+		return probeResultf(3, "", "UNKNOWN - check_http %v", err)
+	}
+
+	parsedURL, err := env.Policy.ValidateURL(target)
+	safeTarget := sanitizeTargetURL(target)
+	if err != nil {
+		return probeResultf(2, "", "HTTP CRITICAL - %s: %s", safeTarget, sanitizeHTTPError(err))
+	}
+
+	var ipLiteral netip.Addr
+	if cfg.connectIP != "" {
+		ipLiteral, err = netip.ParseAddr(cfg.connectIP)
+		if err != nil {
+			return probeResultf(3, "", "UNKNOWN - check_http -I invalid IP %q: %v", cfg.connectIP, err)
+		}
+		if ipErr := env.Policy.ValidateIP(ipLiteral); ipErr != nil {
+			return probeResultf(2, "", "HTTP CRITICAL - %s (-I %s): %s", safeTarget, cfg.connectIP, sanitizeHTTPError(ipErr))
+		}
+	}
+
+	client, cleanup := buildCheckHTTPClient(env, cfg, parsedURL, ipLiteral)
+	defer cleanup()
 
 	var bodyReader io.Reader
-	if *postBody != "" {
-		bodyReader = strings.NewReader(*postBody)
+	if cfg.postBody != "" {
+		bodyReader = strings.NewReader(cfg.postBody)
 	}
-	req, err := http.NewRequestWithContext(ctx, httpMethod, target, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, cfg.httpMethod, target, bodyReader)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - invalid URL %q: %s", safeTarget, sanitizeHTTPError(err))
+		return probeResultf(3, "", "UNKNOWN - invalid URL %q: %s", safeTarget, sanitizeHTTPError(err))
 	}
 	if headerHostOverride != "" {
 		req.Host = headerHostOverride
 	}
-	if *contentType != "" {
-		req.Header.Set("Content-Type", strings.TrimSpace(*contentType))
-	} else if *postBody != "" {
+	if cfg.contentType != "" {
+		req.Header.Set("Content-Type", cfg.contentType)
+	} else if cfg.postBody != "" {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	if *basicAuth != "" {
-		encoded := base64.StdEncoding.EncodeToString([]byte(*basicAuth))
-		req.Header.Set("Authorization", "Basic "+encoded)
+	if cfg.basicAuth != "" {
+		req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(cfg.basicAuth)))
 	}
-	if *proxyAuth != "" {
-		encoded := base64.StdEncoding.EncodeToString([]byte(*proxyAuth))
-		req.Header.Set("Proxy-Authorization", "Basic "+encoded)
+	if cfg.proxyAuth != "" {
+		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(cfg.proxyAuth)))
 	}
-	for _, h := range customHeaders {
-		k, v, ok := strings.Cut(h, ":")
-		if !ok || strings.TrimSpace(k) == "" {
-			return 3, "UNKNOWN - check_http invalid --header format (expected Key: Value)"
-		}
-		hk := strings.TrimSpace(k)
-		hv := strings.TrimSpace(v)
-		if strings.EqualFold(hk, "Host") {
-			req.Host = hv
+	for _, kv := range cfg.headers {
+		if strings.EqualFold(kv.key, "Host") {
+			req.Host = kv.value
 			continue
 		}
-		req.Header.Add(hk, hv)
+		req.Header.Add(kv.key, kv.value)
 	}
 
 	clk := env.clockOrReal()
 	start := clk.Now()
 	resp, err := client.Do(req)
 	elapsed := max(clk.Now().Sub(start), 0)
-	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	if err != nil {
-		return 2, fmt.Sprintf("HTTP CRITICAL - %s: %s", safeTarget, sanitizeHTTPError(err))
+		return probeResultf(2, "", "HTTP CRITICAL - %s: %s", safeTarget, sanitizeHTTPError(err))
 	}
 	defer func() {
 		// Close drains the rest in the background, too late for the next check to reuse the
 		// connection. With --no-body the rest may never come: do not wait for it.
-		if !*noBody {
+		if !cfg.noBody {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPDrainRemainBytes)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
 		}
 		_ = resp.Body.Close()
@@ -484,91 +603,25 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 
 	var bodyLen int
 	var decodedBody string
-	needBody := !*noBody && (*substring != "" || matchRe != nil)
-	if *noBody {
-		// Do not wait for or read body; close response cleanly.
-		bodyLen = 0
-	} else if !needBody {
-		n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPCheckBodyBytes))
-		if readErr != nil {
-			return 2, fmt.Sprintf("HTTP CRITICAL - read body failed: %v", readErr)
-		}
-		bodyLen = int(n)
-	} else {
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPCheckBodyBytes))
-		if readErr != nil {
-			return 2, fmt.Sprintf("HTTP CRITICAL - read body failed: %v", readErr)
-		}
-		bodyLen = len(body)
-		decodedBody = textenc.DecodeHTTPBody(body, resp.Header.Get("Content-Type"))
-	}
-
-	verboseSuffix := ""
-	if *verbose {
-		loc := resp.Header.Get("Location")
-		if loc != "" {
-			verboseSuffix = fmt.Sprintf(" [%s %s -> %d Location=%s]", httpMethod, safeTarget, resp.StatusCode, sanitizeTargetURL(loc))
-		} else {
-			verboseSuffix = fmt.Sprintf(" [%s %s -> %d]", httpMethod, safeTarget, resp.StatusCode)
-		}
-	}
-
-	perf := fmt.Sprintf("time=%.2fms;%s;%s;0 size=%dB;;;", elapsedMs, perfdata.FormatRangePerf(warnRange, 1000), perfdata.FormatRangePerf(critRange, 1000), bodyLen)
-	isRedirect := resp.StatusCode >= 300 && resp.StatusCode < 400
-	skipStatusCheck := false
-	if isRedirect {
-		switch followMode {
-		case "ok":
-			skipStatusCheck = true
-		case "warning":
-			return 1, fmt.Sprintf("HTTP WARNING - %d redirect%s | %s", resp.StatusCode, verboseSuffix, perf)
-		case "critical":
-			return 2, fmt.Sprintf("HTTP CRITICAL - %d redirect%s | %s", resp.StatusCode, verboseSuffix, perf)
-		}
-	}
-	if !skipStatusCheck && !slices.Contains(expectedCodes, resp.StatusCode) {
-		return 2, fmt.Sprintf("HTTP CRITICAL - %d (expected %s) in %.1fms%s | %s", resp.StatusCode, expectedLabel, elapsedMs, verboseSuffix, perf)
-	}
-	if maxAge > 0 {
-		dateHdr := strings.TrimSpace(resp.Header.Get("Last-Modified"))
-		if dateHdr == "" {
-			dateHdr = strings.TrimSpace(resp.Header.Get("Date"))
-		}
-		if dateHdr == "" {
-			return 2, fmt.Sprintf("HTTP CRITICAL - missing Last-Modified/Date header for -M check%s | %s", verboseSuffix, perf)
-		}
-		docTime, parseErr := http.ParseTime(dateHdr)
-		if parseErr != nil {
-			return 2, fmt.Sprintf("HTTP CRITICAL - invalid Last-Modified/Date header %q%s | %s", dateHdr, verboseSuffix, perf)
-		}
-		age := clk.Now().Sub(docTime)
-		if age > maxAge {
-			return 2, fmt.Sprintf("HTTP CRITICAL - document age %s exceeds max-age %s%s | %s", age.Truncate(time.Second), maxAge, verboseSuffix, perf)
-		}
-	}
-	if !*noBody {
-		if *substring != "" && !strings.Contains(decodedBody, *substring) {
-			return 2, fmt.Sprintf("HTTP CRITICAL - substring %q not found%s | %s", *substring, verboseSuffix, perf)
-		}
-		if matchRe != nil {
-			matched := matchRe.MatchString(decodedBody)
-			if *invertRegex {
-				if matched {
-					return 2, fmt.Sprintf("HTTP CRITICAL - inverted pattern %q matched%s | %s", matchRe.String(), verboseSuffix, perf)
-				}
-			} else if !matched {
-				return 2, fmt.Sprintf("HTTP CRITICAL - pattern %q not found%s | %s", matchRe.String(), verboseSuffix, perf)
+	needBody := !cfg.noBody && (cfg.substring != "" || cfg.matchRe != nil)
+	if !cfg.noBody {
+		if !needBody {
+			n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPCheckBodyBytes))
+			if readErr != nil {
+				return probeResultf(2, "", "HTTP CRITICAL - read body failed: %v", readErr)
 			}
+			bodyLen = int(n)
+		} else {
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPCheckBodyBytes))
+			if readErr != nil {
+				return probeResultf(2, "", "HTTP CRITICAL - read body failed: %v", readErr)
+			}
+			bodyLen = len(body)
+			decodedBody = textenc.DecodeHTTPBody(body, resp.Header.Get("Content-Type"))
 		}
 	}
-	elapsedSec := elapsed.Seconds()
-	if critRange.AlertsScalarOrRange(elapsedSec, true) {
-		return 2, fmt.Sprintf("HTTP CRITICAL - %d in %.1fms (threshold %s)%s | %s", resp.StatusCode, elapsedMs, critRange.Raw, verboseSuffix, perf)
-	}
-	if warnRange.AlertsScalarOrRange(elapsedSec, true) {
-		return 1, fmt.Sprintf("HTTP WARNING - %d in %.1fms (threshold %s)%s | %s", resp.StatusCode, elapsedMs, warnRange.Raw, verboseSuffix, perf)
-	}
-	return 0, fmt.Sprintf("HTTP OK - %d %s (%d bytes in %.1fms)%s | %s", resp.StatusCode, http.StatusText(resp.StatusCode), bodyLen, elapsedMs, verboseSuffix, perf)
+
+	return evaluateHTTPResponse(cfg, resp, bodyLen, decodedBody, elapsed, safeTarget, clk.Now())
 }
 
 func hasHTTPPrefix(s string) bool {
@@ -621,9 +674,55 @@ func expandEscapes(s string) string {
 	return r.Replace(s)
 }
 
+func handshakeTLS(ctx context.Context, conn net.Conn, serverName string, insecure bool, sessCache tls.ClientSessionCache) (*tls.Conn, tls.ConnectionState, error) {
+	tConn := tls.Client(conn, &tls.Config{
+		ServerName:         serverName,
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: insecure, // #nosec G402 -- explicit -k opt-in
+		ClientSessionCache: sessCache,
+	})
+	if err := tConn.HandshakeContext(ctx); err != nil {
+		return nil, tls.ConnectionState{}, err
+	}
+	return tConn, tConn.ConnectionState(), nil
+}
+
+// dialTLSWithExpiry dials addr over network via dialer and completes a TLS handshake,
+// returning the live TLS connection and state for certificate expiry inspection.
+func dialTLSWithExpiry(ctx context.Context, dialer *netguard.SafeDialer, network, addr, serverName string, insecure bool, sessCache tls.ClientSessionCache) (*tls.Conn, tls.ConnectionState, error) {
+	rawConn, err := dialer.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, tls.ConnectionState{}, err
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		_ = rawConn.SetDeadline(dl)
+	}
+	tConn, state, err := handshakeTLS(ctx, rawConn, serverName, insecure, sessCache)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, tls.ConnectionState{}, err
+	}
+	return tConn, state, nil
+}
+
+func evalCertExpiry(state *tls.ConnectionState, now time.Time, warnDays, critDays float64, zeroDisables bool) (code int, daysLeft float64, leaf *x509.Certificate, perf string, ok bool) {
+	if state == nil || len(state.PeerCertificates) == 0 {
+		return 0, 0, nil, "", false
+	}
+	leaf = state.PeerCertificates[0]
+	daysLeft = leaf.NotAfter.Sub(now).Hours() / 24.0
+	perf = fmt.Sprintf("cert_days_left=%.1f;%.0f;%.0f;0", daysLeft, warnDays, critDays)
+	if (!zeroDisables || critDays > 0) && daysLeft <= critDays {
+		return 2, daysLeft, leaf, perf, true
+	}
+	if (!zeroDisables || warnDays > 0) && daysLeft <= warnDays {
+		return 1, daysLeft, leaf, perf, true
+	}
+	return 0, daysLeft, leaf, perf, true
+}
+
 func checkTCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
-	fs := flag.NewFlagSet("check_tcp", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet("check_tcp")
 	host := fs.String("H", "", "host")
 	port := fs.Int("p", 0, "port")
 	sendStr := fs.String("s", "", "string to send after connecting (supports \\r, \\n, \\t)")
@@ -638,68 +737,66 @@ func checkTCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	warnRaw := fs.String("w", "200", "warning ms (or Nagios range)")
 	critRaw := fs.String("c", "1000", "critical ms (or Nagios range)")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_tcp args: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_tcp args: %v", err)
 	}
 	if *host == "" || *port < 1 || *port > 65535 {
-		return 3, "UNKNOWN - check_tcp requires -H and -p (1..65535)"
+		return probeResultf(3, "", "UNKNOWN - check_tcp requires -H and -p (1..65535)")
 	}
 	tcpNet, err := forcedTCPNetwork(*useV4, *useV6)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_tcp %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_tcp %v", err)
 	}
 	if *maxBytes < 1 {
-		return 3, fmt.Sprintf("UNKNOWN - check_tcp -m must be >= 1, got %d", *maxBytes)
+		return probeResultf(3, "", "UNKNOWN - check_tcp -m must be >= 1, got %d", *maxBytes)
 	}
 	readLimit := min(*maxBytes, maxHTTPCheckBodyBytes)
 	certWarnDays, certCritDays, err := parseCertExpiryDaysFlag(*certDaysRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_tcp -D: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_tcp -D: %v", err)
 	}
 	warnRange, err := perfdata.ParseRange(*warnRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_tcp -w: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_tcp -w: %v", err)
 	}
 	critRange, err := perfdata.ParseRange(*critRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_tcp -c: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_tcp -c: %v", err)
 	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
 	clk := env.clockOrReal()
 	start := clk.Now()
-	conn, err := env.dialerOrDefault().DialContext(ctx, tcpNet, addr)
-	if err != nil {
-		return 2, fmt.Sprintf("TCP CRITICAL - %s unreachable: %v", addr, err)
-	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
-	}
-	var tlsState *tls.ConnectionState
+	var (
+		conn     net.Conn
+		tlsState *tls.ConnectionState
+	)
 	if *useTLS {
 		// Skip session cache when checking cert expiry (-D) so we always inspect the live leaf cert.
 		var sessCache tls.ClientSessionCache
 		if *certDaysRaw == "" {
 			sessCache = env.TLSSessionCache
 		}
-		tConn := tls.Client(conn, &tls.Config{
-			ServerName:         *host,
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: *insecure, // #nosec G402 -- explicit -k opt-in
-			ClientSessionCache: sessCache,
-		})
-		if err := tConn.HandshakeContext(ctx); err != nil {
-			_ = conn.Close()
-			return 2, fmt.Sprintf("TCP CRITICAL - %s TLS handshake failed: %v", addr, err)
+		tConn, st, tlsErr := dialTLSWithExpiry(ctx, env.dialerOrDefault(), tcpNet, addr, *host, *insecure, sessCache)
+		if tlsErr != nil {
+			return probeResultf(2, "", "TCP CRITICAL - %s TLS handshake failed: %v", addr, tlsErr)
 		}
-		st := tConn.ConnectionState()
 		tlsState = &st
 		conn = tConn
+	} else {
+		rawConn, dialErr := env.dialerOrDefault().DialContext(ctx, tcpNet, addr)
+		if dialErr != nil {
+			return probeResultf(2, "", "TCP CRITICAL - %s unreachable: %v", addr, dialErr)
+		}
+		if dl, ok := ctx.Deadline(); ok {
+			_ = rawConn.SetDeadline(dl)
+		}
+		conn = rawConn
 	}
 	defer func() { _ = conn.Close() }()
 
 	if *sendStr != "" {
 		if _, err := io.WriteString(conn, expandEscapes(*sendStr)); err != nil {
-			return 2, fmt.Sprintf("TCP CRITICAL - %s send failed: %v", addr, err)
+			return probeResultf(2, "", "TCP CRITICAL - %s send failed: %v", addr, err)
 		}
 	}
 
@@ -719,7 +816,7 @@ func checkTCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 			}
 			if readErr != nil {
 				if len(acc) == 0 {
-					return 2, fmt.Sprintf("TCP CRITICAL - %s read failed: %v", addr, readErr)
+					return probeResultf(2, "", "TCP CRITICAL - %s read failed: %v", addr, readErr)
 				}
 				break
 			}
@@ -734,30 +831,27 @@ func checkTCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, perfdata.FormatRangePerf(warnRange, 1), perfdata.FormatRangePerf(critRange, 1))
 	if *expectStr != "" && !strings.Contains(respText, *expectStr) {
-		return 2, fmt.Sprintf("TCP CRITICAL - %s unexpected response (missing %q) | %s", addr, *expectStr, perf)
+		return probeResultf(2, perf, "TCP CRITICAL - %s unexpected response (missing %q)", addr, *expectStr)
 	}
-	if tlsState != nil && len(tlsState.PeerCertificates) > 0 && *certDaysRaw != "" {
-		daysLeft := tlsState.PeerCertificates[0].NotAfter.Sub(clk.Now()).Hours() / 24.0
-		perf += fmt.Sprintf(" cert_days_left=%.1f;%.0f;%.0f;0", daysLeft, certWarnDays, certCritDays)
-		if certCritDays > 0 && daysLeft <= certCritDays {
-			return 2, fmt.Sprintf("TCP CRITICAL - %s cert expires in %.1f days | %s", addr, daysLeft, perf)
-		}
-		if certWarnDays > 0 && daysLeft <= certWarnDays {
-			return 1, fmt.Sprintf("TCP WARNING - %s cert expires in %.1f days | %s", addr, daysLeft, perf)
+	if *certDaysRaw != "" {
+		if certCode, daysLeft, _, certPerf, ok := evalCertExpiry(tlsState, clk.Now(), certWarnDays, certCritDays, true); ok {
+			perf += " " + certPerf
+			if certCode > 0 {
+				return probeResultf(certCode, perf, "TCP %s - %s cert expires in %.1f days", severityWord(certCode), addr, daysLeft)
+			}
 		}
 	}
 	if critRange.AlertsScalarOrRange(elapsedMs, true) {
-		return 2, fmt.Sprintf("TCP CRITICAL - %s connect %.2fms (threshold %s) | %s", addr, elapsedMs, critRange.Raw, perf)
+		return probeResultf(2, perf, "TCP CRITICAL - %s connect %.2fms (threshold %s)", addr, elapsedMs, critRange.Raw)
 	}
 	if warnRange.AlertsScalarOrRange(elapsedMs, true) {
-		return 1, fmt.Sprintf("TCP WARNING - %s connect %.2fms (threshold %s) | %s", addr, elapsedMs, warnRange.Raw, perf)
+		return probeResultf(1, perf, "TCP WARNING - %s connect %.2fms (threshold %s)", addr, elapsedMs, warnRange.Raw)
 	}
-	return 0, fmt.Sprintf("TCP OK - %s connected in %.2fms | %s", addr, elapsedMs, perf)
+	return probeResultf(0, perf, "TCP OK - %s connected in %.2fms", addr, elapsedMs)
 }
 
 func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
-	fs := flag.NewFlagSet("check_dns", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet("check_dns")
 	host := fs.String("H", "", "hostname")
 	serverFlag := fs.String("s", "", "custom DNS server (host or host:port, validated by netguard)")
 	qtypeFlag := fs.String("q", "", "DNS record type (A, AAAA, MX, TXT, SRV, CNAME, PTR)")
@@ -769,16 +863,16 @@ func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	warnRaw := fs.String("w", "", "warning response seconds (or Nagios range)")
 	critRaw := fs.String("c", "", "critical response seconds (or Nagios range)")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_dns args: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_dns args: %v", err)
 	}
 	if *host == "" {
-		return 3, "UNKNOWN - check_dns requires -H"
+		return probeResultf(3, "", "UNKNOWN - check_dns requires -H")
 	}
 	if *useV4 && *useV6 {
-		return 3, "UNKNOWN - check_dns cannot combine -4 and -6"
+		return probeResultf(3, "", "UNKNOWN - check_dns cannot combine -4 and -6")
 	}
 	if math.IsNaN(*timeoutSec) || math.IsInf(*timeoutSec, 0) || *timeoutSec < 0 {
-		return 3, fmt.Sprintf("UNKNOWN - check_dns invalid -t timeout %g", *timeoutSec)
+		return probeResultf(3, "", "UNKNOWN - check_dns invalid -t timeout %g", *timeoutSec)
 	}
 	if *timeoutSec > 0 {
 		var cancel context.CancelFunc
@@ -787,7 +881,7 @@ func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	}
 	qtype, qtypeName, err := parseDNSRecordType(*qtypeFlag)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_dns -q: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_dns -q: %v", err)
 	}
 	var (
 		hasWarn, hasCrit     bool
@@ -797,7 +891,7 @@ func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	if s := strings.TrimSpace(*warnRaw); s != "" {
 		r, err := perfdata.ParseRange(s)
 		if err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_dns -w: %v", err)
+			return probeResultf(3, "", "UNKNOWN - check_dns -w: %v", err)
 		}
 		hasWarn = true
 		warnRange = r
@@ -806,7 +900,7 @@ func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	if s := strings.TrimSpace(*critRaw); s != "" {
 		r, err := perfdata.ParseRange(s)
 		if err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_dns -c: %v", err)
+			return probeResultf(3, "", "UNKNOWN - check_dns -c: %v", err)
 		}
 		hasCrit = true
 		critRange = r
@@ -865,14 +959,14 @@ func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	elapsed := max(clk.Now().Sub(start), 0)
 	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	if lookupErr != nil {
-		return 2, fmt.Sprintf("DNS CRITICAL - %s (%s) lookup failed: %v", *host, qtypeName, lookupErr)
+		return probeResultf(2, "", "DNS CRITICAL - %s (%s) lookup failed: %v", *host, qtypeName, lookupErr)
 	}
 	if len(addrs) == 0 {
-		return 2, fmt.Sprintf("DNS CRITICAL - %s (%s) returned no records", *host, qtypeName)
+		return probeResultf(2, "", "DNS CRITICAL - %s (%s) returned no records", *host, qtypeName)
 	}
 	perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, warnPerf, critPerf)
 	if *expectAuth && !authoritative {
-		return 2, fmt.Sprintf("DNS CRITICAL - %s (%s) answer is not authoritative | %s", *host, qtypeName, perf)
+		return probeResultf(2, perf, "DNS CRITICAL - %s (%s) answer is not authoritative", *host, qtypeName)
 	}
 	if *expected != "" {
 		want := strings.TrimSpace(*expected)
@@ -892,68 +986,49 @@ func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 			}
 		}
 		if !found {
-			return 2, fmt.Sprintf("DNS CRITICAL - %s resolved %v (expected %s) | %s", *host, addrs, *expected, perf)
+			return probeResultf(2, perf, "DNS CRITICAL - %s resolved %v (expected %s)", *host, addrs, *expected)
 		}
 	}
 	elapsedSec := elapsed.Seconds()
 	if hasCrit && critRange.AlertsScalarOrRange(elapsedSec, true) {
-		return 2, fmt.Sprintf("DNS CRITICAL - %s (%s) resolves to %s (%.2fms, threshold %s) | %s", *host, qtypeName, strings.Join(addrs, ","), elapsedMs, critRange.Raw, perf)
+		return probeResultf(2, perf, "DNS CRITICAL - %s (%s) resolves to %s (%.2fms, threshold %s)", *host, qtypeName, strings.Join(addrs, ","), elapsedMs, critRange.Raw)
 	}
 	if hasWarn && warnRange.AlertsScalarOrRange(elapsedSec, true) {
-		return 1, fmt.Sprintf("DNS WARNING - %s (%s) resolves to %s (%.2fms, threshold %s) | %s", *host, qtypeName, strings.Join(addrs, ","), elapsedMs, warnRange.Raw, perf)
+		return probeResultf(1, perf, "DNS WARNING - %s (%s) resolves to %s (%.2fms, threshold %s)", *host, qtypeName, strings.Join(addrs, ","), elapsedMs, warnRange.Raw)
 	}
-	return 0, fmt.Sprintf("DNS OK - %s (%s) resolves to %s (%.2fms) | %s", *host, qtypeName, strings.Join(addrs, ","), elapsedMs, perf)
+	return probeResultf(0, perf, "DNS OK - %s (%s) resolves to %s (%.2fms)", *host, qtypeName, strings.Join(addrs, ","), elapsedMs)
 }
 
 func checkTLS(ctx context.Context, env PluginEnv, args []string) (int, string) {
-	fs := flag.NewFlagSet("check_tls", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet("check_tls")
 	host := fs.String("H", "", "host")
 	port := fs.Int("p", 443, "port")
 	warnDays := fs.Float64("w", 30, "warning days before expiry")
 	critDays := fs.Float64("c", 7, "critical days before expiry")
 	insecure := fs.Bool("k", false, "skip CA verification (still measures expiry)")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_tls args: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_tls args: %v", err)
 	}
 	if *host == "" || *port < 1 || *port > 65535 {
-		return 3, "UNKNOWN - check_tls requires -H and -p (1..65535)"
+		return probeResultf(3, "", "UNKNOWN - check_tls requires -H and -p (1..65535)")
 	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
-	rawConn, err := env.dialerOrDefault().DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return 2, fmt.Sprintf("TLS CRITICAL - %s handshake failed: %v", addr, err)
-	}
-
 	// No session cache here: a resumed session would report the certificate seen the first time.
-	tlsCfg := &tls.Config{
-		ServerName:         *host,
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: *insecure, // #nosec G402 -- explicit -k opt-in for expiry checks on self-signed certs
-	}
-	tlsConn := tls.Client(rawConn, tlsCfg)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		_ = rawConn.Close()
-		return 2, fmt.Sprintf("TLS CRITICAL - %s handshake failed: %v", addr, err)
+	tlsConn, state, err := dialTLSWithExpiry(ctx, env.dialerOrDefault(), "tcp", addr, *host, *insecure, nil)
+	if err != nil {
+		return probeResultf(2, "", "TLS CRITICAL - %s handshake failed: %v", addr, err)
 	}
 	defer func() { _ = tlsConn.Close() }()
 
-	state := tlsConn.ConnectionState()
-	if len(state.PeerCertificates) == 0 {
-		return 2, fmt.Sprintf("TLS CRITICAL - %s presented no certificates", addr)
+	code, daysLeft, leaf, perf, ok := evalCertExpiry(&state, env.clockOrReal().Now(), *warnDays, *critDays, false)
+	if !ok {
+		return probeResultf(2, "", "TLS CRITICAL - %s presented no certificates", addr)
 	}
-	leaf := state.PeerCertificates[0]
-	clk := env.clockOrReal()
-	daysLeft := leaf.NotAfter.Sub(clk.Now()).Hours() / 24.0
-	perf := fmt.Sprintf("cert_days_left=%.1f;%.0f;%.0f;0", daysLeft, *warnDays, *critDays)
-	if daysLeft <= *critDays {
-		return 2, fmt.Sprintf("TLS CRITICAL - %s expires in %.1f days (%s) | %s", addr, daysLeft, leaf.NotAfter.Format("2006-01-02"), perf)
+	if code > 0 {
+		return probeResultf(code, perf, "TLS %s - %s expires in %.1f days (%s)", severityWord(code), addr, daysLeft, leaf.NotAfter.Format("2006-01-02"))
 	}
-	if daysLeft <= *warnDays {
-		return 1, fmt.Sprintf("TLS WARNING - %s expires in %.1f days (%s) | %s", addr, daysLeft, leaf.NotAfter.Format("2006-01-02"), perf)
-	}
-	return 0, fmt.Sprintf("TLS OK - %s valid for %.1f days (CN=%s) | %s", addr, daysLeft, leaf.Subject.CommonName, perf)
+	return probeResultf(0, perf, "TLS OK - %s valid for %.1f days (CN=%s)", addr, daysLeft, leaf.Subject.CommonName)
 }
 
 func checkDummy(_ context.Context, _ PluginEnv, args []string) (int, string) {
@@ -1039,8 +1114,7 @@ func checkSelf(_ context.Context, _ PluginEnv, _ []string) (int, string) {
 // checkSim emits realistic deterministic waveforms for local demos without
 // relying on external internet connectivity.
 func checkSim(_ context.Context, env PluginEnv, args []string) (int, string) {
-	fs := flag.NewFlagSet("check_sim", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCheckFlagSet("check_sim")
 	mode := fs.String("mode", "wave", "ok|warn|crit|flaky|wave")
 	metric := fs.String("metric", "latency", "perfdata metric name")
 	base := fs.Float64("base", 25, "baseline value")
@@ -1051,7 +1125,7 @@ func checkSim(_ context.Context, env PluginEnv, args []string) (int, string) {
 	phase := fs.Float64("phase", 0, "phase offset in radians")
 	msg := fs.String("msg", "", "custom status message prefix")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_sim args: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_sim args: %v", err)
 	}
 
 	nowUnix := env.clockOrReal().Now().Unix()
@@ -1063,43 +1137,41 @@ func checkSim(_ context.Context, env PluginEnv, args []string) (int, string) {
 	}
 
 	code := 0
-	statusWord := "OK"
 	switch strings.ToLower(*mode) {
 	case "ok":
-		code, statusWord = 0, "OK"
+		code = 0
 	case "warn":
-		code, statusWord = 1, "WARNING"
+		code = 1
 		if val < *warn {
 			val = *warn + math.Abs(*amp)*0.25 + 1
 		}
 	case "crit":
-		code, statusWord = 2, "CRITICAL"
+		code = 2
 		if val < *crit {
 			val = *crit + math.Abs(*amp)*0.35 + 1
 		}
 	case "flaky":
 		if int(nowUnix/12)%2 == 0 {
-			code, statusWord = 2, "CRITICAL"
+			code = 2
 			val = *crit + math.Abs(*amp)*0.4
-		} else {
-			code, statusWord = 0, "OK"
 		}
 	case "wave":
 		if *crit > 0 && val >= *crit {
-			code, statusWord = 2, "CRITICAL"
+			code = 2
 		} else if *warn > 0 && val >= *warn {
-			code, statusWord = 1, "WARNING"
+			code = 1
 		}
 	default:
-		return 3, fmt.Sprintf("UNKNOWN - unsupported check_sim mode %q", *mode)
+		return probeResultf(3, "", "UNKNOWN - unsupported check_sim mode %q", *mode)
 	}
 
+	statusWord := severityWord(code)
 	prefix := *msg
 	if prefix == "" {
 		prefix = fmt.Sprintf("%s %s", strings.ToUpper(*metric), statusWord)
 	} else {
 		prefix = fmt.Sprintf("%s %s", prefix, statusWord)
 	}
-	return code, fmt.Sprintf("%s - %s=%.2f%s | %s=%.2f%s;%.2f;%.2f;0;",
-		prefix, *metric, val, *uom, *metric, val, *uom, *warn, *crit)
+	perf := fmt.Sprintf("%s=%.2f%s;%.2f;%.2f;0;", *metric, val, *uom, *warn, *crit)
+	return probeResultf(code, perf, "%s - %s=%.2f%s", prefix, *metric, val, *uom)
 }

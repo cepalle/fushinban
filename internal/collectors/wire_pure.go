@@ -4,11 +4,11 @@ package collectors
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/xml"
 	"fmt"
-	"strconv"
 	"strings"
+
+	"github.com/cepalle/fushinban/internal/wire/ber"
 )
 
 const (
@@ -18,72 +18,24 @@ const (
 	ldapPagedResultsOID = "1.2.840.113556.1.4.319" // RFC 2696
 )
 
-// ---------- ASN.1 BER Wire Primitives ----------
-
-func berEncodeLen(n int) []byte {
-	if n < 0x80 {
-		return []byte{byte(n)}
-	}
-	var buf []byte
-	for v := n; v > 0; v >>= 8 {
-		buf = append([]byte{byte(v & 0xff)}, buf...)
-	}
-	return append([]byte{byte(0x80 | len(buf))}, buf...)
-}
-
-func berWrap(tag byte, payload []byte) []byte {
-	out := []byte{tag}
-	out = append(out, berEncodeLen(len(payload))...)
-	return append(out, payload...)
-}
-
-func berInt(v int) []byte {
-	return berWrap(0x02, []byte{byte(v)})
-}
+// ---------- RFC 4511 / RFC 2696 LDAPv3 Pure Wire Codecs ----------
 
 func berOctet(s string) []byte {
-	return berWrap(0x04, []byte(s))
+	return ber.EncodeTLV(ber.TagOctetString, []byte(s))
 }
-
-func berReadElem(b []byte, pos int) (byte, []byte, int, bool) {
-	if pos < 0 || pos+2 > len(b) {
-		return 0, nil, pos, false
-	}
-	tag := b[pos]
-	l := int(b[pos+1])
-	hdr := 2
-	if l&0x80 != 0 {
-		num := l & 0x7f
-		if num == 0 || num > 4 || pos+2+num > len(b) {
-			return 0, nil, pos, false
-		}
-		l = 0
-		for i := range num {
-			l = (l << 8) | int(b[pos+2+i])
-		}
-		hdr = 2 + num
-	}
-	end := pos + hdr + l
-	if end < pos+hdr || end > len(b) {
-		return 0, nil, pos, false
-	}
-	return tag, b[pos+hdr : end], end, true
-}
-
-// ---------- RFC 4511 / RFC 2696 LDAPv3 Pure Wire Codecs ----------
 
 // parseLDAPMessagePayload decodes the payload inside an outer LDAPMessage
 // SEQUENCE (after the outer tag+length header has been stripped).
 func parseLDAPMessagePayload(msg []byte) (op byte, val, controls []byte, err error) {
-	_, _, p, ok := berReadElem(msg, 0) // message ID
-	if !ok {
+	_, _, rest, dErr := ber.DecodeTLV(msg) // message ID
+	if dErr != nil {
 		return 0, nil, nil, fmt.Errorf("malformed LDAP message")
 	}
-	op, val, p, ok = berReadElem(msg, p)
-	if !ok {
+	op, val, rest, dErr = ber.DecodeTLV(rest)
+	if dErr != nil {
 		return 0, nil, nil, fmt.Errorf("malformed LDAP message")
 	}
-	if tag, c, _, ok := berReadElem(msg, p); ok && tag == 0xa0 {
+	if tag, c, _, cErr := ber.DecodeTLV(rest); cErr == nil && tag == 0xa0 {
 		controls = c
 	}
 	return op, val, controls, nil
@@ -91,47 +43,47 @@ func parseLDAPMessagePayload(msg []byte) (op byte, val, controls []byte, err err
 
 // buildLDAPSimpleBindMessage constructs a BER-encoded LDAPv3 Simple BindRequest packet.
 func buildLDAPSimpleBindMessage(msgID int, bindDN, password string) []byte {
-	bindBody := append(berInt(3), berOctet(bindDN)...)
-	bindBody = append(bindBody, berWrap(0x80, []byte(password))...)
-	return berWrap(0x30, append(berInt(msgID), berWrap(0x60, bindBody)...))
+	bindBody := append(ber.EncodeInt(3), berOctet(bindDN)...)
+	bindBody = append(bindBody, ber.EncodeTLV(0x80, []byte(password))...)
+	return ber.EncodeTLV(ber.TagSequence, append(ber.EncodeInt(int64(msgID)), ber.EncodeTLV(0x60, bindBody)...))
 }
 
 // buildLDAPSearchRequest builds the inner SearchRequest element (tag 0x63) for
 // whole-subtree `(objectClass=*)` searches under baseDN.
 func buildLDAPSearchRequest(baseDN string) []byte {
 	body := berOctet(baseDN)
-	body = append(body, berWrap(0x0a, []byte{2})...)             // scope: wholeSubtree
-	body = append(body, berWrap(0x0a, []byte{0})...)             // derefAliases: never
-	body = append(body, berInt(0)...)                            // sizeLimit: none, pages instead
-	body = append(body, berInt(10)...)                           // timeLimit: 10s
-	body = append(body, berWrap(0x01, []byte{0})...)             // typesOnly: false
-	body = append(body, berWrap(0x87, []byte("objectClass"))...) // present filter (objectClass=*)
-	body = append(body, berWrap(0x30, nil)...)                   // all attributes
-	return berWrap(0x63, body)
+	body = append(body, ber.EncodeTLV(0x0a, []byte{2})...)             // scope: wholeSubtree
+	body = append(body, ber.EncodeTLV(0x0a, []byte{0})...)             // derefAliases: never
+	body = append(body, ber.EncodeInt(0)...)                           // sizeLimit: none, pages instead
+	body = append(body, ber.EncodeInt(10)...)                          // timeLimit: 10s
+	body = append(body, ber.EncodeTLV(0x01, []byte{0})...)             // typesOnly: false
+	body = append(body, ber.EncodeTLV(0x87, []byte("objectClass"))...) // present filter (objectClass=*)
+	body = append(body, ber.EncodeTLV(ber.TagSequence, nil)...)        // all attributes
+	return ber.EncodeTLV(0x63, body)
 }
 
 // buildLDAPPagedSearchMessage wraps searchReq in an LDAPMessage with an
 // RFC 2696 Simple Paged Results control for the given pageSize and cookie.
 func buildLDAPPagedSearchMessage(msgID int, searchReq, cookie []byte, pageSize int) []byte {
-	pageSizeElem := berWrap(0x02, []byte{byte(pageSize >> 8), byte(pageSize & 0xff)})
-	value := berWrap(0x30, append(pageSizeElem, berWrap(0x04, cookie)...))
-	control := berWrap(0x30, append(berOctet(ldapPagedResultsOID), berWrap(0x04, value)...))
-	msg := append(berInt(msgID), searchReq...)
-	msg = append(msg, berWrap(0xa0, control)...)
-	return berWrap(0x30, msg)
+	pageSizeElem := ber.EncodeInt(int64(pageSize))
+	value := ber.EncodeTLV(ber.TagSequence, append(pageSizeElem, ber.EncodeTLV(ber.TagOctetString, cookie)...))
+	control := ber.EncodeTLV(ber.TagSequence, append(berOctet(ldapPagedResultsOID), ber.EncodeTLV(ber.TagOctetString, value)...))
+	msg := append(ber.EncodeInt(int64(msgID)), searchReq...)
+	msg = append(msg, ber.EncodeTLV(0xa0, control)...)
+	return ber.EncodeTLV(ber.TagSequence, msg)
 }
 
 // ldapResult turns the LDAPResult of an answer into an error, unless it is a success.
 func ldapResult(val []byte) error {
-	tag, code, p, ok := berReadElem(val, 0)
-	if !ok || tag != 0x0a || len(code) != 1 {
+	tag, code, rest, err := ber.DecodeTLV(val)
+	if err != nil || tag != 0x0a || len(code) != 1 {
 		return fmt.Errorf("malformed LDAP result")
 	}
 	if code[0] == 0 {
 		return nil
 	}
-	_, _, p, _ = berReadElem(val, p) // matched DN
-	_, diag, _, _ := berReadElem(val, p)
+	_, _, rest, _ = ber.DecodeTLV(rest) // matched DN
+	_, diag, _, _ := ber.DecodeTLV(rest)
 	name := map[byte]string{
 		3: "timeLimitExceeded", 4: "sizeLimitExceeded", 8: "strongerAuthRequired", 10: "referral", 32: "noSuchObject",
 		34: "invalidDNSyntax", 48: "inappropriateAuthentication", 49: "invalidCredentials", 50: "insufficientAccessRights",
@@ -143,32 +95,32 @@ func ldapResult(val []byte) error {
 // ldapPageCookie extracts the RFC 2696 paging cookie from LDAP response controls,
 // returning nil/empty after the final page.
 func ldapPageCookie(controls []byte) []byte {
-	for p := 0; p < len(controls); {
-		_, control, next, ok := berReadElem(controls, p)
-		if !ok {
+	for len(controls) > 0 {
+		_, control, next, err := ber.DecodeTLV(controls)
+		if err != nil {
 			return nil
 		}
-		p = next
-		_, oid, q, ok := berReadElem(control, 0)
-		if !ok || string(oid) != ldapPagedResultsOID {
+		controls = next
+		_, oid, rest, err := ber.DecodeTLV(control)
+		if err != nil || string(oid) != ldapPagedResultsOID {
 			continue
 		}
-		tag, val, q, ok := berReadElem(control, q)
-		if ok && tag == 0x01 { // criticality
-			_, val, _, ok = berReadElem(control, q)
+		tag, val, rest, err := ber.DecodeTLV(rest)
+		if err == nil && tag == 0x01 { // criticality
+			_, val, _, err = ber.DecodeTLV(rest)
 		}
-		if !ok {
+		if err != nil {
 			return nil
 		}
-		_, seq, _, ok := berReadElem(val, 0)
-		if !ok {
+		_, seq, _, err := ber.DecodeTLV(val)
+		if err != nil {
 			return nil
 		}
-		_, _, q, ok = berReadElem(seq, 0) // estimated size
-		if !ok {
+		_, _, seqRest, err := ber.DecodeTLV(seq) // estimated size
+		if err != nil {
 			return nil
 		}
-		_, cookie, _, _ := berReadElem(seq, q)
+		_, cookie, _, _ := ber.DecodeTLV(seqRest)
 		return cookie
 	}
 	return nil
@@ -177,33 +129,33 @@ func ldapPageCookie(controls []byte) []byte {
 // ldapEntry decodes an LDAP SearchResultEntry body into a flat attribute map
 // (with "dn" set to the entry distinguished name).
 func ldapEntry(val []byte) (map[string]string, bool) {
-	_, dnBytes, ap, ok := berReadElem(val, 0)
-	if !ok {
+	_, dnBytes, rest, err := ber.DecodeTLV(val)
+	if err != nil {
 		return nil, false
 	}
 	attrs := map[string]string{"dn": string(dnBytes)}
-	_, attrList, _, _ := berReadElem(val, ap)
-	for k := 0; k < len(attrList); {
-		_, pa, kn, okPA := berReadElem(attrList, k)
-		if !okPA {
+	_, attrList, _, _ := ber.DecodeTLV(rest)
+	for len(attrList) > 0 {
+		_, pa, next, errPA := ber.DecodeTLV(attrList)
+		if errPA != nil {
 			break
 		}
-		k = kn
-		_, typeBytes, vp, okT := berReadElem(pa, 0)
-		if !okT {
+		attrList = next
+		_, typeBytes, paRest, errT := ber.DecodeTLV(pa)
+		if errT != nil {
 			continue
 		}
-		_, setBytes, _, okS := berReadElem(pa, vp)
-		if !okS {
+		_, setBytes, _, errS := ber.DecodeTLV(paRest)
+		if errS != nil {
 			continue
 		}
 		var vals []string
-		for sp := 0; sp < len(setBytes); {
-			_, vb, sn, okV := berReadElem(setBytes, sp)
-			if !okV {
+		for len(setBytes) > 0 {
+			_, vb, setNext, errV := ber.DecodeTLV(setBytes)
+			if errV != nil {
 				break
 			}
-			sp = sn
+			setBytes = setNext
 			vals = append(vals, string(vb))
 		}
 		if len(vals) > 0 {
@@ -213,114 +165,37 @@ func ldapEntry(val []byte) (map[string]string, bool) {
 	return attrs, true
 }
 
-// ---------- SNMPv2c Pure Wire Codecs ----------
+// ---------- SNMPv2c Pure Wire Helpers (backed by internal/wire/ber) ----------
 
-func encodeOID(oid string) ([]byte, error) {
-	parts := strings.Split(strings.TrimPrefix(oid, "."), ".")
-	if len(parts) < 2 {
-		return nil, fmt.Errorf("invalid OID %q", oid)
-	}
-	first, err := strconv.Atoi(parts[0])
+// validateSNMPv2StringResponse decodes pkt as an SNMPv2c GetResponse and verifies
+// version, community, and request-id. When matched is false, pkt is malformed or
+// belongs to another exchange and should be ignored. When matched is true and
+// err != nil, the agent returned a non-zero SNMP error-status for this request.
+func validateSNMPv2StringResponse(pkt []byte, wantCommunity string, wantReqID int32) (vals map[string]string, matched bool, err error) {
+	resp, err := ber.DecodeSNMPResponse(pkt)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	second, err := strconv.Atoi(parts[1])
-	if err != nil {
-		return nil, err
+	if resp.Version != ber.SNMPVersion2c {
+		return nil, false, fmt.Errorf("unexpected SNMP version %d", resp.Version)
 	}
-	if first < 0 || second < 0 {
-		return nil, fmt.Errorf("invalid negative OID arc in %q", oid)
+	if resp.Community != wantCommunity {
+		return nil, false, fmt.Errorf("SNMPv2c community mismatch")
 	}
-	out := []byte{byte(first*40 + second)}
-	for _, p := range parts[2:] {
-		v, err := strconv.Atoi(p)
-		if err != nil {
-			return nil, err
+	if resp.RequestID != int64(wantReqID) {
+		return nil, false, fmt.Errorf("SNMPv2c request-id mismatch (got %d, want %d)", resp.RequestID, wantReqID)
+	}
+	if resp.ErrorStatus != 0 {
+		return nil, true, fmt.Errorf("SNMPv2c error-status %d (index %d)", resp.ErrorStatus, resp.ErrorIndex)
+	}
+	vals = make(map[string]string, len(resp.VarBinds))
+	for _, vb := range resp.VarBinds {
+		if vb.Value.Missing || vb.Value.TypeName != "OCTET STRING" {
+			continue
 		}
-		if v < 0 {
-			return nil, fmt.Errorf("invalid negative OID arc in %q", oid)
-		}
-		if v < 128 {
-			out = append(out, byte(v))
-		} else {
-			var enc []byte
-			enc = append(enc, byte(v&0x7f))
-			for v >>= 7; v > 0; v >>= 7 {
-				enc = append([]byte{byte((v & 0x7f) | 0x80)}, enc...)
-			}
-			out = append(out, enc...)
-		}
+		vals[strings.TrimPrefix(vb.OID, ".")] = vb.Value.StrValue
 	}
-	return berWrap(0x06, out), nil
-}
-
-func buildSNMPv2GetPacket(community, oid string, reqID int32) ([]byte, error) {
-	oidBytes, err := encodeOID(oid)
-	if err != nil {
-		return nil, err
-	}
-	varBind := berWrap(0x30, append(oidBytes, 0x05, 0x00))
-	varBindList := berWrap(0x30, varBind)
-	reqIDBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(reqIDBytes, uint32(reqID))
-	pduBody := berWrap(0x02, reqIDBytes)
-	pduBody = append(pduBody, berInt(0)...)
-	pduBody = append(pduBody, berInt(0)...)
-	pduBody = append(pduBody, varBindList...)
-	pdu := berWrap(0xA0, pduBody)
-
-	msgBody := berInt(1) // SNMPv2c
-	msgBody = append(msgBody, berOctet(community)...)
-	msgBody = append(msgBody, pdu...)
-	return berWrap(0x30, msgBody), nil
-}
-
-func parseSNMPv2FirstString(pkt []byte) (string, bool) {
-	tag, body, _, ok := berReadElem(pkt, 0)
-	if !ok || tag != 0x30 {
-		return "", false
-	}
-	_, _, p1, ok := berReadElem(body, 0) // version
-	if !ok {
-		return "", false
-	}
-	_, _, p2, ok := berReadElem(body, p1) // community
-	if !ok {
-		return "", false
-	}
-	pduTag, pduBody, _, ok := berReadElem(body, p2)
-	if !ok || pduTag != 0xA2 {
-		return "", false
-	}
-	_, _, q1, ok := berReadElem(pduBody, 0) // reqID
-	if !ok {
-		return "", false
-	}
-	_, errStatus, q2, ok := berReadElem(pduBody, q1)
-	if !ok || (len(errStatus) > 0 && errStatus[0] != 0) {
-		return "", false
-	}
-	_, _, q3, ok := berReadElem(pduBody, q2) // errIndex
-	if !ok {
-		return "", false
-	}
-	_, vbList, _, ok := berReadElem(pduBody, q3)
-	if !ok {
-		return "", false
-	}
-	_, firstVB, _, ok := berReadElem(vbList, 0)
-	if !ok {
-		return "", false
-	}
-	_, _, vp, ok := berReadElem(firstVB, 0) // OID
-	if !ok {
-		return "", false
-	}
-	valTag, valBytes, _, ok := berReadElem(firstVB, vp)
-	if !ok || valTag != 0x04 {
-		return "", false
-	}
-	return string(valBytes), true
+	return vals, true, nil
 }
 
 // ---------- WinRM WS-Man SOAP Pure Builder & XML Parser ----------

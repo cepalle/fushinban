@@ -6,42 +6,23 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/cepalle/fushinban/internal/wire/ber"
 )
 
-func TestBEREncodeDecodeRoundTrip(t *testing.T) {
-	for _, size := range []int{0, 1, 127, 128, 255, 256, 4096} {
-		payload := bytes.Repeat([]byte("A"), size)
-		wrapped := berWrap(0x04, payload)
-		tag, got, next, ok := berReadElem(wrapped, 0)
-		if !ok || tag != 0x04 || !bytes.Equal(got, payload) || next != len(wrapped) {
-			t.Fatalf("size=%d: ok=%v tag=0x%x len=%d next=%d wantLen=%d", size, ok, tag, len(got), next, len(wrapped))
-		}
-	}
-
-	// Malformed inputs must fail cleanly without panicking.
-	for _, bad := range [][]byte{
-		nil,
-		{0x04},
-		{0x04, 0x05, 0x01},       // truncated short length
-		{0x04, 0x80},             // indefinite length rejected
-		{0x04, 0x85, 1, 2, 3, 4}, // >4 length bytes rejected
-		{0x04, 0x82, 0x01},       // truncated length octets
-	} {
-		if _, _, _, ok := berReadElem(bad, 0); ok {
-			t.Errorf("expected berReadElem(%x) to fail", bad)
-		}
-	}
-	if _, _, _, ok := berReadElem([]byte{0x04, 0x00}, -1); ok {
-		t.Error("expected negative pos to fail")
-	}
-}
-
 func TestLDAPWireCodecs(t *testing.T) {
-	// Bind message round-trip.
-	bindMsg := buildLDAPSimpleBindMessage(1, "cn=admin,dc=example", "s3cret")
-	tag, body, _, ok := berReadElem(bindMsg, 0)
-	if !ok || tag != 0x30 {
-		t.Fatalf("invalid bind outer sequence")
+	// Bind message round-trip (including msgID >= 128 to exercise multi-byte BER integers).
+	bindMsg := buildLDAPSimpleBindMessage(200, "cn=admin,dc=example", "s3cret")
+	tag, body, _, err := ber.DecodeTLV(bindMsg)
+	if err != nil || tag != ber.TagSequence {
+		t.Fatalf("invalid bind outer sequence: tag=0x%x err=%v", tag, err)
+	}
+	idBytes, _, err := ber.ExpectTLV(body, ber.TagInteger, "msg-id")
+	if err != nil {
+		t.Fatalf("bind msg-id: %v", err)
+	}
+	if gotID, err := ber.DecodeInt(idBytes); err != nil || gotID != 200 {
+		t.Fatalf("bind msg-id = %d err=%v, want 200", gotID, err)
 	}
 	op, val, controls, err := parseLDAPMessagePayload(body)
 	if err != nil || op != 0x60 || len(controls) != 0 {
@@ -54,9 +35,9 @@ func TestLDAPWireCodecs(t *testing.T) {
 	// Paged search request + cookie round-trip.
 	searchReq := buildLDAPSearchRequest("dc=example,dc=com")
 	pagedMsg := buildLDAPPagedSearchMessage(2, searchReq, []byte("page-tok-1"), ldapPageSize)
-	_, pBody, _, ok := berReadElem(pagedMsg, 0)
-	if !ok {
-		t.Fatal("invalid paged search outer sequence")
+	_, pBody, _, err := ber.DecodeTLV(pagedMsg)
+	if err != nil {
+		t.Fatalf("invalid paged search outer sequence: %v", err)
 	}
 	op, _, ctrls, err := parseLDAPMessagePayload(pBody)
 	if err != nil || op != 0x63 {
@@ -67,10 +48,10 @@ func TestLDAPWireCodecs(t *testing.T) {
 	}
 
 	// ldapResult success vs error vs malformed.
-	if err := ldapResult(append(berWrap(0x0a, []byte{0}), append(berOctet(""), berOctet("")...)...)); err != nil {
+	if err := ldapResult(append(ber.EncodeTLV(0x0a, []byte{0}), append(berOctet(""), berOctet("")...)...)); err != nil {
 		t.Fatalf("expected nil on code 0, got %v", err)
 	}
-	if err := ldapResult(append(berWrap(0x0a, []byte{49}), append(berOctet(""), berOctet("bad pw")...)...)); err == nil || !strings.Contains(err.Error(), "invalidCredentials") {
+	if err := ldapResult(append(ber.EncodeTLV(0x0a, []byte{49}), append(berOctet(""), berOctet("bad pw")...)...)); err == nil || !strings.Contains(err.Error(), "invalidCredentials") {
 		t.Fatalf("expected invalidCredentials error, got %v", err)
 	}
 	if err := ldapResult([]byte{0x04, 0x00}); err == nil {
@@ -78,8 +59,8 @@ func TestLDAPWireCodecs(t *testing.T) {
 	}
 
 	// ldapEntry with multi-valued attribute.
-	attr := berWrap(0x30, append(berOctet("objectClass"), berWrap(0x31, append(berOctet("top"), berOctet("computer")...))...))
-	entryVal := append(berOctet("cn=box1,dc=example"), berWrap(0x30, attr)...)
+	attr := ber.EncodeTLV(ber.TagSequence, append(berOctet("objectClass"), ber.EncodeTLV(0x31, append(berOctet("top"), berOctet("computer")...))...))
+	entryVal := append(berOctet("cn=box1,dc=example"), ber.EncodeTLV(ber.TagSequence, attr)...)
 	attrs, ok := ldapEntry(entryVal)
 	if !ok || attrs["dn"] != "cn=box1,dc=example" || attrs["objectClass"] != "top,computer" {
 		t.Fatalf("ldapEntry = %+v ok=%v", attrs, ok)
@@ -87,43 +68,34 @@ func TestLDAPWireCodecs(t *testing.T) {
 }
 
 func TestSNMPv2WireCodecs(t *testing.T) {
-	// OID encoding including multi-byte sub-identifier (>127).
-	oidBytes, err := encodeOID("1.3.6.1.4.1.8072.1.3.2")
-	if err != nil || len(oidBytes) == 0 || oidBytes[0] != 0x06 {
-		t.Fatalf("encodeOID failed: %x err=%v", oidBytes, err)
-	}
-	for _, bad := range []string{"1", "a.b", "1.3.-5", ""} {
-		if _, err := encodeOID(bad); err == nil {
-			t.Errorf("encodeOID(%q) expected error", bad)
-		}
-	}
-
-	pkt, err := buildSNMPv2GetPacket("public", "1.3.6.1.2.1.1.1.0", 42)
-	if err != nil || len(pkt) == 0 || pkt[0] != 0x30 {
-		t.Fatalf("buildSNMPv2GetPacket failed: err=%v", err)
-	}
-
-	// Build a valid GetResponse and verify parseSNMPv2FirstString.
-	makeResp := func(errStatus byte, valElem []byte) []byte {
-		oidB, _ := encodeOID("1.3.6.1.2.1.1.1.0")
-		vb := berWrap(0x30, append(oidB, valElem...))
-		vbList := berWrap(0x30, vb)
-		pduBody := append(berInt(42), berWrap(0x02, []byte{errStatus})...)
-		pduBody = append(pduBody, berInt(0)...)
+	makeResp := func(community string, reqID int32, errStatus int64, valElem []byte) []byte {
+		oidB, _ := ber.EncodeOID("1.3.6.1.2.1.1.1.0")
+		vb := ber.EncodeTLV(ber.TagSequence, append(oidB, valElem...))
+		vbList := ber.EncodeTLV(ber.TagSequence, vb)
+		pduBody := append(ber.EncodeInt(int64(reqID)), ber.EncodeInt(errStatus)...)
+		pduBody = append(pduBody, ber.EncodeInt(0)...)
 		pduBody = append(pduBody, vbList...)
-		msgBody := append(berInt(1), berOctet("public")...)
-		msgBody = append(msgBody, berWrap(0xA2, pduBody)...)
-		return berWrap(0x30, msgBody)
+		msgBody := append(ber.EncodeInt(ber.SNMPVersion2c), berOctet(community)...)
+		msgBody = append(msgBody, ber.EncodeTLV(ber.PDUGetResponse, pduBody)...)
+		return ber.EncodeTLV(ber.TagSequence, msgBody)
 	}
 
-	if got, ok := parseSNMPv2FirstString(makeResp(0, berOctet("Linux host 6.8"))); !ok || got != "Linux host 6.8" {
-		t.Fatalf("parseSNMPv2FirstString = %q, %v", got, ok)
+	vals, matched, err := validateSNMPv2StringResponse(makeResp("public", 12345, 0, berOctet("Linux host 6.8")), "public", 12345)
+	if err != nil || !matched || vals["1.3.6.1.2.1.1.1.0"] != "Linux host 6.8" {
+		t.Fatalf("validateSNMPv2StringResponse = %+v matched=%v err=%v", vals, matched, err)
 	}
-	if _, ok := parseSNMPv2FirstString(makeResp(2, berOctet("err"))); ok {
-		t.Fatal("expected non-zero error status to fail")
+	if _, matched, err := validateSNMPv2StringResponse(makeResp("wrong", 12345, 0, berOctet("Linux")), "public", 12345); matched || err == nil {
+		t.Fatalf("expected community mismatch to be unmatched error, got matched=%v err=%v", matched, err)
 	}
-	if _, ok := parseSNMPv2FirstString(makeResp(0, berInt(5))); ok {
-		t.Fatal("expected non-octet value to fail")
+	if _, matched, err := validateSNMPv2StringResponse(makeResp("public", 99999, 0, berOctet("Linux")), "public", 12345); matched || err == nil {
+		t.Fatalf("expected request-id mismatch to be unmatched error, got matched=%v err=%v", matched, err)
+	}
+	if _, matched, err := validateSNMPv2StringResponse(makeResp("public", 12345, 2, berOctet("err")), "public", 12345); !matched || err == nil {
+		t.Fatalf("expected non-zero error-status to be matched error, got matched=%v err=%v", matched, err)
+	}
+	vals, matched, err = validateSNMPv2StringResponse(makeResp("public", 12345, 0, ber.EncodeInt(5)), "public", 12345)
+	if err != nil || !matched || len(vals) != 0 {
+		t.Fatalf("expected non-octet value to be skipped, got vals=%+v matched=%v err=%v", vals, matched, err)
 	}
 }
 
@@ -145,21 +117,12 @@ func TestWinRMWQLWireCodecs(t *testing.T) {
 	}
 }
 
-func FuzzBerReadElem(f *testing.F) {
-	f.Add(berWrap(0x30, berOctet("hello")))
-	f.Add([]byte{0x04, 0x81, 0x02, 0xaa, 0xbb})
-	f.Add([]byte{0x30, 0x84, 0xff, 0xff, 0xff, 0xff})
-	f.Fuzz(func(t *testing.T, data []byte) {
-		_, _, _, _ = berReadElem(data, 0)
-	})
-}
-
-func FuzzParseSNMPv2FirstString(f *testing.F) {
-	pkt, _ := buildSNMPv2GetPacket("public", "1.3.6.1.2.1.1.1.0", 1)
+func FuzzValidateSNMPv2StringResponse(f *testing.F) {
+	pkt, _ := ber.EncodeSNMPGetRequestMulti(ber.SNMPVersion2c, "public", 1, []string{"1.3.6.1.2.1.1.1.0"})
 	f.Add(pkt)
 	f.Add([]byte{0x30, 0x00})
 	f.Fuzz(func(t *testing.T, data []byte) {
-		_, _ = parseSNMPv2FirstString(data)
+		_, _, _ = validateSNMPv2StringResponse(data, "public", 1)
 	})
 }
 

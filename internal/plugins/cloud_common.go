@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -29,6 +30,32 @@ import (
 	"github.com/cepalle/fushinban/internal/netguard"
 	"github.com/cepalle/fushinban/internal/perfdata"
 )
+
+func newCheckFlagSet(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return fs
+}
+
+type headerKV struct {
+	key   string
+	value string
+}
+
+func parseHeaderFlags(raw []string) ([]headerKV, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]headerKV, 0, len(raw))
+	for _, h := range raw {
+		k, v, ok := strings.Cut(h, ":")
+		if !ok || strings.TrimSpace(k) == "" {
+			return nil, errors.New("invalid --header format (expected Key: Value)")
+		}
+		out = append(out, headerKV{key: strings.TrimSpace(k), value: strings.TrimSpace(v)})
+	}
+	return out, nil
+}
 
 const (
 	maxOAuthCacheEntries     = 128
@@ -50,6 +77,7 @@ type cloudPluginCache struct {
 	ovhClocks      *ovhClockCache
 	tokenSF        singleflight.Group
 	ovhClockSF     singleflight.Group
+	vmwareSF       singleflight.Group
 }
 
 func newCloudPluginCache() *cloudPluginCache {
@@ -122,9 +150,10 @@ func (c *ovhClockCache) set(baseURL string, delta int64, expiresAt time.Time) {
 	c.clocks.Put(baseURL, ovhClock{delta, expiresAt})
 }
 
-func singleflightString(ctx context.Context, sf *singleflight.Group, key string, fn func(context.Context) (string, error)) (string, error) {
+func singleflightDo[T any](ctx context.Context, sf *singleflight.Group, key string, fn func(context.Context) (T, error)) (T, error) {
+	var zero T
 	if err := ctx.Err(); err != nil {
-		return "", &cloudTransportError{err: err}
+		return zero, &cloudTransportError{err: err}
 	}
 	ch := sf.DoChan(key, func() (any, error) {
 		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cloudTokenRefreshTimeout)
@@ -134,12 +163,78 @@ func singleflightString(ctx context.Context, sf *singleflight.Group, key string,
 	select {
 	case res := <-ch:
 		if res.Err != nil {
-			return "", res.Err
+			return zero, res.Err
 		}
-		return res.Val.(string), nil
+		return res.Val.(T), nil
 	case <-ctx.Done():
-		return "", &cloudTransportError{err: ctx.Err()}
+		return zero, &cloudTransportError{err: ctx.Err()}
 	}
+}
+
+// exchangeOAuthToken fetches and caches an OAuth2 bearer token using singleflight
+// deduplication so concurrent cold checks share one token-endpoint round-trip.
+func exchangeOAuthToken(
+	ctx context.Context,
+	env PluginEnv,
+	insecure bool,
+	tokCache *oauthTokenCache,
+	sf *singleflight.Group,
+	cacheKey string,
+	tokURL string,
+	buildForm func(now time.Time) (url.Values, error),
+) (string, error) {
+	now := env.clockOrReal().Now().UTC()
+	if cached, ok := tokCache.get(cacheKey, now); ok {
+		return cached, nil
+	}
+	sfKey := cacheKey + ":" + strconv.FormatBool(insecure)
+	return singleflightDo(ctx, sf, sfKey, func(sfCtx context.Context) (string, error) {
+		reqNow := env.clockOrReal().Now().UTC()
+		if cached, ok := tokCache.get(cacheKey, reqNow); ok {
+			return cached, nil
+		}
+		formVals, formErr := buildForm(reqNow)
+		if formErr != nil {
+			return "", formErr
+		}
+		code, _, body, _, reqErr := doCloudRequest(sfCtx, env, insecure, http.MethodPost, tokURL, map[string]string{
+			"Content-Type": "application/x-www-form-urlencoded",
+			"Accept":       "application/json",
+		}, []byte(formVals.Encode()))
+		if reqErr != nil {
+			return "", fmt.Errorf("token exchange: %w", reqErr)
+		}
+		if code != http.StatusOK {
+			return "", fmt.Errorf("token endpoint HTTP %d: %s", code, shortHTTPBodyMsg(body))
+		}
+		var tokResp struct {
+			AccessToken string `json:"access_token"`
+			ExpiresIn   int64  `json:"expires_in"`
+		}
+		if uErr := json.Unmarshal(body, &tokResp); uErr != nil || tokResp.AccessToken == "" {
+			return "", fmt.Errorf("token response missing access_token")
+		}
+		if tokResp.ExpiresIn <= 0 {
+			tokResp.ExpiresIn = 3600
+		}
+		tokCache.set(cacheKey, tokResp.AccessToken, reqNow.Add(time.Duration(tokResp.ExpiresIn)*time.Second), reqNow)
+		return tokResp.AccessToken, nil
+	})
+}
+
+// checkCustomEndpointCredGuard prevents ambient OS environment credentials from
+// being sent to a non-default custom endpoint or auth URL.
+func checkCustomEndpointCredGuard(checkName string, fromEnv, isCustomEndpoint bool, flagDesc string) error {
+	if !fromEnv || !isCustomEndpoint {
+		return nil
+	}
+	if flagDesc == "" {
+		flagDesc = "--endpoint"
+	}
+	if checkName != "" {
+		return fmt.Errorf("%s refuses custom %s when using ambient environment credentials", checkName, flagDesc)
+	}
+	return fmt.Errorf("custom %s forbidden when using ambient environment credentials", flagDesc)
 }
 
 type multiStringFlag []string

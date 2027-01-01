@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/cepalle/fushinban/internal/wire/ber"
 )
 
 const (
@@ -202,15 +204,15 @@ func quotedFields(line string) ([]string, error) {
 // Decode reads a packet. answer is what to send back once the trap is taken into account, nil when
 // the sender expects nothing.
 func (d *TrapDecoder) Decode(packet []byte, source netip.Addr) (trap *Trap, answer []byte, err error) {
-	body, _, err := expectTLV(packet, asn1Sequence, "outer SEQUENCE")
+	body, _, err := ber.ExpectTLV(packet, ber.TagSequence, "outer SEQUENCE")
 	if err != nil {
 		return nil, nil, err
 	}
-	raw, rest, err := expectTLV(body, asn1Integer, "SNMP version")
+	raw, rest, err := ber.ExpectTLV(body, ber.TagInteger, "SNMP version")
 	if err != nil {
 		return nil, nil, err
 	}
-	version, err := decodeBERInt(raw)
+	version, err := ber.DecodeInt(raw)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -226,14 +228,14 @@ func (d *TrapDecoder) Decode(packet []byte, source netip.Addr) (trap *Trap, answ
 }
 
 func (d *TrapDecoder) decodeCommunity(version int64, rest []byte, source netip.Addr) (*Trap, []byte, error) {
-	community, rest, err := expectTLV(rest, asn1OctetString, "SNMP community")
+	community, rest, err := ber.ExpectTLV(rest, ber.TagOctetString, "SNMP community")
 	if err != nil {
 		return nil, nil, err
 	}
 	if !d.acceptsCommunity(community) {
 		return nil, nil, fmt.Errorf("%w: unknown community", ErrTrapRefused)
 	}
-	tag, pdu, _, err := decodeBERTLV(rest)
+	tag, pdu, _, err := ber.DecodeTLV(rest)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -259,10 +261,10 @@ func (d *TrapDecoder) decodeCommunity(version int64, rest []byte, source netip.A
 			return trap, nil, nil
 		}
 		// The answer to an inform request is the same message, as a response.
-		answer := encodeBERInt(version)
-		answer = append(answer, encodeBERTLV(asn1OctetString, community)...)
-		answer = append(answer, encodeBERTLV(snmpPDUGetResponse, pdu)...)
-		return trap, encodeBERTLV(asn1Sequence, answer), nil
+		answer := ber.EncodeInt(version)
+		answer = append(answer, ber.EncodeTLV(ber.TagOctetString, community)...)
+		answer = append(answer, ber.EncodeTLV(ber.PDUGetResponse, pdu)...)
+		return trap, ber.EncodeTLV(ber.TagSequence, answer), nil
 	default:
 		return nil, nil, fmt.Errorf("unexpected SNMP message 0x%02x: not a trap", tag)
 	}
@@ -278,28 +280,28 @@ func (d *TrapDecoder) acceptsCommunity(community []byte) bool {
 
 // decodeTrapV1 gives a trap of version 1 the form of version 2 (RFC 3584, section 3.1).
 func decodeTrapV1(pdu []byte) (*Trap, error) {
-	raw, rest, err := expectTLV(pdu, asn1ObjectID, "enterprise")
+	raw, rest, err := ber.ExpectTLV(pdu, ber.TagObjectID, "enterprise")
 	if err != nil {
 		return nil, err
 	}
-	enterprise, err := decodeBEROID(raw)
+	enterprise, err := ber.DecodeOID(raw)
 	if err != nil {
 		return nil, err
 	}
-	address, rest, err := expectTLV(rest, asn1IPAddress, "agent-addr")
+	address, rest, err := ber.ExpectTLV(rest, ber.TagIPAddress, "agent-addr")
 	if err != nil {
 		return nil, err
 	}
 	var numbers [2]int64
 	for i, name := range []string{"generic-trap", "specific-trap"} {
-		if raw, rest, err = expectTLV(rest, asn1Integer, name); err != nil {
+		if raw, rest, err = ber.ExpectTLV(rest, ber.TagInteger, name); err != nil {
 			return nil, err
 		}
-		if numbers[i], err = decodeBERInt(raw); err != nil {
+		if numbers[i], err = ber.DecodeInt(raw); err != nil {
 			return nil, err
 		}
 	}
-	if _, rest, err = expectTLV(rest, asn1TimeTicks, "time-stamp"); err != nil {
+	if _, rest, err = ber.ExpectTLV(rest, ber.TagTimeTicks, "time-stamp"); err != nil {
 		return nil, err
 	}
 	trap := &Trap{Version: 1}
@@ -326,7 +328,7 @@ func decodeTrapPDU(pdu []byte) ([]snmpVarBind, error) {
 	rest := pdu
 	var err error
 	for _, name := range []string{"request-id", "error-status", "error-index"} {
-		if _, rest, err = expectTLV(rest, asn1Integer, name); err != nil {
+		if _, rest, err = ber.ExpectTLV(rest, ber.TagInteger, name); err != nil {
 			return nil, err
 		}
 	}
@@ -334,38 +336,11 @@ func decodeTrapPDU(pdu []byte) ([]snmpVarBind, error) {
 }
 
 func decodeVarBinds(data []byte) ([]snmpVarBind, error) {
-	list, _, err := expectTLV(data, asn1Sequence, "varbind list")
+	list, _, err := ber.ExpectTLV(data, ber.TagSequence, "varbind list")
 	if err != nil {
 		return nil, err
 	}
-	var out []snmpVarBind
-	for len(list) > 0 {
-		if len(out) >= snmpMaxVarBinds {
-			return nil, fmt.Errorf("more than %d variables", snmpMaxVarBinds)
-		}
-		var entry []byte
-		if entry, list, err = expectTLV(list, asn1Sequence, "varbind"); err != nil {
-			return nil, err
-		}
-		raw, rest, err := expectTLV(entry, asn1ObjectID, "varbind OID")
-		if err != nil {
-			return nil, err
-		}
-		oid, err := decodeBEROID(raw)
-		if err != nil {
-			return nil, err
-		}
-		tag, value, _, err := decodeBERTLV(rest)
-		if err != nil {
-			return nil, err
-		}
-		decoded, err := decodeSNMPValue(tag, value)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, snmpVarBind{OID: oid, Value: decoded})
-	}
-	return out, nil
+	return ber.DecodeVarBindList(list, snmpMaxVarBinds)
 }
 
 // trapOf separates what a trap is from the values it carries.
@@ -441,17 +416,17 @@ func (d *TrapDecoder) decodeV3(packet []byte, source netip.Addr) (*Trap, error) 
 
 // readUSM reads who sent a message, before anything can be verified.
 func readUSM(packet []byte) (snmpUSMParams, error) {
-	rest, _, err := expectTLV(packet, asn1Sequence, "outer SEQUENCE")
+	rest, _, err := ber.ExpectTLV(packet, ber.TagSequence, "outer SEQUENCE")
 	if err != nil {
 		return snmpUSMParams{}, err
 	}
-	if _, rest, err = expectTLV(rest, asn1Integer, "msgVersion"); err != nil {
+	if _, rest, err = ber.ExpectTLV(rest, ber.TagInteger, "msgVersion"); err != nil {
 		return snmpUSMParams{}, err
 	}
-	if _, rest, err = expectTLV(rest, asn1Sequence, "msgGlobalData"); err != nil {
+	if _, rest, err = ber.ExpectTLV(rest, ber.TagSequence, "msgGlobalData"); err != nil {
 		return snmpUSMParams{}, err
 	}
-	raw, _, err := expectTLV(rest, asn1OctetString, "msgSecurityParameters")
+	raw, _, err := ber.ExpectTLV(rest, ber.TagOctetString, "msgSecurityParameters")
 	if err != nil {
 		return snmpUSMParams{}, err
 	}

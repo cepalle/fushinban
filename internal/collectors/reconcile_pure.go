@@ -17,7 +17,6 @@ import (
 	"github.com/cepalle/fushinban/internal/config"
 	"github.com/cepalle/fushinban/internal/discovery"
 	"github.com/cepalle/fushinban/internal/domain"
-	"github.com/cepalle/fushinban/internal/rpc"
 	"github.com/cepalle/fushinban/internal/store"
 )
 
@@ -448,7 +447,7 @@ func sameChanges(a, b []store.ConfigDraftChange) bool {
 // expectedSHA makes the Arbiter refuse a change when the file is no longer the one the run has read.
 func expectedSHA(content string, exists bool) string {
 	if !exists {
-		return rpc.NoFileSHA256
+		return domain.NoFileSHA256
 	}
 	sum := sha256.Sum256([]byte(content))
 	return hex.EncodeToString(sum[:])

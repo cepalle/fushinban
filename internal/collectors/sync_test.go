@@ -5,17 +5,19 @@ package collectors
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"maps"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cepalle/fushinban/internal/config"
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/netguard"
-	"github.com/cepalle/fushinban/internal/rpc"
 	"github.com/cepalle/fushinban/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/wire/ber"
 )
 
 type fixedAssets []CollectedAsset
@@ -109,7 +111,7 @@ func TestSaveDraft_OneOpenDraftPerSource(t *testing.T) {
 	a, b, c := CollectedAsset{HostName: "a"}, CollectedAsset{HostName: "b"}, CollectedAsset{HostName: "c"}
 
 	first := run(a)
-	if got := first.Draft.Changes[0].ExpectedSHA256; got != rpc.NoFileSHA256 {
+	if got := first.Draft.Changes[0].ExpectedSHA256; got != domain.NoFileSHA256 {
 		t.Fatalf("expected checksum of a new file = %q", got)
 	}
 	if again := run(a); again.Draft.ID != first.Draft.ID {
@@ -165,18 +167,20 @@ func TestParseCloudInventory_TagsOfEveryProvider(t *testing.T) {
 }
 
 func ldapAnswer(op byte, val []byte, controls ...byte) []byte {
-	msg := append(berInt(1), berWrap(op, val)...)
-	return berWrap(0x30, append(msg, controls...))
+	msg := append(ber.EncodeInt(1), ber.EncodeTLV(op, val)...)
+	return ber.EncodeTLV(ber.TagSequence, append(msg, controls...))
 }
 
 func ldapCode(code byte) []byte {
-	return append(berWrap(0x0a, []byte{code}), append(berOctet(""), berOctet("reason")...)...)
+	return append(ber.EncodeTLV(0x0a, []byte{code}), append(berOctet(""), berOctet("reason")...)...)
 }
 
 func ldapComputer(name string) []byte {
-	attr := func(k, v string) []byte { return berWrap(0x30, append(berOctet(k), berWrap(0x31, berOctet(v))...)) }
+	attr := func(k, v string) []byte {
+		return ber.EncodeTLV(ber.TagSequence, append(berOctet(k), ber.EncodeTLV(0x31, berOctet(v))...))
+	}
 	attrs := append(attr("cn", name), attr("dNSHostName", name+".example.com")...)
-	return ldapAnswer(0x64, append(berOctet("cn="+name), berWrap(0x30, attrs)...))
+	return ldapAnswer(0x64, append(berOctet("cn="+name), ber.EncodeTLV(ber.TagSequence, attrs)...))
 }
 
 // collectLDAP runs the collector against a server that gives answers[i] to the i-th request, in small
@@ -227,8 +231,8 @@ func TestLDAP_ReadsEveryPageAndReportsRefusals(t *testing.T) {
 	for i := range 300 {
 		page1 = append(page1, ldapComputer("pc-"+strings.Repeat("x", i%40)+string(rune('a'+i%26)))...)
 	}
-	cookie := berWrap(0xa0, berWrap(0x30, append(berOctet(ldapPagedResultsOID),
-		berWrap(0x04, berWrap(0x30, append(berInt(0), berOctet("next")...)))...)))
+	cookie := ber.EncodeTLV(0xa0, ber.EncodeTLV(ber.TagSequence, append(berOctet(ldapPagedResultsOID),
+		ber.EncodeTLV(ber.TagOctetString, ber.EncodeTLV(ber.TagSequence, append(ber.EncodeInt(0), berOctet("next")...)))...)))
 	page1 = append(page1, ldapAnswer(0x65, ldapCode(0), cookie...)...)
 	page2 := append(ldapComputer("last"), ldapAnswer(0x65, ldapCode(0))...)
 
@@ -256,4 +260,55 @@ func TestSyncSource_DoesNotChangeItsInput(t *testing.T) {
 	if !maps.Equal(files, before) {
 		t.Fatal("the run changed the files it was given")
 	}
+}
+
+func TestLDAP_ContextCancellationUnblocksRead(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	doneSrv := make(chan struct{})
+	go func() {
+		defer close(doneSrv)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		in := bufio.NewReader(conn)
+		// Read bind request and reply OK, then stall on search without sending anything.
+		if _, _, _, err := ldapReadMessage(in); err != nil {
+			return
+		}
+		_, _ = conn.Write(ldapAnswer(0x61, ldapCode(0)))
+		_, _ = io.Copy(io.Discard, in)
+	}()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+	}()
+
+	src := domain.CollectorSource{
+		Name:    "ad-stall",
+		Address: "ldap://" + ln.Addr().String(),
+		Options: map[string]string{"base_dn": "dc=example"},
+	}
+	reg := NewDefaultRegistry(netguard.Policy{AllowLoopback: true})
+	defer reg.Close()
+
+	start := time.Now()
+	_, err = (&ldapInventoryCollector{reg: reg}).Collect(ctx, src, Credentials{Username: "u", Password: "p"})
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("LDAP Collect took %v to unblock after cancel", elapsed)
+	}
+	_ = ln.Close()
+	<-doneSrv
 }

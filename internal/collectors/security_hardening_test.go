@@ -262,3 +262,71 @@ func TestMatchRulesForAsset_UnifiedWithDiscovery(t *testing.T) {
 		t.Fatalf("unexpected rule output: %+v", matched)
 	}
 }
+
+func TestCollectors_HTTPFetchHardening_AndVMwareSessionCleanup(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. VMware CIS session DELETE is sent on exit even when VM fetch fails.
+	var deletedSession string
+	vmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/rest/com/vmware/cis/session" && r.Method == http.MethodPost:
+			_, _ = w.Write([]byte(`{"value":"cis-sess-42"}`))
+		case r.URL.Path == "/rest/com/vmware/cis/session" && r.Method == http.MethodDelete:
+			deletedSession = r.Header.Get("vmware-api-session-id")
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/rest/vcenter/vm":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("vcenter maintenance"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer vmSrv.Close()
+
+	reg := &Registry{HTTPClient: vmSrv.Client()}
+	vmCol, _ := reg.For("vmware")
+	_, err := vmCol.Collect(ctx, domain.CollectorSource{Name: "vc", SourceType: "vmware", Address: vmSrv.URL}, Credentials{Username: "u", Password: "p"})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 503") {
+		t.Fatalf("expected HTTP 503 error, got %v", err)
+	}
+	if deletedSession != "cis-sess-42" {
+		t.Fatalf("expected DELETE /rest/com/vmware/cis/session with cis-sess-42, got %q", deletedSession)
+	}
+
+	// 2. Cloud collector sends provider-appropriate auth header (Scaleway -> X-Auth-Token, AWS -> Bearer).
+	var gotAuth, gotXAuth string
+	hdrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotXAuth = r.Header.Get("X-Auth-Token")
+		_, _ = w.Write([]byte(`{"servers":[],"Reservations":[]}`))
+	}))
+	defer hdrSrv.Close()
+
+	hdrReg := &Registry{HTTPClient: hdrSrv.Client()}
+	scwCol, _ := hdrReg.For("scaleway")
+	if _, err := scwCol.Collect(ctx, domain.CollectorSource{Name: "scw", SourceType: "scaleway", Address: hdrSrv.URL}, Credentials{Token: "scw-tok"}); err != nil {
+		t.Fatalf("scaleway collect: %v", err)
+	}
+	if gotXAuth != "scw-tok" || gotAuth != "" {
+		t.Fatalf("scaleway headers: Authorization=%q X-Auth-Token=%q", gotAuth, gotXAuth)
+	}
+
+	awsCol, _ := hdrReg.For("aws")
+	if _, err := awsCol.Collect(ctx, domain.CollectorSource{Name: "aws", SourceType: "aws", Address: hdrSrv.URL}, Credentials{Token: "aws-tok"}); err != nil {
+		t.Fatalf("aws collect: %v", err)
+	}
+	if gotAuth != "Bearer aws-tok" || gotXAuth != "" {
+		t.Fatalf("aws headers: Authorization=%q X-Auth-Token=%q", gotAuth, gotXAuth)
+	}
+
+	// 3. fetchHTTP enforces maxBytes explicitly (returns error instead of silently truncating).
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("x", 1024)))
+	}))
+	defer bigSrv.Close()
+	bigReg := &Registry{HTTPClient: bigSrv.Client()}
+	if _, err := bigReg.fetchHTTP(ctx, domain.CollectorSource{Name: "big"}, bigSrv.URL, Credentials{}, withHTTPLabel("test"), withHTTPMaxBytes(128)); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected explicit size-limit error, got %v", err)
+	}
+}
