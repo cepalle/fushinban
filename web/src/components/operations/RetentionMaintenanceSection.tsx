@@ -4,21 +4,29 @@ import type React from 'react';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Database, ShieldAlert, Trash2 } from 'lucide-react';
-import { api } from '../../api/client';
+import { api, getErrorMessage } from '../../api/client';
+import { queryKeys } from '../../api/queryKeys';
 import { useFallbackRefetchInterval } from '../../api/sse';
-import type { AuthUser, RetentionPruneRequest } from '../../api/types';
+import type { AuthUser } from '../../api/types';
+import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
+import { QueryStateGuard } from '../QueryStateGuard';
+import { ToastBanner, type ToastNotice } from '../ToastBanner';
+import { parseRetentionOverrides } from './retentionOverrides';
 
 export const RetentionMaintenanceSection: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
+  const [dateFormat] = useDateFormat();
   const isAdmin = user.role === 'admin';
   const refetchInterval = useFallbackRefetchInterval(30_000);
 
   const {
     data: retentionStats,
     isLoading: loadingStats,
+    isError: isStatsError,
     error: statsError,
+    refetch: refetchStats,
   } = useQuery({
-    queryKey: ['maintenance-stats'],
+    queryKey: queryKeys.maintenanceStats,
     queryFn: api.maintenanceStats,
     enabled: isAdmin,
     retry: false,
@@ -32,55 +40,33 @@ export const RetentionMaintenanceSection: React.FC<{ user: AuthUser }> = ({ user
   const [notifDays, setNotifDays] = useState('');
   const [auditDays, setAuditDays] = useState('');
   const [pruning, setPruning] = useState(false);
-  const [pruneBanner, setPruneBanner] = useState('');
-  const [pruneError, setPruneError] = useState('');
+  const [notice, setNotice] = useState<ToastNotice | null>(null);
 
   const handleRunPrune = async () => {
     if (!isAdmin) return;
-    setPruneError('');
-    setPruneBanner('');
-    const payload: RetentionPruneRequest = {};
-    const invalidFields: string[] = [];
-    const parseOpt = (raw: string, label: string): number | undefined => {
-      const trimmed = raw.trim();
-      if (!trimmed) return undefined;
-      if (!/^\d+$/.test(trimmed)) {
-        invalidFields.push(label);
-        return undefined;
-      }
-      const n = Number(trimmed);
-      if (!Number.isSafeInteger(n) || n <= 0) {
-        invalidFields.push(label);
-        return undefined;
-      }
-      return n;
-    };
-    const pDays = parseOpt(perfdataDays, 'Perfdata Days');
-    const rDays = parseOpt(rollupDays, 'Hourly Rollup Days');
-    const hDays = parseOpt(historyDays, 'State History Days');
-    const nDays = parseOpt(notifDays, 'Notification Days');
-    const aDays = parseOpt(auditDays, 'Audit Log Days');
-    if (invalidFields.length > 0) {
-      setPruneError(
-        `TTL overrides must be positive whole numbers (invalid: ${invalidFields.join(', ')}).`,
-      );
+    setNotice(null);
+    const parsed = parseRetentionOverrides({
+      perfdataDays,
+      rollupDays,
+      historyDays,
+      notifDays,
+      auditDays,
+    });
+    if (!parsed.ok) {
+      setNotice({ kind: 'error', message: parsed.error });
       return;
     }
-    if (pDays !== undefined) payload.perfdata_days = pDays;
-    if (rDays !== undefined) payload.hourly_rollup_days = rDays;
-    if (hDays !== undefined) payload.history_days = hDays;
-    if (nDays !== undefined) payload.notification_days = nDays;
-    if (aDays !== undefined) payload.audit_days = aDays;
 
     setPruning(true);
     try {
-      const updated = await api.runMaintenancePrune(payload);
-      qc.setQueryData(['maintenance-stats'], updated);
-      setPruneBanner(
-        `Maintenance complete · rolled up ${updated.rolled_up_last_run} hourly bucket(s), pruned ${updated.pruned_last_run} expired row(s).`,
-      );
+      const updated = await api.runMaintenancePrune(parsed.payload);
+      qc.setQueryData(queryKeys.maintenanceStats, updated);
+      setNotice({
+        kind: 'success',
+        message: `Maintenance complete · rolled up ${updated.rolled_up_last_run} hourly bucket(s), pruned ${updated.pruned_last_run} expired row(s).`,
+      });
     } catch (err) {
-      setPruneError(err instanceof Error ? err.message : 'Maintenance prune failed');
+      setNotice({ kind: 'error', message: getErrorMessage(err, 'Maintenance prune failed') });
     } finally {
       setPruning(false);
     }
@@ -157,78 +143,70 @@ export const RetentionMaintenanceSection: React.FC<{ user: AuthUser }> = ({ user
         </div>
       )}
 
-      {pruneBanner && (
-        <div
-          role="status"
-          className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-700 dark:text-emerald-300"
-        >
-          {pruneBanner}
-        </div>
-      )}
+      <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
 
-      {(statsError || pruneError) && (
-        <div
-          role="alert"
-          className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+      {isAdmin && (
+        <QueryStateGuard
+          compact
+          isLoading={loadingStats}
+          isError={isStatsError}
+          error={statsError}
+          hasData={retentionStats !== undefined}
+          loadingLabel="Loading SQL storage retention metrics…"
+          title="Unable to load retention stats"
+          onRetry={() => void refetchStats()}
         >
-          {pruneError ||
-            (statsError instanceof Error ? statsError.message : 'Failed to load retention stats')}
-        </div>
-      )}
-
-      {loadingStats ? (
-        <div className="py-6 text-center text-xs text-slate-400">
-          Loading SQL storage retention metrics…
-        </div>
-      ) : retentionStats ? (
-        <>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-            {[
-              { table: 'perfdata_points', label: 'Raw Perfdata', value: retentionStats.perfdata_rows },
-              { table: 'perfdata_hourly', label: 'Hourly Rollups', value: retentionStats.hourly_rollup_rows },
-              { table: 'state_history', label: 'State History', value: retentionStats.history_rows },
-              { table: 'notifications', label: 'Notifications', value: retentionStats.notification_rows },
-              { table: 'audit_log', label: 'Audit Log', value: retentionStats.audit_rows },
-            ].map((item) => (
-              <div
-                key={item.table}
-                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4"
-              >
-                <div className="font-mono text-[11px] font-semibold text-sky-600 dark:text-sky-400">
-                  {item.table}
-                </div>
-                <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums">
-                  {item.value.toLocaleString()}
-                </div>
-                <div className="mt-0.5 text-[11px] text-slate-500">{item.label}</div>
+          {retentionStats && (
+            <>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                {[
+                  { table: 'perfdata_points', label: 'Raw Perfdata', value: retentionStats.perfdata_rows },
+                  { table: 'perfdata_hourly', label: 'Hourly Rollups', value: retentionStats.hourly_rollup_rows },
+                  { table: 'state_history', label: 'State History', value: retentionStats.history_rows },
+                  { table: 'notifications', label: 'Notifications', value: retentionStats.notification_rows },
+                  { table: 'audit_log', label: 'Audit Log', value: retentionStats.audit_rows },
+                ].map((item) => (
+                  <div
+                    key={item.table}
+                    className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4"
+                  >
+                    <div className="font-mono text-[11px] font-semibold text-sky-600 dark:text-sky-400">
+                      {item.table}
+                    </div>
+                    <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums">
+                      {item.value.toLocaleString()}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500">{item.label}</div>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
 
-          <div className="flex flex-wrap items-center gap-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-300">
-            <span>
-              Last Run:{' '}
-              <strong className="text-slate-900 dark:text-slate-100">
-                {retentionStats.last_run_at
-                  ? new Date(retentionStats.last_run_at).toLocaleString()
-                  : 'Never'}
-              </strong>
-            </span>
-            <span>
-              Rolled Up Last Run:{' '}
-              <strong className="text-sky-600 dark:text-sky-400 tabular-nums">
-                {retentionStats.rolled_up_last_run}
-              </strong>
-            </span>
-            <span>
-              Pruned Last Run:{' '}
-              <strong className="text-emerald-600 dark:text-emerald-400 tabular-nums">
-                {retentionStats.pruned_last_run}
-              </strong>
-            </span>
-          </div>
-        </>
-      ) : null}
+              <div className="flex flex-wrap items-center gap-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-300">
+                <span>
+                  Last Run:{' '}
+                  <strong className="text-slate-900 dark:text-slate-100">
+                    {retentionStats.last_run_at
+                      ? formatNagiosDate(retentionStats.last_run_at, dateFormat)
+                      : 'Never'}
+                  </strong>
+                </span>
+                <span>
+                  Rolled Up Last Run:{' '}
+                  <strong className="text-sky-600 dark:text-sky-400 tabular-nums">
+                    {retentionStats.rolled_up_last_run}
+                  </strong>
+                </span>
+                <span>
+                  Pruned Last Run:{' '}
+                  <strong className="text-emerald-600 dark:text-emerald-400 tabular-nums">
+                    {retentionStats.pruned_last_run}
+                  </strong>
+                </span>
+              </div>
+            </>
+          )}
+        </QueryStateGuard>
+      )}
     </section>
   );
 };

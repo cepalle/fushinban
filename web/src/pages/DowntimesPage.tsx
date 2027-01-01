@@ -4,10 +4,13 @@ import type React from 'react';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Clock, MessageSquare, RefreshCw, Trash2, XCircle } from 'lucide-react';
-import { api } from '../api/client';
+import { api, getErrorMessage } from '../api/client';
+import { queryKeys } from '../api/queryKeys';
 import type { AuthUser } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { DowntimeStatusBadge } from '../components/StateBadge';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 type Tab = 'downtimes' | 'comments' | 'acknowledgements';
@@ -18,32 +21,34 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const canOperate = user.role === 'admin' || user.role === 'operator';
   const [tab, setTab] = useState<Tab>('downtimes');
   const [hostFilter, setHostFilter] = useState('');
+  const debouncedHostFilter = useDebouncedValue(hostFilter.trim(), 250);
   const [activeOnly, setActiveOnly] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
   const downtimesQuery = useQuery({
-    queryKey: ['downtimes', hostFilter, activeOnly],
-    queryFn: () => api.listDowntimes({ host: hostFilter || undefined, active: activeOnly }),
+    queryKey: [...queryKeys.downtimes, debouncedHostFilter, activeOnly],
+    queryFn: () =>
+      api.listDowntimes({ host: debouncedHostFilter || undefined, active: activeOnly }),
     enabled: tab === 'downtimes',
   });
 
   const commentsQuery = useQuery({
-    queryKey: ['comments', hostFilter],
-    queryFn: () => api.listComments({ host: hostFilter || undefined }),
+    queryKey: [...queryKeys.comments, debouncedHostFilter],
+    queryFn: () => api.listComments({ host: debouncedHostFilter || undefined }),
     enabled: tab === 'comments',
   });
 
   const acksQuery = useQuery({
-    queryKey: ['acknowledgements', hostFilter],
-    queryFn: () => api.listAcknowledgements({ host: hostFilter || undefined, active: true }),
+    queryKey: [...queryKeys.acknowledgements, debouncedHostFilter],
+    queryFn: () => api.listAcknowledgements({ host: debouncedHostFilter || undefined, active: true }),
     enabled: tab === 'acknowledgements',
   });
 
   const refresh = () => {
-    void qc.invalidateQueries({ queryKey: ['downtimes'] });
-    void qc.invalidateQueries({ queryKey: ['comments'] });
-    void qc.invalidateQueries({ queryKey: ['acknowledgements'] });
+    void qc.invalidateQueries({ queryKey: queryKeys.downtimes });
+    void qc.invalidateQueries({ queryKey: queryKeys.comments });
+    void qc.invalidateQueries({ queryKey: queryKeys.acknowledgements });
   };
 
   const runAction = async (key: string, label: string, fn: () => Promise<unknown>) => {
@@ -53,7 +58,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       setNotice({ kind: 'success', message: `${label} succeeded.` });
       refresh();
     } catch (err) {
-      setNotice({ kind: 'error', message: err instanceof Error ? err.message : `${label} failed` });
+      setNotice({ kind: 'error', message: getErrorMessage(err, `${label} failed`) });
     } finally {
       setBusyId(null);
     }
@@ -165,7 +170,11 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         {dt.service_desc ? ` / ${dt.service_desc}` : ''}
                       </td>
                       <td className="px-4 py-2.5">
-                        {dt.cancelled ? 'Cancelled' : dt.active ? 'Active' : 'Scheduled'}
+                        <DowntimeStatusBadge
+                          cancelled={dt.cancelled}
+                          active={dt.active}
+                          endTime={dt.end_time}
+                        />
                       </td>
                       <td className="px-4 py-2.5">{dt.author}</td>
                       <td className="px-4 py-2.5 text-slate-500 tabular-nums">

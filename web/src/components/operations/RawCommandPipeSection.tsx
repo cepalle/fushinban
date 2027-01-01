@@ -4,9 +4,10 @@ import type React from 'react';
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Play, Terminal } from 'lucide-react';
-import { api } from '../../api/client';
+import { api, getErrorMessage } from '../../api/client';
 import { invalidateAfterCommand } from '../../api/queryKeys';
 import type { AuthUser } from '../../api/types';
+import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
 
 interface CommandPreset {
   label: string;
@@ -41,6 +42,7 @@ const rawCommandPresets: readonly CommandPreset[] = [
 
 export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
+  const [dateFormat] = useDateFormat();
   const canOperate = user.role === 'admin' || user.role === 'operator';
 
   const [rawCommand, setRawCommand] = useState(
@@ -74,7 +76,7 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
       setRawHistory((prev) => [entry, ...prev].slice(0, 6));
       void invalidateAfterCommand(qc);
     } catch (err) {
-      setRawError(err instanceof Error ? err.message : 'External command rejected');
+      setRawError(getErrorMessage(err, 'External command rejected'));
       setRawResult(null);
     } finally {
       setRawBusy(false);
@@ -168,7 +170,7 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
             </span>
           </div>
           <span className="font-mono text-[11px] text-slate-500 tabular-nums">
-            {new Date(rawResult.at).toLocaleTimeString()}
+            {formatNagiosDate(rawResult.at, dateFormat)}
           </span>
         </div>
       )}

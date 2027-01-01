@@ -1,29 +1,42 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { Check, Clock, Download, RefreshCw, Search } from 'lucide-react';
+import { Download, Search } from 'lucide-react';
 import { api } from '../api/client';
 import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import { serviceStateName, type AuthUser, type ServiceStatus } from '../api/types';
+import { BulkActionBar } from '../components/BulkActionBar';
 import {
   BulkActionModal,
   type BulkAckParams,
   type BulkDowntimeParams,
   type BulkModalKind,
 } from '../components/BulkActionModal';
-import { BusinessImpactBar, ImpactTag, StateBadge, StateTypePill } from '../components/StateBadge';
+import {
+  BusinessImpactBar,
+  ImpactTag,
+  ObjectFlagPills,
+  StateBadge,
+  StateTypePill,
+} from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { useBulkSelection } from '../hooks/useBulkSelection';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
-import { buildServicesCsv, downloadCsvFile, runBounded, type BulkResult } from '../utils/bulkActions';
+import {
+  buildServicesCsv,
+  downloadCsvFile,
+  formatBulkNotice,
+  runBounded,
+} from '../utils/bulkActions';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 const DEFAULT_PAGE_SIZE = 100;
@@ -37,17 +50,6 @@ const SERVICES_FILTER_SCHEMA = {
   bpOnly: { kind: 'boolean', param: 'bp' },
 } as const satisfies UrlFilterSchema;
 
-function formatBulkNotice(action: string, res: BulkResult): ToastNotice {
-  if (res.failed === 0) {
-    return { kind: 'success', message: `${action}: ${res.succeeded} service(s) updated.` };
-  }
-  const sample = res.errors[0] ? ` (${res.errors[0]})` : '';
-  return {
-    kind: 'error',
-    message: `${action}: ${res.succeeded} succeeded, ${res.failed} failed${sample}`,
-  };
-}
-
 export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const [dateFormat] = useDateFormat();
@@ -58,9 +60,6 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const debouncedRealm = useDebouncedValue(filters.realm.trim(), 250);
   const debouncedServicegroup = useDebouncedValue(filters.servicegroup.trim(), 250);
 
-  const [selected, setSelected] = useState<Map<string, { host: string; desc: string }>>(
-    () => new Map(),
-  );
   const [bulkModal, setBulkModal] = useState<BulkModalKind>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
@@ -72,10 +71,6 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     debouncedServicegroup,
     filters.bpOnly,
   ]);
-
-  useEffect(() => {
-    setSelected(new Map());
-  }, [filterResetKey]);
 
   const refetchInterval = useFallbackRefetchInterval(15_000);
 
@@ -149,45 +144,28 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     overscan: 8,
   });
 
-  const allVisibleSelected =
-    services.length > 0 && services.every((s) => selected.has(getServiceKey(s)));
-
-  const toggleSelectAll = () => {
-    if (allVisibleSelected) {
-      setSelected(new Map());
-    } else {
-      const next = new Map<string, { host: string; desc: string }>();
-      for (const s of services) {
-        next.set(getServiceKey(s), { host: s.host_name, desc: s.description });
-      }
-      setSelected(next);
-    }
-  };
-
-  const toggleSelectOne = (s: ServiceStatus) => {
-    const key = getServiceKey(s);
-    setSelected((prev) => {
-      const next = new Map(prev);
-      if (next.has(key)) next.delete(key);
-      else next.set(key, { host: s.host_name, desc: s.description });
-      return next;
-    });
-  };
-
-  const selectedTargets = useMemo(() => Array.from(selected.values()), [selected]);
+  const {
+    selectedItems,
+    selectedCount,
+    allVisibleSelected,
+    isSelected,
+    toggleOne,
+    toggleAll,
+    clear: clearSelection,
+  } = useBulkSelection(services, getServiceKey, filterResetKey);
 
   const handleBulkRecheck = async () => {
-    if (selectedTargets.length === 0) return;
+    if (selectedItems.length === 0) return;
     setBulkBusy(true);
     try {
       const res = await runBounded(
-        selectedTargets,
+        selectedItems,
         5,
-        (t) => api.forceCheck('service', t.host, t.desc),
-        (t) => `${t.host}/${t.desc}`,
+        (s) => api.forceCheck('service', s.host_name, s.description),
+        (s) => `${s.host_name}/${s.description}`,
       );
-      setNotice(formatBulkNotice('Bulk recheck', res));
-      setSelected(new Map());
+      setNotice(formatBulkNotice('Bulk recheck', 'service(s)', res));
+      clearSelection();
       void invalidateAfterCommand(qc);
     } finally {
       setBulkBusy(false);
@@ -195,27 +173,27 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   };
 
   const handleBulkAck = async (params: BulkAckParams) => {
-    if (selectedTargets.length === 0) return;
+    if (selectedItems.length === 0) return;
     setBulkBusy(true);
     try {
       const res = await runBounded(
-        selectedTargets,
+        selectedItems,
         5,
-        (t) =>
+        (s) =>
           api.acknowledge({
             object_type: 'service',
-            host_name: t.host,
-            service_desc: t.desc,
+            host_name: s.host_name,
+            service_desc: s.description,
             comment: params.comment,
             sticky: params.sticky,
             persistent: params.persistent,
             notify: params.notify,
           }),
-        (t) => `${t.host}/${t.desc}`,
+        (s) => `${s.host_name}/${s.description}`,
       );
-      setNotice(formatBulkNotice('Bulk acknowledge', res));
+      setNotice(formatBulkNotice('Bulk acknowledge', 'service(s)', res));
       setBulkModal(null);
-      setSelected(new Map());
+      clearSelection();
       void invalidateAfterCommand(qc);
     } finally {
       setBulkBusy(false);
@@ -223,26 +201,26 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   };
 
   const handleBulkDowntime = async (params: BulkDowntimeParams) => {
-    if (selectedTargets.length === 0) return;
+    if (selectedItems.length === 0) return;
     setBulkBusy(true);
     try {
       const res = await runBounded(
-        selectedTargets,
+        selectedItems,
         5,
-        (t) =>
+        (s) =>
           api.scheduleDowntime({
             object_type: 'service',
-            host_name: t.host,
-            service_desc: t.desc,
+            host_name: s.host_name,
+            service_desc: s.description,
             comment: params.comment,
             start_time: params.startTime,
             end_time: params.endTime,
           }),
-        (t) => `${t.host}/${t.desc}`,
+        (s) => `${s.host_name}/${s.description}`,
       );
-      setNotice(formatBulkNotice('Bulk downtime', res));
+      setNotice(formatBulkNotice('Bulk downtime', 'service(s)', res));
       setBulkModal(null);
-      setSelected(new Map());
+      clearSelection();
       void invalidateAfterCommand(qc);
     } finally {
       setBulkBusy(false);
@@ -320,50 +298,17 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         </label>
       </div>
 
-      {canOperate && selected.size > 0 && (
-        <div
-          role="region"
-          aria-label="Bulk service actions"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/40 bg-sky-500/10 px-4 py-2.5 text-xs"
-        >
-          <span className="font-mono font-semibold text-sky-700 dark:text-sky-300">
-            {selected.size} service(s) selected
-          </span>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={bulkBusy}
-              onClick={() => void handleBulkRecheck()}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
-            >
-              <RefreshCw className="h-3 w-3" aria-hidden="true" /> Bulk Recheck
-            </button>
-            <button
-              type="button"
-              disabled={bulkBusy}
-              onClick={() => setBulkModal('ack')}
-              className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-600 px-3 py-1 font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
-            >
-              <Check className="h-3 w-3" aria-hidden="true" /> Bulk Ack
-            </button>
-            <button
-              type="button"
-              disabled={bulkBusy}
-              onClick={() => setBulkModal('downtime')}
-              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-600 px-3 py-1 font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
-            >
-              <Clock className="h-3 w-3" aria-hidden="true" /> Bulk Downtime
-            </button>
-            <button
-              type="button"
-              disabled={bulkBusy}
-              onClick={() => setSelected(new Map())}
-              className="rounded-lg px-2 py-1 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-            >
-              Clear
-            </button>
-          </div>
-        </div>
+      {canOperate && (
+        <BulkActionBar
+          ariaLabel="Bulk service actions"
+          count={selectedCount}
+          objectLabel="service(s)"
+          busy={bulkBusy}
+          onRecheck={() => void handleBulkRecheck()}
+          onAck={() => setBulkModal('ack')}
+          onDowntime={() => setBulkModal('downtime')}
+          onClear={clearSelection}
+        />
       )}
 
       <QueryStateGuard
@@ -419,7 +364,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                           type="checkbox"
                           aria-label="Select all visible services"
                           checked={allVisibleSelected}
-                          onChange={toggleSelectAll}
+                          onChange={toggleAll}
                         />
                       </th>
                     )}
@@ -461,8 +406,8 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 <input
                                   type="checkbox"
                                   aria-label={`Select service ${s.host_name} / ${s.description}`}
-                                  checked={selected.has(sKey)}
-                                  onChange={() => toggleSelectOne(s)}
+                                  checked={isSelected(sKey)}
+                                  onChange={() => toggleOne(s)}
                                 />
                               </td>
                             )}
@@ -496,21 +441,11 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                   isImpact={s.is_impact}
                                   isBP={Boolean(s.bp_rule)}
                                 />
-                                {s.acknowledged && (
-                                  <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-600 dark:text-sky-300">
-                                    ACK
-                                  </span>
-                                )}
-                                {s.in_downtime && (
-                                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-300">
-                                    DT
-                                  </span>
-                                )}
-                                {s.flapping && (
-                                  <span className="rounded bg-orange-500/20 px-1.5 py-0.5 text-[10px] text-orange-600 dark:text-orange-300">
-                                    FLAP
-                                  </span>
-                                )}
+                                <ObjectFlagPills
+                                  acknowledged={s.acknowledged}
+                                  inDowntime={s.in_downtime}
+                                  flapping={s.flapping}
+                                />
                               </div>
                             </td>
                             <td className="px-4 py-3 max-w-[340px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
@@ -538,7 +473,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
 
       <BulkActionModal
         kind={bulkModal}
-        count={selected.size}
+        count={selectedCount}
         objectLabel="service(s)"
         busy={bulkBusy}
         onClose={() => setBulkModal(null)}

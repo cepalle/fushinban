@@ -4,8 +4,9 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Link, MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
 import { enterpriseApi } from '../api/enterprise';
+import { ProblemsWidget } from '../components/portal/widgets/ProblemsWidget';
 import { HostsPage } from '../pages/HostsPage';
 import { PortalsPage } from '../pages/PortalsPage';
 import { WeatherPage } from '../pages/WeatherPage';
@@ -405,5 +406,81 @@ describe('Lot 3 — Multi-Widget Portals, Weather & Event Console URL sync', () 
     fireEvent.click(screen.getByRole('button', { name: 'History Back' }));
     expect(screen.getByLabelText('Filter hosts by state')).toHaveValue('DOWN');
     expect(screen.getByTestId('current-url')).toHaveTextContent('/hosts?state=DOWN');
+  });
+
+  it('prevents false-green "All clear" in ProblemsWidget when api.problemsPage rejects and offers Retry', async () => {
+    const spy = vi
+      .spyOn(api, 'problemsPage')
+      .mockRejectedValueOnce(new ApiError(503, 'Broker unavailable'))
+      .mockResolvedValueOnce({ items: [], total: 0, limit: 8 });
+
+    renderAt(<ProblemsWidget config={{ limit: 8 }} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Broker unavailable/i);
+    });
+    expect(screen.queryByText(/All clear/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+    await waitFor(() => {
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(screen.getByText(/All clear — no open root problems\./i)).toBeInTheDocument();
+    });
+  });
+
+  it('surfaces EventConsolePage load-more errors with Retry without wiping loaded events', async () => {
+    const spy = vi
+      .spyOn(enterpriseApi, 'events')
+      .mockResolvedValueOnce({
+        total: 2,
+        open_problems_count: 1,
+        has_more: true,
+        next_cursor: 'cursor-page-2',
+        events: [
+          {
+            id: 'ev-1',
+            kind: 'problem',
+            object_type: 'host',
+            host_name: 'core-01',
+            state: 'DOWN',
+            message: 'Unreachable',
+            occurred_at: '2026-12-28T00:00:00Z',
+          },
+        ],
+      })
+      .mockRejectedValueOnce(new Error('page 2 failed'))
+      .mockResolvedValueOnce({
+        total: 2,
+        open_problems_count: 1,
+        has_more: false,
+        events: [
+          {
+            id: 'ev-2',
+            kind: 'state_change',
+            object_type: 'host',
+            host_name: 'core-02',
+            state: 'UP',
+            message: 'Recovered',
+            occurred_at: '2026-12-27T23:00:00Z',
+          },
+        ],
+      });
+
+    renderAt(<EventConsolePage user={adminUser} />, '/events');
+    await waitFor(() => {
+      expect(screen.getByText('core-01')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load older events' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('page 2 failed');
+    });
+    expect(screen.getByText('core-01')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+    await waitFor(() => {
+      expect(spy).toHaveBeenCalledTimes(3);
+      expect(screen.getByText('core-02')).toBeInTheDocument();
+    });
   });
 });

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
+import { assertNever } from '../utils/assertNever';
+import {
+  classifyDowntimeStatus,
+  type DowntimeDisplayStatus,
+} from '../utils/commandBuilder';
 
 const stateStyles: Record<string, string> = {
   UP: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30',
@@ -75,5 +80,68 @@ export const BusinessImpactBar: React.FC<{ value: number; base?: number }> = ({ 
         {escalated ? '↑' : ''}
       </span>
     </div>
+  );
+};
+
+export const ObjectFlagPills: React.FC<{
+  acknowledged?: boolean;
+  inDowntime?: boolean;
+  flapping?: boolean;
+  downtimeLabel?: 'DT' | 'DOWNTIME';
+}> = ({ acknowledged, inDowntime, flapping, downtimeLabel = 'DT' }) => {
+  if (!acknowledged && !inDowntime && !flapping) return null;
+  return (
+    <>
+      {acknowledged && (
+        <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-600 dark:text-sky-300">
+          ACK
+        </span>
+      )}
+      {inDowntime && (
+        <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-300">
+          {downtimeLabel}
+        </span>
+      )}
+      {flapping && (
+        <span className="rounded bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-orange-600 dark:text-orange-300">
+          FLAP
+        </span>
+      )}
+    </>
+  );
+};
+
+function downtimeStatusBadgeStyle(status: DowntimeDisplayStatus): string {
+  switch (status) {
+    case 'CANCELLED':
+    case 'ENDED':
+      return 'bg-slate-500/15 text-slate-600 dark:text-slate-400';
+    case 'ACTIVE':
+      return 'bg-amber-500/20 text-amber-700 dark:text-amber-300';
+    case 'SCHEDULED':
+      return 'bg-sky-500/20 text-sky-700 dark:text-sky-300';
+    default:
+      return assertNever(status, 'DowntimeDisplayStatus');
+  }
+}
+
+export const DowntimeStatusBadge: React.FC<{
+  cancelled: boolean;
+  active: boolean;
+  endTime: string;
+  nowMs?: number;
+}> = ({ cancelled, active, endTime, nowMs }) => {
+  const status = classifyDowntimeStatus(
+    { cancelled, active, end_time: endTime },
+    nowMs ?? Date.now(),
+  );
+  return (
+    <span
+      className={`inline-flex rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${downtimeStatusBadgeStyle(
+        status,
+      )}`}
+    >
+      {status}
+    </span>
   );
 };

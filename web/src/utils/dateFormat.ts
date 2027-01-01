@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useCallback, useSyncExternalStore } from 'react';
+import { assertNever } from './assertNever';
 
 export type NagiosDateFormat = 'us' | 'euro' | 'iso8601' | 'strict-iso8601';
 
@@ -19,7 +20,7 @@ export const NAGIOS_DATE_FORMATS: ReadonlyArray<{
 
 const DEFAULT_DATE_FORMAT: NagiosDateFormat = 'iso8601';
 
-function isValidDateFormat(value: unknown): value is NagiosDateFormat {
+export function isValidDateFormat(value: unknown): value is NagiosDateFormat {
   return value === 'us' || value === 'euro' || value === 'iso8601' || value === 'strict-iso8601';
 }
 
@@ -129,5 +130,7 @@ export function formatNagiosDate(
       return `${dd}-${mm}-${yyyy} ${hh}:${min}:${ss}`;
     case 'iso8601':
       return `${yyyy}-${mm}-${dd} ${hh}:${min}:${ss}`;
+    default:
+      return assertNever(format, 'NagiosDateFormat');
   }
 }

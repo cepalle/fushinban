@@ -3,12 +3,14 @@
 import type React from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, CheckCircle2, Cpu, Maximize2, Minimize2, Radio, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Cpu, Radio, ShieldAlert } from 'lucide-react';
 import { api } from '../api/client';
+import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval, useStreamEvents } from '../api/sse';
-import { useWallMode } from '../hooks/useWallMode';
 import { BusinessImpactBar, StateBadge } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { WallModeButton } from '../components/WallModeButton';
+import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 function readStringField(data: unknown, key: string): string | undefined {
   if (typeof data !== 'object' || data === null) return undefined;
@@ -21,6 +23,7 @@ function readStringField(data: unknown, key: string): string | undefined {
  * this panel instead of TacticalOverviewPage or the root AppShell.
  */
 const LiveBrokStreamPanel: React.FC = () => {
+  const [dateFormat] = useDateFormat();
   const events = useStreamEvents();
 
   return (
@@ -51,7 +54,7 @@ const LiveBrokStreamPanel: React.FC = () => {
                     {ev.type}
                   </span>
                   <span className="font-mono text-[10px] text-slate-500 tabular-nums">
-                    {new Date(ev.timestamp).toLocaleTimeString()}
+                    {formatNagiosDate(ev.timestamp, dateFormat)}
                   </span>
                 </div>
                 <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
@@ -68,10 +71,9 @@ const LiveBrokStreamPanel: React.FC = () => {
 };
 
 export const TacticalOverviewPage: React.FC = () => {
-  const { wallMode, toggleWallMode } = useWallMode();
   const refetchInterval = useFallbackRefetchInterval(15_000);
   const { data: ov, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ['overview'],
+    queryKey: queryKeys.overview,
     queryFn: api.overview,
     refetchInterval,
   });
@@ -92,23 +94,7 @@ export const TacticalOverviewPage: React.FC = () => {
             Real-time health, root-cause separation, and business impact across all realms.
           </p>
         </div>
-        <button
-          type="button"
-          aria-pressed={wallMode}
-          onClick={toggleWallMode}
-          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-            wallMode
-              ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
-              : 'border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-          }`}
-        >
-          {wallMode ? (
-            <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
-          ) : (
-            <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
-          )}
-          {wallMode ? 'Exit Wall Mode' : 'Wall Mode'}
-        </button>
+        <WallModeButton />
       </div>
 
       <QueryStateGuard

@@ -4,20 +4,26 @@ import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { Check, ChevronDown, ChevronRight, Clock, Download, Maximize2, Minimize2, RefreshCw, Search } from 'lucide-react';
-import { api } from '../api/client';
-import { queryKeys } from '../api/queryKeys';
+import { Check, ChevronDown, ChevronRight, Clock, Download, RefreshCw, Search } from 'lucide-react';
+import { api, getErrorMessage } from '../api/client';
+import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuthUser, ProblemSummary } from '../api/types';
-import { BusinessImpactBar, ImpactTag, StateBadge, StateTypePill } from '../components/StateBadge';
+import {
+  BusinessImpactBar,
+  ImpactTag,
+  ObjectFlagPills,
+  StateBadge,
+  StateTypePill,
+} from '../components/StateBadge';
 import { CommandModal, type ModalKind } from '../components/CommandModals';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { WallModeButton } from '../components/WallModeButton';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
-import { useWallMode } from '../hooks/useWallMode';
 import { buildProblemsCsv, downloadCsvFile } from '../utils/bulkActions';
 
 const DEFAULT_PAGE_SIZE = 100;
@@ -30,7 +36,6 @@ const PROBLEMS_FILTER_SCHEMA = {
 
 export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
-  const { wallMode, toggleWallMode } = useWallMode();
   const { filters, setFilter } = useUrlSyncedFilters(PROBLEMS_FILTER_SCHEMA);
   const refetchInterval = useFallbackRefetchInterval(15_000);
 
@@ -98,8 +103,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const didMountRef = useRef(false);
 
   const refresh = () => {
-    void qc.invalidateQueries({ queryKey: queryKeys.problems });
-    void qc.invalidateQueries({ queryKey: queryKeys.overview });
+    void invalidateAfterCommand(qc);
   };
 
   const forceCheckMutation = useMutation({
@@ -112,7 +116,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     onError: (err) => {
       setNotice({
         kind: 'error',
-        message: err instanceof Error ? err.message : 'Force check failed',
+        message: getErrorMessage(err, 'Force check failed'),
       });
     },
   });
@@ -150,23 +154,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
           </button>
-          <button
-            type="button"
-            aria-pressed={wallMode}
-            onClick={toggleWallMode}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-              wallMode
-                ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                : 'border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-            }`}
-          >
-            {wallMode ? (
-              <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            {wallMode ? 'Exit Wall Mode' : 'Wall Mode'}
-          </button>
+          <WallModeButton />
           <button
             type="button"
             onClick={refresh}
@@ -301,16 +289,12 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                               <span className="rounded bg-slate-200 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:text-slate-400">
                                 {p.realm}
                               </span>
-                              {p.acknowledged && (
-                                <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-600 dark:text-sky-300">
-                                  ACK
-                                </span>
-                              )}
-                              {p.in_downtime && (
-                                <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-300">
-                                  DOWNTIME
-                                </span>
-                              )}
+                              <ObjectFlagPills
+                                acknowledged={p.acknowledged}
+                                inDowntime={p.in_downtime}
+                                flapping={p.flapping}
+                                downtimeLabel="DOWNTIME"
+                              />
                             </div>
 
                             <div className="flex items-center gap-4">

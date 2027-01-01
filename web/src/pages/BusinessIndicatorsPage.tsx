@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Check, Copy, FilePlus2, Layers, Play } from 'lucide-react';
-import { api } from '../api/client';
+import { api, getErrorMessage } from '../api/client';
 import { enterpriseApi, type BPRulePreviewResponse } from '../api/enterprise';
 import { queryKeys } from '../api/queryKeys';
 import { serviceStateName, type AuthUser } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { StateBadge } from '../components/StateBadge';
+import { useClipboardCopy } from '../hooks/useClipboardCopy';
 
 export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
@@ -23,22 +24,11 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
     '(web-01,HTTP Latency | web-02,HTTP Latency) & db-primary,PostgreSQL Connections',
   );
   const [impact, setImpact] = useState(5);
-  const [interval, setInterval] = useState(60);
+  const [checkInterval, setCheckInterval] = useState(60);
   const [preview, setPreview] = useState<BPRulePreviewResponse | null>(null);
-  const [errorMsg, setErrorMsg] = useState('');
-  const [copied, setCopied] = useState(false);
-  const [copyError, setCopyError] = useState('');
+  const [draftErrorMsg, setDraftErrorMsg] = useState('');
   const [draftMsg, setDraftMsg] = useState('');
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
-    };
-  }, []);
+  const { copied, copyError, copy, reset: resetCopy } = useClipboardCopy(1500);
 
   const stageDraftMutation = useMutation({
     mutationFn: async () => {
@@ -57,7 +47,7 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
           service_description: serviceDesc.trim(),
           bp_rule: preview.normalized,
           business_impact: String(impact),
-          check_interval: `${interval}s`,
+          check_interval: `${checkInterval}s`,
         },
       });
       return enterpriseApi.createConfigDraft({
@@ -75,13 +65,13 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
       });
     },
     onSuccess: (d) => {
-      setErrorMsg('');
+      setDraftErrorMsg('');
       setDraftMsg(`Staged into draft ${d.id}.`);
       void qc.invalidateQueries({ queryKey: queryKeys.configDrafts });
     },
     onError: (err) => {
       setDraftMsg('');
-      setErrorMsg(err instanceof Error ? err.message : 'Staging draft failed');
+      setDraftErrorMsg(getErrorMessage(err, 'Staging draft failed'));
     },
   });
 
@@ -97,49 +87,17 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
         service_description: serviceDesc.trim(),
         expression: expression.trim(),
         business_impact: impact,
-        check_interval: interval,
+        check_interval: checkInterval,
       }),
     onSuccess: (res) => {
-      setErrorMsg('');
-      setCopyError('');
+      setDraftErrorMsg('');
+      resetCopy();
       setPreview(res);
     },
-    onError: (err) => {
+    onError: () => {
       setPreview(null);
-      setErrorMsg(err instanceof Error ? err.message : 'Preview failed');
     },
   });
-
-  const copyCfg = async () => {
-    if (!preview) return;
-    setCopyError('');
-    try {
-      const clipboard: unknown = Reflect.get(navigator, 'clipboard');
-      if (
-        typeof clipboard !== 'object' ||
-        clipboard === null ||
-        typeof Reflect.get(clipboard, 'writeText') !== 'function'
-      ) {
-        throw new Error('Clipboard API unavailable');
-      }
-      await navigator.clipboard.writeText(preview.generated_cfg);
-      setCopied(true);
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = setTimeout(() => {
-        copyTimerRef.current = null;
-        setCopied(false);
-      }, 1500);
-    } catch (err) {
-      setCopied(false);
-      setCopyError(
-        err instanceof Error
-          ? `Unable to copy to clipboard: ${err.message}`
-          : 'Unable to copy to clipboard. Please copy the generated .cfg manually.',
-      );
-    }
-  };
 
   const insertSnippet = (snippet: string) => {
     setExpression((prev) => (prev.trim() ? `${prev.trim()} ${snippet}` : snippet));
@@ -197,8 +155,8 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
               <input
                 type="number"
                 min={10}
-                value={interval}
-                onChange={(e) => setInterval(Number(e.target.value))}
+                value={checkInterval}
+                onChange={(e) => setCheckInterval(Number(e.target.value))}
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5"
               />
             </label>
@@ -228,12 +186,12 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
             />
           </div>
 
-          {errorMsg && (
+          {draftErrorMsg && (
             <div
               role="alert"
               className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400"
             >
-              {errorMsg}
+              {draftErrorMsg}
             </div>
           )}
 
@@ -295,7 +253,7 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
                       )}
                       <button
                         type="button"
-                        onClick={() => void copyCfg()}
+                        onClick={() => void copy(preview.generated_cfg)}
                         className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2 py-0.5 text-[11px]"
                       >
                         {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}

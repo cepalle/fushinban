@@ -1,29 +1,42 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { Check, Clock, Download, RefreshCw, Search } from 'lucide-react';
+import { Download, Search } from 'lucide-react';
 import { api } from '../api/client';
 import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import { hostStateName, type AuthUser, type HostStatus } from '../api/types';
+import { BulkActionBar } from '../components/BulkActionBar';
 import {
   BulkActionModal,
   type BulkAckParams,
   type BulkDowntimeParams,
   type BulkModalKind,
 } from '../components/BulkActionModal';
-import { BusinessImpactBar, ImpactTag, StateBadge, StateTypePill } from '../components/StateBadge';
+import {
+  BusinessImpactBar,
+  ImpactTag,
+  ObjectFlagPills,
+  StateBadge,
+  StateTypePill,
+} from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { useBulkSelection } from '../hooks/useBulkSelection';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
-import { buildHostsCsv, downloadCsvFile, runBounded, type BulkResult } from '../utils/bulkActions';
+import {
+  buildHostsCsv,
+  downloadCsvFile,
+  formatBulkNotice,
+  runBounded,
+} from '../utils/bulkActions';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 const DEFAULT_PAGE_SIZE = 100;
@@ -37,17 +50,6 @@ const HOSTS_FILTER_SCHEMA = {
   unhandled: { kind: 'boolean' },
 } as const satisfies UrlFilterSchema;
 
-function formatBulkNotice(action: string, res: BulkResult): ToastNotice {
-  if (res.failed === 0) {
-    return { kind: 'success', message: `${action}: ${res.succeeded} host(s) updated.` };
-  }
-  const sample = res.errors[0] ? ` (${res.errors[0]})` : '';
-  return {
-    kind: 'error',
-    message: `${action}: ${res.succeeded} succeeded, ${res.failed} failed${sample}`,
-  };
-}
-
 export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const [dateFormat] = useDateFormat();
@@ -58,7 +60,6 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const debouncedRealm = useDebouncedValue(filters.realm.trim(), 250);
   const debouncedHostgroup = useDebouncedValue(filters.hostgroup.trim(), 250);
 
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [bulkModal, setBulkModal] = useState<BulkModalKind>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
@@ -70,10 +71,6 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     debouncedHostgroup,
     filters.unhandled,
   ]);
-
-  useEffect(() => {
-    setSelected(new Set());
-  }, [filterResetKey]);
 
   const refetchInterval = useFallbackRefetchInterval(15_000);
 
@@ -147,40 +144,28 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     overscan: 8,
   });
 
-  const allVisibleSelected =
-    hosts.length > 0 && hosts.every((h) => selected.has(h.name));
-
-  const toggleSelectAll = () => {
-    if (allVisibleSelected) {
-      setSelected(new Set());
-    } else {
-      setSelected(new Set(hosts.map((h) => h.name)));
-    }
-  };
-
-  const toggleSelectOne = (name: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
-      return next;
-    });
-  };
-
-  const selectedList = useMemo(() => Array.from(selected), [selected]);
+  const {
+    selectedItems,
+    selectedCount,
+    allVisibleSelected,
+    isSelected,
+    toggleOne,
+    toggleAll,
+    clear: clearSelection,
+  } = useBulkSelection(hosts, getHostKey, filterResetKey);
 
   const handleBulkRecheck = async () => {
-    if (selectedList.length === 0) return;
+    if (selectedItems.length === 0) return;
     setBulkBusy(true);
     try {
       const res = await runBounded(
-        selectedList,
+        selectedItems,
         5,
-        (name) => api.forceCheck('host', name),
-        (name) => name,
+        (h) => api.forceCheck('host', h.name),
+        (h) => h.name,
       );
-      setNotice(formatBulkNotice('Bulk recheck', res));
-      setSelected(new Set());
+      setNotice(formatBulkNotice('Bulk recheck', 'host(s)', res));
+      clearSelection();
       void invalidateAfterCommand(qc);
     } finally {
       setBulkBusy(false);
@@ -188,26 +173,26 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   };
 
   const handleBulkAck = async (params: BulkAckParams) => {
-    if (selectedList.length === 0) return;
+    if (selectedItems.length === 0) return;
     setBulkBusy(true);
     try {
       const res = await runBounded(
-        selectedList,
+        selectedItems,
         5,
-        (name) =>
+        (h) =>
           api.acknowledge({
             object_type: 'host',
-            host_name: name,
+            host_name: h.name,
             comment: params.comment,
             sticky: params.sticky,
             persistent: params.persistent,
             notify: params.notify,
           }),
-        (name) => name,
+        (h) => h.name,
       );
-      setNotice(formatBulkNotice('Bulk acknowledge', res));
+      setNotice(formatBulkNotice('Bulk acknowledge', 'host(s)', res));
       setBulkModal(null);
-      setSelected(new Set());
+      clearSelection();
       void invalidateAfterCommand(qc);
     } finally {
       setBulkBusy(false);
@@ -215,25 +200,25 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   };
 
   const handleBulkDowntime = async (params: BulkDowntimeParams) => {
-    if (selectedList.length === 0) return;
+    if (selectedItems.length === 0) return;
     setBulkBusy(true);
     try {
       const res = await runBounded(
-        selectedList,
+        selectedItems,
         5,
-        (name) =>
+        (h) =>
           api.scheduleDowntime({
             object_type: 'host',
-            host_name: name,
+            host_name: h.name,
             comment: params.comment,
             start_time: params.startTime,
             end_time: params.endTime,
           }),
-        (name) => name,
+        (h) => h.name,
       );
-      setNotice(formatBulkNotice('Bulk downtime', res));
+      setNotice(formatBulkNotice('Bulk downtime', 'host(s)', res));
       setBulkModal(null);
-      setSelected(new Set());
+      clearSelection();
       void invalidateAfterCommand(qc);
     } finally {
       setBulkBusy(false);
@@ -310,50 +295,17 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         </label>
       </div>
 
-      {canOperate && selected.size > 0 && (
-        <div
-          role="region"
-          aria-label="Bulk host actions"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/40 bg-sky-500/10 px-4 py-2.5 text-xs"
-        >
-          <span className="font-mono font-semibold text-sky-700 dark:text-sky-300">
-            {selected.size} host(s) selected
-          </span>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={bulkBusy}
-              onClick={() => void handleBulkRecheck()}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
-            >
-              <RefreshCw className="h-3 w-3" aria-hidden="true" /> Bulk Recheck
-            </button>
-            <button
-              type="button"
-              disabled={bulkBusy}
-              onClick={() => setBulkModal('ack')}
-              className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-600 px-3 py-1 font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
-            >
-              <Check className="h-3 w-3" aria-hidden="true" /> Bulk Ack
-            </button>
-            <button
-              type="button"
-              disabled={bulkBusy}
-              onClick={() => setBulkModal('downtime')}
-              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-600 px-3 py-1 font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
-            >
-              <Clock className="h-3 w-3" aria-hidden="true" /> Bulk Downtime
-            </button>
-            <button
-              type="button"
-              disabled={bulkBusy}
-              onClick={() => setSelected(new Set())}
-              className="rounded-lg px-2 py-1 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-            >
-              Clear
-            </button>
-          </div>
-        </div>
+      {canOperate && (
+        <BulkActionBar
+          ariaLabel="Bulk host actions"
+          count={selectedCount}
+          objectLabel="host(s)"
+          busy={bulkBusy}
+          onRecheck={() => void handleBulkRecheck()}
+          onAck={() => setBulkModal('ack')}
+          onDowntime={() => setBulkModal('downtime')}
+          onClear={clearSelection}
+        />
       )}
 
       <QueryStateGuard
@@ -410,7 +362,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                           type="checkbox"
                           aria-label="Select all visible hosts"
                           checked={allVisibleSelected}
-                          onChange={toggleSelectAll}
+                          onChange={toggleAll}
                         />
                       </th>
                     )}
@@ -452,8 +404,8 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 <input
                                   type="checkbox"
                                   aria-label={`Select host ${h.name}`}
-                                  checked={selected.has(h.name)}
-                                  onChange={() => toggleSelectOne(h.name)}
+                                  checked={isSelected(h.name)}
+                                  onChange={() => toggleOne(h)}
                                 />
                               </td>
                             )}
@@ -484,21 +436,11 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                             <td className="px-4 py-3">
                               <div className="flex flex-wrap gap-1">
                                 <ImpactTag isProblem={h.is_problem} isImpact={h.is_impact} />
-                                {h.acknowledged && (
-                                  <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-600 dark:text-sky-300">
-                                    ACK
-                                  </span>
-                                )}
-                                {h.in_downtime && (
-                                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-300">
-                                    DT
-                                  </span>
-                                )}
-                                {h.flapping && (
-                                  <span className="rounded bg-orange-500/20 px-1.5 py-0.5 text-[10px] text-orange-600 dark:text-orange-300">
-                                    FLAP
-                                  </span>
-                                )}
+                                <ObjectFlagPills
+                                  acknowledged={h.acknowledged}
+                                  inDowntime={h.in_downtime}
+                                  flapping={h.flapping}
+                                />
                               </div>
                             </td>
                             <td className="px-4 py-3 max-w-[300px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
@@ -526,7 +468,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
 
       <BulkActionModal
         kind={bulkModal}
-        count={selected.size}
+        count={selectedCount}
         objectLabel="host(s)"
         busy={bulkBusy}
         onClose={() => setBulkModal(null)}

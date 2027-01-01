@@ -3,7 +3,7 @@
 import type React from 'react';
 import { useState } from 'react';
 import { Play } from 'lucide-react';
-import { api } from '../api/client';
+import { api, getErrorMessage } from '../api/client';
 import type { LivestatusCell, LivestatusResult } from '../api/types';
 import { useVirtualList } from '../hooks/useVirtualList';
 
@@ -57,7 +57,7 @@ export const LivestatusPage: React.FC = () => {
     try {
       setResult(await api.livestatus(q));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Query failed');
+      setError(getErrorMessage(err, 'Query failed'));
       setResult(null);
     } finally {
       setBusy(false);

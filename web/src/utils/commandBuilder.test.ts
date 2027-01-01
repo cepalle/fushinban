@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildAcknowledgeExpireCommand,
   buildCustomNotificationCommand,
+  buildRawToggleCommand,
   classifyDowntimeStatus,
   resolveDowntimePreset,
   toLocalDateTimeInput,
@@ -206,5 +207,84 @@ describe('classifyDowntimeStatus', () => {
         FIXED_NOW_MS,
       ),
     ).toBe('ENDED');
+  });
+});
+
+describe('buildRawToggleCommand', () => {
+  it('builds sanitized host and service toggle commands for passive checks, event handlers, and flap detection', () => {
+    expect(
+      buildRawToggleCommand(
+        {
+          feature: 'passive_checks',
+          enabled: false,
+          objectType: 'service',
+          hostName: 'web-01',
+          serviceDesc: 'HTTP;API',
+        },
+        FIXED_NOW_MS,
+      ),
+    ).toBe(`[${FIXED_NOW_UNIX}] DISABLE_PASSIVE_SVC_CHECKS;web-01;HTTP API`);
+
+    expect(
+      buildRawToggleCommand(
+        {
+          feature: 'passive_checks',
+          enabled: true,
+          objectType: 'host',
+          hostName: 'web-01',
+        },
+        FIXED_NOW_MS,
+      ),
+    ).toBe(`[${FIXED_NOW_UNIX}] ENABLE_PASSIVE_HOST_CHECKS;web-01`);
+
+    expect(
+      buildRawToggleCommand(
+        {
+          feature: 'event_handler',
+          enabled: true,
+          objectType: 'service',
+          hostName: 'web-01',
+          serviceDesc: 'HTTP',
+        },
+        FIXED_NOW_MS,
+      ),
+    ).toBe(`[${FIXED_NOW_UNIX}] ENABLE_SVC_EVENT_HANDLER;web-01;HTTP`);
+
+    expect(
+      buildRawToggleCommand(
+        {
+          feature: 'event_handler',
+          enabled: false,
+          objectType: 'host',
+          hostName: 'db-01',
+        },
+        FIXED_NOW_MS,
+      ),
+    ).toBe(`[${FIXED_NOW_UNIX}] DISABLE_HOST_EVENT_HANDLER;db-01`);
+
+    expect(
+      buildRawToggleCommand(
+        {
+          feature: 'flap_detection',
+          enabled: false,
+          objectType: 'service',
+          hostName: 'web-01',
+          serviceDesc: 'HTTP',
+        },
+        FIXED_NOW_MS,
+      ),
+    ).toBe(`[${FIXED_NOW_UNIX}] DISABLE_SVC_FLAP_DETECTION;web-01;HTTP`);
+
+    expect(
+      buildRawToggleCommand(
+        {
+          feature: 'flap_detection',
+          enabled: true,
+          objectType: 'host',
+          hostName: 'db-01',
+        },
+        FIXED_NOW_MS,
+      ),
+    ).toBe(`[${FIXED_NOW_UNIX}] ENABLE_HOST_FLAP_DETECTION;db-01`);
   });
 });

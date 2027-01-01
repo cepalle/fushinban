@@ -4,41 +4,32 @@ import type React from 'react';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Clock, UserX, XCircle } from 'lucide-react';
-import { ApiError, api } from '../../api/client';
+import { ApiError, api, getErrorMessage } from '../../api/client';
 import { queryKeys } from '../../api/queryKeys';
 import { useFallbackRefetchInterval } from '../../api/sse';
 import type { AuthUser } from '../../api/types';
-import { assertNever } from '../../utils/assertNever';
+import { resolveDowntimePreset, toLocalDateTimeInput } from '../../utils/commandBuilder';
+import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
+import { QueryStateGuard } from '../QueryStateGuard';
+import { DowntimeStatusBadge } from '../StateBadge';
+import { ToastBanner, type ToastNotice } from '../ToastBanner';
 import {
-  classifyDowntimeStatus,
-  resolveDowntimePreset,
-  toLocalDateTimeInput,
-  type DowntimeDisplayStatus,
-} from '../../utils/commandBuilder';
-
-type DurationPreset = '0.5' | '2' | '8' | '24' | 'custom';
-
-function downtimeStatusClass(status: DowntimeDisplayStatus): string {
-  switch (status) {
-    case 'CANCELLED':
-    case 'ENDED':
-      return 'bg-slate-500/15 text-slate-500';
-    case 'ACTIVE':
-      return 'bg-amber-500/20 text-amber-700 dark:text-amber-300';
-    case 'SCHEDULED':
-      return 'bg-sky-500/20 text-sky-700 dark:text-sky-300';
-    default:
-      return assertNever(status, 'DowntimeDisplayStatus');
-  }
-}
+  DowntimeCustomRangeInputs,
+  DowntimePresetButtons,
+} from '../commands/DowntimeWindowFields';
+import {
+  CONTACT_DOWNTIME_PRESETS,
+  type DowntimePresetId,
+} from '../commands/commandModalMachine';
 
 export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
+  const [dateFormat] = useDateFormat();
   const canOperate = user.role === 'admin' || user.role === 'operator';
   const refetchInterval = useFallbackRefetchInterval(15_000);
 
   const {
-    data: contactDowntimes = [],
+    data: contactDowntimes,
     isLoading: loadingDowntimes,
     isError: isDowntimesError,
     error: downtimesError,
@@ -50,7 +41,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
   });
 
   const { data: contactSuggestions = [] } = useQuery({
-    queryKey: ['config-contacts'],
+    queryKey: queryKeys.configContacts,
     queryFn: async () => {
       try {
         return await api.getConfigContacts();
@@ -64,7 +55,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
   });
 
   const [contactName, setContactName] = useState('');
-  const [durationPreset, setDurationPreset] = useState<DurationPreset>('2');
+  const [durationPreset, setDurationPreset] = useState<DowntimePresetId>('2');
   const [customStart, setCustomStart] = useState(() => toLocalDateTimeInput(Date.now()));
   const [customEnd, setCustomEnd] = useState(() =>
     toLocalDateTimeInput(Date.now() + 2 * 3600 * 1000),
@@ -72,24 +63,22 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
   const [dtComment, setDtComment] = useState('');
   const [dtBusy, setDtBusy] = useState(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
-  const [dtSuccess, setDtSuccess] = useState('');
-  const [dtError, setDtError] = useState('');
+  const [notice, setNotice] = useState<ToastNotice | null>(null);
 
   const handleScheduleContactDowntime = async (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canOperate) return;
-    setDtError('');
-    setDtSuccess('');
+    setNotice(null);
 
     const targetContact = contactName.trim();
     if (!targetContact) {
-      setDtError('Contact name is required.');
+      setNotice({ kind: 'error', message: 'Contact name is required.' });
       return;
     }
 
     const windowRes = resolveDowntimePreset(durationPreset, customStart, customEnd, Date.now());
     if (!windowRes.ok) {
-      setDtError(windowRes.error);
+      setNotice({ kind: 'error', message: windowRes.error });
       return;
     }
 
@@ -101,11 +90,14 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
         start_time: windowRes.value.startTime,
         end_time: windowRes.value.endTime,
       });
-      setDtSuccess(`Scheduled downtime for contact ${targetContact}.`);
+      setNotice({ kind: 'success', message: `Scheduled downtime for contact ${targetContact}.` });
       setDtComment('');
       await qc.invalidateQueries({ queryKey: queryKeys.contactDowntimes });
     } catch (err) {
-      setDtError(err instanceof Error ? err.message : 'Failed to schedule contact downtime');
+      setNotice({
+        kind: 'error',
+        message: getErrorMessage(err, 'Failed to schedule contact downtime'),
+      });
     } finally {
       setDtBusy(false);
     }
@@ -113,20 +105,23 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
 
   const handleCancelContactDowntime = async (id: string) => {
     setCancellingId(id);
-    setDtError('');
-    setDtSuccess('');
+    setNotice(null);
     try {
       await api.cancelContactDowntime(id);
-      setDtSuccess(`Cancelled contact downtime ${id}.`);
+      setNotice({ kind: 'success', message: `Cancelled contact downtime ${id}.` });
       await qc.invalidateQueries({ queryKey: queryKeys.contactDowntimes });
     } catch (err) {
-      setDtError(err instanceof Error ? err.message : 'Failed to cancel contact downtime');
+      setNotice({
+        kind: 'error',
+        message: getErrorMessage(err, 'Failed to cancel contact downtime'),
+      });
     } finally {
       setCancellingId(null);
     }
   };
 
-  const activeDowntimes = contactDowntimes.filter((d) => !d.cancelled);
+  const downtimesList = contactDowntimes ?? [];
+  const activeDowntimes = downtimesList.filter((d) => !d.cancelled);
 
   return (
     <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-5">
@@ -179,32 +174,14 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
             <span className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
               Duration
             </span>
-            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Contact downtime duration">
-              {(
-                [
-                  { id: '0.5', label: '30m' },
-                  { id: '2', label: '2h' },
-                  { id: '8', label: '8h' },
-                  { id: '24', label: '24h' },
-                  { id: 'custom', label: 'Custom' },
-                ] as const
-              ).map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  aria-pressed={durationPreset === p.id}
-                  disabled={!canOperate}
-                  onClick={() => setDurationPreset(p.id)}
-                  className={`rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors disabled:opacity-50 ${
-                    durationPreset === p.id
-                      ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                      : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
+            <DowntimePresetButtons
+              durationPreset={durationPreset}
+              onSelectPreset={setDurationPreset}
+              presets={CONTACT_DOWNTIME_PRESETS}
+              groupAriaLabel="Contact downtime duration"
+              disabled={!canOperate}
+              variant="adaptive"
+            />
           </div>
 
           <div>
@@ -226,40 +203,15 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
         </div>
 
         {durationPreset === 'custom' && (
-          <div className="grid gap-4 md:grid-cols-2">
-            <div>
-              <label
-                htmlFor="contact-dt-start"
-                className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
-              >
-                Start Time
-              </label>
-              <input
-                id="contact-dt-start"
-                type="datetime-local"
-                value={customStart}
-                onChange={(e) => setCustomStart(e.target.value)}
-                disabled={!canOperate}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-xs focus:border-sky-500 focus:outline-none"
-              />
-            </div>
-            <div>
-              <label
-                htmlFor="contact-dt-end"
-                className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
-              >
-                End Time
-              </label>
-              <input
-                id="contact-dt-end"
-                type="datetime-local"
-                value={customEnd}
-                onChange={(e) => setCustomEnd(e.target.value)}
-                disabled={!canOperate}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-xs focus:border-sky-500 focus:outline-none"
-              />
-            </div>
-          </div>
+          <DowntimeCustomRangeInputs
+            idPrefix="contact-dt"
+            customStart={customStart}
+            customEnd={customEnd}
+            onChangeCustomStart={setCustomStart}
+            onChangeCustomEnd={setCustomEnd}
+            disabled={!canOperate}
+            variant="adaptive"
+          />
         )}
 
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -278,92 +230,53 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
         </div>
       </form>
 
-      {dtSuccess && (
-        <div
-          role="status"
-          className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
-        >
-          {dtSuccess}
-        </div>
-      )}
-      {dtError && (
-        <div
-          role="alert"
-          className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
-        >
-          {dtError}
-        </div>
-      )}
-      {isDowntimesError && (
-        <div
-          role="alert"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
-        >
-          <span>
-            {downtimesError instanceof Error
-              ? downtimesError.message
-              : 'Failed to load contact downtimes.'}
-          </span>
-          <button
-            type="button"
-            onClick={() => void refetchDowntimes()}
-            className="rounded-md border border-rose-500/40 px-2 py-0.5 font-medium hover:bg-rose-500/20"
-          >
-            Retry
-          </button>
-        </div>
-      )}
+      <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
 
-      <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 text-[11px] uppercase tracking-wider text-slate-500">
-            <tr>
-              <th className="px-4 py-2.5">Contact</th>
-              <th className="px-4 py-2.5">Status</th>
-              <th className="px-4 py-2.5">Window</th>
-              <th className="px-4 py-2.5">Author</th>
-              <th className="px-4 py-2.5">Comment</th>
-              <th className="px-4 py-2.5 text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
-            {loadingDowntimes ? (
+      <QueryStateGuard
+        compact
+        isLoading={loadingDowntimes}
+        isError={isDowntimesError}
+        error={downtimesError}
+        hasData={contactDowntimes !== undefined}
+        loadingLabel="Loading contact downtimes…"
+        title="Unable to load contact downtimes"
+        onRetry={() => void refetchDowntimes()}
+      >
+        <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 text-[11px] uppercase tracking-wider text-slate-500">
               <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-slate-400">
-                  Loading contact downtimes…
-                </td>
+                <th className="px-4 py-2.5">Contact</th>
+                <th className="px-4 py-2.5">Status</th>
+                <th className="px-4 py-2.5">Window</th>
+                <th className="px-4 py-2.5">Author</th>
+                <th className="px-4 py-2.5">Comment</th>
+                <th className="px-4 py-2.5 text-right">Actions</th>
               </tr>
-            ) : isDowntimesError && contactDowntimes.length === 0 ? (
-              <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-rose-600 dark:text-rose-300">
-                  Unable to load contact downtimes.
-                </td>
-              </tr>
-            ) : contactDowntimes.length === 0 ? (
-              <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
-                  No contact downtimes scheduled.
-                </td>
-              </tr>
-            ) : (
-              contactDowntimes.map((dt) => {
-                const statusLabel = classifyDowntimeStatus(dt, Date.now());
-                const statusCls = downtimeStatusClass(statusLabel);
-                return (
+            </thead>
+            <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
+              {downtimesList.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                    No contact downtimes scheduled.
+                  </td>
+                </tr>
+              ) : (
+                downtimesList.map((dt) => (
                   <tr key={dt.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                     <td className="px-4 py-2.5 font-mono font-semibold text-sky-600 dark:text-sky-400">
                       {dt.contact_name}
                     </td>
                     <td className="px-4 py-2.5">
-                      <span
-                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${statusCls}`}
-                      >
-                        {statusLabel}
-                      </span>
+                      <DowntimeStatusBadge
+                        cancelled={dt.cancelled}
+                        active={dt.active}
+                        endTime={dt.end_time}
+                      />
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
-                      {new Date(dt.start_time).toLocaleString()} →{' '}
-                      {new Date(dt.end_time).toLocaleString()}
+                      {formatNagiosDate(dt.start_time, dateFormat)} →{' '}
+                      {formatNagiosDate(dt.end_time, dateFormat)}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-slate-500">{dt.author}</td>
                     <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">
@@ -383,12 +296,12 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
                       )}
                     </td>
                   </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </QueryStateGuard>
     </section>
   );
 };

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { buildQuery, requestJson, requestValidated } from './client';
+import { buildQuery, requestValidated, requestVoid } from './client';
 import type { components } from './openapi.generated';
 import {
   ApplyConfigDraftResponseSchema,
@@ -250,8 +250,8 @@ export const enterpriseApi = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
-  deleteView: (id: string): Promise<undefined> =>
-    requestJson<undefined>(`/api/v1/views/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  deleteView: (id: string): Promise<void> =>
+    requestVoid(`/api/v1/views/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   perfdataBatch: (payload: Schemas['PerfdataBatchRequest']): Promise<PerfdataBatchResponse> =>
     requestValidated('/api/v1/perfdata/batch', PerfdataBatchResponseSchema, {
       method: 'POST',
@@ -334,8 +334,8 @@ export const enterpriseApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  deleteConfigDraft: (id: string): Promise<undefined> =>
-    requestJson<undefined>(`/api/v1/config/drafts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  deleteConfigDraft: (id: string): Promise<void> =>
+    requestVoid(`/api/v1/config/drafts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   validateConfigDraft: (id: string): Promise<DraftValidationResponse> =>
     requestValidated(
       `/api/v1/config/drafts/${encodeURIComponent(id)}/validate`,

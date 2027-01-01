@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Cpu, GitMerge } from 'lucide-react';
 import { api } from '../api/client';
+import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import { ImpactGraph, type ImpactGraphFilterState } from '../components/ImpactGraph';
 import { QueryStateGuard } from '../components/QueryStateGuard';
@@ -31,7 +32,7 @@ export const TopologyPage: React.FC = () => {
   const refetchInterval = useFallbackRefetchInterval(15_000, 30_000);
 
   const topoQuery = useQuery({
-    queryKey: ['topology'],
+    queryKey: queryKeys.topology,
     queryFn: api.topology,
     enabled: tab === 'daemons',
     refetchInterval,
@@ -39,7 +40,10 @@ export const TopologyPage: React.FC = () => {
 
   // Strictly gated on tab === 'graph' so viewing the 6 Daemons tab never downloads the graph.
   const graphQuery = useQuery({
-    queryKey: ['impact-graph', { root: debouncedRoot, radius: graphFilter.radius, max_nodes: graphFilter.maxNodes }],
+    queryKey: [
+      ...queryKeys.impactGraph,
+      { root: debouncedRoot, radius: graphFilter.radius, max_nodes: graphFilter.maxNodes },
+    ],
     queryFn: () =>
       api.impactGraph({
         root: debouncedRoot || undefined,

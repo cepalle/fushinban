@@ -3,6 +3,7 @@
 import type React from 'react';
 import { Download, ZoomIn, ZoomOut } from 'lucide-react';
 import { PerfdataChart } from '../PerfdataChart';
+import { getErrorMessage } from '../../api/client';
 import type { PerfdataPoint } from '../../api/types';
 import { buildPerfdataCsv, downloadCsvFile } from '../../utils/bulkActions';
 
@@ -129,7 +130,7 @@ export const PerfdataPanel: React.FC<Props> = ({
           <span>
             Failed to load perfdata for{' '}
             <span className="font-mono font-semibold">{selectedMetric}</span>:{' '}
-            {error instanceof Error ? error.message : 'request error'}
+            {getErrorMessage(error, 'request error')}
           </span>
           <button
             type="button"

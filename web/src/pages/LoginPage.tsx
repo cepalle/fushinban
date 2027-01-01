@@ -4,7 +4,7 @@ import type React from 'react';
 import { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { GitBranch, KeyRound, Lock } from 'lucide-react';
-import { api, setSession } from '../api/client';
+import { api, getErrorMessage, setSession } from '../api/client';
 import type { AuthUser, OIDCConfigResponse } from '../api/types';
 import {
   buildOidcLoginUrl,
@@ -77,7 +77,7 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
       onLogin(res.user);
       void navigate(returnTo, { replace: true });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Sign-in failed');
+      setError(getErrorMessage(err, 'Sign-in failed'));
     } finally {
       setBusy(false);
     }

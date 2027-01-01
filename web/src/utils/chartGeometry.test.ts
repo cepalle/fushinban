@@ -6,10 +6,15 @@ import {
   DEFAULT_PERFDATA_PAD,
   DEFAULT_PERFDATA_WIDTH,
   aggregateDailySlaTrend,
+  buildStateHistoryTimeline,
+  computeHistogramChart,
   computePerfdataPlot,
+  computeSlaTrendChart,
   findNearestPointIndex,
   finiteMinMax,
   formatAxisTick,
+  formatDurationMs,
+  stateTimelineColor,
 } from './chartGeometry';
 
 describe('finiteMinMax', () => {
@@ -192,5 +197,86 @@ describe('aggregateDailySlaTrend', () => {
 
   it('returns empty array for empty input', () => {
     expect(aggregateDailySlaTrend([])).toEqual([]);
+  });
+});
+
+describe('buildStateHistoryTimeline & helpers', () => {
+  it('formats durations and maps states to canonical colors', () => {
+    expect(formatDurationMs(0)).toBe('<1s');
+    expect(formatDurationMs(12_000)).toBe('12s');
+    expect(formatDurationMs(5 * 60_000)).toBe('5m');
+    expect(formatDurationMs(2 * 3600_000 + 15 * 60_000)).toBe('2h 15m');
+    expect(formatDurationMs(3 * 86_400_000 + 4 * 3600_000)).toBe('3d 4h');
+    expect(stateTimelineColor('ok')).toBe('#10b981');
+    expect(stateTimelineColor('WARNING')).toBe('#f59e0b');
+    expect(stateTimelineColor('CRITICAL')).toBe('#f43f5e');
+    expect(stateTimelineColor('UNREACHABLE')).toBe('#f97316');
+    expect(stateTimelineColor('UNKNOWN')).toBe('#8b5cf6');
+    expect(stateTimelineColor('PENDING')).toBe('#64748b');
+  });
+
+  it('sorts entries chronologically, skips invalid dates, and produces bounded percentage segments', () => {
+    expect(buildStateHistoryTimeline([])).toEqual({ segments: [], startMs: 0, endMs: 0 });
+    const tl = buildStateHistoryTimeline([
+      {
+        id: 2,
+        occurred_at: '2026-12-30T10:10:00Z',
+        state: 'CRITICAL',
+        state_type: 1,
+        output: 'Down',
+      },
+      {
+        id: 1,
+        occurred_at: '2026-12-30T10:00:00Z',
+        state: 'OK',
+        state_type: 0,
+        output: 'Up',
+      },
+      {
+        id: 3,
+        occurred_at: 'invalid-ts',
+        state: 'WARNING',
+        state_type: 1,
+        output: 'Skipped',
+      },
+    ]);
+    expect(tl.segments).toHaveLength(2);
+    expect(tl.segments[0]?.id).toBe(1);
+    expect(tl.segments[0]?.stateTypeLabel).toBe('SOFT');
+    expect(tl.segments[0]?.xPct).toBe(0);
+    expect(tl.segments[1]?.id).toBe(2);
+    expect(tl.segments[1]?.stateTypeLabel).toBe('HARD');
+    expect(tl.endMs).toBeGreaterThan(Date.parse('2026-12-30T10:10:00Z'));
+  });
+});
+
+describe('computeHistogramChart & computeSlaTrendChart', () => {
+  it('computes stacked histogram bar geometry without zero-height rects', () => {
+    const chart = computeHistogramChart([
+      {
+        timestamp: '2026-12-30T10:00:00Z',
+        label: '10:00',
+        total: 4,
+        counts: { CRITICAL: 3, WARNING: 1, OK: 0 },
+      },
+    ]);
+    expect(chart.maxBucketTotal).toBe(4);
+    expect(chart.viewBoxWidth).toBe(100);
+    expect(chart.columns).toHaveLength(1);
+    const bars = chart.columns[0]?.bars ?? [];
+    expect(bars.map((b) => b.key)).toEqual(['CRITICAL', 'WARNING']);
+    expect(bars[0]?.height).toBeCloseTo((3 / 4) * 116, 4);
+    expect(bars[1]?.height).toBeCloseTo((1 / 4) * 116, 4);
+  });
+
+  it('computes SLA trend bar heights and severity colors clamped to [0, 100]', () => {
+    const trend = computeSlaTrendChart([
+      { day: '2027-03-01', pct: 98.5, unplanned: 500 },
+      { day: '2027-03-02', pct: 99.5, unplanned: 100 },
+      { day: '2027-03-03', pct: 100, unplanned: 0 },
+    ]);
+    expect(trend.viewBoxWidth).toBe(120);
+    expect(trend.bars.map((b) => b.fill)).toEqual(['#f43f5e', '#f59e0b', '#10b981']);
+    expect(trend.bars[2]?.height).toBe(78);
   });
 });

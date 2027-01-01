@@ -4,6 +4,7 @@ import type React from 'react';
 import { useEffect, useReducer, useRef } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Eye, FileDiff, Layers, Plus, Search, Sparkles } from 'lucide-react';
+import { getErrorMessage } from '../../api/client';
 import { enterpriseApi } from '../../api/enterprise';
 import { queryKeys } from '../../api/queryKeys';
 import type { AuthUser } from '../../api/types';
@@ -63,7 +64,7 @@ export const ObjectFormEditor: React.FC<{
         dispatch({
           type: 'render_failed',
           version,
-          message: err instanceof Error ? err.message : 'Render preview failed',
+          message: getErrorMessage(err, 'Render preview failed'),
         });
       });
     return () => {
@@ -97,7 +98,7 @@ export const ObjectFormEditor: React.FC<{
         dispatch({
           type: 'stage_draft_failed',
           version,
-          message: err instanceof Error ? err.message : 'Failed to stage draft',
+          message: getErrorMessage(err, 'Failed to stage draft'),
         });
       });
     return () => {
@@ -119,7 +120,7 @@ export const ObjectFormEditor: React.FC<{
     onError: (err) => {
       dispatch({
         type: 'provenance_failed',
-        message: err instanceof Error ? err.message : 'Object not found',
+        message: getErrorMessage(err, 'Object not found'),
       });
     },
   });
@@ -142,7 +143,7 @@ export const ObjectFormEditor: React.FC<{
     onError: (err) => {
       dispatch({
         type: 'bulk_draft_failed',
-        message: err instanceof Error ? err.message : 'Bulk draft failed',
+        message: getErrorMessage(err, 'Bulk draft failed'),
       });
     },
   });
