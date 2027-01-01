@@ -14,6 +14,7 @@ import (
 
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/livestatus"
+	"github.com/cepalle/fushinban/internal/redact"
 	"github.com/cepalle/fushinban/internal/store"
 )
 
@@ -48,18 +49,21 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			s.writeInternalError(w, r, "overview services query failed", err)
 			return
 		}
-		probs, err := s.stateStore.ListRootProblems(r.Context())
+		probs, rootProblems, err := s.stateStore.ListRootProblemsPage(r.Context(), store.ProblemFilter{
+			AllowedHosts:    scope.Hosts(),
+			AllowedServices: scope.Services(),
+			Limit:           store.MaxTopImpacts,
+		})
 		if err != nil {
 			s.writeInternalError(w, r, "overview problems query failed", err)
 			return
 		}
-		probs = problemsInScope(scope, probs)
 		ov := store.OverviewStats{
 			HostsByState:    map[string]int{},
 			ServicesByState: map[string]int{},
 			TotalHosts:      len(hosts),
 			TotalServices:   len(svcs),
-			RootProblems:    len(probs),
+			RootProblems:    rootProblems,
 		}
 		for _, h := range hosts {
 			ov.HostsByState[h.State.String()]++
@@ -86,9 +90,6 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			ov.DaemonsTotal = baseOv.DaemonsTotal
 			ov.DaemonsHealthy = baseOv.DaemonsHealthy
 			ov.StorageBackend = baseOv.StorageBackend
-		}
-		if len(probs) > 10 {
-			probs = probs[:10]
 		}
 		ov.TopImpacts = nonNilSlice(redactProblemsForRole(probs, currentRole(r)))
 		writeJSON(w, http.StatusOK, ov)
@@ -387,19 +388,24 @@ func (s *Server) handleProblems(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
 		return
 	}
-	scope := scopeOf(r)
-	probs, err := s.stateStore.ListRootProblems(r.Context())
+	scope, role, q := scopeOf(r), currentRole(r), r.URL.Query()
+	filter := store.ProblemFilter{
+		Realm:           q.Get("realm"),
+		Query:           q.Get("q"),
+		AllowedHosts:    scope.Hosts(),
+		AllowedServices: scope.Services(),
+		Limit:           limit,
+		Offset:          offset,
+	}
+	if isViewerRole(role) {
+		filter.Redact = redact.SecretOutputString
+	}
+	page, total, err := s.stateStore.ListRootProblemsPage(r.Context(), filter)
 	if err != nil {
 		s.writeInternalError(w, r, "list root problems failed", err)
 		return
 	}
-	probs = problemsInScope(scope, probs)
-	total := len(probs)
-	var page []store.ProblemSummary
-	if offset < total {
-		end := min(offset+limit, total)
-		page = redactProblemsForRole(probs[offset:end], currentRole(r))
-	}
+	page = redactProblemsForRole(page, role)
 	writePrePaginatedJSON(w, r, page, total, limit, offset)
 }
 

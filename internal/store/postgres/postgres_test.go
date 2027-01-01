@@ -2568,4 +2568,52 @@ func TestPostgresStore_QueryPlansTrgmAndKeysetUnion(t *testing.T) {
 			t.Fatalf("EXPLAIN service keyset(%s) failed: %v", sortKey, err)
 		}
 	}
+
+	// Verify root-problem severity partial indexes satisfy ordered LIMIT scans without full sorts.
+	tx, err := st.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin EXPLAIN tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off"); err != nil {
+		t.Fatalf("SET LOCAL scan flags: %v", err)
+	}
+	for _, tc := range []struct {
+		index string
+		sql   string
+	}{
+		{
+			index: "idx_host_states_root_problems_severity",
+			sql: `EXPLAIN SELECT hs.name FROM host_states hs
+				WHERE hs.is_problem = TRUE AND hs.state IN (1, 2)
+				ORDER BY hs.effective_business_impact DESC, (CASE hs.state WHEN 1 THEN 5 ELSE 3 END) DESC, hs.name COLLATE "C" ASC
+				LIMIT 10`,
+		},
+		{
+			index: "idx_service_states_root_problems_severity",
+			sql: `EXPLAIN SELECT ss.host_name, ss.description FROM service_states ss
+				WHERE ss.is_problem = TRUE AND ss.state IN (1, 2, 3)
+				ORDER BY ss.effective_business_impact DESC, (CASE ss.state WHEN 2 THEN 4 WHEN 3 THEN 2 ELSE 1 END) DESC, ss.host_name COLLATE "C" ASC, ss.description COLLATE "C" ASC
+				LIMIT 10`,
+		},
+	} {
+		rows, err := tx.Query(ctx, tc.sql)
+		if err != nil {
+			t.Fatalf("EXPLAIN %s: %v", tc.index, err)
+		}
+		var plan strings.Builder
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				rows.Close()
+				t.Fatalf("scan plan %s: %v", tc.index, err)
+			}
+			plan.WriteString(line)
+			plan.WriteByte('\n')
+		}
+		rows.Close()
+		if !strings.Contains(plan.String(), tc.index) || strings.Contains(plan.String(), "Sort ") {
+			t.Fatalf("expected index-ordered scan using %s without Sort, got:\n%s", tc.index, plan.String())
+		}
+	}
 }

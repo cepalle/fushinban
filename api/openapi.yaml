@@ -789,6 +789,16 @@ paths:
       summary: List root problems ranked by effective business impact
       operationId: listProblems
       parameters:
+        - name: realm
+          in: query
+          description: Realm name, letter case ignored
+          schema:
+            type: string
+        - name: q
+          in: query
+          description: Free-text search filter across host, service description, state, realm, and output
+          schema:
+            type: string
         - $ref: "#/components/parameters/LimitParam"
         - $ref: "#/components/parameters/CursorParam"
         - $ref: "#/components/parameters/OffsetParam"
@@ -1493,7 +1503,7 @@ paths:
         `?last_event_id=`, deterministic `event: resync` on cross-Broker instance
         mismatch, zero-client subscription gaps, buffer overflow, or
         `slow_consumer` client queue overflow, role-aware secret redaction for
-        `operator` and `viewer` callers, periodic keepalive pings with live
+        `operator` and `viewer` callers, periodic `event: heartbeat` keepalives with live
         token-version revocation checks (failing closed after 3 consecutive
         verification errors), and graceful `event: session_expired` termination
         when the JWT expires or is revoked.
@@ -7036,6 +7046,8 @@ components:
           type: integer
         open_problems_count:
           type: integer
+          description: >-
+            Root problems that match the filters. `events` holds the 1000 most important of them at most.
         next_cursor:
           type: string
         events:

@@ -140,12 +140,6 @@ func servicesInScope(scope *catalog.Scope, items []domain.ServiceStatus) []domai
 	})
 }
 
-func problemsInScope(scope *catalog.Scope, items []store.ProblemSummary) []store.ProblemSummary {
-	return inScope(scope, items, func(p *store.ProblemSummary) (domain.ObjectType, string, string) {
-		return p.ObjectType, p.HostName, p.ServiceDesc
-	})
-}
-
 func downtimesInScope(scope *catalog.Scope, items []domain.Downtime) []domain.Downtime {
 	return inScope(scope, items, func(d *domain.Downtime) (domain.ObjectType, string, string) {
 		return d.ObjectType, d.HostName, d.ServiceDesc

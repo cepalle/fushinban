@@ -108,6 +108,8 @@ curl -X POST https://monitoring.example.com/api/v1/commands/raw \
   -d '{"command": "[1700000000] ACKNOWLEDGE_HOST_PROBLEM;web-01;1;1;0;admin;Looking into it"}'
 ```
 
+Acquitter un objet qui n'a pas de problème est refusé.
+
 ## Pages de Nagios
 
 Les pages web de Nagios répondent sous `/nagios/`, aux adresses que vos liens, vos tableaux de bord et vos scripts utilisent déjà : `status.cgi`, `extinfo.cgi`, `cmd.cgi`, `tac.cgi`, `avail.cgi`, `trends.cgi`, `histogram.cgi`, `history.cgi`, `summary.cgi`, `notifications.cgi`, `showlog.cgi`, `outages.cgi`, `config.cgi`, `statusmap.cgi`, `statuswml.cgi` et `statuswrl.cgi`. Elles prennent les mêmes paramètres, avec les exports CSV, XML et JSON, et donnent les mêmes classes à leur HTML.
