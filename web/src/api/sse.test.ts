@@ -418,6 +418,23 @@ describe('LiveStreamStore effect interpreter', () => {
     expect(liveStreamStore.getStatus()).toBe('live');
   });
 
+  it('takes updates as a sign of life from a Broker that sends no heartbeat', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, 'createStreamTicket').mockResolvedValue({ ticket: 'tkt-old-broker' });
+
+    liveStreamStore.start(new QueryClient());
+    await vi.advanceTimersByTimeAsync(0);
+    const es = MockEventSource.instances[0];
+    es?.emit('connected', '{"status":"live"}');
+
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(SILENCE_TIMEOUT_MS - 1_000);
+      es?.emit('update', '{}');
+    }
+    expect(liveStreamStore.getStatus()).toBe('live');
+    expect(MockEventSource.instances).toHaveLength(1);
+  });
+
   it('refcounts multiple subscribers and coalesces burst updates over 150ms', async () => {
     vi.useFakeTimers();
     const qc = new QueryClient();

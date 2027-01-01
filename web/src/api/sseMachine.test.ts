@@ -243,6 +243,9 @@ describe('sseMachine pure helpers', () => {
   });
 });
 
+/** Any event of the connection in use starts the wait for the next one again. */
+const STILL_THERE = { type: 'schedule_timer', timer: 'silence', delayMs: SILENCE_TIMEOUT_MS } as const;
+
 describe('updateSseModel transitions', () => {
   it('refcounts start/stop and only disconnects when last subscriber leaves', () => {
     const m0 = createInitialSseModel();
@@ -416,6 +419,7 @@ describe('updateSseModel transitions', () => {
       { type: 'schedule_timer', timer: 'batch', delayMs: UPDATE_BATCH_MS },
       { type: 'apply_stream_batch', events: [ev1] },
       { type: 'notify_events' },
+      STILL_THERE,
     ]);
 
     // Burst events queue into pendingUpdates without emitting apply_stream_batch yet
@@ -425,7 +429,7 @@ describe('updateSseModel transitions', () => {
       event: ev2,
       lastEventId: '11',
     });
-    expect(t2.effects).toEqual([]);
+    expect(t2.effects).toEqual([STILL_THERE]);
     expect(t2.model.pendingUpdates).toHaveLength(1);
     expect(t2.model.lastEventId).toBe('11');
 
@@ -435,7 +439,7 @@ describe('updateSseModel transitions', () => {
       event: ev3,
       lastEventId: '12',
     });
-    expect(t3.effects).toEqual([]);
+    expect(t3.effects).toEqual([STILL_THERE]);
     expect(t3.model.pendingUpdates).toHaveLength(2);
     expect(t3.model.lastEventId).toBe('12');
 
@@ -497,6 +501,7 @@ describe('updateSseModel transitions', () => {
     expect(tPerf.effects).toEqual([
       { type: 'schedule_timer', timer: 'batch', delayMs: UPDATE_BATCH_MS },
       { type: 'apply_stream_batch', events: [perfEvent] },
+      STILL_THERE,
     ]);
 
     // Malformed frame (event: undefined) still updates lastEventId without batching
@@ -507,7 +512,7 @@ describe('updateSseModel transitions', () => {
       lastEventId: '78',
     });
     expect(tBad.model.lastEventId).toBe('78');
-    expect(tBad.effects).toEqual([]);
+    expect(tBad.effects).toEqual([STILL_THERE]);
 
     // Ring buffer truncates at MAX_RECENT_EVENTS (40) keeping newest first
     model = connectLive();
@@ -562,6 +567,7 @@ describe('updateSseModel transitions', () => {
       { type: 'cancel_timer', timer: 'batch' },
       { type: 'apply_stream_batch', events: [makeHostEvent('web-02'), initSync] },
       { type: 'notify_events' },
+      STILL_THERE,
     ]);
   });
 
@@ -642,6 +648,7 @@ describe('updateSseModel transitions', () => {
         maxMs: RESYNC_JITTER_MAX_MS,
       },
       { type: 'notify_events' },
+      STILL_THERE,
     ]);
 
     // Duplicate resync while resync timer active does not schedule a second timer
@@ -649,7 +656,7 @@ describe('updateSseModel transitions', () => {
       type: 'source_resync',
       epoch: live.connectEpoch,
     });
-    expect(tResync2.effects).toEqual([]);
+    expect(tResync2.effects).toEqual([STILL_THERE]);
 
     // Resync timer fires -> clears dropUpdates and invalidates RESYNC_QUERY_KEYS
     const tFired = updateSseModel(tResync.model, { type: 'resync_timer_fired' });
@@ -713,7 +720,7 @@ describe('updateSseModel transitions', () => {
         event: makeHostEvent(`host-${i}`),
         lastEventId: String(i),
       });
-      expect(step.effects).toEqual([]);
+      expect(step.effects).toEqual([STILL_THERE]);
       model = step.model;
     }
     expect(model.pendingUpdates).toHaveLength(MAX_PENDING_UPDATES);
@@ -739,6 +746,7 @@ describe('updateSseModel transitions', () => {
         minMs: RESYNC_JITTER_MIN_MS,
         maxMs: RESYNC_JITTER_MAX_MS,
       },
+      STILL_THERE,
     ]);
 
     // Subsequent storm events while resyncTimerActive is true do not re-arm batching or apply
@@ -748,7 +756,7 @@ describe('updateSseModel transitions', () => {
       event: makeHostEvent('host-storm'),
       lastEventId: String(MAX_PENDING_UPDATES + 2),
     });
-    expect(duringCooldown.effects).toEqual([]);
+    expect(duringCooldown.effects).toEqual([STILL_THERE]);
     expect(duringCooldown.model.batchTimerActive).toBe(false);
     expect(duringCooldown.model.pendingUpdates).toHaveLength(0);
     expect(duringCooldown.model.lastEventId).toBe(String(MAX_PENDING_UPDATES + 2));

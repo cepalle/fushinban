@@ -496,6 +496,31 @@ function flushCoalescedInvalidations(
  * Pure, strictly deterministic Elm-style state machine transition function for the real-time SSE engine.
  */
 export function updateSseModel(model: SseModel, msg: SseMsg): SseTransition {
+  const next = transition(model, msg);
+  return provesAlive(model, msg)
+    ? {
+        model: { ...next.model, silenceTimerActive: true },
+        effects: [...next.effects, ARM_SILENCE_TIMER],
+      }
+    : next;
+}
+
+/**
+ * Whether the connection in use just delivered something. Any event will do: a Broker of an
+ * earlier version sends no heartbeat, but its updates show as well that it is there.
+ */
+function provesAlive(model: SseModel, msg: SseMsg): boolean {
+  return (
+    (msg.type === 'source_connected' ||
+      msg.type === 'source_heartbeat' ||
+      msg.type === 'source_update' ||
+      msg.type === 'source_resync') &&
+    !model.closed &&
+    msg.epoch === model.connectEpoch
+  );
+}
+
+function transition(model: SseModel, msg: SseMsg): SseTransition {
   switch (msg.type) {
     case 'start': {
       const nextSubscribers = model.activeSubscribers + 1;
@@ -653,18 +678,9 @@ export function updateSseModel(model: SseModel, msg: SseMsg): SseTransition {
       if (model.closed || msg.epoch !== model.connectEpoch) {
         return { model, effects: [] };
       }
-      const effects: SseEffect[] = [ARM_SILENCE_TIMER];
-      if (model.status !== 'live') {
-        effects.push({ type: 'notify_status' });
-      }
       return {
-        model: {
-          ...model,
-          attempt: 0,
-          status: 'live',
-          silenceTimerActive: true,
-        },
-        effects,
+        model: { ...model, attempt: 0, status: 'live' },
+        effects: model.status !== 'live' ? [{ type: 'notify_status' }] : [],
       };
     }
 
