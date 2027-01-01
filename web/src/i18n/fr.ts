@@ -1043,6 +1043,7 @@ export const fr = {
   'Window / Period': 'Fenêtre et période',
   Actual: 'Mesuré',
   Margin: 'Marge',
+  'Show the daily trend': 'Afficher la tendance quotidienne',
   'Error Budget Left (s)': 'Budget d’erreur restant (s)',
   'No host or service declares {directive}. Enable the simulation above or add it to the configuration.':
     'Aucun hôte ni service ne déclare {directive}. Activez la simulation ci-dessus ou ajoutez-la à la configuration.',

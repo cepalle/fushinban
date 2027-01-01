@@ -2,9 +2,11 @@
 
 import type React from 'react';
 import { Download } from 'lucide-react';
-import type { AvailabilityReport } from '../../api/types';
+import type { AvailabilityEntry, AvailabilityReport } from '../../api/types';
 import { buildAvailabilityCsv, downloadCsvFile } from '../../utils/bulkActions';
 import { QueryStateGuard } from '../QueryStateGuard';
+import { DataTable } from '../DataTable';
+import { objectLabel } from '../../utils/objectLink';
 import { t } from '../../i18n/i18n';
 
 interface Props {
@@ -16,6 +18,17 @@ interface Props {
   isError: boolean;
   error: unknown;
   onRetry: () => void;
+}
+
+/** Share of the time in a good, a degraded and a bad state, named apart for hosts and services. */
+function stateShares({ object_type, state_percent }: AvailabilityEntry) {
+  return object_type === 'host'
+    ? { ok: state_percent.UP ?? 0, warning: 0, critical: state_percent.DOWN ?? 0 }
+    : {
+        ok: state_percent.OK ?? 0,
+        warning: state_percent.WARNING ?? 0,
+        critical: state_percent.CRITICAL ?? 0,
+      };
 }
 
 export const AvailabilityTab: React.FC<Props> = ({
@@ -61,79 +74,65 @@ export const AvailabilityTab: React.FC<Props> = ({
       onRetry={onRetry}
     >
       <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-        <table className="card-table w-full text-left text-xs">
-          <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
-            <tr>
-              <th className="px-4 py-2.5">{t('Target')}</th>
-              <th className="px-4 py-2.5">SLA %</th>
-              <th className="px-4 py-2.5">{t('Breakdown')}</th>
-              <th className="px-4 py-2.5">OK / UP</th>
-              <th className="px-4 py-2.5">WARN</th>
-              <th className="px-4 py-2.5">CRIT / DOWN</th>
-              <th className="px-4 py-2.5">{t('Downtime')}</th>
-              <th className="px-4 py-2.5">{t('Indeterminate')}</th>
-            </tr>
-          </thead>
-          <tbody className="font-mono tabular-nums">
-            {data?.items.length === 0 ? (
-              <tr>
-                <td colSpan={8} className="py-10 text-center font-sans text-slate-600 dark:text-slate-400">
-                  {t('No monitored objects found in this window.')}
-                </td>
-              </tr>
-            ) : (
-              data?.items.map((item) => {
-                const okPct =
-                  item.object_type === 'host'
-                    ? (item.state_percent.UP ?? 0)
-                    : (item.state_percent.OK ?? 0);
-                const warnPct = item.state_percent.WARNING ?? 0;
-                const critPct =
-                  item.object_type === 'host'
-                    ? (item.state_percent.DOWN ?? 0)
-                    : (item.state_percent.CRITICAL ?? 0);
-                const key = `${item.object_type}:${item.host_name}/${item.service_desc ?? ''}`;
-                return (
-                  <tr key={key} className="border-b border-slate-200 dark:border-slate-800/70">
-                    <td data-card="title" className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
-                      {item.host_name}
-                      {item.service_desc ? ` / ${item.service_desc}` : ''}
-                    </td>
-                    <td data-label="SLA %" className="px-4 py-2.5 font-semibold">
-                      {item.availability_percent.toFixed(2)}%
-                    </td>
-                    <td data-label={t('Breakdown')} className="px-4 py-2.5 min-w-[140px]">
-                      <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
-                        <div className="bg-emerald-500" style={{ width: `${okPct}%` }} />
-                        <div className="bg-amber-500" style={{ width: `${warnPct}%` }} />
-                        <div className="bg-rose-500" style={{ width: `${critPct}%` }} />
-                        <div
-                          className="bg-sky-400"
-                          style={{ width: `${item.scheduled_downtime_percent}%` }}
-                        />
-                      </div>
-                    </td>
-                    <td data-label="OK / UP" className="px-4 py-2.5 text-emerald-800 dark:text-emerald-400">
-                      {okPct.toFixed(2)}%
-                    </td>
-                    <td data-label="WARN" className="px-4 py-2.5 text-amber-800 dark:text-amber-400">
-                      {warnPct.toFixed(2)}%
-                    </td>
-                    <td data-label="CRIT / DOWN" className="px-4 py-2.5 text-rose-800 dark:text-rose-400">
-                      {critPct.toFixed(2)}%
-                    </td>
-                    <td data-label={t('Downtime')} className="px-4 py-2.5 text-sky-700 dark:text-sky-400">
-                      {item.scheduled_downtime_percent.toFixed(2)}%
-                    </td>
-                    <td data-label={t('Indeterminate')} className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
-                      {item.indeterminate_percent.toFixed(2)}%
-                    </td>
-                  </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
+        <DataTable
+          items={data?.items ?? []}
+          rowKey={(item) => `${item.object_type}:${item.host_name}/${item.service_desc ?? ''}`}
+          empty={t('No monitored objects found in this window.')}
+          rowClassName="font-mono tabular-nums"
+          columns={[
+            {
+              label: t('Target'),
+              card: 'title',
+              className: 'font-semibold text-sky-700 dark:text-sky-400',
+              cell: (item) => objectLabel(item.host_name, item.service_desc),
+            },
+            {
+              label: 'SLA %',
+              className: 'font-semibold',
+              cell: (item) => `${item.availability_percent.toFixed(2)}%`,
+            },
+            {
+              label: t('Breakdown'),
+              className: 'min-w-[140px]',
+              cell: (item) => (
+                <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                  <div className="bg-emerald-500" style={{ width: `${stateShares(item).ok}%` }} />
+                  <div className="bg-amber-500" style={{ width: `${stateShares(item).warning}%` }} />
+                  <div className="bg-rose-500" style={{ width: `${stateShares(item).critical}%` }} />
+                  <div
+                    className="bg-sky-400"
+                    style={{ width: `${item.scheduled_downtime_percent}%` }}
+                  />
+                </div>
+              ),
+            },
+            {
+              label: 'OK / UP',
+              className: 'text-emerald-800 dark:text-emerald-400',
+              cell: (item) => `${stateShares(item).ok.toFixed(2)}%`,
+            },
+            {
+              label: 'WARN',
+              className: 'text-amber-800 dark:text-amber-400',
+              cell: (item) => `${stateShares(item).warning.toFixed(2)}%`,
+            },
+            {
+              label: 'CRIT / DOWN',
+              className: 'text-rose-800 dark:text-rose-400',
+              cell: (item) => `${stateShares(item).critical.toFixed(2)}%`,
+            },
+            {
+              label: t('Downtime'),
+              className: 'text-sky-700 dark:text-sky-400',
+              cell: (item) => `${item.scheduled_downtime_percent.toFixed(2)}%`,
+            },
+            {
+              label: t('Indeterminate'),
+              className: 'text-slate-600 dark:text-slate-400',
+              cell: (item) => `${item.indeterminate_percent.toFixed(2)}%`,
+            },
+          ]}
+        />
       </div>
     </QueryStateGuard>
   </div>

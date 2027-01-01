@@ -16,6 +16,8 @@ import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSynced
 import { useVirtualList } from '../hooks/useVirtualList';
 import { assertNever } from '../utils/assertNever';
 import { buildHistoryCsv, downloadCsvFile } from '../utils/bulkActions';
+import { DataTable } from '../components/DataTable';
+import { objectLabel } from '../utils/objectLink';
 import { t } from '../i18n/i18n';
 
 const PAGE_SIZE = 100;
@@ -149,7 +151,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     goToPage(nextStack, pageIndex + 1);
   };
 
-  const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
+  const { scrollRef, ...virtualRows } = useVirtualList({
     count: rows.length,
     estimateSize: 46,
     overscan: 8,
@@ -254,178 +256,136 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             switch (effectiveTab) {
               case 'state':
                 return (
-                  <table className="card-table w-full min-w-[860px] table-fixed text-left text-xs">
-                    <colgroup>
-                      <col className="w-[18%]" />
-                      <col className="w-[24%]" />
-                      <col className="w-[18%]" />
-                      <col className="w-[40%]" />
-                    </colgroup>
-                    <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                      <tr>
-                        <th className="px-4 py-2.5">{t('Time')}</th>
-                        <th className="px-4 py-2.5">{t('Target')}</th>
-                        <th className="px-4 py-2.5">{t('State')}</th>
-                        <th className="px-4 py-2.5">{t('Output')}</th>
-                      </tr>
-                    </thead>
-                    <tbody className="font-mono">
-                      {paddingTop > 0 && (
-                        <tr aria-hidden="true">
-                          <td colSpan={4} style={{ height: `${paddingTop}px`, padding: 0 }} />
-                        </tr>
-                      )}
-                      {virtualItems.map((vItem) => {
-                        const e = rows[vItem.index];
-                        if (!isStateHistoryEntry(e)) return null;
-                        return (
-                          <tr
-                            key={e.id}
-                            ref={virtualizer.measureElement}
-                            data-index={vItem.index}
-                            className="border-b border-slate-200 dark:border-slate-800/70"
-                          >
-                            <td data-label={t('Time')} className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
-                              <Timestamp value={e.occurred_at} stacked />
-                            </td>
-                            <td data-card="title" className="px-4 py-2 font-semibold text-sky-700 dark:text-sky-400 truncate">
-                              {e.host_name}
-                              {e.service_desc ? ` / ${e.service_desc}` : ''}
-                            </td>
-                            <td data-label={t('State')} className="px-4 py-2">
-                              <div className="flex gap-1.5">
-                                <StateBadge state={e.state} />
-                                <StateTypePill stateType={e.state_type} />
-                              </div>
-                            </td>
-                            <td data-label={t('Output')} className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
-                          </tr>
-                        );
-                      })}
-                      {paddingBottom > 0 && (
-                        <tr aria-hidden="true">
-                          <td colSpan={4} style={{ height: `${paddingBottom}px`, padding: 0 }} />
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
+                  <DataTable
+                    items={rows.filter(isStateHistoryEntry)}
+                    rowKey={(e) => e.id}
+                    cellPadding="px-4 py-2"
+                    className="min-w-[860px] table-fixed text-xs"
+                    rowClassName="font-mono"
+                    rows={virtualRows}
+                    columns={[
+                      {
+                        label: t('Time'),
+                        width: 'w-[18%]',
+                        className: 'text-slate-600 dark:text-slate-400 tabular-nums truncate',
+                        cell: (e) => <Timestamp value={e.occurred_at} stacked />,
+                      },
+                      {
+                        label: t('Target'),
+                        width: 'w-[24%]',
+                        card: 'title',
+                        className: 'font-semibold text-sky-700 dark:text-sky-400 truncate',
+                        cell: (e) => objectLabel(e.host_name, e.service_desc),
+                      },
+                      {
+                        label: t('State'),
+                        width: 'w-[18%]',
+                        cell: (e) => (
+                          <div className="flex gap-1.5">
+                            <StateBadge state={e.state} />
+                            <StateTypePill stateType={e.state_type} />
+                          </div>
+                        ),
+                      },
+                      {
+                        label: t('Output'),
+                        width: 'w-[40%]',
+                        className: 'text-slate-600 dark:text-slate-400 truncate',
+                        cell: (e) => e.output,
+                      },
+                    ]}
+                  />
                 );
               case 'notification':
                 return (
-                  <table className="card-table w-full min-w-[860px] table-fixed text-left text-xs">
-                    <colgroup>
-                      <col className="w-[18%]" />
-                      <col className="w-[14%]" />
-                      <col className="w-[24%]" />
-                      <col className="w-[16%]" />
-                      <col className="w-[28%]" />
-                    </colgroup>
-                    <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                      <tr>
-                        <th className="px-4 py-2.5">{t('Time')}</th>
-                        <th className="px-4 py-2.5">{t('Type')}</th>
-                        <th className="px-4 py-2.5">{t('Target')}</th>
-                        <th className="px-4 py-2.5">{t('Contact')}</th>
-                        <th className="px-4 py-2.5">{t('Result')}</th>
-                      </tr>
-                    </thead>
-                    <tbody className="font-mono">
-                      {paddingTop > 0 && (
-                        <tr aria-hidden="true">
-                          <td colSpan={5} style={{ height: `${paddingTop}px`, padding: 0 }} />
-                        </tr>
-                      )}
-                      {virtualItems.map((vItem) => {
-                        const e = rows[vItem.index];
-                        if (!isNotificationLogEntry(e)) return null;
-                        return (
-                          <tr
-                            key={e.id}
-                            ref={virtualizer.measureElement}
-                            data-index={vItem.index}
-                            className="border-b border-slate-200 dark:border-slate-800/70"
-                          >
-                            <td data-label={t('Time')} className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
-                              <Timestamp value={e.occurred_at} stacked />
-                            </td>
-                            <td data-label={t('Type')} className="px-4 py-2 font-semibold truncate">{e.notification_type}</td>
-                            <td data-card="title" className="px-4 py-2 text-sky-700 dark:text-sky-400 truncate">
-                              {e.host_name}
-                              {e.service_desc ? ` / ${e.service_desc}` : ''}
-                            </td>
-                            <td data-label={t('Contact')} className="px-4 py-2 truncate">{e.contact_name}</td>
-                            <td data-label={t('Result')} className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
-                          </tr>
-                        );
-                      })}
-                      {paddingBottom > 0 && (
-                        <tr aria-hidden="true">
-                          <td colSpan={5} style={{ height: `${paddingBottom}px`, padding: 0 }} />
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
+                  <DataTable
+                    items={rows.filter(isNotificationLogEntry)}
+                    rowKey={(e) => e.id}
+                    cellPadding="px-4 py-2"
+                    className="min-w-[860px] table-fixed text-xs"
+                    rowClassName="font-mono"
+                    rows={virtualRows}
+                    columns={[
+                      {
+                        label: t('Time'),
+                        width: 'w-[18%]',
+                        className: 'text-slate-600 dark:text-slate-400 tabular-nums truncate',
+                        cell: (e) => <Timestamp value={e.occurred_at} stacked />,
+                      },
+                      {
+                        label: t('Type'),
+                        width: 'w-[14%]',
+                        className: 'font-semibold truncate',
+                        cell: (e) => e.notification_type,
+                      },
+                      {
+                        label: t('Target'),
+                        width: 'w-[24%]',
+                        card: 'title',
+                        className: 'text-sky-700 dark:text-sky-400 truncate',
+                        cell: (e) => objectLabel(e.host_name, e.service_desc),
+                      },
+                      {
+                        label: t('Contact'),
+                        width: 'w-[16%]',
+                        className: 'truncate',
+                        cell: (e) => e.contact_name,
+                      },
+                      {
+                        label: t('Result'),
+                        width: 'w-[28%]',
+                        className: 'text-slate-600 dark:text-slate-400 truncate',
+                        cell: (e) => e.output,
+                      },
+                    ]}
+                  />
                 );
               case 'audit':
                 return (
-                  <table className="card-table w-full min-w-[860px] table-fixed text-left text-xs">
-                    <colgroup>
-                      <col className="w-[17%]" />
-                      <col className="w-[13%]" />
-                      <col className="w-[18%]" />
-                      <col className="w-[22%]" />
-                      <col className="w-[30%]" />
-                    </colgroup>
-                    <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                      <tr>
-                        <th className="px-4 py-2.5">{t('Time')}</th>
-                        <th className="px-4 py-2.5">{t('Actor')}</th>
-                        <th className="px-4 py-2.5">{t('Action')}</th>
-                        <th className="px-4 py-2.5">{t('Target')}</th>
-                        <th className="px-4 py-2.5">{t('Details')}</th>
-                      </tr>
-                    </thead>
-                    <tbody className="font-mono">
-                      {paddingTop > 0 && (
-                        <tr aria-hidden="true">
-                          <td colSpan={5} style={{ height: `${paddingTop}px`, padding: 0 }} />
-                        </tr>
-                      )}
-                      {virtualItems.map((vItem) => {
-                        const e = rows[vItem.index];
-                        if (!isAuditEntry(e)) return null;
-                        const detailsText = formatAuditDetails(e.details);
-                        return (
-                          <tr
-                            key={e.id}
-                            ref={virtualizer.measureElement}
-                            data-index={vItem.index}
-                            className="border-b border-slate-200 dark:border-slate-800/70"
-                          >
-                            <td data-label={t('Time')} className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
-                              <Timestamp value={e.occurred_at} stacked />
-                            </td>
-                            <td data-label={t('Actor')} className="px-4 py-2 font-semibold text-emerald-800 dark:text-emerald-400 truncate">
-                              {e.actor}
-                            </td>
-                            <td data-card="title" className="px-4 py-2 text-sky-700 dark:text-sky-400 truncate">{e.action}</td>
-                            <td data-label={t('Target')} className="px-4 py-2 text-slate-700 dark:text-slate-300 truncate">{e.target}</td>
-                            <td data-label={t('Details')}
-                              title={detailsText !== '—' ? detailsText : undefined}
-                              className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate"
-                            >
-                              {detailsText}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                      {paddingBottom > 0 && (
-                        <tr aria-hidden="true">
-                          <td colSpan={5} style={{ height: `${paddingBottom}px`, padding: 0 }} />
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
+                  <DataTable
+                    items={rows.filter(isAuditEntry)}
+                    rowKey={(e) => e.id}
+                    cellPadding="px-4 py-2"
+                    className="min-w-[860px] table-fixed text-xs"
+                    rowClassName="font-mono"
+                    rows={virtualRows}
+                    columns={[
+                      {
+                        label: t('Time'),
+                        width: 'w-[17%]',
+                        className: 'text-slate-600 dark:text-slate-400 tabular-nums truncate',
+                        cell: (e) => <Timestamp value={e.occurred_at} stacked />,
+                      },
+                      {
+                        label: t('Actor'),
+                        width: 'w-[13%]',
+                        className: 'font-semibold text-emerald-800 dark:text-emerald-400 truncate',
+                        cell: (e) => e.actor,
+                      },
+                      {
+                        label: t('Action'),
+                        width: 'w-[18%]',
+                        card: 'title',
+                        className: 'text-sky-700 dark:text-sky-400 truncate',
+                        cell: (e) => e.action,
+                      },
+                      {
+                        label: t('Target'),
+                        width: 'w-[22%]',
+                        className: 'text-slate-700 dark:text-slate-300 truncate',
+                        cell: (e) => e.target,
+                      },
+                      {
+                        label: t('Details'),
+                        width: 'w-[30%]',
+                        className: 'text-slate-600 dark:text-slate-400 truncate',
+                        cell: (e) => {
+                          const details = formatAuditDetails(e.details);
+                          return <span title={details === '—' ? undefined : details}>{details}</span>;
+                        },
+                      },
+                    ]}
+                  />
                 );
               default:
                 return assertNever(effectiveTab, 'HistoryPage table');

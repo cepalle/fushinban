@@ -22,6 +22,7 @@ import {
   type DowntimePresetId,
 } from '../commands/commandModalMachine';
 import { Timestamp } from '../Timestamp';
+import { DataTable } from '../DataTable';
 import { t } from '../../i18n/i18n';
 
 export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) => {
@@ -242,63 +243,67 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
         onRetry={() => void refetchDowntimes()}
       >
         <div tabIndex={0} className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
-          <table className="card-table w-full text-left text-xs">
-            <thead className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
-              <tr>
-                <th className="px-4 py-2.5">{t('Contact')}</th>
-                <th className="px-4 py-2.5">{t('Status')}</th>
-                <th className="px-4 py-2.5">{t('Window')}</th>
-                <th className="px-4 py-2.5">{t('Author')}</th>
-                <th className="px-4 py-2.5">{t('Comment')}</th>
-                <th className="px-4 py-2.5 text-right">{t('Actions')}</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
-              {downtimesList.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-4 py-6 text-center text-slate-600 dark:text-slate-400">
-                    {t('No contact downtimes scheduled.')}
-                  </td>
-                </tr>
-              ) : (
-                downtimesList.map((dt) => (
-                  <tr key={dt.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td data-card="title" className="px-4 py-2.5 font-mono font-semibold text-sky-700 dark:text-sky-400">
-                      {dt.contact_name}
-                    </td>
-                    <td data-label={t('Status')} className="px-4 py-2.5">
-                      <DowntimeStatusBadge
-                        cancelled={dt.cancelled}
-                        active={dt.active}
-                        endTime={dt.end_time}
-                      />
-                    </td>
-                    <td data-label={t('Window')} className="px-4 py-2.5 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
-                      {formatNagiosDate(dt.start_time, dateFormat)} →{' '}
-                      <Timestamp value={dt.end_time} />
-                    </td>
-                    <td data-label={t('Author')} className="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-400">{dt.author}</td>
-                    <td data-label={t('Comment')} className="px-4 py-2.5 text-slate-700 dark:text-slate-300">
-                      {dt.comment || '—'}
-                    </td>
-                    <td data-card="actions" className="px-4 py-2.5 text-right">
-                      {canOperate && !dt.cancelled && (
-                        <button
-                          type="button"
-                          disabled={cancellingId === dt.id}
-                          onClick={() => void handleCancelContactDowntime(dt.id)}
-                          className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-800 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
-                        >
-                          <XCircle className="h-3 w-3" aria-hidden="true" />
-                          {cancellingId === dt.id ? t('Cancelling…') : t('Cancel')}
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+          <DataTable
+            items={downtimesList}
+            rowKey={(dt) => dt.id}
+            empty={t('No contact downtimes scheduled.')}
+            columns={[
+              {
+                label: t('Contact'),
+                card: 'title',
+                className: 'font-mono font-semibold text-sky-700 dark:text-sky-400',
+                cell: (dt) => dt.contact_name,
+              },
+              {
+                label: t('Status'),
+                cell: (dt) => (
+                  <DowntimeStatusBadge
+                    cancelled={dt.cancelled}
+                    active={dt.active}
+                    endTime={dt.end_time}
+                  />
+                ),
+              },
+              {
+                label: t('Window'),
+                className: 'font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300',
+                cell: (dt) => (
+                  <>
+                    {formatNagiosDate(dt.start_time, dateFormat)} →{' '}
+                    <Timestamp value={dt.end_time} />
+                  </>
+                ),
+              },
+              {
+                label: t('Author'),
+                className: 'font-mono text-slate-600 dark:text-slate-400',
+                cell: (dt) => dt.author,
+              },
+              {
+                label: t('Comment'),
+                className: 'text-slate-700 dark:text-slate-300',
+                cell: (dt) => dt.comment || '—',
+              },
+              {
+                label: t('Actions'),
+                card: 'actions',
+                align: 'right',
+                cell: (dt) => (
+                  canOperate && !dt.cancelled && (
+                    <button
+                      type="button"
+                      disabled={cancellingId === dt.id}
+                      onClick={() => void handleCancelContactDowntime(dt.id)}
+                      className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-800 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      <XCircle className="h-3 w-3" aria-hidden="true" />
+                      {cancellingId === dt.id ? t('Cancelling…') : t('Cancel')}
+                    </button>
+                  )
+                ),
+              },
+            ]}
+          />
         </div>
       </QueryStateGuard>
     </section>

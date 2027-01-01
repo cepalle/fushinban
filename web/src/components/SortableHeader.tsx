@@ -10,12 +10,13 @@ export const SortableHeader: React.FC<{
   column: ListSort;
   current: ListSort;
   onSort: (sort: ListSort) => void;
+  className?: string;
   children: React.ReactNode;
-}> = ({ column, current, onSort, children }) => {
+}> = ({ column, current, onSort, className, children }) => {
   const active = column === current;
   const Icon = !active ? ChevronsUpDown : ariaSortOf(column) === 'ascending' ? ArrowUp : ArrowDown;
   return (
-    <th aria-sort={active ? ariaSortOf(column) : undefined} className="px-4 py-3">
+    <th aria-sort={active ? ariaSortOf(column) : undefined} className={className}>
       <button
         type="button"
         onClick={() => onSort(column)}

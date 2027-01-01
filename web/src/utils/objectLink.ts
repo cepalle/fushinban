@@ -6,6 +6,11 @@ export function objectPath(hostName: string, serviceDesc?: string): string {
   return serviceDesc ? `/services/${host}/${encodeURIComponent(serviceDesc)}` : `/hosts/${host}`;
 }
 
+/** Name of a host, or of a service when `serviceDesc` is given, as the lists show it. */
+export function objectLabel(hostName: string, serviceDesc?: string): string {
+  return serviceDesc ? `${hostName} / ${serviceDesc}` : hostName;
+}
+
 /**
  * Address of the page of a node of the impact graph, named `host` or `host/service`. A host name
  * holds no slash; a service description may.
