@@ -38,8 +38,11 @@ func TestFilterValues(t *testing.T) {
 		"nothing":    {c.ScopeFor("nobody"), FilterValues{[]string{}, []string{}, []string{}}},
 		"no scope":   {nil, FilterValues{[]string{}, []string{}, []string{}}},
 	} {
-		if got := c.FilterValues(tc.scope); !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("%s: %+v, want %+v", name, got, tc.want)
+		// Call twice to exercise both cold computation and cached lookup.
+		for range 2 {
+			if got := c.FilterValues(tc.scope); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%s: %+v, want %+v", name, got, tc.want)
+			}
 		}
 	}
 	var none *Catalog

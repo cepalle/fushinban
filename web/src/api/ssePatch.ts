@@ -535,6 +535,7 @@ export function computeInvalidationKeys(
     case 'config_snapshot':
       return [
         [...queryKeys.config],
+        [...queryKeys.filterValues],
         [...queryKeys.topology],
         [...queryKeys.impactGraph],
         [...queryKeys.weather],

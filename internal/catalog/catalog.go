@@ -80,8 +80,10 @@ type Catalog struct {
 	realms    map[string]string // host to its realm
 	escalated []target
 
-	mu     sync.Mutex
-	scopes map[string]*Scope
+	mu           sync.Mutex
+	scopes       map[string]*Scope
+	allFilters   *FilterValues
+	scopeFilters map[*Scope]FilterValues
 }
 
 type tables struct {
@@ -139,15 +141,16 @@ func Read(r io.Reader) (*Catalog, error) {
 
 		intervalLength: doc.IntervalLength,
 
-		contacts:  make(map[string]*domain.Contact, len(doc.Contacts)),
-		byFold:    make(map[string]string, len(doc.Contacts)),
-		memberOf:  make(map[string]map[string]bool, len(doc.Contacts)),
-		members:   make(map[string][]string, len(doc.ContactGroups)),
-		hosts:     make(map[string]Audience, len(doc.Hosts)),
-		services:  make(map[domain.ServiceKey]Audience, len(doc.Services)),
-		realms:    make(map[string]string, len(doc.Hosts)),
-		escalated: make([]target, 0, len(doc.HostEscalations)+len(doc.ServiceEscalations)),
-		scopes:    make(map[string]*Scope),
+		contacts:     make(map[string]*domain.Contact, len(doc.Contacts)),
+		byFold:       make(map[string]string, len(doc.Contacts)),
+		memberOf:     make(map[string]map[string]bool, len(doc.Contacts)),
+		members:      make(map[string][]string, len(doc.ContactGroups)),
+		hosts:        make(map[string]Audience, len(doc.Hosts)),
+		services:     make(map[domain.ServiceKey]Audience, len(doc.Services)),
+		realms:       make(map[string]string, len(doc.Hosts)),
+		escalated:    make([]target, 0, len(doc.HostEscalations)+len(doc.ServiceEscalations)),
+		scopes:       make(map[string]*Scope),
+		scopeFilters: make(map[*Scope]FilterValues),
 	}
 	for i := range c.tables.Contacts {
 		ct := &c.tables.Contacts[i]

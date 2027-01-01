@@ -208,7 +208,8 @@ type configSnapshot struct {
 	redactedBody []byte
 	redactedErr  error
 
-	contactsBody []byte
+	contactsBody     []byte
+	filterValuesBody []byte
 
 	settingsOnce sync.Once
 	settings     nagfmt.Settings
@@ -240,6 +241,9 @@ func newConfigSnapshot(hash string, body []byte) (*configSnapshot, error) {
 	}
 	if snap.contactsBody, err = json.Marshal(contactNames(snap.catalog)); err != nil {
 		return nil, fmt.Errorf("encode contact names: %w", err)
+	}
+	if snap.filterValuesBody, err = json.Marshal(snap.catalog.FilterValues(catalog.Everything())); err != nil {
+		return nil, fmt.Errorf("encode filter values: %w", err)
 	}
 	return snap, nil
 }
@@ -342,7 +346,14 @@ func (s *Server) handleConfigFilterValues(w http.ResponseWriter, r *http.Request
 		s.writeBadGatewayError(w, r, "get config filter values failed", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, snap.catalog.FilterValues(scopeOf(r)))
+	scope := scopeOf(r)
+	if scope.Unrestricted() {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(snap.filterValuesBody) //nolint:errcheck // best-effort HTTP JSON response write after status sent
+		return
+	}
+	writeJSON(w, http.StatusOK, snap.catalog.FilterValues(scope))
 }
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
