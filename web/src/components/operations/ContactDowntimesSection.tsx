@@ -242,7 +242,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
         onRetry={() => void refetchDowntimes()}
       >
         <div tabIndex={0} className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
-          <table className="w-full text-left text-xs">
+          <table className="card-table w-full text-left text-xs">
             <thead className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
               <tr>
                 <th className="px-4 py-2.5">Contact</th>
@@ -263,25 +263,25 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
               ) : (
                 downtimesList.map((dt) => (
                   <tr key={dt.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="px-4 py-2.5 font-mono font-semibold text-sky-700 dark:text-sky-400">
+                    <td data-card="title" className="px-4 py-2.5 font-mono font-semibold text-sky-700 dark:text-sky-400">
                       {dt.contact_name}
                     </td>
-                    <td className="px-4 py-2.5">
+                    <td data-label="Status" className="px-4 py-2.5">
                       <DowntimeStatusBadge
                         cancelled={dt.cancelled}
                         active={dt.active}
                         endTime={dt.end_time}
                       />
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
+                    <td data-label="Window" className="px-4 py-2.5 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
                       {formatNagiosDate(dt.start_time, dateFormat)} →{' '}
                       <Timestamp value={dt.end_time} />
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-400">{dt.author}</td>
-                    <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">
+                    <td data-label="Author" className="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-400">{dt.author}</td>
+                    <td data-label="Comment" className="px-4 py-2.5 text-slate-700 dark:text-slate-300">
                       {dt.comment || '—'}
                     </td>
-                    <td className="px-4 py-2.5 text-right">
+                    <td data-card="actions" className="px-4 py-2.5 text-right">
                       {canOperate && !dt.cancelled && (
                         <button
                           type="button"

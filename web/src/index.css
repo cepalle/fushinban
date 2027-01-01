@@ -47,3 +47,93 @@ html.fushinban-wall-mode .fushinban-app-header {
 html.fushinban-wall-mode main {
   max-width: none;
 }
+
+/*
+ * A table whose rows become cards on a narrow screen. Its cells say what they are:
+ * - data-card="title": the name of the card, first and without a label;
+ * - data-card="select": the checkbox, in the top right corner;
+ * - data-card="actions": the buttons, without a label;
+ * - data-label="…": any other cell, with the text of its column header.
+ * A cell with none of them keeps the whole width ("no results", padding of a virtual list).
+ */
+@media (width < 48rem) {
+  .card-table {
+    display: block;
+    min-width: 0;
+  }
+
+  .card-table > colgroup,
+  .card-table > thead {
+    display: none;
+  }
+
+  .card-table > tbody {
+    display: block;
+  }
+
+  .card-table > tbody > tr {
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+
+  .card-table > tbody > tr:not([aria-hidden]) {
+    padding: 0.75rem 1rem;
+  }
+
+  .card-table > tbody > tr > td {
+    display: block;
+    max-width: none;
+    padding: 0.1875rem 0;
+    text-align: left;
+  }
+
+  .card-table > tbody > tr > td[data-card="title"] {
+    order: -1;
+    padding-right: 2.5rem;
+    font-size: 0.8125rem;
+    overflow-wrap: anywhere;
+  }
+
+  .card-table > tbody > tr > td[data-card="select"] {
+    position: absolute;
+    top: 0.5rem;
+    right: 0.75rem;
+    padding: 0.5rem;
+  }
+
+  .card-table > tbody > tr > td[data-card="actions"] {
+    padding-top: 0.5rem;
+  }
+
+  .card-table > tbody > tr > td[data-label] {
+    position: relative;
+    min-height: 1.5rem;
+    padding-left: 7.5rem;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .card-table > tbody > tr > td[data-label]::before {
+    content: attr(data-label);
+    position: absolute;
+    left: 0;
+    width: 7rem;
+    font-family: ui-sans-serif, system-ui, sans-serif;
+    font-size: 0.6875rem;
+    font-weight: 500;
+    line-height: 1rem;
+    text-transform: none;
+    color: var(--color-slate-600);
+  }
+
+  html.dark .card-table > tbody > tr > td[data-label]::before {
+    color: var(--color-slate-400);
+  }
+
+  /* Nothing to show: no flag on this object, no text. */
+  .card-table > tbody > tr > td[data-label]:empty,
+  .card-table > tbody > tr > td[data-label]:has(> div:only-child:empty) {
+    display: none;
+  }
+}

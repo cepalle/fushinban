@@ -34,7 +34,7 @@ export const HostsTab: React.FC<{ items: ConfigHost[] }> = ({ items }) => (
           key={h.name}
           className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
         >
-          <td className="px-4 py-2.5 truncate">
+          <td data-card="title" className="px-4 py-2.5 truncate">
             <Link
               to={`/hosts/${encodeURIComponent(h.name)}`}
               className="font-mono font-semibold text-sky-700 dark:text-sky-400 hover:underline"
@@ -43,11 +43,11 @@ export const HostsTab: React.FC<{ items: ConfigHost[] }> = ({ items }) => (
             </Link>
             {h.alias && <div className="truncate text-[11px] text-slate-600 dark:text-slate-400">{h.alias}</div>}
           </td>
-          <td className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
+          <td data-label="Address" className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
             {h.address}
           </td>
-          <td className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{h.realm || '—'}</td>
-          <td className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
+          <td data-label="Realm" className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{h.realm || '—'}</td>
+          <td data-label="Check Command" className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
             <div className="truncate">{h.check_command || '—'}</div>
             {h.event_handler && (
               <div className="truncate text-[10px] text-amber-800 dark:text-amber-400">
@@ -55,13 +55,13 @@ export const HostsTab: React.FC<{ items: ConfigHost[] }> = ({ items }) => (
               </div>
             )}
           </td>
-          <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+          <td data-label="Interval" className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
             {formatGoDuration(h.check_interval)}
           </td>
-          <td className="px-4 py-2.5">
+          <td data-label="BI" className="px-4 py-2.5">
             <BusinessImpactBar value={h.business_impact ?? 0} />
           </td>
-          <td className="px-4 py-2.5">
+          <td data-label="Parents / Groups / Modulations" className="px-4 py-2.5">
             <div className="flex flex-wrap gap-1">
               {h.parents?.map((p) => (
                 <span

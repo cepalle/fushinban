@@ -373,6 +373,29 @@ describe('Sorting and ages of a list', () => {
   });
 });
 
+describe('Lists as cards', () => {
+  it('labels every cell with its column and offers sorting and selection without a header row', async () => {
+    const list = vi
+      .spyOn(api, 'hostsPage')
+      .mockResolvedValue({ items: [host('alpha', 1)], total: 1, limit: 100 });
+    renderAt(<HostsPage user={admin} />, '/hosts');
+
+    const row = (await screen.findByRole('link', { name: 'alpha' })).closest('tr');
+    const cells = [...(row?.cells ?? [])];
+    const headers = screen.getAllByRole('columnheader').map((th) => th.textContent);
+    expect(cells.map((td) => td.dataset.label ?? td.dataset.card)).toEqual([
+      'select',
+      'title',
+      ...headers.slice(2),
+    ]);
+
+    fireEvent.click(screen.getByLabelText('Select all'));
+    expect(screen.getByLabelText('Select host alpha')).toBeChecked();
+    fireEvent.change(screen.getByLabelText('Sort by'), { target: { value: 'state' } });
+    await waitFor(() => expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ sort: 'state' })));
+  });
+});
+
 describe('CommandModal', () => {
   it('tells who already acknowledged the problem, and stays silent by default', () => {
     renderAt(

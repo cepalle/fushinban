@@ -23,7 +23,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
 
   return (
     <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-      <table className="w-full text-left text-sm">
+      <table className="card-table w-full text-left text-sm">
         <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
           <tr>
             <th className="px-4 py-3">Username</th>
@@ -46,7 +46,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
               const isSelf = u.id === currentUser.id || u.username === currentUser.username;
               return (
                 <tr key={u.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                  <td className="px-4 py-3">
+                  <td data-card="title" className="px-4 py-3">
                     <div className="flex items-center gap-2">
                       <span className="font-mono text-xs font-bold text-slate-900 dark:text-slate-100">
                         {u.username}
@@ -58,13 +58,13 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                       )}
                     </div>
                   </td>
-                  <td className="px-4 py-3 text-xs text-slate-700 dark:text-slate-300">
+                  <td data-label="Display Name" className="px-4 py-3 text-xs text-slate-700 dark:text-slate-300">
                     {u.display_name || '—'}
                   </td>
-                  <td className="px-4 py-3">
+                  <td data-label="Role" className="px-4 py-3">
                     <RoleBadge role={u.role} />
                   </td>
-                  <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-300">
+                  <td data-label="Contact Scope" className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-300">
                     {u.contact_name ? (
                       <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
                         {u.contact_name}
@@ -73,10 +73,10 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                       <span className="text-slate-600 dark:text-slate-400">unrestricted</span>
                     )}
                   </td>
-                  <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
+                  <td data-label="Created" className="px-4 py-3 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
                     {formatNagiosDate(u.created_at, dateFormat)}
                   </td>
-                  <td className="px-4 py-3 text-right">
+                  <td data-card="actions" className="px-4 py-3 text-right">
                     <div className="inline-flex items-center gap-1.5">
                       <button
                         type="button"

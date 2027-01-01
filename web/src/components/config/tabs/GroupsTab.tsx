@@ -24,7 +24,7 @@ export const HostGroupsTab: React.FC<{ items: ConfigHostGroup[] }> = ({ items })
         key={g.name}
         className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
       >
-        <td className="px-4 py-2.5 truncate font-mono font-semibold">
+        <td data-card="title" className="px-4 py-2.5 truncate font-mono font-semibold">
           <Link
             to={`/hosts?hostgroup=${encodeURIComponent(g.name)}`}
             className="text-sky-700 dark:text-sky-400 hover:underline"
@@ -32,10 +32,10 @@ export const HostGroupsTab: React.FC<{ items: ConfigHostGroup[] }> = ({ items })
             {g.name}
           </Link>
         </td>
-        <td className="px-4 py-2.5 truncate text-slate-600 dark:text-slate-400">
+        <td data-label="Alias" className="px-4 py-2.5 truncate text-slate-600 dark:text-slate-400">
           {g.alias || '—'}
         </td>
-        <td className="px-4 py-2.5">
+        <td data-label="Members" className="px-4 py-2.5">
           {g.members && g.members.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {g.members.map((m) => (
@@ -52,7 +52,7 @@ export const HostGroupsTab: React.FC<{ items: ConfigHostGroup[] }> = ({ items })
             <span className="text-slate-600 dark:text-slate-400">—</span>
           )}
         </td>
-        <td className="px-4 py-2.5">
+        <td data-label="Sub-Groups" className="px-4 py-2.5">
           {g.hostgroup_members && g.hostgroup_members.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {g.hostgroup_members.map((sub) => (
@@ -93,7 +93,7 @@ export const ServiceGroupsTab: React.FC<{ items: ConfigServiceGroup[] }> = ({ it
         key={g.name}
         className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
       >
-        <td className="px-4 py-2.5 truncate font-mono font-semibold">
+        <td data-card="title" className="px-4 py-2.5 truncate font-mono font-semibold">
           <Link
             to={`/services?servicegroup=${encodeURIComponent(g.name)}`}
             className="text-sky-700 dark:text-sky-400 hover:underline"
@@ -101,10 +101,10 @@ export const ServiceGroupsTab: React.FC<{ items: ConfigServiceGroup[] }> = ({ it
             {g.name}
           </Link>
         </td>
-        <td className="px-4 py-2.5 truncate text-slate-600 dark:text-slate-400">
+        <td data-label="Alias" className="px-4 py-2.5 truncate text-slate-600 dark:text-slate-400">
           {g.alias || '—'}
         </td>
-        <td className="px-4 py-2.5">
+        <td data-label="Members" className="px-4 py-2.5">
           {g.members && g.members.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {g.members.map((m) => (
@@ -121,7 +121,7 @@ export const ServiceGroupsTab: React.FC<{ items: ConfigServiceGroup[] }> = ({ it
             <span className="text-slate-600 dark:text-slate-400">—</span>
           )}
         </td>
-        <td className="px-4 py-2.5">
+        <td data-label="Sub-Groups" className="px-4 py-2.5">
           {g.servicegroup_members && g.servicegroup_members.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {g.servicegroup_members.map((sub) => (

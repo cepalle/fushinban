@@ -27,6 +27,7 @@ import { FilterCombobox } from '../components/FilterCombobox';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { ListCardControls } from '../components/ListCardControls';
 import { SortableHeader } from '../components/SortableHeader';
 import { StateAge, Timestamp } from '../components/Timestamp';
 import { useBulkSelection } from '../hooks/useBulkSelection';
@@ -356,12 +357,17 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
               </div>
             )}
 
+            <ListCardControls
+              {...sorting}
+              allSelected={allVisibleSelected}
+              onToggleAll={canOperate ? toggleAll : undefined}
+            />
             <div
               ref={scrollRef}
               data-testid="hosts-virtual-scroll"
               className="max-h-[640px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
             >
-              <table className="w-full min-w-[960px] table-fixed text-left text-sm">
+              <table className="card-table w-full min-w-[960px] table-fixed text-left text-sm">
                 <colgroup>
                   {canOperate && <col className="w-[44px]" />}
                   <col className="w-[18%]" />
@@ -424,7 +430,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                             className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
                           >
                             {canOperate && (
-                              <td className="px-3 py-3">
+                              <td data-card="select" className="px-3 py-3">
                                 <input
                                   type="checkbox"
                                   aria-label={`Select host ${h.name}`}
@@ -433,7 +439,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 />
                               </td>
                             )}
-                            <td className="px-4 py-3">
+                            <td data-card="title" className="px-4 py-3">
                               <Link
                                 to={objectPath(h.name)}
                                 state={listLinkState(search)}
@@ -443,23 +449,23 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                               </Link>
                               <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono">{h.address}</div>
                             </td>
-                            <td className="px-4 py-3">
+                            <td data-label="State" className="px-4 py-3">
                               <div className="flex items-center gap-1.5">
                                 <StateBadge state={hostStateName(h.state)} />
                                 <StateTypePill stateType={h.state_type} />
                               </div>
                               <StateAge since={h.last_state_change} className="mt-0.5 block" />
                             </td>
-                            <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
+                            <td data-label="Realm" className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
                               {h.realm}
                             </td>
-                            <td className="px-4 py-3">
+                            <td data-label="BI" className="px-4 py-3">
                               <BusinessImpactBar
                                 value={h.effective_business_impact}
                                 base={h.business_impact}
                               />
                             </td>
-                            <td className="px-4 py-3">
+                            <td data-label="Flags" className="px-4 py-3">
                               <div className="flex flex-wrap gap-1">
                                 <ImpactTag isProblem={h.is_problem} isImpact={h.is_impact} />
                                 <ObjectFlagPills
@@ -469,10 +475,10 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 />
                               </div>
                             </td>
-                            <td className="px-4 py-3 max-w-[300px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
+                            <td data-label="Output" className="px-4 py-3 max-w-[300px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
                               {h.output}
                             </td>
-                            <td className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
+                            <td data-label="Last Check" className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
                               <Timestamp value={h.last_check} stacked />
                             </td>
                           </tr>

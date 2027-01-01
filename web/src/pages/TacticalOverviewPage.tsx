@@ -223,7 +223,7 @@ export const TacticalOverviewPage: React.FC = () => {
                   </div>
                 ) : (
                   <div tabIndex={0} className="overflow-x-auto">
-                    <table className="w-full min-w-[600px] text-left text-sm">
+                    <table className="card-table w-full min-w-[600px] text-left text-sm">
                       <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                         <tr>
                           <th className="py-2 pr-3">Target</th>
@@ -240,25 +240,25 @@ export const TacticalOverviewPage: React.FC = () => {
                               key={`${p.object_type}-${p.host_name}-${p.service_desc || ''}`}
                               className="hover:bg-slate-50 dark:hover:bg-slate-800/40"
                             >
-                              <td className="py-2.5 pr-3 font-mono text-xs">
+                              <td data-card="title" className="py-2.5 pr-3 font-mono text-xs">
                                 <Link to={objectPath(p.host_name, p.service_desc)} className="font-semibold text-sky-700 dark:text-sky-400 hover:underline">
                                   {p.host_name}
                                   {p.service_desc ? ` / ${p.service_desc}` : ''}
                                 </Link>
                               </td>
-                              <td className="py-2.5 pr-3">
+                              <td data-label="State" className="py-2.5 pr-3">
                                 <StateBadge state={p.state} />
                               </td>
-                              <td className="py-2.5 pr-3">
+                              <td data-label="Effective BI" className="py-2.5 pr-3">
                                 <BusinessImpactBar
                                   value={p.effective_business_impact}
                                   base={p.business_impact}
                                 />
                               </td>
-                              <td className="py-2.5 pr-3 font-mono text-xs tabular-nums text-violet-700 dark:text-violet-400">
+                              <td data-label="Impacts" className="py-2.5 pr-3 font-mono text-xs tabular-nums text-violet-700 dark:text-violet-400">
                                 {p.impacts?.length ?? 0}
                               </td>
-                              <td className="py-2.5 max-w-[260px] truncate text-xs text-slate-600 dark:text-slate-400">
+                              <td data-label="Output" className="py-2.5 max-w-[260px] truncate text-xs text-slate-600 dark:text-slate-400">
                                 {p.output}
                               </td>
                             </tr>

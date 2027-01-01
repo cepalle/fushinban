@@ -153,7 +153,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           onRetry={() => void downtimesQuery.refetch()}
         >
           <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-            <table className="w-full min-w-[760px] text-left text-xs">
+            <table className="card-table w-full min-w-[760px] text-left text-xs">
               <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5">Target</th>
@@ -174,27 +174,27 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 ) : (
                   downtimesQuery.data?.map((dt) => (
                     <tr key={dt.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                      <td className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
+                      <td data-card="title" className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
                         {dt.host_name}
                         {dt.service_desc ? ` / ${dt.service_desc}` : ''}
                       </td>
-                      <td className="px-4 py-2.5">
+                      <td data-label="Status" className="px-4 py-2.5">
                         <DowntimeStatusBadge
                           cancelled={dt.cancelled}
                           active={dt.active}
                           endTime={dt.end_time}
                         />
                       </td>
-                      <td className="px-4 py-2.5">{dt.author}</td>
-                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
+                      <td data-label="Author" className="px-4 py-2.5">{dt.author}</td>
+                      <td data-label="Window" className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
                         {formatNagiosDate(dt.start_time, dateFormat)} →{' '}
                         <Timestamp value={dt.end_time} />
                       </td>
-                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
+                      <td data-label="Comment" className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
                         {dt.comment || '—'}
                       </td>
                       {canOperate && (
-                        <td className="px-4 py-2.5">
+                        <td data-card="actions" className="px-4 py-2.5">
                           {!dt.cancelled && (
                             <button
                               type="button"
@@ -231,7 +231,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           onRetry={() => void commentsQuery.refetch()}
         >
           <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-            <table className="w-full min-w-[760px] text-left text-xs">
+            <table className="card-table w-full min-w-[760px] text-left text-xs">
               <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5">Target</th>
@@ -251,17 +251,17 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 ) : (
                   commentsQuery.data?.map((c) => (
                     <tr key={c.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                      <td className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
+                      <td data-card="title" className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
                         {c.host_name}
                         {c.service_desc ? ` / ${c.service_desc}` : ''}
                       </td>
-                      <td className="px-4 py-2.5">{c.author}</td>
-                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
+                      <td data-label="Author" className="px-4 py-2.5">{c.author}</td>
+                      <td data-label="Created" className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
                         <Timestamp value={c.created_at} />
                       </td>
-                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">{c.content}</td>
+                      <td data-label="Content" className="px-4 py-2.5 text-slate-600 dark:text-slate-400">{c.content}</td>
                       {canOperate && (
-                        <td className="px-4 py-2.5">
+                        <td data-card="actions" className="px-4 py-2.5">
                           <button
                             type="button"
                             disabled={busyId !== null}
@@ -296,7 +296,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           onRetry={() => void acksQuery.refetch()}
         >
           <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-            <table className="w-full min-w-[760px] text-left text-xs">
+            <table className="card-table w-full min-w-[760px] text-left text-xs">
               <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5">Target</th>
@@ -316,19 +316,19 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 ) : (
                   acksQuery.data?.map((ack) => (
                     <tr key={ack.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                      <td className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
+                      <td data-card="title" className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
                         {ack.host_name}
                         {ack.service_desc ? ` / ${ack.service_desc}` : ''}
                       </td>
-                      <td className="px-4 py-2.5">{ack.author}</td>
-                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
+                      <td data-label="Author" className="px-4 py-2.5">{ack.author}</td>
+                      <td data-label="Created" className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
                         <Timestamp value={ack.created_at} />
                       </td>
-                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
+                      <td data-label="Comment" className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
                         {ack.comment || '—'}
                       </td>
                       {canOperate && (
-                        <td className="px-4 py-2.5">
+                        <td data-card="actions" className="px-4 py-2.5">
                           <button
                             type="button"
                             disabled={busyId !== null}

@@ -27,6 +27,7 @@ import { FilterCombobox } from '../components/FilterCombobox';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { ListCardControls } from '../components/ListCardControls';
 import { SortableHeader } from '../components/SortableHeader';
 import { StateAge, Timestamp } from '../components/Timestamp';
 import { useBulkSelection } from '../hooks/useBulkSelection';
@@ -359,12 +360,17 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
               </div>
             )}
 
+            <ListCardControls
+              {...sorting}
+              allSelected={allVisibleSelected}
+              onToggleAll={canOperate ? toggleAll : undefined}
+            />
             <div
               ref={scrollRef}
               data-testid="services-virtual-scroll"
               className="max-h-[640px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
             >
-              <table className="w-full min-w-[960px] table-fixed text-left text-sm">
+              <table className="card-table w-full min-w-[960px] table-fixed text-left text-sm">
                 <colgroup>
                   {canOperate && <col className="w-[44px]" />}
                   <col className="w-[22%]" />
@@ -426,7 +432,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                             className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
                           >
                             {canOperate && (
-                              <td className="px-3 py-3">
+                              <td data-card="select" className="px-3 py-3">
                                 <input
                                   type="checkbox"
                                   aria-label={`Select service ${s.host_name} / ${s.description}`}
@@ -435,7 +441,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 />
                               </td>
                             )}
-                            <td className="px-4 py-3">
+                            <td data-card="title" className="px-4 py-3">
                               <Link
                                 to={objectPath(s.host_name, s.description)}
                                 state={listLinkState(search)}
@@ -447,20 +453,20 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 {s.host_name}
                               </div>
                             </td>
-                            <td className="px-4 py-3">
+                            <td data-label="State" className="px-4 py-3">
                               <div className="flex items-center gap-1.5">
                                 <StateBadge state={serviceStateName(s.state)} />
                                 <StateTypePill stateType={s.state_type} />
                               </div>
                               <StateAge since={s.last_state_change} className="mt-0.5 block" />
                             </td>
-                            <td className="px-4 py-3">
+                            <td data-label="BI" className="px-4 py-3">
                               <BusinessImpactBar
                                 value={s.effective_business_impact}
                                 base={s.business_impact}
                               />
                             </td>
-                            <td className="px-4 py-3">
+                            <td data-label="Tags" className="px-4 py-3">
                               <div className="flex flex-wrap gap-1">
                                 <ImpactTag
                                   isProblem={s.is_problem}
@@ -474,10 +480,10 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 />
                               </div>
                             </td>
-                            <td className="px-4 py-3 max-w-[340px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
+                            <td data-label="Output" className="px-4 py-3 max-w-[340px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
                               {s.output}
                             </td>
-                            <td className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
+                            <td data-label="Last Check" className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
                               <Timestamp value={s.last_check} stacked />
                             </td>
                           </tr>

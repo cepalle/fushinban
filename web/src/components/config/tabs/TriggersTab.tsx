@@ -23,10 +23,10 @@ export const TriggersTab: React.FC<{ items: ConfigTrigger[] }> = ({ items }) => 
         key={t.name}
         className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
       >
-        <td className="px-4 py-2.5 truncate font-mono font-semibold text-sky-700 dark:text-sky-400">
+        <td data-card="title" className="px-4 py-2.5 truncate font-mono font-semibold text-sky-700 dark:text-sky-400">
           {t.name}
         </td>
-        <td className="px-4 py-2.5">
+        <td data-label="Status" className="px-4 py-2.5">
           <span
             className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
               t.enabled
@@ -37,15 +37,15 @@ export const TriggersTab: React.FC<{ items: ConfigTrigger[] }> = ({ items }) => 
             {t.enabled ? 'ENABLED' : 'DISABLED'}
           </span>
         </td>
-        <td className="px-4 py-2.5 truncate font-mono text-slate-700 dark:text-slate-300">
+        <td data-label="Condition" className="px-4 py-2.5 truncate font-mono text-slate-700 dark:text-slate-300">
           {t.condition}
         </td>
-        <td className="px-4 py-2.5">
+        <td data-label="Action" className="px-4 py-2.5">
           <span className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-800 dark:text-amber-300">
             {t.action}
           </span>
         </td>
-        <td className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
+        <td data-label="Target / Value" className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
           {t.target ? `${t.target} = ${t.value}` : t.value}
         </td>
       </tr>
