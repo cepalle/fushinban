@@ -199,7 +199,7 @@ Register every React Query key in `web/src/api/queryKeys.ts`. Whenever you add a
 ### Mandatory Shared Primitives & Security Rules
 
 - **Two-way URL filter sync**: Use `useUrlSyncedFilters` so filterable pages stay bookmarkable, shareable, and responsive to browser back/forward navigation.
-- **Single-source responsive tables**: Use `DataTable` (`web/src/components/DataTable.tsx`) so each column header and mobile card `data-label` is declared once with stable locale-independent column keys.
+- **Single-source responsive tables & object lists**: Use `DataTable` (`web/src/components/DataTable.tsx`) so each column header and mobile card `data-label` is declared once with stable locale-independent column keys, and `ObjectListPage` (`web/src/components/objects/ObjectListPage.tsx`) parameterized by an `ObjectListDefinition` for the shared host and service inventory lists.
 - **No false-green or silent-empty errors**: Wrap data views in `QueryStateGuard` so HTTP 500/503/network errors render an explicit error alert with retry—never "0 problems detected" or an empty table.
 - **250k-scale UI responsiveness**: Virtualize large tables, lists, and diffs with `useVirtualList`, debounce live search inputs with `useDebouncedValue` (250ms), and use `finiteMinMax` from `web/src/utils/chartGeometry.ts` (never `Math.min(...arr)` / `Math.max(...arr)` spreads that overflow the JS call stack on large series).
 - **Bounded bulk operations**: Execute multi-target operator actions with `runBounded` from `web/src/utils/bulkActions.ts` (bounded concurrency + partial-failure summary)—never sequential `for ... await` loops.
