@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/discovery"
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/discovery"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 const (

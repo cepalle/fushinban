@@ -2,7 +2,7 @@
 
 package scheduler
 
-import "github.com/cepalle/shinken-go/internal/domain"
+import "github.com/cepalle/fushinban/internal/domain"
 
 // flagBits returns the bits of the on/off flags that differ from the configuration.
 func flagBits(cfg *objectConfig, st *liveStatus) uint64 {

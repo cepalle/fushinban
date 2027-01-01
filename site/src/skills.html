@@ -11,8 +11,8 @@
             <p>{{bundle_sub}}</p>
           </div>
           <div class="actions">
-            <a class="btn btn-primary" href="{{{root}}}downloads/shinken-go-agent-plugin.zip" download>{{download_zip}} ({{{zip_size}}})</a>
-            <a class="btn" href="{{{root}}}downloads/shinken-go-agent-plugin.tar.gz" download>{{download_tgz}} ({{{tgz_size}}})</a>
+            <a class="btn btn-primary" href="{{{root}}}downloads/fushinban-agent-plugin.zip" download>{{download_zip}} ({{{zip_size}}})</a>
+            <a class="btn" href="{{{root}}}downloads/fushinban-agent-plugin.tar.gz" download>{{download_tgz}} ({{{tgz_size}}})</a>
           </div>
         </div>
         <div data-tabs>
@@ -24,16 +24,16 @@
           <div class="tab-panel active" id="bundle-bash">
             <div class="code-wrap">
               <pre><code>mkdir -p .agents/plugins
-curl -fsSL https://cepalle.github.io/shinken-go/downloads/shinken-go-agent-plugin.tar.gz \
+curl -fsSL https://cepalle.github.io/fushinban/downloads/fushinban-agent-plugin.tar.gz \
   | tar -xz -C .agents/plugins</code></pre>
             </div>
           </div>
           <div class="tab-panel" id="bundle-ps">
             <div class="code-wrap">
               <pre><code>New-Item -ItemType Directory -Force -Path ".agents\plugins" | Out-Null
-Invoke-WebRequest -Uri "https://cepalle.github.io/shinken-go/downloads/shinken-go-agent-plugin.zip" -OutFile "shinken-go-plugin.zip"
-Expand-Archive -Path "shinken-go-plugin.zip" -DestinationPath ".agents\plugins" -Force
-Remove-Item "shinken-go-plugin.zip"</code></pre>
+Invoke-WebRequest -Uri "https://cepalle.github.io/fushinban/downloads/fushinban-agent-plugin.zip" -OutFile "fushinban-plugin.zip"
+Expand-Archive -Path "fushinban-plugin.zip" -DestinationPath ".agents\plugins" -Force
+Remove-Item "fushinban-plugin.zip"</code></pre>
             </div>
           </div>
           <div class="tab-panel" id="bundle-json">
@@ -41,9 +41,9 @@ Remove-Item "shinken-go-plugin.zip"</code></pre>
               <pre><code>{
   "plugins": [
     {
-      "name": "shinken-go",
-      "source": "https://github.com/cepalle/shinken-go",
-      "path": ".agents/plugins/shinken-go"
+      "name": "fushinban",
+      "source": "https://github.com/cepalle/fushinban",
+      "path": ".agents/plugins/fushinban"
     }
   ]
 }</code></pre>

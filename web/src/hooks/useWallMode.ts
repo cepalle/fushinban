@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 
-const WALL_MODE_CLASS = 'shinken-wall-mode';
+const WALL_MODE_CLASS = 'fushinban-wall-mode';
 
 /**
  * Manages full-screen NOC Wall Mode by toggling a root class (hiding sidebar/header chrome)

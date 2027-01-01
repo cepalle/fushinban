@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // includedSuffix marks the commands brought in by PROCESS_FILE.

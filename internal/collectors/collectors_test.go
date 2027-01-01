@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
 )
 
 func TestLot5_VMwareSyncLifecycle_CreateDisappearAndErrorSafety(t *testing.T) {

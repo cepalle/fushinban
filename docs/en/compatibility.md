@@ -1,8 +1,8 @@
 # Compatibility
 
-What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of configuration are tested on every change.
+What Fushinban understands from Nagios 3/4 and Shinken 2.x. Both kinds of configuration are tested on every change.
 
-`shinken check-config` tells you, for your own files, which directives have no effect.
+`fushinban check-config` tells you, for your own files, which directives have no effect.
 
 ## Files and objects
 
@@ -58,7 +58,7 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 
 ## Files of nagios.cfg
 
-By default, Shinken-Go does not touch the files that `nagios.cfg` names: a Nagios still running may use them. With `--nagios-files`, or `SHINKEN_NAGIOS_FILES=true` on the Arbiter, it reads and writes them as Nagios does:
+By default, Fushinban does not touch the files that `nagios.cfg` names: a Nagios still running may use them. With `--nagios-files`, or `FUSHINBAN_NAGIOS_FILES=true` on the Arbiter, it reads and writes them as Nagios does:
 
 | Directive | Effect |
 | --- | --- |
@@ -76,11 +76,11 @@ A relative path starts from the directory of `nagios.cfg`. The Broker writes, th
 
 ## Programs of Nagios
 
-`shinken nagios` and `shinken nagiostats` take the arguments of the two programs of Nagios. A link with their name is enough for your scripts to keep working:
+`fushinban nagios` and `fushinban nagiostats` take the arguments of the two programs of Nagios. A link with their name is enough for your scripts to keep working:
 
 ```bash
-ln -s /usr/local/bin/shinken /usr/local/nagios/bin/nagios
-ln -s /usr/local/bin/shinken /usr/local/nagios/bin/nagiostats
+ln -s /usr/local/bin/fushinban /usr/local/nagios/bin/nagios
+ln -s /usr/local/bin/fushinban /usr/local/nagios/bin/nagiostats
 
 nagios -v /usr/local/nagios/etc/nagios.cfg    # check the configuration
 nagios -d /usr/local/nagios/etc/nagios.cfg    # run in the background, with the files of nagios.cfg
@@ -88,7 +88,7 @@ nagiostats -c /usr/local/nagios/etc/nagios.cfg
 nagiostats -m -d NUMSVCOK,NUMSVCPROB,AVGACTSVCLAT    # for MRTG
 ```
 
-The other settings come from the `SHINKEN_*` [variables](./reference.md#variables). With `-d`, what the program prints goes to `shinken-go.log`, next to `log_file`.
+The other settings come from the `FUSHINBAN_*` [variables](./reference.md#variables). With `-d`, what the program prints goes to `fushinban.log`, next to `log_file`.
 
 ## What is not supported
 
@@ -123,5 +123,5 @@ These directives are accepted so that your files load, but have no effect:
 - In `status.dat` and `nagios.log`, comments, maintenance windows, events and problems have large numbers, unique across Schedulers.
 - `PROCESS_FILE` only reads files of the directory of the command file.
 - In the pages and the JSON CGIs of Nagios, what follows is accepted and changes nothing, because states and history are kept across restarts: `assumestateretention`, `assumestatesduringnotrunning`, `assumestatesduringnagiosdowntime`, `backtrack`, `backtrackedarchives`, `initialstateslogged`. The filters `noflapping` and `nosystem` change nothing either.
-- A maintenance window or a flapping object does not add a comment. The statistics of the process are given by `shinken nagiostats`, not by `extinfo.cgi`.
+- A maintenance window or a flapping object does not add a comment. The statistics of the process are given by `fushinban nagiostats`, not by `extinfo.cgi`.
 - With `log_rotation_method=n`, the pages show the history by day.

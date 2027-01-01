@@ -10,7 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 const userSelectCols = `

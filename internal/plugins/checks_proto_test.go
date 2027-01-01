@@ -21,8 +21,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
 )
 
 func loopbackRunner() *HybridRunner {
@@ -315,9 +315,9 @@ func TestCheckPostgres_NetguardAndLive(t *testing.T) {
 		t.Fatalf("expected check_postgres loopback blocked by netguard, got %+v", res)
 	}
 
-	dsn := strings.TrimSpace(os.Getenv("SHINKEN_TEST_DATABASE_URL"))
+	dsn := strings.TrimSpace(os.Getenv("FUSHINBAN_TEST_DATABASE_URL"))
 	if dsn == "" {
-		t.Skip("SHINKEN_TEST_DATABASE_URL not set; skipping live check_postgres modes")
+		t.Skip("FUSHINBAN_TEST_DATABASE_URL not set; skipping live check_postgres modes")
 	}
 	// Parse host/port/user/password/db from URL
 	srvURL := dsn

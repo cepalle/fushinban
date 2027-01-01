@@ -4,7 +4,7 @@ import { useCallback, useSyncExternalStore } from 'react';
 
 export type NagiosDateFormat = 'us' | 'euro' | 'iso8601' | 'strict-iso8601';
 
-export const DATE_FORMAT_STORAGE_KEY = 'shinken_date_format';
+export const DATE_FORMAT_STORAGE_KEY = 'fushinban_date_format';
 
 export const NAGIOS_DATE_FORMATS: ReadonlyArray<{
   value: NagiosDateFormat;

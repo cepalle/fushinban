@@ -9,10 +9,10 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/extcmd"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/textenc"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/extcmd"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/textenc"
 )
 
 // routingSnapshot is a fully immutable point-in-time view of Scheduler routing.

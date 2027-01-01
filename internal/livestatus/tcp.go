@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/memlimit"
 )
 
 const (

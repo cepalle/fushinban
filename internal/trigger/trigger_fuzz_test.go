@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func FuzzParseAndEvalTrigger(f *testing.F) {
@@ -14,7 +14,7 @@ func FuzzParseAndEvalTrigger(f *testing.F) {
 		expr  string
 		value string
 	}{
-		// Valid Shinken-Go trigger expressions across fields, operators, and actions
+		// Valid Fushinban trigger expressions across fields, operators, and actions
 		{`state == CRITICAL`, "2"},
 		{`state != ok && exit_code >= 1`, "CRITICAL: $OUTPUT$"},
 		{`output ~ "timeout.*\\d+"`, "1"},

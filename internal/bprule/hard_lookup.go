@@ -2,7 +2,7 @@
 
 package bprule
 
-import "github.com/cepalle/shinken-go/internal/domain"
+import "github.com/cepalle/fushinban/internal/domain"
 
 // EffectiveHostState returns the state of a host as business rules see it:
 // a SOFT problem keeps the last HARD state until max_check_attempts makes it certain.

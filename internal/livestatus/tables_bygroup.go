@@ -5,7 +5,7 @@ package livestatus
 import (
 	"context"
 
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 func queryHostsByGroupTable(ctx context.Context, st QueryStore, q parsedQuery, redactViewer bool, col *recordCollector) ([]string, error) {

@@ -1,6 +1,6 @@
 # Checks
 
-Shinken-Go has 25 checks built in: no plugin to install, no interpreter to start. Your own Nagios plugins also work.
+Fushinban has 25 checks built in: no plugin to install, no interpreter to start. Your own Nagios plugins also work.
 
 ## Use a check
 
@@ -64,15 +64,15 @@ All connect directly, without an agent. Create a user for the monitoring, and gi
 PostgreSQL:
 
 ```sql
-CREATE ROLE shinken LOGIN PASSWORD '...';
-GRANT pg_monitor TO shinken;
+CREATE ROLE fushinban LOGIN PASSWORD '...';
+GRANT pg_monitor TO fushinban;
 ```
 
 MySQL and MariaDB:
 
 ```sql
-CREATE USER shinken IDENTIFIED BY '...';
-GRANT PROCESS, REPLICATION CLIENT ON *.* TO shinken;
+CREATE USER fushinban IDENTIFIED BY '...';
+GRANT PROCESS, REPLICATION CLIENT ON *.* TO fushinban;
 ```
 
 ### Windows
@@ -92,7 +92,7 @@ GRANT PROCESS, REPLICATION CLIENT ON *.* TO shinken;
 
 ```powershell
 winrm quickconfig -transport:https
-Add-LocalGroupMember -Group "Remote Management Users" -Member shinken
+Add-LocalGroupMember -Group "Remote Management Users" -Member fushinban
 ```
 
 Windows also asks for a right on the data itself: in `wmimgmt.msc`, give this user "Enable Account" and "Remote Enable" on `Root\CIMV2`. The list of services is only complete for an administrator.
@@ -130,7 +130,7 @@ With NSClient++ on the server, use `check_nrpe` instead.
 
 Two modes need no account: `status` gives the incidents published by the provider, and `api` tells whether its API answers. The others read your resources.
 
-The [packs](./extend.md#monitoring-packs) `cloud-aws`, `cloud-gcp` and the others contain ready-made services. `shinken packs info cloud-aws` lists them.
+The [packs](./extend.md#monitoring-packs) `cloud-aws`, `cloud-gcp` and the others contain ready-made services. `fushinban packs info cloud-aws` lists them.
 
 ### What to name
 
@@ -160,7 +160,7 @@ Set them in the environment of the `poller`, or of `all-in-one`. Give read-only 
 
 - **Docker Compose**: write them in `.env.cloud`, next to `docker-compose.yml`.
 - **Kubernetes**: put them in a Secret, and name it in `poller.extraEnvFrom`.
-- **Google Cloud key file**: it must be in the directory given by `SHINKEN_CREDENTIALS_DIR`. On Kubernetes, mount it with `poller.extraVolumes` and `poller.extraVolumeMounts`.
+- **Google Cloud key file**: it must be in the directory given by `FUSHINBAN_CREDENTIALS_DIR`. On Kubernetes, mount it with `poller.extraVolumes` and `poller.extraVolumeMounts`.
 - **Several accounts**: write one command per account, with options instead of variables: `--access-key`, `--secret-key` and `--session-token` for AWS; `--access-token` or `--credentials-file` for Google Cloud; `--app-key`, `--app-secret` and `--consumer-key`, or `--bearer-token`, for OVHcloud; `--tenant-id`, `--client-id`, `--client-secret` and `--subscription-id`, or `--access-token`, for Azure; `--secret-key` for Scaleway; `--api-token` for Cloudflare. Keep the values in `$USERn$` macros.
 
 ### What the states mean
@@ -219,10 +219,10 @@ Days left are plain numbers, not ranges.
 Any program that follows the Nagios rules works: exit code `0` to `3`, one line of text, then `| name=value;warn;crit` for the measurements. For safety, they are refused until you name their directory:
 
 ```bash
-shinken poller --allow-external-plugins --plugin-dir /usr/lib/nagios/plugins
+fushinban poller --allow-external-plugins --plugin-dir /usr/lib/nagios/plugins
 ```
 
 - Only the programs in this directory can run.
-- They receive a clean environment, without the secrets of Shinken-Go.
+- They receive a clean environment, without the secrets of Fushinban.
 - A plugin that takes too long is stopped with everything it started.
 - Starting a program costs much more than a built-in check. See [scale](./scaling.md#what-the-figures-do-not-say).

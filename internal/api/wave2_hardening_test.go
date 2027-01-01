@@ -18,12 +18,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/packs"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/graph"
+	"github.com/cepalle/fushinban/internal/packs"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 // --- H19: Impact Graph Batch Fetching (No N+1) & Singleflight ---
@@ -804,9 +804,9 @@ func TestWave2_M12_OIDCSkipUserInfoPostFormAcceptAndReturnTo(t *testing.T) {
 	// No AdminGroups and no OperatorGroups configured -> UserInfo MUST NOT be called!
 	provider := NewOIDCProvider(OIDCConfig{
 		IssuerURL:         idp.server.URL,
-		ClientID:          "shinken-web",
+		ClientID:          "fushinban-web",
 		ClientSecret:      "m12-secret",
-		RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+		RedirectURL:       "https://fushinban.local/api/v1/auth/oidc/callback",
 		DefaultRole:       "viewer",
 		AllowInsecureHTTP: true,
 		HTTPClient:        idp.server.Client(),
@@ -849,7 +849,7 @@ func TestWave2_M12_OIDCSkipUserInfoPostFormAcceptAndReturnTo(t *testing.T) {
 	idp.nextClaims = map[string]any{
 		"iss":                idp.server.URL,
 		"sub":                "sub-m12-1",
-		"aud":                "shinken-web",
+		"aud":                "fushinban-web",
 		"exp":                time.Now().UTC().Add(10 * time.Minute).Unix(),
 		"nonce":              nonce,
 		"preferred_username": "browser.user",
@@ -880,7 +880,7 @@ func TestWave2_M12_OIDCSkipUserInfoPostFormAcceptAndReturnTo(t *testing.T) {
 	idp.nextClaims = map[string]any{
 		"iss":                idp.server.URL,
 		"sub":                "sub-m12-alias",
-		"aud":                "shinken-web",
+		"aud":                "fushinban-web",
 		"exp":                time.Now().UTC().Add(10 * time.Minute).Unix(),
 		"nonce":              nonceAlias,
 		"preferred_username": "alias.user",
@@ -901,7 +901,7 @@ func TestWave2_M12_OIDCSkipUserInfoPostFormAcceptAndReturnTo(t *testing.T) {
 	idp.nextClaims = map[string]any{
 		"iss":                idp.server.URL,
 		"sub":                "sub-m12-post",
-		"aud":                "shinken-web",
+		"aud":                "fushinban-web",
 		"exp":                time.Now().UTC().Add(10 * time.Minute).Unix(),
 		"nonce":              noncePost,
 		"preferred_username": "post.user",

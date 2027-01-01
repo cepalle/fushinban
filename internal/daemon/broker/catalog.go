@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/catalog"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 // catalogCache keeps the parsed form of the last configuration read.

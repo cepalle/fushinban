@@ -14,10 +14,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/memlimit"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/catalog"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 const (

@@ -26,8 +26,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 func hostPort(t *testing.T, srv *httptest.Server) (string, int) {
@@ -659,7 +659,7 @@ define host {
 
 func TestArbiter_ConfigFileCRUDAndValidation(t *testing.T) {
 	tmp := t.TempDir()
-	shinkenCfg := "cfg_file=base.cfg\ncfg_dir=extra\n"
+	fushinbanCfg := "cfg_file=base.cfg\ncfg_dir=extra\n"
 	baseCfg := `
 define timeperiod {
 	timeperiod_name 24x7
@@ -680,7 +680,7 @@ define host {
 	if err := os.MkdirAll(filepath.Join(tmp, "extra"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(tmp, "shinken.cfg"), []byte(shinkenCfg), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, "shinken.cfg"), []byte(fushinbanCfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(tmp, "base.cfg"), []byte(baseCfg), 0o600); err != nil {

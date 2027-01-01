@@ -1,25 +1,25 @@
 # Installer
 
-Commencez avec Docker Compose pour essayer Shinken-Go. En production, utilisez un binaire avec systemd, ou le chart Helm sur Kubernetes.
+Commencez avec Docker Compose pour essayer Fushinban. En production, utilisez un binaire avec systemd, ou le chart Helm sur Kubernetes.
 
 ## Docker Compose
 
 Cette commande démarre le moteur, la Console web et la base de données, avec une configuration de démonstration :
 
 ```bash
-git clone https://github.com/cepalle/shinken-go.git
-cd shinken-go
+git clone https://github.com/cepalle/fushinban.git
+cd fushinban
 docker compose up -d --build
 ```
 
 | Adresse | Ce qui répond |
 | --- | --- |
-| `http://localhost:8085` | Console web, utilisateur `admin`, mot de passe `shinken-admin` |
+| `http://localhost:8085` | Console web, utilisateur `admin`, mot de passe `fushinban-admin` |
 | `http://localhost:8090` | API, `/healthz`, `/readyz` et `/metrics` |
 | `localhost:6557` | Livestatus |
 | `localhost:5667` | NSCA |
 
-Les ports n'écoutent que sur votre machine. Avant de les ouvrir à d'autres, choisissez vos propres valeurs de `SHINKEN_ADMIN_PASSWORD`, `SHINKEN_JWT_SECRET`, `SHINKEN_RPC_TOKEN`, `SHINKEN_NSCA_PASSWORD` et `POSTGRES_PASSWORD`, et mettez `SHINKEN_DEV_MODE` à `false`.
+Les ports n'écoutent que sur votre machine. Avant de les ouvrir à d'autres, choisissez vos propres valeurs de `FUSHINBAN_ADMIN_PASSWORD`, `FUSHINBAN_JWT_SECRET`, `FUSHINBAN_RPC_TOKEN`, `FUSHINBAN_NSCA_PASSWORD` et `POSTGRES_PASSWORD`, et mettez `FUSHINBAN_DEV_MODE` à `false`.
 
 ## Un cluster sur une seule machine
 
@@ -35,12 +35,12 @@ La Console web est alors sur `http://localhost:8086`, et les deux Brokers répon
 
 ## Binaires
 
-Chaque [version](https://github.com/cepalle/shinken-go/releases) fournit un binaire pour Linux, Windows et macOS (`amd64` et `arm64`), les fichiers de la Console web (`shinken-web-<tag>.tar.gz`) et des sommes de contrôle signées. Vérifiez ce que vous avez téléchargé :
+Chaque [version](https://github.com/cepalle/fushinban/releases) fournit un binaire pour Linux, Windows et macOS (`amd64` et `arm64`), les fichiers de la Console web (`fushinban-web-<tag>.tar.gz`) et des sommes de contrôle signées. Vérifiez ce que vous avez téléchargé :
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS.txt
 cosign verify-blob --bundle SHA256SUMS.txt.bundle \
-  --certificate-identity-regexp="^https://github.com/cepalle/shinken-go/.github/workflows/release\.yml@" \
+  --certificate-identity-regexp="^https://github.com/cepalle/fushinban/.github/workflows/release\.yml@" \
   --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
   SHA256SUMS.txt
 ```
@@ -48,46 +48,46 @@ cosign verify-blob --bundle SHA256SUMS.txt.bundle \
 Puis validez une configuration, et démarrez :
 
 ```bash
-shinken check-config --config-dir ./configs/demo
-shinken all-in-one --config-dir ./configs/demo --dev-mode
+fushinban check-config --config-dir ./configs/demo
+fushinban all-in-one --config-dir ./configs/demo --dev-mode
 ```
 
-Sans `SHINKEN_DATABASE_URL`, tout reste en mémoire et disparaît à l'arrêt du processus. C'est suffisant pour un essai, pas pour la production. Pour tout garder sans installer de base, nommez un fichier : `SHINKEN_DATABASE_URL=sqlite:/var/lib/shinken/shinken.db`. Pour un serveur, [choisissez une base](./storage.md#choisir-la-base).
+Sans `FUSHINBAN_DATABASE_URL`, tout reste en mémoire et disparaît à l'arrêt du processus. C'est suffisant pour un essai, pas pour la production. Pour tout garder sans installer de base, nommez un fichier : `FUSHINBAN_DATABASE_URL=sqlite:/var/lib/fushinban/fushinban.db`. Pour un serveur, [choisissez une base](./storage.md#choisir-la-base).
 
 `--dev-mode` accepte le mot de passe par défaut et le HTTP non chiffré. Ne l'utilisez jamais sur un serveur que d'autres peuvent joindre.
 
 ## systemd
 
-Les unités de [deploy/systemd](https://github.com/cepalle/shinken-go/tree/main/deploy/systemd) lancent `all-in-one`, ou un rôle par serveur avec `shinken@<role>`. Elles attendent :
+Les unités de [deploy/systemd](https://github.com/cepalle/fushinban/tree/main/deploy/systemd) lancent `all-in-one`, ou un rôle par serveur avec `fushinban@<role>`. Elles attendent :
 
-- le binaire dans `/usr/local/bin/shinken`, et un utilisateur `shinken` ;
-- la configuration dans `/etc/shinken` ;
-- les réglages dans `/etc/shinken/shinken.env`, et dans `/etc/shinken/<role>.env` pour un rôle seul ;
-- `/var/lib/shinken`, accessible en écriture à l'utilisateur `shinken`.
+- le binaire dans `/usr/local/bin/fushinban`, et un utilisateur `fushinban` ;
+- la configuration dans `/etc/fushinban` ;
+- les réglages dans `/etc/fushinban/fushinban.env`, et dans `/etc/fushinban/<role>.env` pour un rôle seul ;
+- `/var/lib/fushinban`, accessible en écriture à l'utilisateur `fushinban`.
 
 ```ini
-# /etc/shinken/shinken.env
-SHINKEN_DATABASE_URL=postgres://shinken:password@db.internal:5432/shinken?sslmode=require
-SHINKEN_JWT_SECRET=at-least-32-random-characters-here
-SHINKEN_RPC_TOKEN=another-random-secret
-SHINKEN_ADMIN_PASSWORD=your-password
+# /etc/fushinban/fushinban.env
+FUSHINBAN_DATABASE_URL=postgres://fushinban:password@db.internal:5432/fushinban?sslmode=require
+FUSHINBAN_JWT_SECRET=at-least-32-random-characters-here
+FUSHINBAN_RPC_TOKEN=another-random-secret
+FUSHINBAN_ADMIN_PASSWORD=your-password
 ```
 
 ```bash
-systemctl enable --now shinken-all-in-one
-systemctl reload shinken-all-in-one   # relit la configuration
+systemctl enable --now fushinban-all-in-one
+systemctl reload fushinban-all-in-one   # relit la configuration
 ```
 
 ## Kubernetes
 
 ```bash
-helm install shinken oci://ghcr.io/cepalle/shinken-go/charts/shinken-go \
+helm install fushinban oci://ghcr.io/cepalle/fushinban/charts/fushinban \
   --namespace monitoring --create-namespace \
   --set security.strictSecrets=true \
-  --set security.existingSecret=shinken-prod-secrets
+  --set security.existingSecret=fushinban-prod-secrets
 ```
 
-Le chart se trouve aussi dans `deploy/helm/shinken-go`.
+Le chart se trouve aussi dans `deploy/helm/fushinban`.
 
 | Sujet | Ce que fait le chart | Valeur |
 | --- | --- | --- |
@@ -110,4 +110,4 @@ Le chart fait tourner un seul Scheduler actif. Au-delà d'environ 100 000 servic
 1. Connectez-vous à la Console web et changez le mot de passe de l'administrateur.
 2. Donnez un compte à chaque personne, ou configurez la [connexion unique](./security.md#connexion-unique).
 3. Indiquez le [serveur de messagerie](./extend.md#notifications) des alertes.
-4. Faites [surveiller Shinken-Go lui-même](./high-availability.md#surveiller-shinken-go) par un autre système.
+4. Faites [surveiller Fushinban lui-même](./high-availability.md#surveiller-fushinban) par un autre système.

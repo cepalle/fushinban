@@ -317,7 +317,7 @@ describe('Dates, groups, and CSV exports', () => {
     Object.defineProperty(URL, 'revokeObjectURL', { value: revokeSpy, configurable: true });
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     try {
-      downloadCsvFile('shinken-test.csv', buildHostsCsv([]));
+      downloadCsvFile('fushinban-test.csv', buildHostsCsv([]));
       expect(createSpy).toHaveBeenCalledTimes(1);
       expect(clickSpy).toHaveBeenCalledTimes(1);
     } finally {

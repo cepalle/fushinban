@@ -15,14 +15,14 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/memlimit"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/queryhandler"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/clock"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/graph"
+	"github.com/cepalle/fushinban/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/outputcodec"
+	"github.com/cepalle/fushinban/internal/queryhandler"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 const (
@@ -101,7 +101,7 @@ func (h *schedPollerHandle) cleanup() {
 	h.cancel()
 }
 
-// Daemon implements the Shinken Broker role: consumes Broks concurrently from all
+// Daemon implements the Fushinban Broker role: consumes Broks concurrently from all
 // active Schedulers on independent loops, elects a single ingestor per Scheduler via
 // LeaseStore, persists broks & durable cursors in single fenced transactions, tracks topology
 // from the active Arbiter, fans out live events over SSE (including coalesced multi-Broker

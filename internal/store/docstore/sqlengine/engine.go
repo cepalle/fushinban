@@ -16,12 +16,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/docstore"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/docstore"
 )
 
 const (
-	tablePrefix = "shinken_"
+	tablePrefix = "shinken_" // kept since the project changed its name
 
 	maxKeysPerQuery   = 500
 	maxDocsPerQuery   = 500

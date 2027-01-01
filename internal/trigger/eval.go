@@ -9,9 +9,9 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/lru"
-	"github.com/cepalle/shinken-go/internal/perfdata"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/lru"
+	"github.com/cepalle/fushinban/internal/perfdata"
 )
 
 // Supported safe declarative trigger actions.

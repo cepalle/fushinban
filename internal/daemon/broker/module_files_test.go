@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/migration"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/migration"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 func mustBrok(t *testing.T, seq uint64, typ domain.BrokType, ts time.Time, payload any) domain.Brok {
@@ -307,7 +307,7 @@ func TestNagiosLogFollowsTheConfiguration(t *testing.T) {
 	}
 	handle(command("FIRST"), mustBrok(t, 2, domain.BrokNotification, now, domain.NotificationLogEntry{HostName: "web", OccurredAt: now}))
 	log := readFile(t, path)
-	wantIn(t, log, "shinken-go starting... (PID=", "INITIAL HOST STATE: web;UP;HARD;1;alive", "EXTERNAL COMMAND: FIRST")
+	wantIn(t, log, "fushinban starting... (PID=", "INITIAL HOST STATE: web;UP;HARD;1;alive", "EXTERNAL COMMAND: FIRST")
 	if strings.Contains(log, "NOTIFICATION:") {
 		t.Errorf("log_notifications=0 is ignored:\n%s", log)
 	}

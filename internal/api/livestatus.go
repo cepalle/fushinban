@@ -8,10 +8,10 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/livestatus"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/catalog"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/livestatus"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 // lsResult aliases the shared Livestatus Result so HTTP responses retain

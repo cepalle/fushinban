@@ -14,7 +14,7 @@ import (
 	"math/rand/v2"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 // Table is a set of documents. Each one has a unique key, may belong to a group, and has a body that

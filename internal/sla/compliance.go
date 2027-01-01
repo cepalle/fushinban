@@ -7,7 +7,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // ComplianceStatus reports whether an object met, is approaching, or breached its SLA target.

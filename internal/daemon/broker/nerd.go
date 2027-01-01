@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/queryhandler"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/queryhandler"
 )
 
 const (

@@ -14,16 +14,16 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/macro"
-	"github.com/cepalle/shinken-go/internal/memlimit"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/timeperiod"
-	"github.com/cepalle/shinken-go/internal/trigger"
+	"github.com/cepalle/fushinban/internal/clock"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/graph"
+	"github.com/cepalle/fushinban/internal/macro"
+	"github.com/cepalle/fushinban/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/outputcodec"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/timeperiod"
+	"github.com/cepalle/fushinban/internal/trigger"
 )
 
 const (
@@ -213,7 +213,7 @@ type outputStore struct {
 	dictSyncCh       chan struct{}
 }
 
-// Daemon implements the Shinken Scheduler role by composing cohesive sub-components:
+// Daemon implements the Fushinban Scheduler role by composing cohesive sub-components:
 // configCatalog, checkEngine, alertCoord, outputStore, and brokLog.
 //
 // Lock acquisition order (strictly top-down across the package):

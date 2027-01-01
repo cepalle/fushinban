@@ -12,7 +12,7 @@
     <script>
       // Before the first paint: the chosen theme, or the one of the system.
       try {
-        var theme = localStorage.getItem('shinken_site_theme');
+        var theme = localStorage.getItem('fushinban_site_theme');
       } catch (e) {}
       document.documentElement.dataset.theme =
         theme || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
@@ -23,12 +23,12 @@
     <a class="skip-link" href="#content">{{skip_link}}</a>
     <header class="navbar">
       <div class="container nav-inner">
-        <a class="brand" href="{{{home}}}"><img src="{{{root}}}assets/favicon.svg" alt="" width="30" height="30" />Shinken-Go</a>
+        <a class="brand" href="{{{home}}}"><img src="{{{root}}}assets/favicon.svg" alt="" width="30" height="30" />Fushinban</a>
         <nav class="nav-links" id="nav-links" aria-label="{{nav_label}}">
           <a class="nav-link" href="{{{home}}}"{{{current_home}}}>{{nav_home}}</a>
           <a class="nav-link" href="{{{home}}}docs/"{{{current_docs}}}>{{nav_docs}}</a>
           <a class="nav-link" href="{{{home}}}skills/"{{{current_skills}}}>{{nav_skills}}</a>
-          <a class="nav-link" href="https://github.com/cepalle/shinken-go">GitHub</a>
+          <a class="nav-link" href="https://github.com/cepalle/fushinban">GitHub</a>
         </nav>
         <div class="nav-actions">
           <a class="icon-btn" href="{{{other_url}}}" lang="{{{other}}}" hreflang="{{{other}}}">{{other_lang}}</a>
@@ -52,8 +52,8 @@
           <a href="{{{home}}}docs/">{{nav_docs}}</a>
           <a href="{{{home}}}skills/">{{nav_skills}}</a>
           <a href="{{{root}}}downloads/raw/openapi.yaml" download>OpenAPI</a>
-          <a href="https://github.com/cepalle/shinken-go/releases">{{footer_releases}}</a>
-          <a href="https://github.com/cepalle/shinken-go">GitHub</a>
+          <a href="https://github.com/cepalle/fushinban/releases">{{footer_releases}}</a>
+          <a href="https://github.com/cepalle/fushinban">GitHub</a>
         </div>
       </div>
     </footer>

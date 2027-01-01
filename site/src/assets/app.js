@@ -1,4 +1,4 @@
-// Shinken-Go site (no dependencies). Every page can be read without this file:
+// Fushinban site (no dependencies). Every page can be read without this file:
 // it adds the theme button, the tabs, the copy buttons, the outage board and the search.
 
 const TEXT = JSON.parse(document.getElementById('texts').textContent);
@@ -25,7 +25,7 @@ function initTheme() {
   button.addEventListener('click', () => {
     root.dataset.theme = root.dataset.theme === 'light' ? 'dark' : 'light';
     try {
-      localStorage.setItem('shinken_site_theme', root.dataset.theme);
+      localStorage.setItem('fushinban_site_theme', root.dataset.theme);
     } catch {
       // Storage refused: the choice lasts as long as the page.
     }

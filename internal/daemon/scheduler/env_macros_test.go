@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/clock"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 func TestWorkersGetTheirTagsAndEnvMacros(t *testing.T) {

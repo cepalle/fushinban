@@ -15,11 +15,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/daemon/satellite"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/daemon/satellite"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/graph"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 func (d *Daemon) pollTopology(ctx context.Context) {

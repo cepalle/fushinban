@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/outputcodec"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 func buildRepeatingCheckOutput(host string, idx int, targetLines int) string {

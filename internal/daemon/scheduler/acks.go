@@ -7,8 +7,8 @@ import (
 	"strings"
 	"uuid"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/fsm"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/fsm"
 )
 
 // ackBook holds the acknowledgements in force. Guarded by Daemon.mu.

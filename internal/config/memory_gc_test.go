@@ -18,7 +18,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func stringPinsBuffer(s, buf string) bool {
@@ -35,7 +35,7 @@ func TestParse_DetachesStringsFromRawBuffer(t *testing.T) {
 	var sb strings.Builder
 	sb.WriteString("# " + strings.Repeat("padding-", 8192) + "\n")
 	sb.WriteString("interval_length=60\n")
-	sb.WriteString("log_file=/var/log/shinken/shinken.log\n")
+	sb.WriteString("log_file=/var/log/fushinban/shinken.log\n")
 	sb.WriteString("$USER1$=/usr/lib/nagios/plugins\n")
 	sb.WriteString(`
 define timeperiod {

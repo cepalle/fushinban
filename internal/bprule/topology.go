@@ -6,7 +6,7 @@ import (
 	"iter"
 	"slices"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // Topology indexes the objects of a configuration for the selectors of the rules. It knows no

@@ -17,8 +17,9 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/cepalle/shinken-go/internal/memlimit"
-	"github.com/cepalle/shinken-go/internal/textenc"
+	"github.com/cepalle/fushinban/internal/formername"
+	"github.com/cepalle/fushinban/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/textenc"
 )
 
 // Directive holds a single key-value entry with source location metadata.
@@ -213,7 +214,7 @@ func LoadRawDirectory(dir string) (*RawConfig, error) {
 }
 
 // knownNagiosGlobalDirectives enumerates standard Nagios 3/4 main-config
-// directives recognized cleanly by Shinken-Go without warnings or errors.
+// directives recognized cleanly by Fushinban without warnings or errors.
 var knownNagiosGlobalDirectives = map[string]bool{
 	"illegal_object_name_chars":                   true,
 	"illegal_macro_output_chars":                  true,
@@ -481,7 +482,7 @@ func collectConfinedDir(root *os.Root, rootCanonical, dirCanonical string, visit
 		return fmt.Errorf("read dir %s: %w", dirCanonical, err)
 	}
 	for _, entry := range entries {
-		if strings.EqualFold(entry.Name(), ".shinken") {
+		if formername.IsStateDir(entry.Name()) {
 			continue
 		}
 		entryCanonical, err := confineIncludePath(rootCanonical, dirCanonical, entry.Name())

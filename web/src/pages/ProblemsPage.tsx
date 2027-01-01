@@ -149,7 +149,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <button
             type="button"
             disabled={problems.length === 0}
-            onClick={() => downloadCsvFile('shinken-problems.csv', buildProblemsCsv(problems))}
+            onClick={() => downloadCsvFile('fushinban-problems.csv', buildProblemsCsv(problems))}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV

@@ -23,11 +23,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
-	"github.com/cepalle/shinken-go/internal/store/storetest"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/outputcodec"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/store/storetest"
 )
 
 func TestPostgresStore_SQLSchemaConsistency(t *testing.T) {
@@ -526,8 +526,8 @@ func TestDSNHasParam(t *testing.T) {
 	}{
 		{"postgres://u:p@127.0.0.1:5432/db?pool_max_conns=8&sslmode=disable", "pool_max_conns", true},
 		{"postgres://u:p@127.0.0.1:5432/db?sslmode=disable", "pool_max_conns", false},
-		{"host=127.0.0.1 port=5432 dbname=shinken pool_max_conns=12", "pool_max_conns", true},
-		{"host=127.0.0.1 port=5432 dbname=shinken", "pool_max_conns", false},
+		{"host=127.0.0.1 port=5432 dbname=fushinban pool_max_conns=12", "pool_max_conns", true},
+		{"host=127.0.0.1 port=5432 dbname=fushinban", "pool_max_conns", false},
 	}
 	for _, tc := range cases {
 		if got := dsnHasParam(tc.dsn, tc.key); got != tc.want {
@@ -549,9 +549,9 @@ func TestMemoryStore_V3Methods(t *testing.T) {
 }
 
 func TestPostgresStore_Integration(t *testing.T) {
-	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
+	dsn := os.Getenv("FUSHINBAN_TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
+		t.Skip("FUSHINBAN_TEST_DATABASE_URL not set")
 	}
 	ctx := context.Background()
 	st, err := Open(ctx, dsn)
@@ -1496,9 +1496,9 @@ func runV3StoreContractSuite(t *testing.T, st store.Store, prefix string) {
 }
 
 func TestPostgresStore_ContractSuite(t *testing.T) {
-	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
+	dsn := os.Getenv("FUSHINBAN_TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
+		t.Skip("FUSHINBAN_TEST_DATABASE_URL not set")
 	}
 	ctx := context.Background()
 	st, err := Open(ctx, dsn)
@@ -1530,9 +1530,9 @@ func TestPostgresStore_ContractSuite(t *testing.T) {
 
 func openIsolatedTestSchema(t *testing.T, ctx context.Context, prefix string) (scopedDSN, schema string) {
 	t.Helper()
-	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
+	dsn := os.Getenv("FUSHINBAN_TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
+		t.Skip("FUSHINBAN_TEST_DATABASE_URL not set")
 	}
 	basePool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
@@ -1560,7 +1560,7 @@ func openIsolatedTestSchema(t *testing.T, ctx context.Context, prefix string) (s
 
 func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 	ctx := context.Background()
-	scopedDSN, schema := openIsolatedTestSchema(t, ctx, "shinken_mig_test")
+	scopedDSN, schema := openIsolatedTestSchema(t, ctx, "fushinban_mig_test")
 
 	stNoAuto, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: false})
 	if err != nil {
@@ -1830,9 +1830,9 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 }
 
 func TestPostgresStore_Migration0008MultiSchemaConstraints(t *testing.T) {
-	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
+	dsn := os.Getenv("FUSHINBAN_TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
+		t.Skip("FUSHINBAN_TEST_DATABASE_URL not set")
 	}
 	ctx := context.Background()
 	basePool, err := pgxpool.New(ctx, dsn)
@@ -1846,8 +1846,8 @@ func TestPostgresStore_Migration0008MultiSchemaConstraints(t *testing.T) {
 		t.Fatalf("rand.Read: %v", err)
 	}
 	suffix := fmt.Sprintf("%d_%s", time.Now().UnixNano(), hex.EncodeToString(randBuf[:]))
-	schema1 := "shinken_ms1_" + suffix
-	schema2 := "shinken_ms2_" + suffix
+	schema1 := "fushinban_ms1_" + suffix
+	schema2 := "fushinban_ms2_" + suffix
 	if _, err := basePool.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s; CREATE SCHEMA %s", schema1, schema2)); err != nil {
 		t.Fatalf("create schemas: %v", err)
 	}
@@ -1908,9 +1908,9 @@ func TestPostgresStore_Migration0008MultiSchemaConstraints(t *testing.T) {
 }
 
 func TestPostgresStore_OutputMutualizationContract(t *testing.T) {
-	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
+	dsn := os.Getenv("FUSHINBAN_TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
+		t.Skip("FUSHINBAN_TEST_DATABASE_URL not set")
 	}
 	ctx := context.Background()
 	basePool, err := pgxpool.New(ctx, dsn)
@@ -1925,7 +1925,7 @@ func TestPostgresStore_OutputMutualizationContract(t *testing.T) {
 		if _, err := rand.Read(randBuf[:]); err != nil {
 			t.Fatalf("rand.Read: %v", err)
 		}
-		schema := fmt.Sprintf("shinken_om_%d_%s", time.Now().UnixNano(), hex.EncodeToString(randBuf[:]))
+		schema := fmt.Sprintf("fushinban_om_%d_%s", time.Now().UnixNano(), hex.EncodeToString(randBuf[:]))
 		if _, err := basePool.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 			t.Fatalf("create schema %s: %v", schema, err)
 		}
@@ -1947,7 +1947,7 @@ func TestPostgresStore_OutputMutualizationContract(t *testing.T) {
 
 func TestPostgresStore_OutputDictionaryLazyLoadAndRetention(t *testing.T) {
 	ctx := context.Background()
-	scopedDSN, _ := openIsolatedTestSchema(t, ctx, "shinken_dict")
+	scopedDSN, _ := openIsolatedTestSchema(t, ctx, "fushinban_dict")
 
 	stA, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
 	if err != nil {
@@ -2231,7 +2231,7 @@ func TestPruneOutputDictionariesDecoupledFromPerfdata(t *testing.T) {
 
 func TestPostgresStore_Migration0013HardeningUpgrade(t *testing.T) {
 	ctx := context.Background()
-	scopedDSN, schema := openIsolatedTestSchema(t, ctx, "shinken_m0013")
+	scopedDSN, schema := openIsolatedTestSchema(t, ctx, "fushinban_m0013")
 
 	st, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: false, ManagePartitions: new(false)})
 	if err != nil {
@@ -2355,7 +2355,7 @@ func TestPostgresStore_Migration0013HardeningUpgrade(t *testing.T) {
 
 func TestPostgresStore_ConcurrentPartitionDetachAndDrop(t *testing.T) {
 	ctx := context.Background()
-	scopedDSN, schema := openIsolatedTestSchema(t, ctx, "shinken_detach")
+	scopedDSN, schema := openIsolatedTestSchema(t, ctx, "fushinban_detach")
 
 	st, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
 	if err != nil {
@@ -2389,7 +2389,7 @@ func TestPostgresStore_ConcurrentPartitionDetachAndDrop(t *testing.T) {
 
 func TestPostgresStore_OpenOptionsManagePartitionsAndPgBouncer(t *testing.T) {
 	ctx := context.Background()
-	scopedDSN, schema := openIsolatedTestSchema(t, ctx, "shinken_opts")
+	scopedDSN, schema := openIsolatedTestSchema(t, ctx, "fushinban_opts")
 
 	// Migrate once first so schema exists, then test ManagePartitions=false on an extra future day.
 	stInit, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
@@ -2453,7 +2453,7 @@ func TestPostgresStore_OpenOptionsManagePartitionsAndPgBouncer(t *testing.T) {
 
 func TestPostgresStore_LoadRetentionChunked(t *testing.T) {
 	ctx := context.Background()
-	scopedDSN, _ := openIsolatedTestSchema(t, ctx, "shinken_chunkret")
+	scopedDSN, _ := openIsolatedTestSchema(t, ctx, "fushinban_chunkret")
 
 	st, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
 	if err != nil {
@@ -2525,7 +2525,7 @@ func TestPostgresStore_ErrorMappingAndRetryable(t *testing.T) {
 
 func TestPostgresStore_QueryPlansTrgmAndKeysetUnion(t *testing.T) {
 	ctx := context.Background()
-	scopedDSN, _ := openIsolatedTestSchema(t, ctx, "shinken_plan")
+	scopedDSN, _ := openIsolatedTestSchema(t, ctx, "fushinban_plan")
 
 	st, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
 	if err != nil {

@@ -14,7 +14,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/memlimit"
 )
 
 // The compiled configuration of a large site takes hundreds of megabytes as JSON, but it repeats

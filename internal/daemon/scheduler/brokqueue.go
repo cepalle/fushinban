@@ -5,7 +5,7 @@ package scheduler
 import (
 	"sort"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 const brokBlock = 1024

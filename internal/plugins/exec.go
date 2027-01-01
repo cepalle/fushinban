@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/cepalle/fushinban/internal/formername"
 )
 
 const (
@@ -71,8 +73,8 @@ var allowedBaseEnvKeys = map[string]struct{}{
 
 // sanitizedEnv builds a strict allowlisted environment for external child processes.
 // It NEVER returns nil (preventing accidental inheritance of the parent process environment)
-// and explicitly strips all SHINKEN_* secrets (e.g. SHINKEN_RPC_TOKEN, SHINKEN_SMTP_PASSWORD,
-// SHINKEN_DATABASE_URL, SHINKEN_JWT_SECRET, SHINKEN_NSCA_PASSWORD).
+// and explicitly strips all FUSHINBAN_* secrets (e.g. FUSHINBAN_RPC_TOKEN, FUSHINBAN_SMTP_PASSWORD,
+// FUSHINBAN_DATABASE_URL, FUSHINBAN_JWT_SECRET, FUSHINBAN_NSCA_PASSWORD).
 // Safe NAGIOS_* variables from the host environment or caller-provided extraEnv are preserved.
 func sanitizedEnv(extraEnv ...string) []string {
 	out := make([]string, 0, len(allowedBaseEnvKeys)+len(extraEnv))
@@ -84,8 +86,8 @@ func sanitizedEnv(extraEnv ...string) []string {
 			return
 		}
 		upper := strings.ToUpper(k)
-		// Explicit defense-in-depth: never pass any SHINKEN_* variable to child plugins.
-		if strings.HasPrefix(upper, "SHINKEN_") {
+		// Explicit defense-in-depth: never pass any setting of the program to child plugins.
+		if formername.IsPrivateEnv(upper) {
 			return
 		}
 		permitted := false
@@ -135,14 +137,14 @@ func isUpperIdent(s string) bool {
 }
 
 // isSafeDynamicEnvKey validates caller-supplied per-execution macro env keys.
-// It permits NAGIOS_* and non-secret SHINKEN_MACRO_* keys while rejecting any
+// It permits NAGIOS_* and non-secret FUSHINBAN_MACRO_* keys while rejecting any
 // credential/secret/auth/token/password/URL/DSN key (never used on os.Environ()).
 func isSafeDynamicEnvKey(upperKey string) bool {
 	if !isUpperIdent(upperKey) {
 		return false
 	}
-	if strings.HasPrefix(upperKey, "SHINKEN_") {
-		if !strings.HasPrefix(upperKey, "SHINKEN_MACRO_") || len(upperKey) <= len("SHINKEN_MACRO_") {
+	if strings.HasPrefix(upperKey, "FUSHINBAN_") {
+		if !strings.HasPrefix(upperKey, "FUSHINBAN_MACRO_") || len(upperKey) <= len("FUSHINBAN_MACRO_") {
 			return false
 		}
 		for _, tok := range []string{"SECRET", "PASSWORD", "PASSWD", "TOKEN", "AUTH", "CRED", "DATABASE_URL", "DSN", "PRIVATE_KEY", "API_KEY"} {
@@ -156,7 +158,7 @@ func isSafeDynamicEnvKey(upperKey string) bool {
 }
 
 // mergeDynamicEnv returns a child environment based on base with safe per-call
-// NAGIOS_* / SHINKEN_MACRO_* overrides appended without mutating base.
+// NAGIOS_* / FUSHINBAN_MACRO_* overrides appended without mutating base.
 func mergeDynamicEnv(base []string, dynamic map[string]string) []string {
 	if len(dynamic) == 0 {
 		return base

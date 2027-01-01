@@ -18,11 +18,11 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/extcmd"
-	"github.com/cepalle/shinken-go/internal/nagcgi"
-	"github.com/cepalle/shinken-go/internal/nagfmt"
+	"github.com/cepalle/fushinban/internal/catalog"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/extcmd"
+	"github.com/cepalle/fushinban/internal/nagcgi"
+	"github.com/cepalle/fushinban/internal/nagfmt"
 )
 
 type nagiosPage func(context.Context, *nagcgi.Site, nagcgi.Options) (*nagcgi.Page, error)

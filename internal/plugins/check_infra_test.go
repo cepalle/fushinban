@@ -18,9 +18,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/fushinban/internal/clock"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
 )
 
 type infraCase struct {
@@ -58,7 +58,7 @@ func TestCheckMySQL_Arguments(t *testing.T) {
 
 // TestCheckMySQL_Live runs against the servers of the integration tests.
 func TestCheckMySQL_Live(t *testing.T) {
-	for _, variable := range []string{"SHINKEN_TEST_MYSQL_URL", "SHINKEN_TEST_MARIADB_URL"} {
+	for _, variable := range []string{"FUSHINBAN_TEST_MYSQL_URL", "FUSHINBAN_TEST_MARIADB_URL"} {
 		t.Run(variable, func(t *testing.T) {
 			raw := os.Getenv(variable)
 			if raw == "" {
@@ -239,9 +239,9 @@ func TestCheckVMware(t *testing.T) {
 
 // TestCheckVMware_Live runs against vcsim, the simulator of the vSphere API published by VMware.
 func TestCheckVMware_Live(t *testing.T) {
-	addr := os.Getenv("SHINKEN_TEST_VSPHERE_URL")
+	addr := os.Getenv("FUSHINBAN_TEST_VSPHERE_URL")
 	if addr == "" {
-		t.Skip("SHINKEN_TEST_VSPHERE_URL not set")
+		t.Skip("FUSHINBAN_TEST_VSPHERE_URL not set")
 	}
 	u, err := url.Parse(addr)
 	if err != nil {
@@ -410,9 +410,9 @@ func TestCheckWinRM(t *testing.T) {
 
 // TestCheckWinRM_Live runs against a real Windows, the runner of the continuous integration.
 func TestCheckWinRM_Live(t *testing.T) {
-	addr := os.Getenv("SHINKEN_TEST_WINRM_URL")
+	addr := os.Getenv("FUSHINBAN_TEST_WINRM_URL")
 	if addr == "" {
-		t.Skip("SHINKEN_TEST_WINRM_URL not set")
+		t.Skip("FUSHINBAN_TEST_WINRM_URL not set")
 	}
 	u, err := url.Parse(addr)
 	if err != nil {

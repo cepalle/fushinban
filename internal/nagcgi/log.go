@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/nagfmt"
-	"github.com/cepalle/shinken-go/internal/sla"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/nagfmt"
+	"github.com/cepalle/fushinban/internal/sla"
 )
 
 // maxLogLines is how many events a page shows at most. Another host, or an earlier archive, shows
@@ -467,7 +467,7 @@ func (s *Site) ShowLog(ctx context.Context, o Options) (*Page, error) {
 		events = append(events, event{at: commands[i].OccurredAt, Icon: "command.png", Text: "EXTERNAL COMMAND: " + commands[i].Line})
 	}
 	if !s.Started.IsZero() && !s.Started.Before(p.From) && !s.Started.After(p.To) {
-		events = append(events, event{at: s.Started, Icon: "start.gif", Text: "shinken-go " + s.Version + " starting..."})
+		events = append(events, event{at: s.Started, Icon: "start.gif", Text: "fushinban " + s.Version + " starting..."})
 	}
 	s.arrange(o, &d, events)
 	d.Boxes = []input{box("Older Entries First", "oldestfirst", o.Has("oldestfirst"))}

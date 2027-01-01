@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/nagfmt"
-	"github.com/cepalle/shinken-go/internal/timeperiod"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/nagfmt"
+	"github.com/cepalle/fushinban/internal/timeperiod"
 )
 
 // logRotation is a value of log_rotation_method.

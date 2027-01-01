@@ -5,7 +5,7 @@ package broker
 import (
 	"encoding/json"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 type busEventEnvelope struct {

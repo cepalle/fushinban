@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/snmptrap"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/snmptrap"
 )
 
 // trapStates gives the exit code of each state that a snmptrap object can name.

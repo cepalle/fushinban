@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/redact"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/redact"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 // historyWindow is what the filters of a query on the past tell the store: the period, in whole

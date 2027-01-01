@@ -21,16 +21,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/daemon/arbiter"
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
-	"github.com/cepalle/shinken-go/internal/daemon/poller"
-	"github.com/cepalle/shinken-go/internal/daemon/reactionner"
-	"github.com/cepalle/shinken-go/internal/daemon/receiver"
-	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/postgres"
+	"github.com/cepalle/fushinban/internal/daemon/arbiter"
+	"github.com/cepalle/fushinban/internal/daemon/broker"
+	"github.com/cepalle/fushinban/internal/daemon/poller"
+	"github.com/cepalle/fushinban/internal/daemon/reactionner"
+	"github.com/cepalle/fushinban/internal/daemon/receiver"
+	"github.com/cepalle/fushinban/internal/daemon/scheduler"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/postgres"
 )
 
 type hiccupLeaseStore struct {

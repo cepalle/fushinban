@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/cepalle/shinken-go/internal/cryptobox"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/cryptobox"
+	"github.com/cepalle/fushinban/internal/outputcodec"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 // The tables of the store.
@@ -90,7 +90,7 @@ type Options struct {
 	Create             bool
 	DisableOutputCodec bool
 	// EncryptionBox optionally supplies an AES-256-GCM box for encrypting Doc.Body at rest.
-	// When nil, cryptobox.FromEnv() is consulted (SHINKEN_DB_ENCRYPTION_KEY).
+	// When nil, cryptobox.FromEnv() is consulted (FUSHINBAN_DB_ENCRYPTION_KEY).
 	EncryptionBox *cryptobox.Box
 }
 
@@ -181,15 +181,15 @@ func prepare(ctx context.Context, eng Engine, create bool) error {
 	version, exists, err := readJSON[int](ctx, eng, metaTable, metaSchema)
 	switch {
 	case err != nil && !create && !store.IsRetryable(err):
-		return fmt.Errorf("the %s database has no Shinken tables yet: run \"shinken migrate\", or start with --auto-migrate: %w", eng.Name(), err)
+		return fmt.Errorf("the %s database has no Fushinban tables yet: run \"fushinban migrate\", or start with --auto-migrate: %w", eng.Name(), err)
 	case err != nil:
 		return err
 	case exists && version > schemaVersion:
-		return fmt.Errorf("the %s database was written by a newer version of Shinken (schema %d, this one knows %d)", eng.Name(), version, schemaVersion)
+		return fmt.Errorf("the %s database was written by a newer version of Fushinban (schema %d, this one knows %d)", eng.Name(), version, schemaVersion)
 	case exists:
 		return nil
 	case !create:
-		return fmt.Errorf("the %s database has no Shinken tables yet: run \"shinken migrate\", or start with --auto-migrate", eng.Name())
+		return fmt.Errorf("the %s database has no Fushinban tables yet: run \"fushinban migrate\", or start with --auto-migrate", eng.Name())
 	}
 	return eng.Update(ctx, func(tx Tx) error {
 		if err := tx.Lock(ctx, lockSchema); err != nil {

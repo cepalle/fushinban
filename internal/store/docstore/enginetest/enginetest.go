@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/docstore"
-	"github.com/cepalle/shinken-go/internal/store/storetest"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/docstore"
+	"github.com/cepalle/fushinban/internal/store/storetest"
 )
 
 // Run runs every check. database makes an empty database, and returns a function that opens it, as
@@ -67,7 +67,7 @@ func (p *Pool) Borrow(t, owner *testing.T) string {
 	if n := len(p.free); n > 0 {
 		name, p.free = p.free[n-1], p.free[:n-1]
 	} else {
-		name = "shinken_test_" + strings.ToLower(rand.Text()[:16])
+		name = "fushinban_test_" + strings.ToLower(rand.Text()[:16])
 		if err := p.Create(name); err != nil {
 			t.Fatal(err)
 		}

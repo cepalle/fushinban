@@ -2,7 +2,7 @@
 
 package macro
 
-import "github.com/cepalle/shinken-go/internal/domain"
+import "github.com/cepalle/fushinban/internal/domain"
 
 // OnDemandLookup finds the objects that on-demand macros such as $HOSTSTATE:other$ or
 // $SERVICESTATE:host:svc$ name. It may implement the other lookups of this file too, for the

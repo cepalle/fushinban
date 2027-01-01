@@ -8,12 +8,12 @@ import (
 	"slices"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/nagcgi"
-	"github.com/cepalle/shinken-go/internal/redact"
-	"github.com/cepalle/shinken-go/internal/sla"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/catalog"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/nagcgi"
+	"github.com/cepalle/fushinban/internal/redact"
+	"github.com/cepalle/fushinban/internal/sla"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 // cgiHistory reads for the pages of Nagios what a user may see of the past.

@@ -3,8 +3,8 @@
 package scheduler
 
 import (
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/macro"
 )
 
 // standing is what the $TOTAL...$ macros count about an object.

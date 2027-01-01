@@ -14,21 +14,14 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/clock"
+	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/formername"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
-// StateDirName is the directory, inside the configuration one, for what daemons must remember
-// across restarts. Nothing in it is loaded as configuration.
-const StateDirName = ".shinken"
-
-const (
-	agreedFileName = StateDirName + "/synced.json"
-	backupDirName  = StateDirName + "/backup"
-	keptBackups    = 20
-)
+const keptBackups = 20
 
 // configSync keeps the .cfg files on disk in step with the database, which other Arbiters and
 // the web editor write to. It remembers, across restarts, the version of each file both sides
@@ -36,6 +29,7 @@ const (
 // while the Arbiter was stopped, which is kept and recorded in the database.
 type configSync struct {
 	dir            string
+	stateDir       string // see formername.StateDir
 	satellitesFile string
 	excluded       canonicalExclusions
 	load           func(string) (*config.CompiledConfig, config.ValidationResult, error)
@@ -47,8 +41,8 @@ type configSync struct {
 }
 
 func newConfigSync(dir, satellitesFile string, excluded canonicalExclusions, load func(string) (*config.CompiledConfig, config.ValidationResult, error), clk clock.Clock, logger *slog.Logger) *configSync {
-	s := &configSync{dir: dir, satellitesFile: satellitesFile, excluded: excluded, load: load, clk: clk, logger: logger}
-	raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(agreedFileName))) // #nosec G304 -- fixed name in the configuration directory
+	s := &configSync{dir: dir, stateDir: formername.StateDir(dir), satellitesFile: satellitesFile, excluded: excluded, load: load, clk: clk, logger: logger}
+	raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(s.agreedFile()))) // #nosec G304 -- fixed name in the configuration directory
 	if err == nil {
 		err = json.Unmarshal(raw, &s.agreed)
 	}
@@ -58,6 +52,9 @@ func newConfigSync(dir, satellitesFile string, excluded canonicalExclusions, loa
 	}
 	return s
 }
+
+func (s *configSync) agreedFile() string { return s.stateDir + "/synced.json" }
+func (s *configSync) backupDir() string  { return s.stateDir + "/backup" }
 
 func (s *configSync) agree(file, content string) {
 	if s.agreed == nil {
@@ -74,7 +71,7 @@ func (s *configSync) save() {
 		defer func() { _ = root.Close() }()
 		var raw []byte
 		if raw, err = json.MarshalIndent(s.agreed, "", "  "); err == nil {
-			err = writeFileAtomicInRoot(root, agreedFileName, raw)
+			err = writeFileAtomicInRoot(root, s.agreedFile(), raw)
 		}
 	}
 	if err != nil {
@@ -110,7 +107,7 @@ func (s *configSync) pull(files []store.CanonicalConfigFile) (edits []string, ch
 
 	if len(conflicts) > 0 {
 		s.logger.Warn("configuration files differ from the database, the version of the database is used and yours is kept aside",
-			"files", conflicts, "backup_dir", filepath.Join(s.dir, filepath.FromSlash(backupDirName)))
+			"files", conflicts, "backup_dir", filepath.Join(s.dir, filepath.FromSlash(s.backupDir())))
 	}
 	if err := s.overwrite(slices.Concat(stale, conflicts), local, canonical); err != nil {
 		return nil, true, err
@@ -118,7 +115,7 @@ func (s *configSync) pull(files []store.CanonicalConfigFile) (edits []string, ch
 	if len(edits) > 0 {
 		if _, val, loadErr := s.load(s.dir); loadErr != nil || !val.Valid {
 			s.logger.Error("configuration files changed on disk are not valid: the last version of the database is used and yours is kept aside",
-				"files", edits, "err", newValidationError(loadErr, val), "backup_dir", filepath.Join(s.dir, filepath.FromSlash(backupDirName)))
+				"files", edits, "err", newValidationError(loadErr, val), "backup_dir", filepath.Join(s.dir, filepath.FromSlash(s.backupDir())))
 			if err := s.overwrite(edits, local, canonical); err != nil {
 				return nil, true, err
 			}
@@ -167,7 +164,7 @@ func (s *configSync) overwrite(files []string, local, canonical map[string]strin
 	}
 	defer func() { _ = root.Close() }()
 
-	backup := path.Join(backupDirName, s.clk.Now().UTC().Format("20060102T150405.000Z"))
+	backup := path.Join(s.backupDir(), s.clk.Now().UTC().Format("20060102T150405.000Z"))
 	saved := false
 	for _, file := range files {
 		if _, isLocal := local[file]; isLocal {
@@ -197,7 +194,7 @@ func (s *configSync) overwrite(files []string, local, canonical map[string]strin
 }
 
 func (s *configSync) pruneBackups(root *os.Root) {
-	dir, err := root.Open(filepath.FromSlash(backupDirName))
+	dir, err := root.Open(filepath.FromSlash(s.backupDir()))
 	if err != nil {
 		return
 	}
@@ -207,7 +204,7 @@ func (s *configSync) pruneBackups(root *os.Root) {
 		return
 	}
 	for _, name := range selectOldBackupDirs(names, keptBackups) {
-		if err := root.RemoveAll(filepath.Join(filepath.FromSlash(backupDirName), name)); err != nil {
+		if err := root.RemoveAll(filepath.Join(filepath.FromSlash(s.backupDir()), name)); err != nil {
 			s.logger.Warn("cannot remove an old configuration backup", "backup", name, "err", err)
 		}
 	}

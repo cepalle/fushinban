@@ -9,9 +9,9 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/fsm"
-	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/fsm"
+	"github.com/cepalle/fushinban/internal/macro"
 )
 
 const (

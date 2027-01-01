@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 const (
@@ -91,7 +91,7 @@ func (b *syncBench) want(dir string, files map[string]string) {
 
 func (b *syncBench) wantBackup(dir, name, content string) {
 	b.t.Helper()
-	found, err := filepath.Glob(filepath.Join(dir, StateDirName, "backup", "*", filepath.FromSlash(name)+".bak"))
+	found, err := filepath.Glob(filepath.Join(dir, ".fushinban", "backup", "*", filepath.FromSlash(name)+".bak"))
 	if err != nil || len(found) != 1 {
 		b.t.Fatalf("copies of %s kept aside = %v (%v), want 1", name, found, err)
 	}
@@ -204,7 +204,7 @@ func TestConfigSync_ReadOnlyDirectoryIsNotTouched(t *testing.T) {
 	if got := arb.snapshot.Load().hosts; len(got) != 1 || got[0].Name != "git" {
 		t.Fatalf("hosts = %+v, want only those of the directory", got)
 	}
-	if _, err := os.Stat(filepath.Join(dir, StateDirName)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(dir, ".fushinban")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("nothing may be written in a read-only directory: %v", err)
 	}
 }

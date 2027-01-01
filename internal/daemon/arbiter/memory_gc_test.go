@@ -8,7 +8,7 @@ import (
 	"log/slog"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestArbiter_StepDownAndApplyConfigClearCachesWithoutPinningCompiledConfig(t *testing.T) {

@@ -26,9 +26,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/fushinban/internal/clock"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
 )
 
 func TestHybridRunner_DefaultPolicyBlocksLoopbackAndIMDS(t *testing.T) {
@@ -146,26 +146,26 @@ func TestMultiNotifier_DefaultPolicyBlocksWebhookSSRFAndBadSchemes(t *testing.T)
 }
 
 func TestExternalExec_SanitizedEnvStripsShinkenSecrets(t *testing.T) {
-	t.Setenv("SHINKEN_RPC_TOKEN", "secret-rpc-token-999")
-	t.Setenv("SHINKEN_SMTP_PASSWORD", "secret-smtp-pass-999")
-	t.Setenv("SHINKEN_DATABASE_URL", "postgres://user:secret@db/shinken")
-	t.Setenv("SHINKEN_JWT_SECRET", "secret-jwt-999")
-	t.Setenv("SHINKEN_NSCA_PASSWORD", "secret-nsca-999")
+	t.Setenv("FUSHINBAN_RPC_TOKEN", "secret-rpc-token-999")
+	t.Setenv("FUSHINBAN_SMTP_PASSWORD", "secret-smtp-pass-999")
+	t.Setenv("FUSHINBAN_DATABASE_URL", "postgres://user:secret@db/fushinban")
+	t.Setenv("FUSHINBAN_JWT_SECRET", "secret-jwt-999")
+	t.Setenv("FUSHINBAN_NSCA_PASSWORD", "secret-nsca-999")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret-aws-999")
 	t.Setenv("NAGIOS_HOSTNAME", "web-prod-01")
 
 	// Direct unit check on sanitizedEnv()
-	env := sanitizedEnv("NAGIOS_SERVICEDESC=HTTP", "SHINKEN_RPC_TOKEN=injected-secret", "EVIL_VAR=bad")
+	env := sanitizedEnv("NAGIOS_SERVICEDESC=HTTP", "FUSHINBAN_RPC_TOKEN=injected-secret", "EVIL_VAR=bad")
 	if env == nil {
 		t.Fatal("sanitizedEnv must never return nil")
 	}
 	joined := "\n" + strings.Join(env, "\n") + "\n"
 	for _, forbidden := range []string{
-		"SHINKEN_RPC_TOKEN",
-		"SHINKEN_SMTP_PASSWORD",
-		"SHINKEN_DATABASE_URL",
-		"SHINKEN_JWT_SECRET",
-		"SHINKEN_NSCA_PASSWORD",
+		"FUSHINBAN_RPC_TOKEN",
+		"FUSHINBAN_SMTP_PASSWORD",
+		"FUSHINBAN_DATABASE_URL",
+		"FUSHINBAN_JWT_SECRET",
+		"FUSHINBAN_NSCA_PASSWORD",
 		"AWS_SECRET_ACCESS_KEY",
 		"EVIL_VAR",
 		"secret-rpc-token-999",
@@ -196,14 +196,14 @@ func TestExternalExec_SanitizedEnvStripsShinkenSecrets(t *testing.T) {
 
 	runner := NewHybridRunner(
 		WithAllowedPluginDir(dir),
-		WithExtraEnv([]string{"NAGIOS_SERVICE=API", "SHINKEN_RPC_TOKEN=must-strip"}),
+		WithExtraEnv([]string{"NAGIOS_SERVICE=API", "FUSHINBAN_RPC_TOKEN=must-strip"}),
 	)
 	resRun := runner.ExecuteArgs(context.Background(), []string{filepath.Base(scriptPath)}, 5*time.Second)
 	if resRun.ExitCode != 0 {
 		t.Fatalf("env dump plugin failed: %+v", resRun)
 	}
 	fullOut := resRun.Output + "\n" + resRun.LongOutput
-	for _, secret := range []string{"SHINKEN_RPC_TOKEN", "SHINKEN_SMTP_PASSWORD", "SHINKEN_DATABASE_URL", "SHINKEN_JWT_SECRET", "SHINKEN_NSCA_PASSWORD", "AWS_SECRET_ACCESS_KEY", "must-strip"} {
+	for _, secret := range []string{"FUSHINBAN_RPC_TOKEN", "FUSHINBAN_SMTP_PASSWORD", "FUSHINBAN_DATABASE_URL", "FUSHINBAN_JWT_SECRET", "FUSHINBAN_NSCA_PASSWORD", "AWS_SECRET_ACCESS_KEY", "must-strip"} {
 		if strings.Contains(fullOut, secret) {
 			t.Fatalf("HybridRunner child process leaked secret %q:\n%s", secret, fullOut)
 		}
@@ -215,7 +215,7 @@ func TestExternalExec_SanitizedEnvStripsShinkenSecrets(t *testing.T) {
 	notifier := NewMultiNotifier(
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 		WithNotifierAllowedPluginDir(dir),
-		WithNotifierExtraEnv([]string{"NAGIOS_CONTACT=oncall", "SHINKEN_JWT_SECRET=must-strip"}),
+		WithNotifierExtraEnv([]string{"NAGIOS_CONTACT=oncall", "FUSHINBAN_JWT_SECRET=must-strip"}),
 	)
 	resNotif := notifier.SendArgs(context.Background(), []string{filepath.Base(scriptPath)}, domain.NotificationRequest{
 		ID: "env-check", HostName: "h1", Timeout: 5 * time.Second,
@@ -223,7 +223,7 @@ func TestExternalExec_SanitizedEnvStripsShinkenSecrets(t *testing.T) {
 	if !resNotif.Success {
 		t.Fatalf("env dump notifier failed: %+v", resNotif)
 	}
-	for _, secret := range []string{"SHINKEN_RPC_TOKEN", "SHINKEN_SMTP_PASSWORD", "SHINKEN_DATABASE_URL", "SHINKEN_JWT_SECRET", "SHINKEN_NSCA_PASSWORD", "AWS_SECRET_ACCESS_KEY", "must-strip"} {
+	for _, secret := range []string{"FUSHINBAN_RPC_TOKEN", "FUSHINBAN_SMTP_PASSWORD", "FUSHINBAN_DATABASE_URL", "FUSHINBAN_JWT_SECRET", "FUSHINBAN_NSCA_PASSWORD", "AWS_SECRET_ACCESS_KEY", "must-strip"} {
 		if strings.Contains(resNotif.Output, secret) {
 			t.Fatalf("MultiNotifier child process leaked secret %q:\n%s", secret, resNotif.Output)
 		}
@@ -747,13 +747,13 @@ func TestMultiNotifier_CustomChannelRegistryClockAndImmutableSMTPConfig(t *testi
 		WithNotifierSMTPConfig(SMTPConfig{
 			Host: host,
 			Port: port,
-			From: "injected@shinken.local",
+			From: "injected@fushinban.local",
 		}),
 	)
 
 	// Mutating env vars AFTER construction MUST NOT affect injected SMTPConfig.
-	t.Setenv("SHINKEN_SMTP_HOST", "192.0.2.99")
-	t.Setenv("SHINKEN_SMTP_FROM", "mutated@evil.local")
+	t.Setenv("FUSHINBAN_SMTP_HOST", "192.0.2.99")
+	t.Setenv("FUSHINBAN_SMTP_FROM", "mutated@evil.local")
 
 	resSMTP := n.Send(context.Background(), domain.NotificationRequest{
 		ID:               "smtp-di",
@@ -767,7 +767,7 @@ func TestMultiNotifier_CustomChannelRegistryClockAndImmutableSMTPConfig(t *testi
 		t.Fatalf("injected SMTPConfig/Clock send failed: %+v", resSMTP)
 	}
 	msgs := getMessages()
-	if len(msgs) != 1 || msgs[0].MailFrom != "<injected@shinken.local>" || !strings.Contains(msgs[0].Data, fixed.Format(time.RFC1123Z)) {
+	if len(msgs) != 1 || msgs[0].MailFrom != "<injected@fushinban.local>" || !strings.Contains(msgs[0].Data, fixed.Format(time.RFC1123Z)) {
 		t.Fatalf("expected construction-time SMTPConfig & FakeClock Date header, got %+v", msgs)
 	}
 
@@ -790,7 +790,7 @@ func TestMultiNotifier_CustomChannelRegistryClockAndImmutableSMTPConfig(t *testi
 
 // Verify buildICMPEchoPacket checksum and header layout remain valid.
 func TestICMPPacketChecksum(t *testing.T) {
-	pkt := buildICMPEchoPacket(icmpTypeEchoReqV4, 0x1234, 7, []byte("hello-shinken"))
+	pkt := buildICMPEchoPacket(icmpTypeEchoReqV4, 0x1234, 7, []byte("hello-fushinban"))
 	if binary.BigEndian.Uint16(pkt[4:6]) != 0x1234 || binary.BigEndian.Uint16(pkt[6:8]) != 7 {
 		t.Fatalf("unexpected ICMP header fields")
 	}

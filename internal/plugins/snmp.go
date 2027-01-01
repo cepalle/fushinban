@@ -20,8 +20,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/perfdata"
-	"github.com/cepalle/shinken-go/internal/textenc"
+	"github.com/cepalle/fushinban/internal/perfdata"
+	"github.com/cepalle/fushinban/internal/textenc"
 )
 
 var snmpBufPool = sync.Pool{

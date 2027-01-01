@@ -6,7 +6,7 @@ on:
     paths:
       - 'site/**'
       - 'docs/**'
-      - '.agents/plugins/shinken-go/**'
+      - '.agents/plugins/fushinban/**'
       - 'api/openapi.yaml'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
@@ -42,8 +42,8 @@ jobs:
             echo "==> Verifying ${z}"
             unzip -t "${z}" > /dev/null
           done
-          echo "==> Verifying site/dist/downloads/shinken-go-agent-plugin.tar.gz"
-          tar -tzf site/dist/downloads/shinken-go-agent-plugin.tar.gz > /dev/null
+          echo "==> Verifying site/dist/downloads/fushinban-agent-plugin.tar.gz"
+          tar -tzf site/dist/downloads/fushinban-agent-plugin.tar.gz > /dev/null
           test -s site/dist/skills-manifest.json
           test -f site/dist/.nojekyll
       - name: Upload Pages artifact

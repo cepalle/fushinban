@@ -5,8 +5,8 @@ package nagjson
 import (
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/nagfmt"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/nagfmt"
 )
 
 // The statuses of statusjson.cgi, in the order of the states of the domain.

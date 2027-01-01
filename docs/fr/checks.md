@@ -1,6 +1,6 @@
 # Contrôles
 
-Shinken-Go intègre 25 contrôles : aucun plugin à installer, aucun interpréteur à démarrer. Vos propres plugins Nagios fonctionnent aussi.
+Fushinban intègre 25 contrôles : aucun plugin à installer, aucun interpréteur à démarrer. Vos propres plugins Nagios fonctionnent aussi.
 
 ## Utiliser un contrôle
 
@@ -64,15 +64,15 @@ Tous se connectent directement, sans agent. Créez un utilisateur pour la survei
 PostgreSQL :
 
 ```sql
-CREATE ROLE shinken LOGIN PASSWORD '...';
-GRANT pg_monitor TO shinken;
+CREATE ROLE fushinban LOGIN PASSWORD '...';
+GRANT pg_monitor TO fushinban;
 ```
 
 MySQL et MariaDB :
 
 ```sql
-CREATE USER shinken IDENTIFIED BY '...';
-GRANT PROCESS, REPLICATION CLIENT ON *.* TO shinken;
+CREATE USER fushinban IDENTIFIED BY '...';
+GRANT PROCESS, REPLICATION CLIENT ON *.* TO fushinban;
 ```
 
 ### Windows
@@ -92,7 +92,7 @@ GRANT PROCESS, REPLICATION CLIENT ON *.* TO shinken;
 
 ```powershell
 winrm quickconfig -transport:https
-Add-LocalGroupMember -Group "Remote Management Users" -Member shinken
+Add-LocalGroupMember -Group "Remote Management Users" -Member fushinban
 ```
 
 Windows demande aussi un droit sur les données elles-mêmes : dans `wmimgmt.msc`, donnez à cet utilisateur « Activer le compte » et « Appel à distance autorisé » sur `Root\CIMV2`. La liste des services n'est complète que pour un administrateur.
@@ -130,7 +130,7 @@ Avec NSClient++ sur le serveur, utilisez plutôt `check_nrpe`.
 
 Deux modes n'ont besoin d'aucun compte : `status` donne les incidents publiés par le fournisseur, et `api` dit si son API répond. Les autres lisent vos ressources.
 
-Les [packs](./extend.md#packs-de-surveillance) `cloud-aws`, `cloud-gcp` et les autres contiennent des services tout prêts. `shinken packs info cloud-aws` les liste.
+Les [packs](./extend.md#packs-de-surveillance) `cloud-aws`, `cloud-gcp` et les autres contiennent des services tout prêts. `fushinban packs info cloud-aws` les liste.
 
 ### Ce qu'il faut nommer
 
@@ -160,7 +160,7 @@ Mettez-les dans l'environnement du `poller`, ou de `all-in-one`. Donnez des droi
 
 - **Docker Compose** : écrivez-les dans `.env.cloud`, à côté de `docker-compose.yml`.
 - **Kubernetes** : mettez-les dans un Secret, et citez-le dans `poller.extraEnvFrom`.
-- **Fichier de clé Google Cloud** : il doit être dans le dossier que désigne `SHINKEN_CREDENTIALS_DIR`. Sur Kubernetes, montez-le avec `poller.extraVolumes` et `poller.extraVolumeMounts`.
+- **Fichier de clé Google Cloud** : il doit être dans le dossier que désigne `FUSHINBAN_CREDENTIALS_DIR`. Sur Kubernetes, montez-le avec `poller.extraVolumes` et `poller.extraVolumeMounts`.
 - **Plusieurs comptes** : écrivez une commande par compte, avec des options à la place des variables : `--access-key`, `--secret-key` et `--session-token` pour AWS ; `--access-token` ou `--credentials-file` pour Google Cloud ; `--app-key`, `--app-secret` et `--consumer-key`, ou `--bearer-token`, pour OVHcloud ; `--tenant-id`, `--client-id`, `--client-secret` et `--subscription-id`, ou `--access-token`, pour Azure ; `--secret-key` pour Scaleway ; `--api-token` pour Cloudflare. Gardez les valeurs dans des macros `$USERn$`.
 
 ### Ce que veulent dire les états
@@ -219,10 +219,10 @@ Les jours restants sont des nombres simples, pas des intervalles.
 Tout programme qui suit les règles de Nagios fonctionne : code de sortie de `0` à `3`, une ligne de texte, puis `| name=value;warn;crit` pour les mesures. Par sécurité, ils sont refusés tant que vous ne désignez pas leur dossier :
 
 ```bash
-shinken poller --allow-external-plugins --plugin-dir /usr/lib/nagios/plugins
+fushinban poller --allow-external-plugins --plugin-dir /usr/lib/nagios/plugins
 ```
 
 - Seuls les programmes de ce dossier peuvent s'exécuter.
-- Ils reçoivent un environnement propre, sans les secrets de Shinken-Go.
+- Ils reçoivent un environnement propre, sans les secrets de Fushinban.
 - Un plugin trop long est arrêté, avec tout ce qu'il a démarré.
 - Démarrer un programme coûte bien plus qu'un contrôle intégré. Voyez la [volumétrie](./scaling.md#ce-que-les-chiffres-ne-disent-pas).

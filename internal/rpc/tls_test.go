@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 type testPKIFiles struct {
@@ -85,7 +85,7 @@ func generateTestPKI(t *testing.T) testPKIFiles {
 		return cert, der, key
 	}
 
-	caCert, caDER, caKey := makeCA("shinken-test-ca", 1)
+	caCert, caDER, caKey := makeCA("fushinban-test-ca", 1)
 	caFile := filepath.Join(dir, "ca.crt")
 	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
 		t.Fatalf("write ca.crt: %v", err)
@@ -119,7 +119,7 @@ func generateTestPKI(t *testing.T) testPKIFiles {
 	}
 	cliTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(3),
-		Subject:      pkix.Name{CommonName: "shinken-test-client"},
+		Subject:      pkix.Name{CommonName: "fushinban-test-client"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,

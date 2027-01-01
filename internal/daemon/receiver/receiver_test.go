@@ -23,9 +23,9 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/nsca"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/nsca"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 func hostPortOf(t *testing.T, srv *httptest.Server) (string, int) {
@@ -288,7 +288,7 @@ func TestReceiver_NSCAv3AndRawCommands(t *testing.T) {
 	schedB := makeSched(&dummyBPas, &schedBCmd)
 	defer schedB.Close()
 
-	cmdFile := filepath.Join(t.TempDir(), "shinken.cmd")
+	cmdFile := filepath.Join(t.TempDir(), "fushinban.cmd")
 	d, err := New(Options{
 		Name:           "receiver-nsca",
 		Token:          tok,
@@ -542,7 +542,7 @@ func TestReceiver_AtomicSpoolAndPartialFailureRetry(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	cmdFile := filepath.Join(dir, "shinken.cmd")
+	cmdFile := filepath.Join(dir, "fushinban.cmd")
 	procFile := cmdFile + ".processing"
 
 	// 1. Leftover .processing file from prior crash must be picked up and removed once forwarded.
@@ -582,7 +582,7 @@ func TestReceiver_AtomicSpoolAndPartialFailureRetry(t *testing.T) {
 		t.Fatalf("expected ONLY failed host-b line in .processing, got %q", remText)
 	}
 
-	// 3. Concurrent write to shinken.cmd while .processing holds host-b retry:
+	// 3. Concurrent write to fushinban.cmd while .processing holds host-b retry:
 	// healthy host-a command must forward immediately without overwriting or duplicating!
 	if err := os.WriteFile(cmdFile, []byte("[1700000013] ADD_HOST_COMMENT;host-a;1;ops;concurrent\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1138,7 +1138,7 @@ func TestReceiver_StandbyReturns503AndSkipsIngest(t *testing.T) {
 	})))
 	defer sched.Close()
 
-	cmdFile := filepath.Join(t.TempDir(), "shinken.cmd")
+	cmdFile := filepath.Join(t.TempDir(), "fushinban.cmd")
 	d, err := New(Options{
 		Name:        "recv-standby",
 		Token:       tok,
@@ -1423,7 +1423,7 @@ func TestReceiver_CommandFileDeadLettersPermanentErrors(t *testing.T) {
 		t.Fatalf("PushConfig: %v", err)
 	}
 
-	cmdFile := filepath.Join(t.TempDir(), "shinken.cmd")
+	cmdFile := filepath.Join(t.TempDir(), "fushinban.cmd")
 	lines := []string{
 		"[1700000001] SCHEDULE_FORCED_HOST_CHECK;h-400",
 		"[1700000002] SCHEDULE_FORCED_HOST_CHECK;h-404",

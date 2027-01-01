@@ -18,9 +18,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/fsutil"
+	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/formername"
+	"github.com/cepalle/fushinban/internal/fsutil"
 )
 
 //go:embed data
@@ -262,7 +263,7 @@ func (r *Registry) RenderPackFile(name string) (filename, content string, ok boo
 	}
 
 	var buf strings.Builder
-	fmt.Fprintf(&buf, "# Shinken-Go Monitoring Pack: %s (v%s)\n", m.Name, m.Version)
+	fmt.Fprintf(&buf, "# Fushinban Monitoring Pack: %s (v%s)\n", m.Name, m.Version)
 	fmt.Fprintf(&buf, "# Category: %s\n", m.Category)
 	fmt.Fprintf(&buf, "# %s\n\n", m.Description)
 
@@ -303,7 +304,7 @@ func (r *Registry) RenderPackFile(name string) (filename, content string, ok boo
 // Install renders pack name and writes it atomically as pack-<name>.cfg inside destDir
 // using os.OpenRoot, rejecting symlinks and detecting object/command/template collisions
 // across the full config directory. When destDir is a "packs" subdirectory (e.g. <cfgDir>/packs),
-// Install checks collisions against all .cfg files in <cfgDir> (skipping .shinken/) and verifies
+// Install checks collisions against all .cfg files in <cfgDir> (skipping .fushinban/) and verifies
 // that shinken.cfg/nagios.cfg (if present in <cfgDir>) includes cfg_dir=packs so packs are never
 // silently installed into an unloaded directory.
 func (r *Registry) Install(name, destDir string) (string, error) {
@@ -551,7 +552,7 @@ func checkInstallCollisions(fsys fs.FS, packName, targetRelPath, content string)
 			return walkErr
 		}
 		if d.IsDir() {
-			if strings.EqualFold(d.Name(), ".shinken") {
+			if formername.IsStateDir(d.Name()) {
 				return fs.SkipDir
 			}
 			return nil

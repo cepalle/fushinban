@@ -216,7 +216,7 @@ export const SourcesAndAnalyzerPanel: React.FC = () => {
             Host Analyzer (SNMPv2c / WinRM)
           </h2>
           <p className="text-xs text-slate-500">
-            Inspect a single server or network device to detect OS, disks, services, interfaces, and recommended Shinken packs.
+            Inspect a single server or network device to detect OS, disks, services, interfaces, and recommended packs.
           </p>
         </div>
 

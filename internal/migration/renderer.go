@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/config"
+	"github.com/cepalle/fushinban/internal/config"
 )
 
 var legacyNoopDirectives = map[string]bool{
@@ -138,7 +138,7 @@ func renderNormalizedBlock(
 				Object:   objLabel,
 				Before:   fmt.Sprintf("trigger_name %s", v),
 				After:    fmt.Sprintf("triggers %s (define a declarative `define trigger` block)", v),
-				Message:  fmt.Sprintf("Legacy Python trigger_name %q requires a declarative `define trigger { condition ...; action ... }` block in Shinken-Go.", v),
+				Message:  fmt.Sprintf("Legacy Python trigger_name %q requires a declarative `define trigger { condition ...; action ... }` block in Fushinban.", v),
 			})
 			continue
 		}
@@ -269,7 +269,7 @@ func renderNormalizedBlock(
 					Object:   objLabel,
 					Before:   fmt.Sprintf("%s %s", lk, v),
 					After:    "local/OIDC RBAC (admin / operator / viewer)",
-					Message:  fmt.Sprintf("Legacy contact auth directive `%s` was omitted; configure permissions via Shinken-Go local users or OIDC/OAuth2 RBAC instead.", lk),
+					Message:  fmt.Sprintf("Legacy contact auth directive `%s` was omitted; configure permissions via Fushinban local users or OIDC/OAuth2 RBAC instead.", lk),
 				})
 			} else {
 				report.Conversions = append(report.Conversions, MigrationItem{
@@ -277,7 +277,7 @@ func renderNormalizedBlock(
 					Category: "directive",
 					Object:   objLabel,
 					Before:   fmt.Sprintf("%s %s", lk, v),
-					Message:  fmt.Sprintf("Removed obsolete legacy directive `%s` (handled automatically by Shinken-Go).", lk),
+					Message:  fmt.Sprintf("Removed obsolete legacy directive `%s` (handled automatically by Fushinban).", lk),
 				})
 			}
 			continue

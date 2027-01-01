@@ -131,7 +131,7 @@ func TestNSCA_EncryptionNone_HostAndService(t *testing.T) {
 }
 
 func TestNSCA_EncryptionXOR_WithPassword(t *testing.T) {
-	const password = "shinken-nsca-xor-secret!"
+	const password = "fushinban-nsca-xor-secret!"
 	received := make(chan Packet, 4)
 	srv := &Server{
 		Password:   password,

@@ -1,8 +1,8 @@
 # Compatibilité
 
-Ce que Shinken-Go comprend de Nagios 3/4 et de Shinken 2.x. Les deux sortes de configuration sont testées à chaque modification.
+Ce que Fushinban comprend de Nagios 3/4 et de Shinken 2.x. Les deux sortes de configuration sont testées à chaque modification.
 
-`shinken check-config` vous dit, pour vos propres fichiers, quelles directives n'ont aucun effet.
+`fushinban check-config` vous dit, pour vos propres fichiers, quelles directives n'ont aucun effet.
 
 ## Fichiers et objets
 
@@ -58,7 +58,7 @@ Ce que Shinken-Go comprend de Nagios 3/4 et de Shinken 2.x. Les deux sortes de c
 
 ## Fichiers de nagios.cfg
 
-Par défaut, Shinken-Go ne touche pas aux fichiers que `nagios.cfg` désigne : un Nagios encore en marche peut s'en servir. Avec `--nagios-files`, ou `SHINKEN_NAGIOS_FILES=true` sur l'Arbiter, il les lit et les écrit comme Nagios :
+Par défaut, Fushinban ne touche pas aux fichiers que `nagios.cfg` désigne : un Nagios encore en marche peut s'en servir. Avec `--nagios-files`, ou `FUSHINBAN_NAGIOS_FILES=true` sur l'Arbiter, il les lit et les écrit comme Nagios :
 
 | Directive | Effet |
 | --- | --- |
@@ -76,11 +76,11 @@ Un chemin relatif part du dossier de `nagios.cfg`. Le Broker écrit, le Receiver
 
 ## Programmes de Nagios
 
-`shinken nagios` et `shinken nagiostats` prennent les arguments des deux programmes de Nagios. Un lien à leur nom suffit pour que vos scripts continuent de marcher :
+`fushinban nagios` et `fushinban nagiostats` prennent les arguments des deux programmes de Nagios. Un lien à leur nom suffit pour que vos scripts continuent de marcher :
 
 ```bash
-ln -s /usr/local/bin/shinken /usr/local/nagios/bin/nagios
-ln -s /usr/local/bin/shinken /usr/local/nagios/bin/nagiostats
+ln -s /usr/local/bin/fushinban /usr/local/nagios/bin/nagios
+ln -s /usr/local/bin/fushinban /usr/local/nagios/bin/nagiostats
 
 nagios -v /usr/local/nagios/etc/nagios.cfg    # valider la configuration
 nagios -d /usr/local/nagios/etc/nagios.cfg    # tourner en arrière-plan, avec les fichiers de nagios.cfg
@@ -88,7 +88,7 @@ nagiostats -c /usr/local/nagios/etc/nagios.cfg
 nagiostats -m -d NUMSVCOK,NUMSVCPROB,AVGACTSVCLAT    # pour MRTG
 ```
 
-Les autres réglages viennent des [variables](./reference.md#variables) `SHINKEN_*`. Avec `-d`, ce que le programme affiche va dans `shinken-go.log`, à côté de `log_file`.
+Les autres réglages viennent des [variables](./reference.md#variables) `FUSHINBAN_*`. Avec `-d`, ce que le programme affiche va dans `fushinban.log`, à côté de `log_file`.
 
 ## Ce qui n'est pas pris en charge
 
@@ -123,5 +123,5 @@ Ces directives sont acceptées pour que vos fichiers se chargent, mais n'ont auc
 - Dans `status.dat` et `nagios.log`, les commentaires, les maintenances, les événements et les problèmes ont de grands numéros, uniques entre les Schedulers.
 - `PROCESS_FILE` ne lit que des fichiers du dossier du fichier de commandes.
 - Dans les pages et les CGI JSON de Nagios, ce qui suit est accepté et ne change rien, car les états et l'historique survivent aux redémarrages : `assumestateretention`, `assumestatesduringnotrunning`, `assumestatesduringnagiosdowntime`, `backtrack`, `backtrackedarchives`, `initialstateslogged`. Les filtres `noflapping` et `nosystem` ne changent rien non plus.
-- Une maintenance ou un objet qui oscille n'ajoute pas de commentaire. Les statistiques du processus sont données par `shinken nagiostats`, pas par `extinfo.cgi`.
+- Une maintenance ou un objet qui oscille n'ajoute pas de commentaire. Les statistiques du processus sont données par `fushinban nagiostats`, pas par `extinfo.cgi`.
 - Avec `log_rotation_method=n`, les pages montrent l'historique par jour.

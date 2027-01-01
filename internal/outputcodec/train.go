@@ -14,7 +14,7 @@ import (
 	"github.com/klauspost/compress/dict"
 	"github.com/klauspost/compress/zstd"
 
-	"github.com/cepalle/shinken-go/internal/redact"
+	"github.com/cepalle/fushinban/internal/redact"
 )
 
 func newRuntimeEncoderOptions(extra ...zstd.EOption) []zstd.EOption {

@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // Scope is what a caller may see and command. It follows the rule of the Nagios CGIs: a contact

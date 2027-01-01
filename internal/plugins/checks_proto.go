@@ -23,7 +23,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/cepalle/shinken-go/internal/perfdata"
+	"github.com/cepalle/fushinban/internal/perfdata"
 )
 
 func checkJSON(ctx context.Context, env PluginEnv, args []string) (int, string) {
@@ -322,7 +322,7 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	}
 
 	if *startTLS {
-		if _, err := fmt.Fprintf(conn, "EHLO shinken.local\r\n"); err != nil {
+		if _, err := fmt.Fprintf(conn, "EHLO fushinban.local\r\n"); err != nil {
 			return probeResultf(2, "", "SMTP CRITICAL - %s EHLO write failed: %v", addr, err)
 		}
 		ehloResp, err := readSMTPResponse(br)
@@ -351,7 +351,7 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	}
 	needEHLO := authMech != "" || strings.TrimSpace(*customCmd) != "" || strings.TrimSpace(*mailFrom) != ""
 	if needEHLO && !*startTLS {
-		if _, err := fmt.Fprintf(conn, "EHLO shinken.local\r\n"); err != nil {
+		if _, err := fmt.Fprintf(conn, "EHLO fushinban.local\r\n"); err != nil {
 			return probeResultf(2, "", "SMTP CRITICAL - %s EHLO write failed: %v", addr, err)
 		}
 		ehloResp, err := readSMTPResponse(br)

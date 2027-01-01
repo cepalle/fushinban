@@ -9,18 +9,19 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/shinken ./cmd/shinken
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/fushinban ./cmd/fushinban
 
 FROM alpine:3.25 AS runtime
 # The base image can be older than the security fixes of its packages.
 RUN apk upgrade --no-cache && \
     apk add --no-cache ca-certificates tzdata && \
-    adduser -D -H -u 1000 -s /sbin/nologin shinken && \
-    install -d -o shinken -g shinken /app/state
+    adduser -D -H -u 1000 -s /sbin/nologin fushinban && \
+    install -d -o fushinban -g fushinban /app/state && \
+    ln -s fushinban /app/shinken # the former name of the program
 WORKDIR /app
-COPY --from=builder /out/shinken /app/shinken
-COPY --chown=shinken:shinken configs /app/configs
-USER shinken
+COPY --from=builder /out/fushinban /app/fushinban
+COPY --chown=fushinban:fushinban configs /app/configs
+USER fushinban
 EXPOSE 8090 6557 5667 7768 7769 7770 7771 7772 7773
-ENTRYPOINT ["/app/shinken"]
+ENTRYPOINT ["/app/fushinban"]
 CMD ["all-in-one", "--config-dir", "/app/configs/demo", "--api-addr", ":8090"]

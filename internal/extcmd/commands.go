@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // commands holds every supported command. This table is the only place that knows the classic

@@ -5,7 +5,7 @@ package broker
 import (
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 func TestFilterSchedulersByRealm(t *testing.T) {

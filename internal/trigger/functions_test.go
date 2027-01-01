@@ -5,7 +5,7 @@ package trigger
 import (
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 func TestStringAndNumericHelperFunctions(t *testing.T) {

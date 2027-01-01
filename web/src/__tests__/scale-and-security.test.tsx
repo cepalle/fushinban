@@ -445,9 +445,9 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['overview'], refetchType: 'active' });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['impact-graph'], refetchType: 'active' });
 
-      // session_expired terminates cleanly and fires shinken:unauthorized without reconnecting
+      // session_expired terminates cleanly and fires fushinban:unauthorized without reconnecting
       const unauthHandler = vi.fn();
-      window.addEventListener('shinken:unauthorized', unauthHandler);
+      window.addEventListener('fushinban:unauthorized', unauthHandler);
       es.emit('session_expired', '{"reason":"token_expired"}');
       expect(es.closed).toBe(true);
       expect(liveStreamStore.getStatus()).toBe('unauthorized');
@@ -469,7 +469,7 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
       await vi.advanceTimersByTimeAsync(35_000);
       expect(ticketSpy).toHaveBeenCalledTimes(2);
 
-      window.removeEventListener('shinken:unauthorized', unauthHandler);
+      window.removeEventListener('fushinban:unauthorized', unauthHandler);
     } finally {
       Object.defineProperty(globalThis, 'EventSource', {
         value: origES,
@@ -874,7 +874,7 @@ describe('ConfigFileEditor RFC 7807 422 ProblemDetails & optimistic locking', ()
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          type: 'https://shinken.dev/problems/validation_failed',
+          type: 'https://cepalle.github.io/fushinban/problems/validation_failed',
           title: 'Unprocessable Entity',
           status: 422,
           detail: 'invalid host directive',

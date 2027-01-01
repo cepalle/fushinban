@@ -7,7 +7,7 @@ import (
 	"context"
 	"sync"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // watchedFiles are where other programs leave commands and results of checks, "" for none.

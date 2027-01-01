@@ -9,7 +9,7 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // InventoryAsset describes a host/application reported by an external collector, CMDB,

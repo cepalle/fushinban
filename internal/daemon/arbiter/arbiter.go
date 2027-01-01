@@ -18,13 +18,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/bprule"
+	"github.com/cepalle/fushinban/internal/clock"
+	"github.com/cepalle/fushinban/internal/config"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/graph"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 const (
@@ -313,7 +313,7 @@ func buildCompiledSnapshot(compiled *config.CompiledConfig, val config.Validatio
 	}
 }
 
-// Daemon implements the Shinken Arbiter role: compiles and validates config,
+// Daemon implements the Fushinban Arbiter role: compiles and validates config,
 // monitors satellite heartbeats, performs automatic spare failover, dispatches
 // per-realm slices, and supports atomic hot reload.
 //

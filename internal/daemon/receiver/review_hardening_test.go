@@ -20,9 +20,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/nsca"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/nsca"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 func TestReceiver_IngestRoutesRejectPollerRole(t *testing.T) {
@@ -317,7 +317,7 @@ func TestReceiver_StreamingSpoolAndDeadLetterRotation(t *testing.T) {
 	d.mu.Unlock()
 
 	dir := t.TempDir()
-	procPath := filepath.Join(dir, "shinken.cmd.processing")
+	procPath := filepath.Join(dir, "fushinban.cmd.processing")
 	dlPath := procPath + ".deadletter"
 
 	// Trigger multiple dead-letter writes exceeding 120 bytes so rotation to .deadletter.1 happens.

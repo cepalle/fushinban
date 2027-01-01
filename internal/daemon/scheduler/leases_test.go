@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // The state given to a skipped check goes through the state machine: history, business rules and

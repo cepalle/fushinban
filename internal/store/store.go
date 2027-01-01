@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/outputcodec"
 )
 
 // Sentinel persistence errors aligned with domain sentinels.
@@ -224,7 +224,7 @@ type OperationStore interface {
 	ListComments(ctx context.Context, hostName, serviceDesc string) ([]domain.Comment, error)
 }
 
-// DaemonStore tracks live Shinken daemon topology.
+// DaemonStore tracks live Fushinban daemon topology.
 type DaemonStore interface {
 	UpsertDaemon(ctx context.Context, d domain.DaemonInfo) error
 	ListDaemons(ctx context.Context) ([]domain.DaemonInfo, error)

@@ -7,7 +7,7 @@ Move from Nagios 3/4 or Shinken 2.x without touching the original installation. 
 Point `check-config` at your current directory. It reads the files and writes nothing:
 
 ```bash
-shinken check-config -s --config-dir /etc/nagios
+fushinban check-config -s --config-dir /etc/nagios
 ```
 
 The number of hosts and services must be the one you expect. Errors and warnings name the lines to look at. What is supported is listed in [compatibility](./compatibility.md).
@@ -16,7 +16,7 @@ Never start `all-in-one` or `arbiter` on the original directory: they write ther
 
 ## Intervals
 
-Nagios counts `check_interval 5` in minutes. Shinken-Go does the same when it recognizes files written for Nagios or Shinken: a main file named `nagios.cfg`, a `define module`, or settings such as `modules_dir`. A warning then says so. To remove any doubt, add this line to the main file:
+Nagios counts `check_interval 5` in minutes. Fushinban does the same when it recognizes files written for Nagios or Shinken: a main file named `nagios.cfg`, a `define module`, or settings such as `modules_dir`. A warning then says so. To remove any doubt, add this line to the main file:
 
 ```cfg
 interval_length=60
@@ -31,7 +31,7 @@ Without this line, and when nothing tells where the files come from, a number wi
 Keep a dated copy of the configuration, the states, the logs and the measurements, and work on that copy.
 
 ```bash
-BACKUP="/var/backups/shinken-migration-$(date -u +%Y%m%dT%H%M%SZ)"
+BACKUP="/var/backups/fushinban-migration-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$BACKUP"
 cp -Rp /etc/nagios "$BACKUP/config"
 cp -Rp /var/lib/nagios "$BACKUP/state"
@@ -45,9 +45,9 @@ Directories change from one system to another. A Shinken installation usually ha
 Converting is optional, but gives cleaner files and replaces the usual plugins with built-in checks.
 
 ```bash
-shinken migrate-config --from "$BACKUP/config" --dry-run
-shinken migrate-config --from "$BACKUP/config" --to /etc/shinken-go
-shinken check-config -s --config-dir /etc/shinken-go
+fushinban migrate-config --from "$BACKUP/config" --dry-run
+fushinban migrate-config --from "$BACKUP/config" --to /etc/fushinban
+fushinban check-config -s --config-dir /etc/fushinban
 ```
 
 Compare the number of hosts, services, contacts and commands with the first check: they must be the same. Add `--convert-plugins=false` to keep your plugin commands, and `--target-mode=cluster` to keep the daemon definitions.
@@ -59,9 +59,9 @@ Small configurations can also be converted in the Web Console, on the *Config & 
 States, acknowledgements, downtimes, comments, alert history and measurements go into the new database. Do it before the first start, so that the Schedulers find them.
 
 ```bash
-export SHINKEN_DATABASE_URL="postgres://shinken:password@db.internal:5432/shinken?sslmode=require"
-shinken migrate
-shinken import-legacy-data \
+export FUSHINBAN_DATABASE_URL="postgres://fushinban:password@db.internal:5432/fushinban?sslmode=require"
+fushinban migrate
+fushinban import-legacy-data \
   --retention-file "$BACKUP/state/retention.dat" \
   --log-files "$BACKUP/logs/nagios.log,$BACKUP/logs/archives" \
   --perfdata-files "$BACKUP/state/perfdata" \
@@ -80,22 +80,22 @@ shinken import-legacy-data \
 
 Shinken's `pickle-retention-file` format cannot be read. Export the states to `retention.dat` or `status.dat` while the old installation still runs.
 
-Give the database address in `SHINKEN_DATABASE_URL` rather than on the command line, where other users of the server could read the password.
+Give the database address in `FUSHINBAN_DATABASE_URL` rather than on the command line, where other users of the server could read the password.
 
 ### 4. Run both side by side
 
-Start Shinken-Go on the new directory, with its notification commands set to `builtin://notify_log`: alerts are written to the log instead of being sent. The two installations do not know each other, so both would send every alert.
+Start Fushinban on the new directory, with its notification commands set to `builtin://notify_log`: alerts are written to the log instead of being sent. The two installations do not know each other, so both would send every alert.
 
 Compare for a few days: number of hosts and services, open problems, acknowledgements, maintenance windows.
 
 ### 5. Switch
 
 1. Stop the notifications of the old installation.
-2. Put the real notification commands in Shinken-Go, and reload.
+2. Put the real notification commands in Fushinban, and reload.
 3. Move the NSCA senders and the Livestatus clients to the new address.
 4. Stop the old installation. Keep its files for a month.
 
-To go back, stop Shinken-Go and start the old service: nothing was changed there.
+To go back, stop Fushinban and start the old service: nothing was changed there.
 
 ## What the conversion changes
 
@@ -118,7 +118,7 @@ To go back, stop Shinken-Go and start the old service: nothing was changed there
 | --- | --- |
 | `livestatus` | [Livestatus](./integrations.md#livestatus), built in |
 | `webui`, `webui2` | The Web Console |
-| `pickle-retention-file`, `mongodb`, `sqlitedb`, `ndodb-mysql`, `ndodb-oracle`, `merlindb` | The [database](./storage.md#choose-the-database): PostgreSQL, MySQL, MariaDB, MongoDB, Oracle or SQLite. Its tables are new: `shinken migrate` creates them |
+| `pickle-retention-file`, `mongodb`, `sqlitedb`, `ndodb-mysql`, `ndodb-oracle`, `merlindb` | The [database](./storage.md#choose-the-database): PostgreSQL, MySQL, MariaDB, MongoDB, Oracle or SQLite. Its tables are new: `fushinban migrate` creates them |
 | `redis-retention`, `memcache-retention`, `couchdb` | One of these databases: [why](./storage.md#choose-the-database) |
 | `nsca`, `named-pipe`, `ws-arbiter` | [Passive results](./integrations.md#passive-results) |
 | `graphite`, `influxdb` | [Broker modules](./integrations.md#graphite-and-influxdb) of the same name |
@@ -130,4 +130,38 @@ To go back, stop Shinken-Go and start the old service: nothing was changed there
 
 ## Scripts
 
-`zero-loss-migrate.sh` (Linux and macOS) and `zero-loss-migrate.ps1` (Windows) run steps 1 to 3, and stop if a count differs. They come with the [migration skill](https://cepalle.github.io/shinken-go/skills/).
+`zero-loss-migrate.sh` (Linux and macOS) and `zero-loss-migrate.ps1` (Windows) run steps 1 to 3, and stop if a count differs. They come with the [migration skill](https://cepalle.github.io/fushinban/skills/).
+
+## Coming from Shinken-Go
+
+Fushinban is the new name of Shinken-Go. Your configuration files, your database and the record of the alerts already sent keep working as they are. Roles of both names work together, so you can upgrade one server at a time.
+
+| What changed | Before | Now | If you change nothing |
+| --- | --- | --- | --- |
+| Variables | `SHINKEN_*` | `FUSHINBAN_*` | The old names work, with a warning at startup |
+| Binary | `shinken` | `fushinban` | Change your scripts and your units |
+| Images | `ghcr.io/cepalle/shinken-go` | `ghcr.io/cepalle/fushinban` | The old images get no new version |
+| Metrics | `shinken_*` | `fushinban_*` | Both are published |
+| Signature of webhooks | `X-Shinken-Signature-256` | `X-Fushinban-Signature-256` | Both are sent |
+| State directory, in that of the configuration | `.shinken` | `.fushinban` | The old one is used when it exists |
+| Demonstration password | `shinken-admin` | `fushinban-admin` | Both are refused outside `--dev-mode` |
+| Subject of mails, name in syslog | `Shinken` | `Fushinban` | Change the filters that look for it |
+
+Everyone has to sign in to the Web Console again, once.
+
+**systemd.** Your units still work with the new binary: change the path in `ExecStart`, and keep the directories. To use the units of Fushinban instead, stop and disable the old one first, then move `/etc/shinken` to `/etc/fushinban` and `/var/lib/shinken` to `/var/lib/fushinban`, and give them to the `fushinban` user.
+
+**Docker Compose.** Stop the old containers before you update the files: the old engine and the new one would both send alerts. The volumes stay. Keep the same directory, or set `COMPOSE_PROJECT_NAME` to its former name, because Compose names the volumes after it.
+
+```bash
+docker compose --profile cluster down
+git pull
+docker compose up -d --build --remove-orphans
+```
+
+**Kubernetes.** Keep the former name of the resources. Without it, the chart creates new ones, with an empty database. Files that you mount under `/etc/shinken` go under `/etc/fushinban`.
+
+```bash
+helm upgrade my-release oci://ghcr.io/cepalle/fushinban/charts/fushinban --reset-then-reuse-values \
+  --set nameOverride=shinken-go
+```

@@ -185,16 +185,16 @@ describe('DiscoveryPage (Network Discovery)', () => {
     results: [
       {
         address: '127.0.0.1',
-        hostname: 'shinken-edge-01',
+        hostname: 'fushinban-edge-01',
         open_ports: [80, 8090],
-        http_title: 'Shinken-Go Console',
-        matched_rules: ['http-web', 'shinken-api'],
+        http_title: 'Fushinban Console',
+        matched_rules: ['http-web', 'fushinban-api'],
         host_template: 'generic-web',
         suggested_groups: ['web-servers'],
         suggested_services: ['HTTP', 'Shinken API'],
       },
     ],
-    generated_cfg: 'define host {\n  host_name shinken-edge-01\n  address 127.0.0.1\n}',
+    generated_cfg: 'define host {\n  host_name fushinban-edge-01\n  address 127.0.0.1\n}',
   };
 
   it('launches a scan, renders discovered hosts & cfg, validates inline, and switches history', async () => {
@@ -227,8 +227,8 @@ describe('DiscoveryPage (Network Discovery)', () => {
       expect(scanSpy).toHaveBeenCalledWith({ targets: '127.0.0.1', ports: [80, 443, 8090] });
     });
 
-    expect(screen.getByText('shinken-edge-01')).toBeInTheDocument();
-    expect(screen.getByText('Shinken-Go Console')).toBeInTheDocument();
+    expect(screen.getByText('fushinban-edge-01')).toBeInTheDocument();
+    expect(screen.getByText('Fushinban Console')).toBeInTheDocument();
     expect(screen.getByText('http-web')).toBeInTheDocument();
     expect(screen.getByText('tpl: generic-web')).toBeInTheDocument();
     expect(screen.getByText('Shinken API')).toBeInTheDocument();
@@ -307,7 +307,7 @@ describe('DiscoveryPage (Network Discovery)', () => {
 describe('ConfigPage (Validator & Compiled Object Browser)', () => {
   const sampleConfig: ConfigObjectsResponse = {
     hash: 'sha256-deadbeef',
-    source: '/etc/shinken',
+    source: '/etc/fushinban',
     loaded_at: '2026-12-28T10:00:00Z',
     counts: { hosts: 2, services: 1, commands: 1, contacts: 1, time_periods: 1, realms: 1 },
     hosts: [
@@ -980,13 +980,13 @@ describe('Layout navigation RBAC & About modal', () => {
     expect(screen.getByRole('link', { name: 'Discovery' })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Users & RBAC' })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'About Shinken-Go' }));
+    fireEvent.click(screen.getByRole('button', { name: 'About Fushinban' }));
     const dialog = screen.getByRole('dialog');
     expect(dialog).toHaveAttribute('aria-modal', 'true');
     expect(within(dialog).getByText(/AGPL-3\.0-or-later/)).toBeInTheDocument();
-    expect(within(dialog).getByRole('link', { name: /github\.com\/cepalle\/shinken-go/i })).toHaveAttribute(
+    expect(within(dialog).getByRole('link', { name: /github\.com\/cepalle\/fushinban/i })).toHaveAttribute(
       'href',
-      'https://github.com/cepalle/shinken-go',
+      'https://github.com/cepalle/fushinban',
     );
     expect(within(dialog).getByText(/Nagios 3\/4 & Shinken 2\.x Compatibility/i)).toBeInTheDocument();
     expect(within(dialog).getByText(/NSCA v3/i)).toBeInTheDocument();

@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/sla"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/sla"
+	"github.com/cepalle/fushinban/internal/store/memory"
 )
 
 func TestLot2_BrokerSLAEvaluatorSubmitsPassiveAlertAndRollups(t *testing.T) {

@@ -8,7 +8,7 @@ import (
 )
 
 // nagiosIntervalLength is what Nagios and Shinken take when interval_length is not set, where
-// Shinken-Go takes one second.
+// Fushinban takes one second.
 const nagiosIntervalLength = 60
 
 // assumedInterval says how to read "check_interval 5" when the files do not set interval_length.
@@ -31,7 +31,7 @@ var shinkenDaemonSettings = []string{
 
 // assumeInterval recognizes files written for Nagios or the Python Shinken, which count in
 // minutes: taken for seconds, every check would run sixty times too often. Directives that
-// only hint at them do not outweigh the built-in checks, the mark of Shinken-Go files.
+// only hint at them do not outweigh the built-in checks, the mark of Fushinban files.
 func assumeInterval(rc *RawConfig, mainFile string) assumedInterval {
 	if rc.IntervalLength > 0 || rc.GlobalSettings["interval_length"] != "" {
 		return assumedInterval{}

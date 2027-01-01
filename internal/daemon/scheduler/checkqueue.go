@@ -6,7 +6,7 @@ import (
 	"container/heap"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 const shrinkThreshold = 4096

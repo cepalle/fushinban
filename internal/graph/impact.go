@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/timeperiod"
+	"github.com/cepalle/fushinban/internal/bprule"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/timeperiod"
 )
 
 // GraphNodeID canonically identifies a host ("host:<name>") or service ("service:<host>/<desc>").

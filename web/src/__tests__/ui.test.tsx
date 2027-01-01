@@ -118,13 +118,13 @@ describe('api client & error handling', () => {
 
     const unauthEvents: Event[] = [];
     const listener = (e: Event) => unauthEvents.push(e);
-    window.addEventListener('shinken:unauthorized', listener);
+    window.addEventListener('fushinban:unauthorized', listener);
 
     const fetchMock = vi.spyOn(globalThis, 'fetch');
     fetchMock.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          type: 'https://shinken.dev/problems/token_expired',
+          type: 'https://cepalle.github.io/fushinban/problems/token_expired',
           title: 'Unauthorized',
           status: 401,
           detail: 'token expired',
@@ -154,7 +154,7 @@ describe('api client & error handling', () => {
     expect(getSessionUser()).toBeNull();
     expect(unauthEvents).toHaveLength(1);
 
-    window.removeEventListener('shinken:unauthorized', listener);
+    window.removeEventListener('fushinban:unauthorized', listener);
   });
 
   it('falls back to statusText when error body is non-JSON and supports v2 endpoints', async () => {
@@ -215,14 +215,14 @@ describe('api client & error handling', () => {
     setSession({ id: 1, username: 'admin', role: 'admin', display_name: 'Admin' });
     const unauthEvents: Event[] = [];
     const listener = (e: Event) => unauthEvents.push(e);
-    window.addEventListener('shinken:unauthorized', listener);
+    window.addEventListener('fushinban:unauthorized', listener);
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ error: 'invalid credentials' }), { status: 401, statusText: 'Unauthorized' }),
     );
     await expect(api.login('admin', 'wrong')).rejects.toMatchObject({ status: 401, message: 'invalid credentials' });
     expect(getSessionUser()?.username).toBe('admin');
     expect(unauthEvents).toHaveLength(0);
-    window.removeEventListener('shinken:unauthorized', listener);
+    window.removeEventListener('fushinban:unauthorized', listener);
 
     expect(formatGoDuration(60_000_000_000)).toBe('1m');
     expect(formatGoDuration(30_000_000_000)).toBe('30s');

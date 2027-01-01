@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/docstore"
-	"github.com/cepalle/shinken-go/internal/store/docstore/enginetest"
-	"github.com/cepalle/shinken-go/internal/store/docstore/sqlengine"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/store"
+	"github.com/cepalle/fushinban/internal/store/docstore"
+	"github.com/cepalle/fushinban/internal/store/docstore/enginetest"
+	"github.com/cepalle/fushinban/internal/store/docstore/sqlengine"
 )
 
 // outcome is what happens to a transaction once its work is done.
@@ -76,7 +76,7 @@ func (f *faulty) Update(ctx context.Context, fn func(docstore.Tx) error) error {
 
 func openSQLite(t *testing.T) func() docstore.Engine {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "shinken.db")
+	path := filepath.Join(t.TempDir(), "fushinban.db")
 	return func() docstore.Engine {
 		eng, err := sqlengine.OpenSQLite("sqlite:" + path)
 		if err != nil {

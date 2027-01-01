@@ -5,8 +5,8 @@ package nagfmt
 import (
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/fushinban/internal/catalog"
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // State is what status.dat and retention.dat describe.

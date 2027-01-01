@@ -24,8 +24,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/netguard"
 )
 
 func TestCheckHTTP_ExtendedFlags(t *testing.T) {
@@ -37,7 +37,7 @@ func TestCheckHTTP_ExtendedFlags(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if r.Header.Get("X-Probe") != "shinken" || r.Header.Get("Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte("alice:secret")) {
+			if r.Header.Get("X-Probe") != "fushinban" || r.Header.Get("Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte("alice:secret")) {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
@@ -65,7 +65,7 @@ func TestCheckHTTP_ExtendedFlags(t *testing.T) {
 			"-P", `{"ok":true}`,
 			"-T", "application/json",
 			"-a", "alice:secret",
-			"--header", "X-Probe: shinken",
+			"--header", "X-Probe: fushinban",
 			"-r", `ACK:\{"ok":true\}.*Host:vhost\.example`,
 		},
 	})
@@ -542,11 +542,11 @@ func TestDynamicEnvMacros_StripsSecrets(t *testing.T) {
 	}
 
 	dyn := map[string]string{
-		"NAGIOS_HOSTNAME":         "dyn-host",
-		"SHINKEN_MACRO_TIER":      "gold",
-		"SHINKEN_MACRO_API_TOKEN": "must-strip",
-		"SHINKEN_JWT_SECRET":      "must-strip-jwt",
-		"EVIL_VAR":                "must-strip-evil",
+		"NAGIOS_HOSTNAME":           "dyn-host",
+		"FUSHINBAN_MACRO_TIER":      "gold",
+		"FUSHINBAN_MACRO_API_TOKEN": "must-strip",
+		"FUSHINBAN_JWT_SECRET":      "must-strip-jwt",
+		"EVIL_VAR":                  "must-strip-evil",
 	}
 
 	runner := NewHybridRunner(WithAllowedPluginDir(dir))
@@ -557,10 +557,10 @@ func TestDynamicEnvMacros_StripsSecrets(t *testing.T) {
 		t.Fatalf("Execute with macro environment failed: %+v", res)
 	}
 	out := res.Output + "\n" + res.LongOutput
-	if !strings.Contains(out, "NAGIOS_HOSTNAME=dyn-host") || !strings.Contains(out, "SHINKEN_MACRO_TIER=gold") {
+	if !strings.Contains(out, "NAGIOS_HOSTNAME=dyn-host") || !strings.Contains(out, "FUSHINBAN_MACRO_TIER=gold") {
 		t.Fatalf("missing expected dynamic macro env vars:\n%s", out)
 	}
-	for _, bad := range []string{"must-strip", "SHINKEN_MACRO_API_TOKEN", "SHINKEN_JWT_SECRET", "EVIL_VAR"} {
+	for _, bad := range []string{"must-strip", "FUSHINBAN_MACRO_API_TOKEN", "FUSHINBAN_JWT_SECRET", "EVIL_VAR"} {
 		if strings.Contains(out, bad) {
 			t.Fatalf("dynamic env leaked forbidden key/value %q:\n%s", bad, out)
 		}
@@ -573,10 +573,10 @@ func TestDynamicEnvMacros_StripsSecrets(t *testing.T) {
 	if !nRes.Success {
 		t.Fatalf("SendArgs with macro environment failed: %+v", nRes)
 	}
-	if !strings.Contains(nRes.Output, "NAGIOS_HOSTNAME=dyn-host") || !strings.Contains(nRes.Output, "SHINKEN_MACRO_TIER=gold") {
+	if !strings.Contains(nRes.Output, "NAGIOS_HOSTNAME=dyn-host") || !strings.Contains(nRes.Output, "FUSHINBAN_MACRO_TIER=gold") {
 		t.Fatalf("notifier missing expected dynamic macro env vars:\n%s", nRes.Output)
 	}
-	for _, bad := range []string{"must-strip", "SHINKEN_MACRO_API_TOKEN", "SHINKEN_JWT_SECRET", "EVIL_VAR"} {
+	for _, bad := range []string{"must-strip", "FUSHINBAN_MACRO_API_TOKEN", "FUSHINBAN_JWT_SECRET", "EVIL_VAR"} {
 		if strings.Contains(nRes.Output, bad) {
 			t.Fatalf("notifier dynamic env leaked forbidden key/value %q:\n%s", bad, nRes.Output)
 		}

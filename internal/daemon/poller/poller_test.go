@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/plugins"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/plugins"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
 
 func hostPortOf(t *testing.T, srv *httptest.Server) (string, int) {

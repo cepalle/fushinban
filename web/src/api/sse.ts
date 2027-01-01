@@ -703,7 +703,7 @@ class LiveStreamStore {
           break;
         case 'handle_unauthorized':
           clearSession();
-          window.dispatchEvent(new Event('shinken:unauthorized'));
+          window.dispatchEvent(new Event('fushinban:unauthorized'));
           break;
         case 'notify_status':
           for (const listener of this.statusListeners) {

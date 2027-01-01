@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/nagjson"
+	"github.com/cepalle/fushinban/internal/nagjson"
 )
 
 // cgiOption describes an option of the JSON CGIs, for those who call them and for query=help.

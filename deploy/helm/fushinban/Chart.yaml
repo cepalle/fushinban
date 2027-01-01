@@ -1,0 +1,18 @@
+apiVersion: v2
+name: fushinban
+description: Distributed Fushinban monitoring platform (Arbiter, Scheduler, Poller, Reactionner, Receiver, Broker, Web UI, and PostgreSQL)
+type: application
+version: 1.0.0-beta.1
+appVersion: "1.0.0-beta.1"
+keywords:
+  - monitoring
+  - fushinban
+  - nagios
+  - livestatus
+  - nsca
+  - observability
+home: https://github.com/cepalle/fushinban
+sources:
+  - https://github.com/cepalle/fushinban
+maintainers:
+  - name: cepalle

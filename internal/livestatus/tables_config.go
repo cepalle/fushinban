@@ -6,8 +6,8 @@ import (
 	"context"
 	"sort"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/redact"
+	"github.com/cepalle/fushinban/internal/catalog"
+	"github.com/cepalle/fushinban/internal/redact"
 )
 
 // CatalogProvider is implemented by stores that know the compiled configuration. It feeds the

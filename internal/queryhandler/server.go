@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/unixsocket"
+	"github.com/cepalle/fushinban/internal/unixsocket"
 )
 
 const (

@@ -23,14 +23,15 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
-	"github.com/cepalle/shinken-go/internal/collectors"
-	"github.com/cepalle/shinken-go/internal/discovery"
-	"github.com/cepalle/shinken-go/internal/memlimit"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/packs"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/runtimemetrics"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/fushinban/internal/collectors"
+	"github.com/cepalle/fushinban/internal/discovery"
+	"github.com/cepalle/fushinban/internal/formername"
+	"github.com/cepalle/fushinban/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/netguard"
+	"github.com/cepalle/fushinban/internal/packs"
+	"github.com/cepalle/fushinban/internal/rpc"
+	"github.com/cepalle/fushinban/internal/runtimemetrics"
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 const (
@@ -483,7 +484,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/reports/summary", s.configReadLimiter.Middleware(s.scoped(s.handleReportSummary)))
 	m.HandleFunc("GET /api/v1/reports/histogram", s.configReadLimiter.Middleware(s.scoped(s.handleReportHistogram)))
 
-	// Shinken Enterprise views: portals/saved views, service weather, event console & BP rule builder.
+	// Portals/saved views, service weather, event console & BP rule builder.
 	m.HandleFunc("GET /api/v1/views", s.unscoped(s.handleListSavedViews))
 	m.HandleFunc("POST /api/v1/views", s.configLimiter.Middleware(s.unscoped(s.handleCreateSavedView)))
 	m.HandleFunc("GET /api/v1/views/default", s.unscoped(s.handleDefaultSavedView))
@@ -827,12 +828,12 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.logger.Warn("metrics overview query failed", "request_id", RequestIDFromContext(r.Context()), "err", err)
 	}
-	b.WriteString("# HELP shinken_database_up Whether the database answers.\n# TYPE shinken_database_up gauge\n")
+	b.WriteString("# HELP fushinban_database_up Whether the database answers.\n# TYPE fushinban_database_up gauge\n")
 	if err == nil {
-		b.WriteString("shinken_database_up 1\n")
+		b.WriteString("fushinban_database_up 1\n")
 		writeOverviewMetrics(&b, ov)
 	} else {
-		b.WriteString("shinken_database_up 0\n")
+		b.WriteString("fushinban_database_up 0\n")
 	}
 	s.writeProcessMetrics(&b)
 	if err == nil {
@@ -841,7 +842,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	s.writeHTTPMetrics(&b)
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	_, _ = w.Write([]byte(b.String())) //nolint:errcheck // best-effort HTTP metrics body write
+	_, _ = w.Write([]byte(formername.Metrics(b.String()))) //nolint:errcheck // best-effort HTTP metrics body write
 }
 
 func writeOverviewMetrics(b *strings.Builder, ov store.OverviewStats) {
@@ -850,9 +851,9 @@ func writeOverviewMetrics(b *strings.Builder, ov store.OverviewStats) {
 		hostStates = append(hostStates, st)
 	}
 	sort.Strings(hostStates)
-	b.WriteString("# HELP shinken_hosts_by_state Number of monitored hosts by state.\n# TYPE shinken_hosts_by_state gauge\n")
+	b.WriteString("# HELP fushinban_hosts_by_state Number of monitored hosts by state.\n# TYPE fushinban_hosts_by_state gauge\n")
 	for _, st := range hostStates {
-		fmt.Fprintf(b, "shinken_hosts_by_state{state=%q} %d\n", st, ov.HostsByState[st])
+		fmt.Fprintf(b, "fushinban_hosts_by_state{state=%q} %d\n", st, ov.HostsByState[st])
 	}
 
 	svcStates := make([]string, 0, len(ov.ServicesByState))
@@ -860,45 +861,45 @@ func writeOverviewMetrics(b *strings.Builder, ov store.OverviewStats) {
 		svcStates = append(svcStates, st)
 	}
 	sort.Strings(svcStates)
-	b.WriteString("# HELP shinken_services_by_state Number of monitored services by state.\n# TYPE shinken_services_by_state gauge\n")
+	b.WriteString("# HELP fushinban_services_by_state Number of monitored services by state.\n# TYPE fushinban_services_by_state gauge\n")
 	for _, st := range svcStates {
-		fmt.Fprintf(b, "shinken_services_by_state{state=%q} %d\n", st, ov.ServicesByState[st])
+		fmt.Fprintf(b, "fushinban_services_by_state{state=%q} %d\n", st, ov.ServicesByState[st])
 	}
 
-	b.WriteString("# HELP shinken_root_problems Number of active root problems.\n# TYPE shinken_root_problems gauge\n")
-	fmt.Fprintf(b, "shinken_root_problems %d\n", ov.RootProblems)
-	b.WriteString("# HELP shinken_impacted_nodes Number of nodes impacted by active root problems.\n# TYPE shinken_impacted_nodes gauge\n")
-	fmt.Fprintf(b, "shinken_impacted_nodes %d\n", ov.ImpactedNodes)
-	b.WriteString("# HELP shinken_unhandled_problems Number of unhandled host and service problems.\n# TYPE shinken_unhandled_problems gauge\n")
-	fmt.Fprintf(b, "shinken_unhandled_problems %d\n", ov.UnhandledProblems)
-	b.WriteString("# HELP shinken_daemons_healthy Number of healthy cluster daemons.\n# TYPE shinken_daemons_healthy gauge\n")
-	fmt.Fprintf(b, "shinken_daemons_healthy %d\n", ov.DaemonsHealthy)
-	b.WriteString("# HELP shinken_daemons_total Total number of known cluster daemons.\n# TYPE shinken_daemons_total gauge\n")
-	fmt.Fprintf(b, "shinken_daemons_total %d\n", ov.DaemonsTotal)
+	b.WriteString("# HELP fushinban_root_problems Number of active root problems.\n# TYPE fushinban_root_problems gauge\n")
+	fmt.Fprintf(b, "fushinban_root_problems %d\n", ov.RootProblems)
+	b.WriteString("# HELP fushinban_impacted_nodes Number of nodes impacted by active root problems.\n# TYPE fushinban_impacted_nodes gauge\n")
+	fmt.Fprintf(b, "fushinban_impacted_nodes %d\n", ov.ImpactedNodes)
+	b.WriteString("# HELP fushinban_unhandled_problems Number of unhandled host and service problems.\n# TYPE fushinban_unhandled_problems gauge\n")
+	fmt.Fprintf(b, "fushinban_unhandled_problems %d\n", ov.UnhandledProblems)
+	b.WriteString("# HELP fushinban_daemons_healthy Number of healthy cluster daemons.\n# TYPE fushinban_daemons_healthy gauge\n")
+	fmt.Fprintf(b, "fushinban_daemons_healthy %d\n", ov.DaemonsHealthy)
+	b.WriteString("# HELP fushinban_daemons_total Total number of known cluster daemons.\n# TYPE fushinban_daemons_total gauge\n")
+	fmt.Fprintf(b, "fushinban_daemons_total %d\n", ov.DaemonsTotal)
 }
 
 // writeProcessMetrics writes what this process counts by itself.
 func (s *Server) writeProcessMetrics(b *strings.Builder) {
 	if s.sseHub != nil {
-		b.WriteString("# HELP shinken_sse_active_connections Current number of active SSE client connections.\n# TYPE shinken_sse_active_connections gauge\n")
-		fmt.Fprintf(b, "shinken_sse_active_connections %d\n", s.sseHub.ActiveClients())
-		b.WriteString("# HELP shinken_sse_client_drops_total Total number of SSE frames dropped for slow clients (each drop triggers a slow_consumer resync).\n# TYPE shinken_sse_client_drops_total counter\n")
-		fmt.Fprintf(b, "shinken_sse_client_drops_total %d\n", s.sseHub.DroppedClients())
+		b.WriteString("# HELP fushinban_sse_active_connections Current number of active SSE client connections.\n# TYPE fushinban_sse_active_connections gauge\n")
+		fmt.Fprintf(b, "fushinban_sse_active_connections %d\n", s.sseHub.ActiveClients())
+		b.WriteString("# HELP fushinban_sse_client_drops_total Total number of SSE frames dropped for slow clients (each drop triggers a slow_consumer resync).\n# TYPE fushinban_sse_client_drops_total counter\n")
+		fmt.Fprintf(b, "fushinban_sse_client_drops_total %d\n", s.sseHub.DroppedClients())
 	}
 
 	if dm, ok := s.events.(BrokerDropMetrics); ok {
-		b.WriteString("# HELP shinken_eventbus_dropped_publish_total Total events dropped during EventBus publishing.\n# TYPE shinken_eventbus_dropped_publish_total counter\n")
-		fmt.Fprintf(b, "shinken_eventbus_dropped_publish_total %d\n", dm.DroppedPublish())
-		b.WriteString("# HELP shinken_broker_dropped_dispatch_total Total broks dropped during module dispatch.\n# TYPE shinken_broker_dropped_dispatch_total counter\n")
-		fmt.Fprintf(b, "shinken_broker_dropped_dispatch_total %d\n", dm.DroppedDispatch())
-		b.WriteString("# HELP shinken_broker_dropped_local_sse_total Total events dropped on local broker SSE fan-out.\n# TYPE shinken_broker_dropped_local_sse_total counter\n")
-		fmt.Fprintf(b, "shinken_broker_dropped_local_sse_total %d\n", dm.DroppedLocalSSE())
-		b.WriteString("# HELP shinken_broker_dead_lettered_total Total broks dead-lettered by the broker.\n# TYPE shinken_broker_dead_lettered_total counter\n")
-		fmt.Fprintf(b, "shinken_broker_dead_lettered_total %d\n", dm.DeadLettered())
-		b.WriteString("# HELP shinken_broker_unknown_events_total Total events skipped because this version does not know their type.\n# TYPE shinken_broker_unknown_events_total counter\n")
-		fmt.Fprintf(b, "shinken_broker_unknown_events_total %d\n", dm.UnknownBroks())
-		b.WriteString("# HELP shinken_ingest_lag_seconds Age of the oldest data shown, because a scheduler or the database does not answer.\n# TYPE shinken_ingest_lag_seconds gauge\n")
-		fmt.Fprintf(b, "shinken_ingest_lag_seconds %.3f\n", dm.IngestLag().Seconds())
+		b.WriteString("# HELP fushinban_eventbus_dropped_publish_total Total events dropped during EventBus publishing.\n# TYPE fushinban_eventbus_dropped_publish_total counter\n")
+		fmt.Fprintf(b, "fushinban_eventbus_dropped_publish_total %d\n", dm.DroppedPublish())
+		b.WriteString("# HELP fushinban_broker_dropped_dispatch_total Total broks dropped during module dispatch.\n# TYPE fushinban_broker_dropped_dispatch_total counter\n")
+		fmt.Fprintf(b, "fushinban_broker_dropped_dispatch_total %d\n", dm.DroppedDispatch())
+		b.WriteString("# HELP fushinban_broker_dropped_local_sse_total Total events dropped on local broker SSE fan-out.\n# TYPE fushinban_broker_dropped_local_sse_total counter\n")
+		fmt.Fprintf(b, "fushinban_broker_dropped_local_sse_total %d\n", dm.DroppedLocalSSE())
+		b.WriteString("# HELP fushinban_broker_dead_lettered_total Total broks dead-lettered by the broker.\n# TYPE fushinban_broker_dead_lettered_total counter\n")
+		fmt.Fprintf(b, "fushinban_broker_dead_lettered_total %d\n", dm.DeadLettered())
+		b.WriteString("# HELP fushinban_broker_unknown_events_total Total events skipped because this version does not know their type.\n# TYPE fushinban_broker_unknown_events_total counter\n")
+		fmt.Fprintf(b, "fushinban_broker_unknown_events_total %d\n", dm.UnknownBroks())
+		b.WriteString("# HELP fushinban_ingest_lag_seconds Age of the oldest data shown, because a scheduler or the database does not answer.\n# TYPE fushinban_ingest_lag_seconds gauge\n")
+		fmt.Fprintf(b, "fushinban_ingest_lag_seconds %.3f\n", dm.IngestLag().Seconds())
 	}
 
 	runtimemetrics.WritePrometheus(b)
@@ -917,18 +918,18 @@ func (s *Server) writeDaemonMetrics(ctx context.Context, b *strings.Builder) {
 				broksProcessed += d.Stats.BroksProcessed
 				daemonErrors += d.Stats.Errors
 			}
-			b.WriteString("# HELP shinken_daemon_checks_scheduled_total Aggregated checks scheduled across known daemons.\n# TYPE shinken_daemon_checks_scheduled_total counter\n")
-			fmt.Fprintf(b, "shinken_daemon_checks_scheduled_total %d\n", checksScheduled)
-			b.WriteString("# HELP shinken_daemon_checks_executed_total Aggregated checks executed across known daemons.\n# TYPE shinken_daemon_checks_executed_total counter\n")
-			fmt.Fprintf(b, "shinken_daemon_checks_executed_total %d\n", checksExecuted)
-			b.WriteString("# HELP shinken_daemon_passive_received_total Aggregated passive check results received across known daemons.\n# TYPE shinken_daemon_passive_received_total counter\n")
-			fmt.Fprintf(b, "shinken_daemon_passive_received_total %d\n", passiveReceived)
-			b.WriteString("# HELP shinken_daemon_broks_emitted_total Aggregated broks emitted across known daemons.\n# TYPE shinken_daemon_broks_emitted_total counter\n")
-			fmt.Fprintf(b, "shinken_daemon_broks_emitted_total %d\n", broksEmitted)
-			b.WriteString("# HELP shinken_daemon_broks_processed_total Aggregated broks processed across known daemons.\n# TYPE shinken_daemon_broks_processed_total counter\n")
-			fmt.Fprintf(b, "shinken_daemon_broks_processed_total %d\n", broksProcessed)
-			b.WriteString("# HELP shinken_daemon_errors_total Aggregated runtime errors across known daemons.\n# TYPE shinken_daemon_errors_total counter\n")
-			fmt.Fprintf(b, "shinken_daemon_errors_total %d\n", daemonErrors)
+			b.WriteString("# HELP fushinban_daemon_checks_scheduled_total Aggregated checks scheduled across known daemons.\n# TYPE fushinban_daemon_checks_scheduled_total counter\n")
+			fmt.Fprintf(b, "fushinban_daemon_checks_scheduled_total %d\n", checksScheduled)
+			b.WriteString("# HELP fushinban_daemon_checks_executed_total Aggregated checks executed across known daemons.\n# TYPE fushinban_daemon_checks_executed_total counter\n")
+			fmt.Fprintf(b, "fushinban_daemon_checks_executed_total %d\n", checksExecuted)
+			b.WriteString("# HELP fushinban_daemon_passive_received_total Aggregated passive check results received across known daemons.\n# TYPE fushinban_daemon_passive_received_total counter\n")
+			fmt.Fprintf(b, "fushinban_daemon_passive_received_total %d\n", passiveReceived)
+			b.WriteString("# HELP fushinban_daemon_broks_emitted_total Aggregated broks emitted across known daemons.\n# TYPE fushinban_daemon_broks_emitted_total counter\n")
+			fmt.Fprintf(b, "fushinban_daemon_broks_emitted_total %d\n", broksEmitted)
+			b.WriteString("# HELP fushinban_daemon_broks_processed_total Aggregated broks processed across known daemons.\n# TYPE fushinban_daemon_broks_processed_total counter\n")
+			fmt.Fprintf(b, "fushinban_daemon_broks_processed_total %d\n", broksProcessed)
+			b.WriteString("# HELP fushinban_daemon_errors_total Aggregated runtime errors across known daemons.\n# TYPE fushinban_daemon_errors_total counter\n")
+			fmt.Fprintf(b, "fushinban_daemon_errors_total %d\n", daemonErrors)
 		}
 	}
 }
@@ -950,13 +951,13 @@ func (s *Server) writeHTTPMetrics(b *strings.Builder) {
 		return keys[i].status < keys[j].status
 	})
 	if len(keys) > 0 {
-		b.WriteString("# HELP shinken_http_requests_total Total HTTP requests handled by method, pattern, and status code.\n# TYPE shinken_http_requests_total counter\n")
+		b.WriteString("# HELP fushinban_http_requests_total Total HTTP requests handled by method, pattern, and status code.\n# TYPE fushinban_http_requests_total counter\n")
 		for _, k := range keys {
-			fmt.Fprintf(b, "shinken_http_requests_total{method=%q,pattern=%q,status=%q} %d\n", k.method, k.pattern, strconv.Itoa(k.status), s.httpMetrics.counts[k])
+			fmt.Fprintf(b, "fushinban_http_requests_total{method=%q,pattern=%q,status=%q} %d\n", k.method, k.pattern, strconv.Itoa(k.status), s.httpMetrics.counts[k])
 		}
-		b.WriteString("# HELP shinken_http_request_duration_seconds_sum Cumulative HTTP request duration in seconds.\n# TYPE shinken_http_request_duration_seconds_sum counter\n")
+		b.WriteString("# HELP fushinban_http_request_duration_seconds_sum Cumulative HTTP request duration in seconds.\n# TYPE fushinban_http_request_duration_seconds_sum counter\n")
 		for _, k := range keys {
-			fmt.Fprintf(b, "shinken_http_request_duration_seconds_sum{method=%q,pattern=%q,status=%q} %.6f\n", k.method, k.pattern, strconv.Itoa(k.status), s.httpMetrics.sumSecs[k])
+			fmt.Fprintf(b, "fushinban_http_request_duration_seconds_sum{method=%q,pattern=%q,status=%q} %.6f\n", k.method, k.pattern, strconv.Itoa(k.status), s.httpMetrics.sumSecs[k])
 		}
 	}
 }

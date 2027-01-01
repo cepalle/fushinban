@@ -247,7 +247,7 @@ export const ReportsPage: React.FC = () => {
               onClick={() => {
                 if (!complianceQuery.data) return;
                 downloadCsvFile(
-                  `shinken-sla-compliance-${slaWindow || 'default'}.csv`,
+                  `fushinban-sla-compliance-${slaWindow || 'default'}.csv`,
                   buildSLAComplianceCsv(complianceQuery.data.items),
                 );
               }}
@@ -453,7 +453,7 @@ export const ReportsPage: React.FC = () => {
               onClick={() => {
                 if (!availQuery.data) return;
                 downloadCsvFile(
-                  `shinken-availability-${range}.csv`,
+                  `fushinban-availability-${range}.csv`,
                   buildAvailabilityCsv(availQuery.data.items),
                 );
               }}

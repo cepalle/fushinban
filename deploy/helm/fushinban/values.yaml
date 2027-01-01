@@ -1,0 +1,518 @@
+# Default values for fushinban.
+# Override secrets, hostnames, and external PostgreSQL settings before deploying to production.
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+images:
+  backend:
+    repository: ghcr.io/cepalle/fushinban
+    tag: "" # Defaults to Chart appVersion
+    pullPolicy: IfNotPresent
+  web:
+    repository: ghcr.io/cepalle/fushinban-web
+    tag: "" # Defaults to Chart appVersion
+    pullPolicy: IfNotPresent
+
+security:
+  # Set strictSecrets: true in production (recommended) to fail rendering whenever any
+  # change-me-* placeholder secret or empty credential is present without existingSecret.
+  strictSecrets: false
+  # Provide an existing Kubernetes Secret with keys:
+  # rpc-token, jwt-secret, admin-password, postgres-password, oidc-client-secret, nsca-password
+  # Optional keys in existingSecret (mounted with optional: true when omitted from values):
+  # rpc-role-tokens, jwt-previous-secret, metrics-token
+  # Note: when postgresql.enabled=true and using existingSecret, ensure postgres-password
+  # contains only RFC 3986 unreserved characters (or percent-encode it) because Kubernetes
+  # $(POSTGRES_PASSWORD) expansion is not URL-encoded; alternatively disable bundled
+  # postgresql and use postgresql.externalSecretRef with a pre-encoded database-url.
+  existingSecret: ""
+  rpcToken: "change-me-rpc-cluster-token"
+  # Optional comma-separated per-role RPC bearer tokens (arbiter=tok1,scheduler=tok2,...).
+  rpcRoleTokens: ""
+  jwtSecret: "change-me-jwt-signing-secret-32b!"
+  # Optional previous JWT signing secret accepted during seamless key rotation.
+  jwtPreviousSecret: ""
+  adminUser: "admin"
+  adminPassword: "change-me-fushinban-admin"
+  corsOrigins: ""
+  # Comma-separated proxy CIDRs trusted for X-Forwarded-For / X-Forwarded-Proto headers
+  # (required so HTTPS Ingress / Web Nginx traffic receives Secure session cookies and real client IPs).
+  # IMPORTANT: Configure your Ingress controller / edge reverse proxy to overwrite untrusted client
+  # X-Forwarded-Proto headers (e.g. ingress-nginx `use-forwarded-headers: "false"` at the edge) so
+  # external clients cannot spoof HTTPS or client IPs.
+  trustedProxies: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32,::1/128,fc00::/7"
+  allowInsecureCookies: false
+  metricsToken: ""
+  protectMetrics: false
+  discoveryAllowedCIDRs: ""
+  oidcAllowedCIDRs: ""
+
+# Optional mutual TLS (mTLS) for inter-daemon HTTP RPC traffic.
+# Create a Secret containing tls.crt, tls.key, and ca.crt, then enable below.
+rpcTLS:
+  enabled: false
+  secretName: "fushinban-rpc-mtls"
+  mountPath: "/etc/fushinban/tls"
+  certFile: "tls.crt"
+  keyFile: "tls.key"
+  caFile: "ca.crt"
+
+# Optional OIDC / OAuth2 Single Sign-On for the Broker API & Web UI.
+oidc:
+  enabled: false
+  issuerURL: ""
+  clientID: ""
+  clientSecret: ""
+  redirectURL: ""
+  scopes: "openid profile email groups"
+  adminGroups: []
+  operatorGroups: []
+  defaultRole: "viewer"
+  displayName: "SSO"
+
+# PostgreSQL time-series rollup & TTL retention windows.
+retention:
+  perfdataDays: 7
+  hourlyRollupDays: 90
+  historyDays: 90
+  notificationDays: 90
+  auditDays: 365
+  maintenanceInterval: "1h"
+
+# Monitoring configuration mounted into primary and spare Arbiters.
+config:
+  # Disabled by default for production safety; set true to deploy sample demo hosts/services.
+  includeDemoObjects: false
+  # Additional custom .cfg files keyed by filename (automatically included via cfg_file=).
+  extraFiles: {}
+
+# Default Pod & Container security contexts for Fushinban backend workloads (UID/GID 1000).
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  seccompProfile:
+    type: RuntimeDefault
+  capabilities:
+    drop:
+      - ALL
+
+# Graceful shutdown settings for zero-downtime rolling updates.
+lifecycle:
+  preStopSleepSeconds: 5
+  terminationGracePeriodSeconds: 30
+
+# Go runtime memory and GC guardrails (cgroup-aware GOMEMLIMIT auto-detection
+# plus optional explicit GOMEMLIMIT / GOGC overrides).
+runtime:
+  autoMemLimit: true
+  memLimitRatio: "" # part of the memory limit that may be used, 0.85 by default
+  gomemlimit: ""
+  gogc: ""
+
+# Pod anti-affinity policy across HA pairs (Arbiter/Scheduler) and multi-replica StatefulSets/Deployments.
+# Supported values: "soft" (preferred), "hard" (required), or "none".
+affinity:
+  podAntiAffinity: "soft"
+
+# PodDisruptionBudgets for HA workloads (Broker, Poller, Web, and primary+spare Arbiter/Scheduler pairs).
+pdb:
+  enabled: true
+  minAvailable: 1
+  # Optional per-component minAvailable overrides (falls back to pdb.minAvailable).
+  components: {}
+  #  broker: 1
+  #  poller: 1
+  #  reactionner: 1
+  #  receiver: 1
+  #  arbiter: 1
+  #  scheduler: 1
+  #  web: 1
+
+# Schema migrations (`fushinban migrate`):
+# - External PostgreSQL (postgresql.enabled=false): runs as a pre-install,pre-upgrade Helm hook Job.
+# - Bundled PostgreSQL (postgresql.enabled=true): runs via a wait-and-migrate initContainer on
+#   broker/arbiter/scheduler (so fresh `helm install --wait` succeeds without Broker auto-migration)
+#   and via a pre-upgrade Helm hook Job on upgrades.
+# Whenever enabled, Broker sets FUSHINBAN_AUTO_MIGRATE="false" so Brokers never race on DDL.
+migrateJob:
+  enabled: true
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+# Optional zero-trust NetworkPolicies (default-deny + role-scoped RPC/PG/API/Livestatus/NSCA policies).
+networkPolicy:
+  enabled: false
+  allowDNS: true
+  # Optional namespace selector for kube-dns/CoreDNS pods (empty allows any namespace on UDP/TCP 53).
+  dnsNamespaceSelector: {}
+  # Optional namespace selector for Ingress controller pods reaching Web :8080 (empty allows all namespaces).
+  ingressControllerNamespaceSelector: {}
+  # Optional NetworkPolicyPeer list restricting egress to external PostgreSQL when postgresql.enabled=false.
+  # Example: [{ ipBlock: { cidr: 10.20.0.0/24 } }]
+  externalPostgresPeers: []
+  # Optional namespace selector for Prometheus pods scraping Broker :8090 /metrics or daemon PodMonitor.
+  prometheusNamespaceSelector: {}
+  # CIDR blocks permitted to reach Receiver NSCA :5667 when receiver.nsca.enabled is true.
+  # When empty, defaults to private RFC1918 CIDRs (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).
+  nscaAllowedCIDRs: []
+  # Same for SNMP traps, when receiver.snmpTraps.enabled is true.
+  # Optional extra NetworkPolicyEgressRule entries for Broker metrics modules (Graphite / InfluxDB).
+  # Example: [{ to: [{ ipBlock: { cidr: 10.30.0.0/24 } }], ports: [{ protocol: TCP, port: 8086 }] }]
+  brokerMetricsEgress: []
+  snmpTrapAllowedCIDRs: []
+  # NetworkPolicyPeer list permitted to reach Broker TCP Livestatus :6557 when broker.livestatus.enabled is true.
+  livestatusAllowedFrom: []
+  # Allow Poller egress to monitored targets and Reactionner egress to SMTP/webhook endpoints.
+  pollerAllowAllEgress: true
+  reactionnerAllowAllEgress: true
+  # Allow Broker egress to internal/external targets for API-triggered network discovery scans.
+  brokerDiscoveryEgress: false
+  # TCP ports allowed for Broker egress to OIDC/IdP endpoints when oidc.enabled is true.
+  oidcPorts:
+    - 443
+
+# Optional Prometheus Operator ServiceMonitor scraping Broker /metrics internally.
+serviceMonitor:
+  enabled: false
+  namespace: ""
+  interval: "30s"
+  scrapeTimeout: "10s"
+  scheme: "http"
+  additionalLabels: {}
+  # Optional SecretKeySelector for authenticated /metrics endpoints (e.g., { name: fushinban-metrics, key: token }).
+  bearerTokenSecret: {}
+  # Also scrape /metrics on the RPC port of every daemon (PodMonitor). These answer when the database does not,
+  # but only to security.metricsToken: set bearerTokenSecret to the same token.
+  daemons:
+    enabled: false
+    # TLS settings of the scraper when rpcTLS.enabled is true (it needs a client certificate).
+    tlsConfig: {}
+
+arbiter:
+  # When true (GitOps default), Arbiters mount config read-only and set FUSHINBAN_READ_ONLY_CONFIG=true
+  # so live API/WebUI file mutations fail cleanly instead of returning unexpected EROFS errors.
+  # Set false with arbiter.database.enabled=true (canonical DB config sync) and optional per-pod
+  # PVCs (arbiter.persistence.enabled=true) for live editing across failover.
+  readOnlyConfig: true
+  database:
+    # Pass FUSHINBAN_DATABASE_URL to Arbiters when PostgreSQL is configured (HA lease & DB-backed config).
+    # Must remain true whenever arbiter.spare.enabled=true or (!readOnlyConfig && !persistence.enabled).
+    enabled: true
+  persistence:
+    enabled: false
+    # Primary Arbiter PVC override (when arbiter.spare.enabled=true, spareExistingClaim must also be set
+    # to a distinct claim so primary and spare never share a volume or race on .fushinban/synced.json).
+    existingClaim: ""
+    spareExistingClaim: ""
+    storageClass: ""
+    size: "1Gi"
+    accessModes:
+      - ReadWriteOnce
+  extraEnv: []
+  primary:
+    replicas: 1
+    port: 7770
+    heartbeatInterval: "3s"
+    maxMissed: 3
+    extraEnv: []
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+  spare:
+    enabled: true
+    replicas: 1
+    port: 7770
+    extraEnv: []
+    resources:
+      requests:
+        cpu: 50m
+        memory: 96Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+
+scheduler:
+  realm: "All"
+  # Schedulers always use the database: it is where they agree on who sends each alert, so that
+  # none is sent twice.
+  extraEnv: []
+  primary:
+    # Active Schedulers. The hosts are shared between them, so each one needs less memory and CPU.
+    # Raise the memory limit below with the number of services of each: see docs/en/scaling.md.
+    replicas: 1
+    port: 7768
+    extraEnv: []
+    resources:
+      requests:
+        cpu: 150m
+        memory: 192Mi
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+  spare:
+    enabled: true
+    replicas: 1
+    port: 7768
+    extraEnv: []
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+
+poller:
+  replicas: 2
+  realm: "All"
+  port: 7771
+  maxPlugins: 0 # external plugins run at the same time; 0 follows the CPU and memory limits below
+  allowExternalPlugins: false
+  pluginDir: ""
+  # Credentials of the cloud checks (AWS_ACCESS_KEY_ID, OVH_APPLICATION_KEY...), from a Secret of yours:
+  # extraEnvFrom: [{ secretRef: { name: fushinban-cloud } }]
+  extraEnvFrom: []
+  extraEnv: []
+  # Files needed by the checks, such as the Google Cloud key named by GOOGLE_APPLICATION_CREDENTIALS:
+  # extraVolumes: [{ name: gcp-key, secret: { secretName: fushinban-gcp-key } }]
+  # extraVolumeMounts: [{ name: gcp-key, mountPath: /etc/fushinban/gcp, readOnly: true }]
+  extraVolumes: []
+  extraVolumeMounts: []
+  resources:
+    requests:
+      cpu: 150m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+
+reactionner:
+  replicas: 1
+  realm: "All"
+  port: 7769
+  allowExternalPlugins: false
+  pluginDir: ""
+  # Optional comma-separated CIDRs/IPs permitted for outbound webhook/SMTP notifications.
+  notifierAllowedCIDRs: ""
+  # Allow outbound webhook/SMTP notifications to private RFC1918/ULA addresses.
+  allowPrivateNotifiers: false
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+receiver:
+  replicas: 1
+  realm: "All"
+  port: 7773
+  nsca:
+    # Disabled by default to avoid exposing unauthenticated NSCA :5667 unintentionally.
+    enabled: false
+    port: 5667
+    # 0 = none, 1 = Nagios NSCA v3 XOR with shared password
+    encryption: 1
+    password: "change-me-nsca-password"
+    # Comma-separated CIDRs permitted to connect to non-loopback NSCA v3 :5667 (fail-closed if empty without mTLS CA).
+    allowedCIDRs: "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    # Non-loopback NSCA requires TLS unless allowInsecure is explicitly enabled (forbidden under security.strictSecrets).
+    allowInsecure: false
+    # TLS/mTLS for NSCA v3 listener (required for non-loopback NSCA unless allowInsecure=true; set caFile for mTLS).
+    tls:
+      enabled: false
+      secretName: ""
+      mountPath: "/etc/fushinban/nsca-tls"
+      certFile: "tls.crt"
+      keyFile: "tls.key"
+      caFile: ""
+  # Reception of SNMP traps v1, v2c, and v3, on port 162/UDP of the Service.
+  snmpTraps:
+    enabled: false
+    # Port inside the container, which has no right to open one below 1024.
+    port: 1162
+    # Secret whose key "community" lists accepted v1/v2c communities, separated by commas.
+    secretName: ""
+    # Optional Secret containing SNMPv3 createUser lines (mounted read-only as FUSHINBAN_SNMP_TRAP_USERS_FILE).
+    # At least one of secretName or usersSecretName is required when snmpTraps.enabled=true.
+    usersSecretName: ""
+    usersKey: "snmptrapd.conf"
+    # Comma-separated CIDRs permitted to send traps. Empty accepts them all.
+    allowedCIDRs: ""
+  service:
+    type: ClusterIP
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+broker:
+  replicas: 2
+  realm: "All"
+  rpcPort: 7772
+  apiPort: 8090
+  livestatus:
+    enabled: true
+    port: 6557
+    # Comma-separated CIDRs permitted to connect to non-loopback TCP Livestatus :6557 (fail-closed if empty without mTLS CA).
+    allowedCIDRs: "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    # What the clients may do: viewer reads the state without its secrets, operator also sends
+    # commands, admin also reads the secrets. Anyone in allowedCIDRs has that right.
+    role: viewer
+    # Optional TLS Secret containing tls.crt, tls.key (and optional ca.crt when tlsCA is set).
+    tlsSecretName: ""
+    # Optional client CA filename inside tlsSecretName (or absolute path) enabling Livestatus mTLS.
+    tlsCA: ""
+  # Built-in Broker modules (e.g. graphite, influxdb, status-dat, nagios-log, audit-log).
+  modules:
+    enabled: []
+    # Module configuration map serialized as FUSHINBAN_BROKER_MODULE_CONFIGS JSON.
+    # Example:
+    #   graphite: { addr: "carbon.monitoring.svc:2003", prefix: "fushinban" }
+    #   influxdb: { url: "https://influxdb.monitoring.svc:8086", org: "ops", bucket: "fushinban", token_file: "/etc/fushinban/broker-modules/influxdb-token" }
+    config: {}
+    # Optional Secret mounted read-only at /etc/fushinban/broker-modules (mode 0400) for token_file / password_file keys.
+    secretName: ""
+  # Optional Nagios cgi.cfg for /nagios/ HTML and JSON CGIs.
+  cgiConfig:
+    # Inline cgi.cfg content rendered into a dedicated ConfigMap and mounted at /etc/fushinban/cgi/cgi.cfg.
+    content: ""
+    # Existing ConfigMap holding cgi.cfg (takes precedence over content).
+    existingConfigMap: ""
+    # Key inside existingConfigMap (default "cgi.cfg").
+    key: "cgi.cfg"
+  service:
+    type: ClusterIP
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 150m
+      memory: 192Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+web:
+  replicas: 2
+  port: 8080
+  service:
+    type: ClusterIP
+    port: 80
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 101
+    runAsGroup: 101
+    fsGroup: 101
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    seccompProfile:
+      type: RuntimeDefault
+    capabilities:
+      drop:
+        - ALL
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
+
+postgresql:
+  enabled: true
+  # Used only when postgresql.enabled is false. The URL may name any database that Fushinban
+  # supports, such as mysql:// or mongodb://. Set port below to its port, for the network policy.
+  # Prefer externalSecretRef in production so credentials never appear in plaintext manifests.
+  externalSecretRef:
+    name: ""
+    key: "database-url"
+  # Plaintext fallback when postgresql.enabled is false (avoid in production; prefer externalSecretRef).
+  externalUrl: ""
+  image:
+    repository: postgres
+    tag: "16-alpine"
+    pullPolicy: IfNotPresent
+  port: 5432
+  auth:
+    username: "shinken"
+    password: "change-me-postgres-password"
+    database: "shinken"
+  sslMode: "disable"
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    fsGroup: 70
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    seccompProfile:
+      type: RuntimeDefault
+    capabilities:
+      drop:
+        - ALL
+  persistence:
+    enabled: true
+    storageClass: ""
+    size: "10Gi"
+    accessModes:
+      - ReadWriteOnce
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+# Ingress exposes the Web UI (Nginx) over HTTP/HTTPS.
+# IMPORTANT: Ensure the Ingress controller overwrites client-supplied X-Forwarded-Proto headers
+# (e.g. ingress-nginx default `use-forwarded-headers: "false"`) and that security.trustedProxies
+# includes your Ingress/Web pod CIDRs so Broker emits Secure session cookies accurately.
+ingress:
+  enabled: false
+  className: "nginx"
+  annotations: {}
+  hosts:
+    - host: fushinban.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: fushinban-tls
+  #    hosts:
+  #      - fushinban.local

@@ -5,12 +5,12 @@ package rpc
 import (
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/outputcodec"
 )
 
 const (
-	// ProtocolVersion identifies the Shinken inter-daemon RPC wire protocol version.
+	// ProtocolVersion identifies the Fushinban inter-daemon RPC wire protocol version.
 	ProtocolVersion = "1"
 	// ProtocolVersionHeader carries the RPC wire protocol version on every request.
 	ProtocolVersionHeader = "X-Shinken-RPC-Version"

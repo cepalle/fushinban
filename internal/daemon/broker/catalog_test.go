@@ -6,8 +6,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/livestatus"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/livestatus"
 )
 
 func TestCatalogOutlivesTheArbiter(t *testing.T) {

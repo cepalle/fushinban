@@ -188,7 +188,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'shinken-go-migrated.cfg';
+    a.download = 'fushinban-migrated.cfg';
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -205,7 +205,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
             <h2 className="text-base font-semibold">Legacy Shinken 2.x / Nagios Auto-Converter &amp; Importer</h2>
           </div>
           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            Drop existing client <code className="font-mono">.cfg</code> files (Shinken 2.x or Nagios 3/4): Shinken-Go supports them natively and auto-converts <code className="font-mono">interval_length</code>, <code className="font-mono">criticity</code>, <code className="font-mono">bp_rule!</code>, host-template services, <code className="font-mono">duplicate_foreach</code>, legacy modules, and standard Nagios plugins into pure-Go <code className="font-mono">builtin://</code> checks.
+            Drop existing client <code className="font-mono">.cfg</code> files (Shinken 2.x or Nagios 3/4): Fushinban supports them natively and auto-converts <code className="font-mono">interval_length</code>, <code className="font-mono">criticity</code>, <code className="font-mono">bp_rule!</code>, host-template services, <code className="font-mono">duplicate_foreach</code>, legacy modules, and standard Nagios plugins into pure-Go <code className="font-mono">builtin://</code> checks.
           </p>
         </div>
 
@@ -311,7 +311,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Conversion Report &amp; Canonical Shinken-Go Output
+              Conversion Report &amp; Canonical Fushinban Output
             </span>
             {report && (
               <button

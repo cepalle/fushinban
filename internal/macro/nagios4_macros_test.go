@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/timeperiod"
+	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/timeperiod"
 )
 
 func TestNagios4MacrosDateFormatAndKeepUnknown(t *testing.T) {

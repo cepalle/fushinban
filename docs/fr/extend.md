@@ -4,7 +4,7 @@ Corrigez des résultats avec des triggers, regroupez vos contrôles, découvrez 
 
 ## Triggers
 
-Un trigger modifie un résultat avant que Shinken-Go décide de l'état. Il remplace les triggers Python de Shinken par des conditions simples, incapables d'exécuter du code.
+Un trigger modifie un résultat avant que Fushinban décide de l'état. Il remplace les triggers Python de Shinken par des conditions simples, incapables d'exécuter du code.
 
 ```cfg
 define trigger {
@@ -58,10 +58,10 @@ Un pack contient des commandes, des modèles et des services prêts pour une tec
 | `cloud-cloudflare` | Incidents, jeton, zones et pools Load Balancer |
 
 ```bash
-shinken packs list
-shinken packs info postgresql
-shinken packs install postgresql --config-dir /etc/shinken
-shinken packs uninstall postgresql --config-dir /etc/shinken
+fushinban packs list
+fushinban packs info postgresql
+fushinban packs install postgresql --config-dir /etc/fushinban
+fushinban packs uninstall postgresql --config-dir /etc/fushinban
 ```
 
 Utilisez ensuite le modèle du pack sur vos hôtes :
@@ -92,20 +92,20 @@ Un pack est un dossier avec un `pack.json`, un `commands.cfg` et un `templates.c
 
 - Commencez chaque nom d'objet par `pack-my-service-`, pour que deux packs ne se gênent jamais.
 - Donnez une valeur par défaut à chaque macro `$_HOST...$` dans le modèle d'hôte.
-- Placez le dossier dans celui que désigne `--packs-dir`, ou `SHINKEN_PACKS_DIR`. `shinken packs list --packs-dir <directory>` doit l'afficher.
+- Placez le dossier dans celui que désigne `--packs-dir`, ou `FUSHINBAN_PACKS_DIR`. `fushinban packs list --packs-dir <directory>` doit l'afficher.
 
 ## Découverte
 
-Shinken-Go analyse un réseau et propose une configuration pour ce qui répond :
+Fushinban analyse un réseau et propose une configuration pour ce qui répond :
 
 ```bash
-shinken discover --targets 10.0.0.0/24 --allowed-cidrs 10.0.0.0/8 \
-  --ports 22,80,443,5432 --config-dir /etc/shinken
+fushinban discover --targets 10.0.0.0/24 --allowed-cidrs 10.0.0.0/8 \
+  --ports 22,80,443,5432 --config-dir /etc/fushinban
 ```
 
 Les adresses privées sont refusées tant que `--allowed-cidrs` ne les cite pas.
 
-Une analyse couvre 256 adresses au plus. La page *Discovery* de la Console web fait la même chose, pour les administrateurs, sur les réseaux listés dans `SHINKEN_DISCOVERY_ALLOWED_CIDRS`.
+Une analyse couvre 256 adresses au plus. La page *Discovery* de la Console web fait la même chose, pour les administrateurs, sur les réseaux listés dans `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS`.
 
 Des règles décident quel modèle va à quelle machine :
 
@@ -163,9 +163,9 @@ define command {
 }
 ```
 
-Indiquez le serveur de messagerie dans l'environnement du `reactionner`, ou de `all-in-one` : `SHINKEN_SMTP_HOST`, `SHINKEN_SMTP_PORT`, `SHINKEN_SMTP_FROM`, `SHINKEN_SMTP_USER`, `SHINKEN_SMTP_PASSWORD`, et `SHINKEN_SMTP_TLS_MODE` (`opportunistic`, `require` ou `implicit`).
+Indiquez le serveur de messagerie dans l'environnement du `reactionner`, ou de `all-in-one` : `FUSHINBAN_SMTP_HOST`, `FUSHINBAN_SMTP_PORT`, `FUSHINBAN_SMTP_FROM`, `FUSHINBAN_SMTP_USER`, `FUSHINBAN_SMTP_PASSWORD`, et `FUSHINBAN_SMTP_TLS_MODE` (`opportunistic`, `require` ou `implicit`).
 
-Les adresses privées sont refusées par défaut. Listez vos serveurs internes dans `SHINKEN_NOTIFIER_ALLOWED_CIDRS`.
+Les adresses privées sont refusées par défaut. Listez vos serveurs internes dans `FUSHINBAN_NOTIFIER_ALLOWED_CIDRS`.
 
 ### Votre propre script de notification
 
@@ -174,7 +174,7 @@ Il suit les mêmes règles que [vos propres plugins](./checks.md#vos-propres-plu
 | Code de sortie | Sens |
 | --- | --- |
 | `0` | L'alerte est partie |
-| `75` | Il est certain que rien n'est parti : Shinken-Go réessaie plus tard |
+| `75` | Il est certain que rien n'est parti : Fushinban réessaie plus tard |
 | Tout autre code, ou un délai dépassé | L'alerte est peut-être partie. Elle est signalée comme non confirmée, et n'est pas renvoyée |
 
 ## Gestionnaires d'événements
