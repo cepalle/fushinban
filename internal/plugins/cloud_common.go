@@ -25,9 +25,9 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
-	"github.com/cepalle/shinken-go/internal/lru"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/perfdata"
+	"github.com/cepalle/nezuban/internal/lru"
+	"github.com/cepalle/nezuban/internal/netguard"
+	"github.com/cepalle/nezuban/internal/perfdata"
 )
 
 const (

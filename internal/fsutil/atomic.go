@@ -16,7 +16,7 @@ import (
 // the parent directory.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) (retErr error) {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".shinken-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".nezuban-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -78,7 +78,7 @@ func WriteFileAtomicInRoot(root *os.Root, relPath string, data []byte, perm os.F
 		if _, err := rand.Read(rnd[:]); err != nil {
 			return err
 		}
-		tmpName := ".shinken-" + hex.EncodeToString(rnd[:]) + ".tmp"
+		tmpName := ".nezuban-" + hex.EncodeToString(rnd[:]) + ".tmp"
 		if osDir == "." || osDir == "" {
 			tmpRel = tmpName
 		} else {

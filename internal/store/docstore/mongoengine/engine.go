@@ -20,12 +20,12 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/docstore"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/store/docstore"
 )
 
 const (
-	prefix          = "shinken_"
+	prefix          = "shinken_" // kept since the project changed its name, as is defaultDatabase
 	lockCollection  = prefix + "locks"
 	defaultDatabase = "shinken"
 	keysPerQuery    = 1000
@@ -114,7 +114,7 @@ func (e *Engine) Prepare(ctx context.Context, tables []docstore.Table) error {
 		return wrap(err)
 	}
 	if hello.SetName == "" && hello.Message != "isdbgrid" {
-		return errors.New("MongoDB must be a replica set, even with a single server, because Shinken needs transactions: " +
+		return errors.New("MongoDB must be a replica set, even with a single server, because Nezuban needs transactions: " +
 			"start mongod with --replSet and run rs.initiate() once")
 	}
 	existing, err := e.db.ListCollectionNames(ctx, bson.D{})

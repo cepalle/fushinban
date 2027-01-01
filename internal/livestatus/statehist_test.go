@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/store/memory"
 )
 
 func TestStateHistStartsWithTheStateOfThen(t *testing.T) {

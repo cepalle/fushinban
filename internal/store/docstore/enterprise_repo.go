@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 // ListSavedViews implements store.SavedViewStore.

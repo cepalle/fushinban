@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/redact"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/redact"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 // validTableColumns enumerates the exact schema of every supported Livestatus table.

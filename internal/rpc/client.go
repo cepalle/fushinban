@@ -21,9 +21,9 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/memlimit"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/memlimit"
+	"github.com/cepalle/nezuban/internal/outputcodec"
 )
 
 // HTTPError represents a non-2xx HTTP response returned by an RPC peer.
@@ -131,7 +131,7 @@ type ClientOptions struct {
 	DisableOutputSidecar bool
 }
 
-// Client sends authenticated JSON requests between Shinken daemons.
+// Client sends authenticated JSON requests between Nezuban daemons.
 type Client struct {
 	mu                   sync.RWMutex
 	token                string

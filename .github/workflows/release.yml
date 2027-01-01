@@ -46,13 +46,13 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: shinken
-          POSTGRES_PASSWORD: shinken
-          POSTGRES_DB: shinken
+          POSTGRES_USER: nezuban
+          POSTGRES_PASSWORD: nezuban
+          POSTGRES_DB: nezuban
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U shinken -d shinken"
+          --health-cmd="pg_isready -U nezuban -d nezuban"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
@@ -93,17 +93,17 @@ jobs:
 
       - name: Validate configs & packs
         run: |
-          go run ./cmd/shinken check-config --config-dir ./configs/demo
-          go run ./cmd/shinken check-config --config-dir ./configs/cluster
-          go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-shinken
-          go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-nagios
-          go run ./cmd/shinken packs list
+          go run ./cmd/nezuban check-config --config-dir ./configs/demo
+          go run ./cmd/nezuban check-config --config-dir ./configs/cluster
+          go run ./cmd/nezuban check-config --config-dir ./internal/config/testdata/legacy-shinken
+          go run ./cmd/nezuban check-config --config-dir ./internal/config/testdata/legacy-nagios
+          go run ./cmd/nezuban packs list
 
       - name: Run Go race tests (including serialized PG16 integration)
         shell: bash
         run: |
           go test -race -count=1 ./...
-          SHINKEN_TEST_DATABASE_URL="postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable" \
+          NEZUBAN_TEST_DATABASE_URL="postgres://nezuban:nezuban@127.0.0.1:5432/nezuban?sslmode=disable" \
             go test -race -count=1 -p=1 ./internal/store/postgres/... ./internal/daemon/cluster/...
 
       - name: Fuzz smoke pass (all packages with Fuzz* targets)
@@ -234,8 +234,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          helm lint --strict deploy/helm/shinken-go
-          helm template shinken-rel deploy/helm/shinken-go \
+          helm lint --strict deploy/helm/nezuban
+          helm template nezuban-rel deploy/helm/nezuban \
             --set security.strictSecrets=true \
             --set security.rpcToken=release-verify-rpc-token-0123456789abcdef \
             --set security.jwtSecret=release-verify-jwt-secret-0123456789abcdef \
@@ -244,15 +244,15 @@ jobs:
             --set ingress.enabled=true \
             --set oidc.enabled=true \
             --set oidc.issuerURL=https://idp.example.com \
-            --set oidc.clientID=shinken-web \
+            --set oidc.clientID=nezuban-web \
             --set oidc.clientSecret=release-verify-oidc-secret \
-            --set oidc.redirectURL=https://shinken.example.com/api/v1/auth/oidc/callback \
+            --set oidc.redirectURL=https://nezuban.example.com/api/v1/auth/oidc/callback \
             --set rpcTLS.enabled=true \
             --set networkPolicy.enabled=true \
             --set receiver.nsca.enabled=true \
             --set receiver.nsca.password=release-verify-nsca-pass \
             --set receiver.nsca.tls.enabled=true \
-            --set receiver.nsca.tls.secretName=shinken-nsca-tls > /tmp/release-rendered.yaml
+            --set receiver.nsca.tls.secretName=nezuban-nsca-tls > /tmp/release-rendered.yaml
           kubeconform -strict -summary /tmp/release-rendered.yaml
 
   version:
@@ -409,11 +409,11 @@ jobs:
           - component: backend
             dockerfile: Dockerfile
             image_suffix: ''
-            title: shinken-go
+            title: nezuban
           - component: web
             dockerfile: Dockerfile.web
             image_suffix: '-web'
-            title: shinken-go-web
+            title: nezuban-web
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -662,7 +662,7 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Build 6 static shinken binaries
+      - name: Build 6 static nezuban binaries
         env:
           TAG: ${{ needs.version.outputs.tag }}
         shell: bash
@@ -683,16 +683,16 @@ jobs:
             if [[ "${goos}" == "windows" ]]; then
               ext=".exe"
             fi
-            out="dist/shinken-${TAG}-${goos}-${goarch}${ext}"
+            out="dist/nezuban-${TAG}-${goos}-${goarch}${ext}"
             echo "==> Building ${out}"
             CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
               go build -trimpath \
               -ldflags="-s -w -X main.version=${TAG}" \
-              -o "${out}" ./cmd/shinken
+              -o "${out}" ./cmd/nezuban
           done
 
           # Smoke-test native linux/amd64 binary version injection
-          "./dist/shinken-${TAG}-linux-amd64" version | grep -F "shinken-go ${TAG}"
+          "./dist/nezuban-${TAG}-linux-amd64" version | grep -F "nezuban ${TAG}"
 
       - name: Build & package compiled Web UI bundle
         env:
@@ -701,8 +701,8 @@ jobs:
         run: |
           set -euo pipefail
           (cd web && npm ci && VITE_APP_VERSION="${TAG}" npm run build)
-          tar -czf "dist/shinken-web-${TAG}.tar.gz" -C web dist nginx.conf nginx-security-headers.conf
-          tar_contents="$(tar -tzf "dist/shinken-web-${TAG}.tar.gz")"
+          tar -czf "dist/nezuban-web-${TAG}.tar.gz" -C web dist nginx.conf nginx-security-headers.conf
+          tar_contents="$(tar -tzf "dist/nezuban-web-${TAG}.tar.gz")"
           echo "${tar_contents}" | grep -qx 'dist/index.html'
           echo "${tar_contents}" | grep -qx 'nginx.conf'
           echo "${tar_contents}" | grep -qx 'nginx-security-headers.conf'
@@ -711,7 +711,7 @@ jobs:
       - name: Upload CLI binaries & web bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: shinken-cli-binaries-${{ needs.version.outputs.tag }}
+          name: nezuban-cli-binaries-${{ needs.version.outputs.tag }}
           path: dist/
 
   helm-and-release:
@@ -748,7 +748,7 @@ jobs:
       - name: Download cross-platform CLI binaries & web bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: shinken-cli-binaries-${{ needs.version.outputs.tag }}
+          name: nezuban-cli-binaries-${{ needs.version.outputs.tag }}
           path: dist
 
       # The verify job already linted and rendered this chart, at the same commit.
@@ -759,11 +759,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          helm package deploy/helm/shinken-go \
+          helm package deploy/helm/nezuban \
             --version "${CHART_VERSION}" \
             --app-version "${CHART_VERSION}" \
             --destination dist
-          (cd dist && LC_ALL=C sha256sum shinken-* | sort -k2 > SHA256SUMS.txt)
+          (cd dist && LC_ALL=C sha256sum nezuban-* | sort -k2 > SHA256SUMS.txt)
           cosign sign-blob --yes --bundle dist/SHA256SUMS.txt.bundle dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
           ls -la dist
@@ -778,15 +778,15 @@ jobs:
         run: |
           set -euo pipefail
           echo "${GH_TOKEN}" | helm registry login ghcr.io -u "${GH_ACTOR}" --password-stdin
-          push_out="$(helm push "dist/shinken-go-${CHART_VERSION}.tgz" "oci://ghcr.io/${REPO_LOWER}/charts" 2>&1 | tee /dev/stderr)"
+          push_out="$(helm push "dist/nezuban-${CHART_VERSION}.tgz" "oci://ghcr.io/${REPO_LOWER}/charts" 2>&1 | tee /dev/stderr)"
           chart_digest="$(echo "${push_out}" | awk '/^Digest:/ {print $2}' | tr -d '\r')"
           test -n "${chart_digest}"
-          cosign sign --yes "ghcr.io/${REPO_LOWER}/charts/shinken-go@${chart_digest}"
+          cosign sign --yes "ghcr.io/${REPO_LOWER}/charts/nezuban@${chart_digest}"
 
       - name: Upload release bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: shinken-go-release-bundle-${{ needs.version.outputs.tag }}
+          name: nezuban-release-bundle-${{ needs.version.outputs.tag }}
           path: dist/
 
       - name: Create & push SemVer git tag when needed
@@ -828,12 +828,12 @@ jobs:
           set -euo pipefail
           beta_banner=""
           if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            beta_banner=$'> **Pre-release (Beta):** Shinken-Go is under active development. Features, APIs, and database schemas may still change before `v1.0.0`. Docker `:latest` is not updated for beta builds.\n\n'
+            beta_banner=$'> **Pre-release (Beta):** Nezuban is under active development. Features, APIs, and database schemas may still change before `v1.0.0`. Docker `:latest` is not updated for beta builds.\n\n'
           fi
           cat > release-notes.md <<EOF
-          ## Shinken-Go ${TAG}
+          ## Nezuban ${TAG}
 
-          ${beta_banner}**Drop-in compatible with Nagios 3/4 and Shinken 2.x** (\`.cfg\` syntax, templates, timeperiod exceptions, macros, plugin range thresholds, 57 classic \`nagios.cmd\` commands, Livestatus LQL, NSCA v3, plus \`shinken migrate-config\` & \`shinken import-legacy-data\`).
+          ${beta_banner}**Drop-in compatible with Nagios 3/4 and Shinken 2.x** (\`.cfg\` syntax, templates, timeperiod exceptions, macros, plugin range thresholds, 57 classic \`nagios.cmd\` commands, Livestatus LQL, NSCA v3, plus \`nezuban migrate-config\` & \`nezuban import-legacy-data\`).
 
           ### Multi-Arch Container Images (\`linux/amd64\`, \`linux/arm64\`)
           Both architectures are Trivy-scanned (blocking \`HIGH,CRITICAL\`) before push, published with SLSA provenance + SPDX SBOM attestations, and Cosign-signed (keyless):
@@ -842,12 +842,12 @@ jobs:
           docker pull ghcr.io/${REPO_LOWER}-web:${CHART_VERSION}
           \`\`\`
 
-          ### Standalone \`shinken\` CLI Binaries & Compiled Web UI
+          ### Standalone \`nezuban\` CLI Binaries & Compiled Web UI
           Pre-built static binaries are attached below for:
           - \`linux/amd64\`, \`linux/arm64\`
           - \`windows/amd64\`, \`windows/arm64\`
           - \`darwin/amd64\`, \`darwin/arm64\`
-          - Compiled frontend bundle: \`shinken-web-${TAG}.tar.gz\` (\`dist/\`, \`nginx.conf\` template, and \`nginx-security-headers.conf\`; install \`nginx-security-headers.conf\` to \`/etc/nginx/security-headers.conf\` and render \`\${API_UPSTREAM}\` in \`nginx.conf\` with \`envsubst '\${API_UPSTREAM}'\` before starting Nginx)
+          - Compiled frontend bundle: \`nezuban-web-${TAG}.tar.gz\` (\`dist/\`, \`nginx.conf\` template, and \`nginx-security-headers.conf\`; install \`nginx-security-headers.conf\` to \`/etc/nginx/security-headers.conf\` and render \`\${API_UPSTREAM}\` in \`nginx.conf\` with \`envsubst '\${API_UPSTREAM}'\` before starting Nginx)
 
           Verify checksums and keyless Cosign signature:
           \`\`\`bash
@@ -860,18 +860,18 @@ jobs:
           \`\`\`
 
           ### Kubernetes Helm Chart (OCI & Archive)
-          Install directly from GHCR OCI (Cosign-signed) or the attached \`shinken-go-${CHART_VERSION}.tgz\`:
+          Install directly from GHCR OCI (Cosign-signed) or the attached \`nezuban-${CHART_VERSION}.tgz\`:
           \`\`\`bash
-          helm upgrade --install shinken-go oci://ghcr.io/${REPO_LOWER}/charts/shinken-go \\
+          helm upgrade --install nezuban oci://ghcr.io/${REPO_LOWER}/charts/nezuban \\
             --version ${CHART_VERSION} \\
             --namespace monitoring --create-namespace
           \`\`\`
           EOF
 
           assets=(
-            "dist/shinken-go-${CHART_VERSION}.tgz"
-            dist/shinken-${TAG}-*
-            "dist/shinken-web-${TAG}.tar.gz"
+            "dist/nezuban-${CHART_VERSION}.tgz"
+            dist/nezuban-${TAG}-*
+            "dist/nezuban-web-${TAG}.tar.gz"
             dist/SHA256SUMS.txt
             dist/SHA256SUMS.txt.bundle
           )
@@ -885,13 +885,13 @@ jobs:
           else
             if [[ "${IS_PRERELEASE}" == "true" ]]; then
               gh release create "${TAG}" "${assets[@]}" \
-                --title "Shinken-Go ${TAG}" \
+                --title "Nezuban ${TAG}" \
                 --notes-file release-notes.md \
                 --generate-notes \
                 --prerelease
             else
               gh release create "${TAG}" "${assets[@]}" \
-                --title "Shinken-Go ${TAG}" \
+                --title "Nezuban ${TAG}" \
                 --notes-file release-notes.md \
                 --generate-notes
             fi

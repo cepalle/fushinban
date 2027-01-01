@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/nezuban/internal/rpc"
 )
 
 const (

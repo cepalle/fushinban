@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/sla"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/timeperiod"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/sla"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/timeperiod"
 )
 
 const (

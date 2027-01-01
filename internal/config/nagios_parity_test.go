@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/bprule"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func TestLegacyNagiosFixture_FullParityLoad(t *testing.T) {

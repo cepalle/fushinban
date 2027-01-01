@@ -19,7 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/textenc"
+	"github.com/cepalle/nezuban/internal/textenc"
 )
 
 var nrpeBufPool = sync.Pool{

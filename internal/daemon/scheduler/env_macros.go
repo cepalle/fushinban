@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/macro"
 )
 
 // commandSubject is the object a command is about, with the macro modulations in force applied

@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/nezuban/internal/config"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/macro"
 )
 
 func TestLegacyNagios_NagiosCfgEntrypoint(t *testing.T) {

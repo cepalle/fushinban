@@ -28,11 +28,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
-	"github.com/cepalle/shinken-go/internal/store/postgres"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/store/memory"
+	"github.com/cepalle/nezuban/internal/store/postgres"
 )
 
 func openIsolatedClusterPostgres(t *testing.T, baseDSN string) (*postgres.Store, func()) {
@@ -41,7 +41,7 @@ func openIsolatedClusterPostgres(t *testing.T, baseDSN string) (*postgres.Store,
 	if _, err := rand.Read(suffix[:]); err != nil {
 		t.Fatalf("rand.Read: %v", err)
 	}
-	schema := fmt.Sprintf("shinken_cluster_test_%d_%s", time.Now().UnixNano(), hex.EncodeToString(suffix[:]))
+	schema := fmt.Sprintf("nezuban_cluster_test_%d_%s", time.Now().UnixNano(), hex.EncodeToString(suffix[:]))
 	ident := pgx.Identifier{schema}.Sanitize()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -174,7 +174,7 @@ define service {
 	}
 
 	var st store.Store = newMemoryStore(t)
-	if dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL"); dsn != "" {
+	if dsn := os.Getenv("NEZUBAN_TEST_DATABASE_URL"); dsn != "" {
 		pg, cleanupPG := openIsolatedClusterPostgres(t, dsn)
 		defer cleanupPG()
 		st = pg
@@ -309,7 +309,7 @@ func checkNoLeakedGoroutine(t *testing.T) {
 	if err := pprof.Lookup("goroutineleak").WriteTo(&report, 1); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(report.String(), "cepalle/shinken-go") {
+	if strings.Contains(report.String(), "cepalle/nezuban") {
 		t.Errorf("goroutines leaked after shutdown:\n%s", report.String())
 	}
 }

@@ -6,10 +6,10 @@ import (
 	"context"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/extcmd"
-	"github.com/cepalle/shinken-go/internal/livestatus"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/catalog"
+	"github.com/cepalle/nezuban/internal/extcmd"
+	"github.com/cepalle/nezuban/internal/livestatus"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 var (

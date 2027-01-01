@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/macro"
 )
 
 // Templates of Nagios for the lines of performance data files.

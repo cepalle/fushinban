@@ -11,7 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/cepalle/shinken-go/internal/cryptobox"
+	"github.com/cepalle/nezuban/internal/cryptobox"
 )
 
 // encryptedColumn is a column that holds encrypted values. Every column that the store encrypts has
@@ -25,7 +25,7 @@ type encryptedColumn struct {
 	// context are the columns that aad needs, apart from the key. aad is what the value is bound to.
 	context []string
 	aad     func(key string, context []string) string
-	// outputs tells that encryption is an option of its own: see SHINKEN_DB_ENCRYPT_OUTPUTS.
+	// outputs tells that encryption is an option of its own: see NEZUBAN_DB_ENCRYPT_OUTPUTS.
 	outputs bool
 	log     bool // grows with time
 }
@@ -69,7 +69,7 @@ func (c encryptedColumn) isEncrypted() string {
 }
 
 // verifyEncryptionConfigured refuses to open a PostgreSQL database that already
-// contains encrypted values when SHINKEN_DB_ENCRYPTION_KEY is missing.
+// contains encrypted values when NEZUBAN_DB_ENCRYPTION_KEY is missing.
 func (s *Store) verifyEncryptionConfigured(ctx context.Context) error {
 	if s.crypto.Enabled() {
 		return nil

@@ -25,7 +25,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/clock"
+	"github.com/cepalle/nezuban/internal/clock"
 )
 
 func generateTestCertPair(t *testing.T) (serverTLS, clientTLS *tls.Config) {

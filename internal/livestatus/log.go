@@ -10,9 +10,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/nagfmt"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/nagfmt"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 // Classes of the `log` table, as MK Livestatus numbers them.

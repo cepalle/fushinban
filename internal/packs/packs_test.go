@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/config"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func TestListAndGet(t *testing.T) {
@@ -732,13 +732,13 @@ define command {
 		t.Fatalf("pack file must not be written on collision: statErr=%v", statErr)
 	}
 
-	// 2. .shinken/ backup metadata directory must be ignored during collision check.
+	// 2. .nezuban/ backup metadata directory must be ignored during collision check.
 	cfgDir2 := t.TempDir()
-	shinkenBackup := filepath.Join(cfgDir2, ".shinken", "backup")
-	if err := os.MkdirAll(shinkenBackup, 0o750); err != nil {
+	nezubanBackup := filepath.Join(cfgDir2, ".nezuban", "backup")
+	if err := os.MkdirAll(nezubanBackup, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(shinkenBackup, "commands.cfg"), []byte(`
+	if err := os.WriteFile(filepath.Join(nezubanBackup, "commands.cfg"), []byte(`
 define command {
 	command_name pack_mypack_cmd
 	command_line builtin://check_dummy 0 Backup
@@ -747,7 +747,7 @@ define command {
 		t.Fatal(err)
 	}
 	if _, err := reg.Install("my-pack", filepath.Join(cfgDir2, "packs")); err != nil {
-		t.Fatalf("expected .shinken/ dir ignored during collision check, got %v", err)
+		t.Fatalf("expected .nezuban/ dir ignored during collision check, got %v", err)
 	}
 
 	// 3. shinken.cfg present WITHOUT cfg_dir=packs must fail clearly with ErrInvalidConfig and write nothing.
@@ -763,14 +763,14 @@ define command {
 	}
 
 	// 4. shinken.cfg WITH cfg_dir=packs succeeds; also supports ./packs and nested cfg_file includes.
-	for name, shinkenCfg := range map[string]string{
+	for name, nezubanCfg := range map[string]string{
 		"direct":   "cfg_file=hosts.cfg\ncfg_dir=packs\n",
 		"dot-path": "cfg_dir=./packs/ ; trailing comment\n",
 		"nested":   "cfg_file=includes.cfg\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "shinken.cfg"), []byte(shinkenCfg), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, "shinken.cfg"), []byte(nezubanCfg), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if name == "nested" {

@@ -6,15 +6,15 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/store/docstore"
-	"github.com/cepalle/shinken-go/internal/store/docstore/enginetest"
-	"github.com/cepalle/shinken-go/internal/store/docstore/sqlengine"
+	"github.com/cepalle/nezuban/internal/store/docstore"
+	"github.com/cepalle/nezuban/internal/store/docstore/enginetest"
+	"github.com/cepalle/nezuban/internal/store/docstore/sqlengine"
 )
 
 func TestSQLite(t *testing.T) {
 	enginetest.Run(t, func(t *testing.T) func() docstore.Engine {
 		t.Helper()
-		path := filepath.Join(t.TempDir(), "shinken.db")
+		path := filepath.Join(t.TempDir(), "nezuban.db")
 		return func() docstore.Engine {
 			eng, err := sqlengine.OpenSQLite("sqlite:" + path)
 			if err != nil {

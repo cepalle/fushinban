@@ -16,10 +16,10 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/cepalle/shinken-go/internal/memlimit"
-	"github.com/cepalle/shinken-go/internal/plugins"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/snmptrap"
+	"github.com/cepalle/nezuban/internal/memlimit"
+	"github.com/cepalle/nezuban/internal/plugins"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/snmptrap"
 )
 
 const (

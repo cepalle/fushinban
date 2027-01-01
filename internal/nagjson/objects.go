@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/catalog"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 const defaultIntervalLength = 60 // seconds, as in Nagios

@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/nezuban/internal/catalog"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/graph"
+	"github.com/cepalle/nezuban/internal/store/memory"
 )
 
 func TestSSEHub_InitialSyncAndOversizedEventCompaction(t *testing.T) {

@@ -1,0 +1,213 @@
+{{- $fullname := include "nezuban.fullname" . -}}
+{{- $labels := include "nezuban.labels" . -}}
+{{- $secretChecksum := include "nezuban.secretChecksum" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-receiver
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "receiver") | nindent 4 }}
+spec:
+  type: {{ .Values.receiver.service.type }}
+  ports:
+    - name: rpc
+      port: {{ .Values.receiver.port }}
+      targetPort: rpc
+      protocol: TCP
+    {{- if .Values.receiver.nsca.enabled }}
+    - name: nsca
+      port: {{ .Values.receiver.nsca.port }}
+      targetPort: nsca
+      protocol: TCP
+    {{- end }}
+    {{- if .Values.receiver.snmpTraps.enabled }}
+    - name: snmp-trap
+      port: 162
+      targetPort: snmp-trap
+      protocol: UDP
+    {{- end }}
+  selector:
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "receiver") | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-receiver-headless
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "receiver") | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: rpc
+      port: {{ .Values.receiver.port }}
+      targetPort: rpc
+      protocol: TCP
+  selector:
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "receiver") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}-receiver
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "receiver") | nindent 4 }}
+spec:
+  serviceName: {{ $fullname }}-receiver-headless
+  podManagementPolicy: Parallel
+  replicas: {{ .Values.receiver.replicas }}
+  selector:
+    matchLabels:
+      {{- include "nezuban.selectorLabels" (dict "root" . "component" "receiver") | nindent 6 }}
+  template:
+    metadata:
+      {{- if $secretChecksum }}
+      annotations:
+        checksum/secret: {{ $secretChecksum }}
+      {{- end }}
+      labels:
+        {{- $labels | nindent 8 }}
+        {{- include "nezuban.selectorLabels" (dict "root" . "component" "receiver") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- include "nezuban.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/component" "matchValue" "receiver") | nindent 6 }}
+      containers:
+        - name: receiver
+          image: {{ include "nezuban.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          args:
+            - receiver
+            - --name
+            - $(POD_NAME)
+            - --realm
+            - {{ .Values.receiver.realm | quote }}
+            - --listen
+            - {{ printf ":%v" .Values.receiver.port | quote }}
+            - --advertise
+            - {{ printf "$(POD_NAME).%s-receiver-headless" $fullname | quote }}
+            - --port
+            - {{ .Values.receiver.port | quote }}
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.receiver.port }}
+              protocol: TCP
+            {{- if .Values.receiver.nsca.enabled }}
+            - name: nsca
+              containerPort: {{ .Values.receiver.nsca.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.receiver.snmpTraps.enabled }}
+            - name: snmp-trap
+              containerPort: {{ .Values.receiver.snmpTraps.port }}
+              protocol: UDP
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- if .Values.receiver.nsca.enabled }}
+            - name: NEZUBAN_NSCA_ADDR
+              value: {{ printf ":%v" .Values.receiver.nsca.port | quote }}
+            - name: NEZUBAN_NSCA_ENCRYPTION
+              value: {{ .Values.receiver.nsca.encryption | quote }}
+            - name: NEZUBAN_NSCA_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "nezuban.secretName" . }}
+                  key: nsca-password
+            {{- if .Values.receiver.nsca.allowedCIDRs }}
+            - name: NEZUBAN_NSCA_ALLOWED_CIDRS
+              value: {{ .Values.receiver.nsca.allowedCIDRs | quote }}
+            {{- end }}
+            {{- if .Values.receiver.nsca.allowInsecure }}
+            - name: NEZUBAN_ALLOW_INSECURE_NSCA
+              value: "true"
+            {{- end }}
+            {{- if and .Values.receiver.nsca.tls.enabled .Values.receiver.nsca.tls.secretName }}
+            - name: NEZUBAN_NSCA_TLS_CERT
+              value: {{ printf "%s/%s" .Values.receiver.nsca.tls.mountPath .Values.receiver.nsca.tls.certFile | quote }}
+            - name: NEZUBAN_NSCA_TLS_KEY
+              value: {{ printf "%s/%s" .Values.receiver.nsca.tls.mountPath .Values.receiver.nsca.tls.keyFile | quote }}
+            {{- if .Values.receiver.nsca.tls.caFile }}
+            - name: NEZUBAN_NSCA_TLS_CA
+              value: {{ printf "%s/%s" .Values.receiver.nsca.tls.mountPath .Values.receiver.nsca.tls.caFile | quote }}
+            {{- end }}
+            {{- end }}
+            {{- else }}
+            - name: NEZUBAN_NSCA_ADDR
+              value: ""
+            {{- end }}
+            {{- if .Values.receiver.snmpTraps.enabled }}
+            {{- if and (not .Values.receiver.snmpTraps.secretName) (not .Values.receiver.snmpTraps.usersSecretName) -}}
+            {{- fail "receiver.snmpTraps requires either secretName (v1/v2c community) or usersSecretName (SNMPv3 createUser file)" -}}
+            {{- end }}
+            - name: NEZUBAN_SNMP_TRAP_ADDR
+              value: {{ printf ":%v" .Values.receiver.snmpTraps.port | quote }}
+            {{- if .Values.receiver.snmpTraps.secretName }}
+            - name: NEZUBAN_SNMP_TRAP_COMMUNITY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.receiver.snmpTraps.secretName | quote }}
+                  key: community
+            {{- end }}
+            {{- if .Values.receiver.snmpTraps.usersSecretName }}
+            - name: NEZUBAN_SNMP_TRAP_USERS_FILE
+              value: {{ printf "/etc/nezuban/snmp-users/%s" (.Values.receiver.snmpTraps.usersKey | default "snmptrapd.conf") | quote }}
+            {{- end }}
+            {{- if .Values.receiver.snmpTraps.allowedCIDRs }}
+            - name: NEZUBAN_SNMP_TRAP_ALLOWED_CIDRS
+              value: {{ .Values.receiver.snmpTraps.allowedCIDRs | quote }}
+            {{- end }}
+            {{- end }}
+            {{- include "nezuban.rpcEnv" . | nindent 12 }}
+            {{- include "nezuban.runtimeEnv" . | nindent 12 }}
+            {{- with .Values.receiver.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- include "nezuban.preStopLifecycle" . | nindent 10 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if and .Values.receiver.nsca.enabled .Values.receiver.nsca.tls.enabled .Values.receiver.nsca.tls.secretName }}
+            - name: nsca-tls
+              mountPath: {{ .Values.receiver.nsca.tls.mountPath | quote }}
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.receiver.snmpTraps.enabled .Values.receiver.snmpTraps.usersSecretName }}
+            - name: snmp-users
+              mountPath: /etc/nezuban/snmp-users
+              readOnly: true
+            {{- end }}
+            {{- include "nezuban.rpcTLSVolumeMount" . | nindent 12 }}
+          {{- include "nezuban.rpcProbes" . | nindent 10 }}
+          resources:
+            {{- toYaml .Values.receiver.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if and .Values.receiver.nsca.enabled .Values.receiver.nsca.tls.enabled .Values.receiver.nsca.tls.secretName }}
+        - name: nsca-tls
+          secret:
+            secretName: {{ .Values.receiver.nsca.tls.secretName | quote }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if and .Values.receiver.snmpTraps.enabled .Values.receiver.snmpTraps.usersSecretName }}
+        - name: snmp-users
+          secret:
+            secretName: {{ .Values.receiver.snmpTraps.usersSecretName | quote }}
+            defaultMode: 0400
+        {{- end }}
+        {{- include "nezuban.rpcTLSVolume" . | nindent 8 }}

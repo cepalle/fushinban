@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/nagcgi"
+	"github.com/cepalle/nezuban/internal/catalog"
+	"github.com/cepalle/nezuban/internal/nagcgi"
 )
 
 const (

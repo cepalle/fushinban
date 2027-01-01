@@ -5,8 +5,8 @@ package arbiter
 import (
 	"slices"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/config"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // maxLoggedDispatchWarnings limits what one configuration writes in the logs. The validation

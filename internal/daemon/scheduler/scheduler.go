@@ -14,16 +14,16 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/macro"
-	"github.com/cepalle/shinken-go/internal/memlimit"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/timeperiod"
-	"github.com/cepalle/shinken-go/internal/trigger"
+	"github.com/cepalle/nezuban/internal/clock"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/graph"
+	"github.com/cepalle/nezuban/internal/macro"
+	"github.com/cepalle/nezuban/internal/memlimit"
+	"github.com/cepalle/nezuban/internal/outputcodec"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/timeperiod"
+	"github.com/cepalle/nezuban/internal/trigger"
 )
 
 const (
@@ -213,7 +213,7 @@ type outputStore struct {
 	dictSyncCh       chan struct{}
 }
 
-// Daemon implements the Shinken Scheduler role by composing cohesive sub-components:
+// Daemon implements the Nezuban Scheduler role by composing cohesive sub-components:
 // configCatalog, checkEngine, alertCoord, outputStore, and brokLog.
 //
 // Lock acquisition order (strictly top-down across the package):

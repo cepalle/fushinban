@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/config"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 // observingHAStore wraps haMemoryStore to observe/block lease renewals and canonical DB RPCs.
@@ -695,8 +695,8 @@ define host {
 	if _, err := os.Stat(filepath.Join(dir2, "extra", "primary.cfg")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected standby spare NOT to pull canonical files onto disk at startup, stat err=%v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir2, StateDirName)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected standby spare NOT to create .shinken state dir at startup, stat err=%v", err)
+	if _, err := os.Stat(filepath.Join(dir2, ".nezuban")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected standby spare NOT to create .nezuban state dir at startup, stat err=%v", err)
 	}
 	if arb2.Topology().Counts["hosts"] != 1 {
 		t.Fatalf("expected standby spare to serve local 1 host before takeover, got %d", arb2.Topology().Counts["hosts"])
@@ -789,11 +789,11 @@ func TestArbiter_SkipsShinkenStateDirInMemoryValidationAndNonBlockingFileMu(t *t
 	dir := writeMinimalCfgDir(t)
 	ctx := context.Background()
 
-	// Create a .cfg file inside .shinken state dir to verify listConfigFilesLocked skips it.
-	if err := os.MkdirAll(filepath.Join(dir, StateDirName, "backup"), 0o750); err != nil {
+	// Create a .cfg file inside .nezuban state dir to verify listConfigFilesLocked skips it.
+	if err := os.MkdirAll(filepath.Join(dir, ".nezuban", "backup"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, StateDirName, "internal.cfg"), []byte("# internal state\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".nezuban", "internal.cfg"), []byte("# internal state\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -809,24 +809,24 @@ func TestArbiter_SkipsShinkenStateDirInMemoryValidationAndNonBlockingFileMu(t *t
 	}
 	arb.Reconcile(ctx)
 
-	// 1. ListConfigFiles must skip .shinken/*.cfg; Get/Save/Delete must reject .shinken paths.
+	// 1. ListConfigFiles must skip .nezuban/*.cfg; Get/Save/Delete must reject .nezuban paths.
 	listed, err := arb.ListConfigFiles()
 	if err != nil {
 		t.Fatalf("ListConfigFiles: %v", err)
 	}
 	for _, f := range listed {
-		if strings.Contains(f.Path, StateDirName) {
-			t.Fatalf("expected .shinken to be skipped by ListConfigFiles, found %+v", f)
+		if strings.Contains(f.Path, ".nezuban") {
+			t.Fatalf("expected .nezuban to be skipped by ListConfigFiles, found %+v", f)
 		}
 	}
-	if _, err := arb.GetConfigFile(StateDirName + "/internal.cfg"); !errors.Is(err, errInvalidConfigPath) {
-		t.Fatalf("expected GetConfigFile(.shinken/...) rejected with errInvalidConfigPath, got %v", err)
+	if _, err := arb.GetConfigFile(".nezuban" + "/internal.cfg"); !errors.Is(err, errInvalidConfigPath) {
+		t.Fatalf("expected GetConfigFile(.nezuban/...) rejected with errInvalidConfigPath, got %v", err)
 	}
-	if _, err := arb.SaveConfigFile(ctx, rpc.SaveConfigFileRequest{Path: StateDirName + "/x.cfg", Content: "# no\n"}); !errors.Is(err, errInvalidConfigPath) {
-		t.Fatalf("expected SaveConfigFile(.shinken/...) rejected with errInvalidConfigPath, got %v", err)
+	if _, err := arb.SaveConfigFile(ctx, rpc.SaveConfigFileRequest{Path: ".nezuban" + "/x.cfg", Content: "# no\n"}); !errors.Is(err, errInvalidConfigPath) {
+		t.Fatalf("expected SaveConfigFile(.nezuban/...) rejected with errInvalidConfigPath, got %v", err)
 	}
-	if _, err := arb.DeleteConfigFile(ctx, StateDirName+"/internal.cfg"); !errors.Is(err, errInvalidConfigPath) {
-		t.Fatalf("expected DeleteConfigFile(.shinken/...) rejected with errInvalidConfigPath, got %v", err)
+	if _, err := arb.DeleteConfigFile(ctx, ".nezuban"+"/internal.cfg"); !errors.Is(err, errInvalidConfigPath) {
+		t.Fatalf("expected DeleteConfigFile(.nezuban/...) rejected with errInvalidConfigPath, got %v", err)
 	}
 
 	// 2. Verify in-memory validation via config.ParseFiles + promotion of already-compiled config

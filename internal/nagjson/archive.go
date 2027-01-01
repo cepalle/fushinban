@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/sla"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/sla"
 )
 
 // The codes of archivejson.cgi, which are not those of statusjson.cgi.

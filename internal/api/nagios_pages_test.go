@@ -19,9 +19,9 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 func getPage(t *testing.T, srv *Server, token, request string) *httptest.ResponseRecorder {
@@ -166,7 +166,7 @@ func TestNagiosImages(t *testing.T) {
 			t.Errorf("%s: %d %s", request, rec.Code, rec.Header().Get("Content-Type"))
 			continue
 		}
-		if dir := os.Getenv("SHINKEN_TEST_IMAGES"); dir != "" { // to look at them
+		if dir := os.Getenv("NEZUBAN_TEST_IMAGES"); dir != "" { // to look at them
 			name := strings.NewReplacer("?", "_", "&", "_", "=", "-").Replace(request)
 			if err := os.WriteFile(filepath.Join(dir, name+".png"), rec.Body.Bytes(), 0o600); err != nil {
 				t.Fatal(err)

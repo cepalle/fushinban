@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // CompiledTrigger holds a pre-parsed Condition AST (including compiled regexes)

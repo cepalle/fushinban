@@ -240,7 +240,7 @@ describe('LiveStreamStore effect interpreter', () => {
       user: null,
     });
     const unauthHandler = vi.fn();
-    window.addEventListener('shinken:unauthorized', unauthHandler);
+    window.addEventListener('nezuban:unauthorized', unauthHandler);
 
     try {
       liveStreamStore.start(qc);
@@ -258,7 +258,7 @@ describe('LiveStreamStore effect interpreter', () => {
       expect(liveStreamStore.getStatus()).toBe('unauthorized');
       expect(unauthHandler).toHaveBeenCalledTimes(1);
     } finally {
-      window.removeEventListener('shinken:unauthorized', unauthHandler);
+      window.removeEventListener('nezuban:unauthorized', unauthHandler);
     }
   });
 

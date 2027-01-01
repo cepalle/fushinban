@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/netguard"
 )
 
 func TestCheckSNMP_NagiosRanges(t *testing.T) {

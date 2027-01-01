@@ -46,7 +46,7 @@ import {
 } from '../utils/dateFormat';
 import { GlobalSearchModal } from './GlobalSearchModal';
 
-const THEME_STORAGE_KEY = 'shinken_theme';
+const THEME_STORAGE_KEY = 'nezuban_theme';
 
 function resolveInitialDarkTheme(): boolean {
   try {
@@ -230,7 +230,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
             <GitBranch className="h-4 w-4" aria-hidden="true" />
           </div>
           <div>
-            <div className="text-sm font-bold tracking-tight">Shinken-Go</div>
+            <div className="text-sm font-bold tracking-tight">Nezuban</div>
             <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
               6-Daemon Monitoring
             </div>
@@ -287,7 +287,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
   return (
     <div className="flex min-h-screen bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       {/* Desktop persistent sidebar */}
-      <aside className="shinken-app-sidebar sticky top-0 hidden lg:flex h-screen w-60 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80">
+      <aside className="nezuban-app-sidebar sticky top-0 hidden lg:flex h-screen w-60 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80">
         {renderSidebarBody()}
       </aside>
 
@@ -314,7 +314,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
       )}
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="shinken-app-header sticky top-0 z-20 flex h-14 items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-950/85 px-4 sm:px-6 backdrop-blur-sm">
+        <header className="nezuban-app-header sticky top-0 z-20 flex h-14 items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-950/85 px-4 sm:px-6 backdrop-blur-sm">
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -363,8 +363,8 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
             <button
               type="button"
               onClick={() => setAboutOpen(true)}
-              aria-label="About Shinken-Go"
-              title="About Shinken-Go"
+              aria-label="About Nezuban"
+              title="About Nezuban"
               className="rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <Info className="h-4 w-4" aria-hidden="true" />
@@ -427,7 +427,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
                 </div>
                 <div>
                   <h2 id="about-modal-title" className="text-base font-bold tracking-tight">
-                    Shinken-Go
+                    Nezuban
                   </h2>
                   <p className="font-mono text-xs text-slate-500 dark:text-slate-400">
                     {import.meta.env.VITE_APP_VERSION || 'dev'} · AGPL-3.0-or-later
@@ -465,12 +465,12 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
               <a
-                href="https://github.com/cepalle/shinken-go"
+                href="https://github.com/cepalle/nezuban"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 font-medium text-sky-600 dark:text-sky-400 hover:underline"
               >
-                github.com/cepalle/shinken-go
+                github.com/cepalle/nezuban
                 <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
               </a>
               <button

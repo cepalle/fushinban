@@ -50,7 +50,7 @@ export interface paths {
         };
         /**
          * Prometheus scrape metrics
-         * @description Exports monitoring state counts, root problems, impacted nodes, and daemon health gauges in Prometheus exposition format 0.0.4. While the database does not answer, `shinken_database_up` is 0 and only what the broker knows by itself is exported, such as `shinken_ingest_lag_seconds`. Protected by SHINKEN_METRICS_TOKEN (Bearer or X-Metrics-Token) or user authentication when SHINKEN_PROTECT_METRICS is enabled.
+         * @description Exports monitoring state counts, root problems, impacted nodes, and daemon health gauges in Prometheus exposition format 0.0.4. While the database does not answer, `nezuban_database_up` is 0 and only what the broker knows by itself is exported, such as `nezuban_ingest_lag_seconds`. Protected by NEZUBAN_METRICS_TOKEN (Bearer or X-Metrics-Token) or user authentication when NEZUBAN_PROTECT_METRICS is enabled.
          */
         get: operations["getMetrics"];
         put?: never;
@@ -72,7 +72,7 @@ export interface paths {
         put?: never;
         /**
          * Authenticate with local username and password
-         * @description Issues a signed HS256 JWT in the response body and sets the HttpOnly `__Host-shinken_session` cookie on HTTPS (or `shinken_session` on HTTP). Enforces IP rate limiting and per-`(username, clientIP)` exponential backoff on repeated failures.
+         * @description Issues a signed HS256 JWT in the response body and sets the HttpOnly `__Host-nezuban_session` cookie on HTTPS (or `nezuban_session` on HTTP). Enforces IP rate limiting and per-`(username, clientIP)` exponential backoff on repeated failures.
          */
         post: operations["login"];
         delete?: never;
@@ -92,7 +92,7 @@ export interface paths {
         put?: never;
         /**
          * Clear session cookie
-         * @description Clears the HttpOnly `shinken_session` (and `__Host-shinken_session` on HTTPS) cookie and revokes active tokens. Enforces CSRF checks when invoked with cookie authentication.
+         * @description Clears the HttpOnly `nezuban_session` (and `__Host-nezuban_session` on HTTPS) cookie and revokes active tokens. Enforces CSRF checks when invoked with cookie authentication.
          */
         post: operations["logout"];
         delete?: never;
@@ -127,7 +127,7 @@ export interface paths {
         };
         /**
          * Initiate OIDC Authorization Code + PKCE (S256) login
-         * @description Generates state, nonce, PKCE S256 verifier, and a browser-bound `shinken_oidc_state` cookie, then redirects to the IdP authorization endpoint. Accepts an optional safe relative `returnTo` (or `return_to`) post-login redirect path stored server-side with the OIDC state.
+         * @description Generates state, nonce, PKCE S256 verifier, and a browser-bound `nezuban_oidc_state` cookie, then redirects to the IdP authorization endpoint. Accepts an optional safe relative `returnTo` (or `return_to`) post-login redirect path stored server-side with the OIDC state.
          */
         get: operations["oidcLogin"];
         put?: never;
@@ -147,7 +147,7 @@ export interface paths {
         };
         /**
          * OIDC redirect callback (query response mode)
-         * @description Validates browser-bound state cookie, exchanges authorization code with PKCE, verifies the ID token signature and claims, provisions/updates the OIDC user, sets the `__Host-shinken_session` (HTTPS) or `shinken_session` (HTTP) HttpOnly cookie, and redirects to the validated `returnTo` path (default `/`), or returns JSON when `Accept` prefers `application/json` over HTML.
+         * @description Validates browser-bound state cookie, exchanges authorization code with PKCE, verifies the ID token signature and claims, provisions/updates the OIDC user, sets the `__Host-nezuban_session` (HTTPS) or `nezuban_session` (HTTP) HttpOnly cookie, and redirects to the validated `returnTo` path (default `/`), or returns JSON when `Accept` prefers `application/json` over HTML.
          */
         get: operations["oidcCallbackGet"];
         put?: never;
@@ -2127,7 +2127,7 @@ export interface components {
             /** @enum {string} */
             role: "admin" | "operator" | "viewer";
             display_name: string;
-            /** @description Optional Shinken contact name restricting visibility and actions for non-admin users. */
+            /** @description Optional contact name restricting visibility and actions for non-admin users. */
             contact_name?: string;
             /** @description Allows a non-admin user linked to a contact to edit host/service config files inside their contact scope. */
             can_manage_config?: boolean;
@@ -2147,7 +2147,7 @@ export interface components {
             /** @enum {string} */
             role: "admin" | "operator" | "viewer";
             display_name: string;
-            /** @description Optional Shinken contact name restricting visibility and actions for non-admin users. */
+            /** @description Optional contact name restricting visibility and actions for non-admin users. */
             contact_name?: string;
             /** @description Allows a non-admin user linked to a contact to edit host/service config files inside their contact scope. */
             can_manage_config?: boolean;
@@ -2174,14 +2174,14 @@ export interface components {
             /** @enum {string} */
             role: "admin" | "operator" | "viewer";
             display_name?: string;
-            /** @description Optional Shinken contact name restricting visibility and actions for non-admin users. */
+            /** @description Optional contact name restricting visibility and actions for non-admin users. */
             contact_name?: string;
         };
         UpdateUserRequest: {
             /** @enum {string} */
             role?: "admin" | "operator" | "viewer";
             display_name?: string;
-            /** @description Optional Shinken contact name restricting visibility and actions for non-admin users (empty string clears restriction). */
+            /** @description Optional contact name restricting visibility and actions for non-admin users (empty string clears restriction). */
             contact_name?: string;
             /** Format: password */
             password?: string;
@@ -3047,7 +3047,7 @@ export interface operations {
                     "application/json": components["schemas"]["LoginResponse"];
                 };
             };
-            /** @description Redirect to `/` with `__Host-shinken_session` (HTTPS) or `shinken_session` (HTTP) cookie set */
+            /** @description Redirect to `/` with `__Host-nezuban_session` (HTTPS) or `nezuban_session` (HTTP) cookie set */
             302: {
                 headers: {
                     [name: string]: unknown;
@@ -3089,7 +3089,7 @@ export interface operations {
                     "application/json": components["schemas"]["LoginResponse"];
                 };
             };
-            /** @description Redirect to `/` with `__Host-shinken_session` (HTTPS) or `shinken_session` (HTTP) cookie set */
+            /** @description Redirect to `/` with `__Host-nezuban_session` (HTTPS) or `nezuban_session` (HTTP) cookie set */
             302: {
                 headers: {
                     [name: string]: unknown;

@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func parse(t *testing.T, objs map[string]any) *Catalog {

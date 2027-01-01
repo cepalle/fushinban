@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 type groupLookup struct {
@@ -183,8 +183,8 @@ func TestSummaryGroupAckTimingAndOnDemandMacros(t *testing.T) {
 	if v, leaked := env["NAGIOS_USER1"]; leaked {
 		t.Errorf("$USER1$ given to every command: %q", v)
 	}
-	envShinken := BuildEnvMacros(ctx, "SHINKEN")
-	if envShinken["SHINKEN_HOSTNAME"] != "web-1" {
-		t.Errorf("BuildEnvMacros SHINKEN prefix mismatch: %q", envShinken["SHINKEN_HOSTNAME"])
+	envNezuban := BuildEnvMacros(ctx, "NEZUBAN")
+	if envNezuban["NEZUBAN_HOSTNAME"] != "web-1" {
+		t.Errorf("BuildEnvMacros NEZUBAN prefix mismatch: %q", envNezuban["NEZUBAN_HOSTNAME"])
 	}
 }

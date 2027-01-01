@@ -153,7 +153,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
             </label>
             <input
               id="contact-dt-name"
-              list="shinken-contacts-datalist"
+              list="nezuban-contacts-datalist"
               value={contactName}
               onChange={(e) => setContactName(e.target.value)}
               placeholder="oncall-sre"
@@ -161,7 +161,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
               required
               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-sm focus:border-sky-500 focus:outline-none disabled:opacity-60"
             />
-            <datalist id="shinken-contacts-datalist">
+            <datalist id="nezuban-contacts-datalist">
               {contactSuggestions.map((c) => (
                 <option key={c} value={c} />
               ))}

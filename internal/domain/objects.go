@@ -380,14 +380,14 @@ type ServiceEscalation struct {
 	EscalationTime
 }
 
-// Realm represents a Shinken scheduling/isolation domain.
+// Realm represents a Nezuban scheduling/isolation domain.
 type Realm struct {
 	Name         string   `json:"name"`
 	Default      bool     `json:"default"`
 	RealmMembers []string `json:"realm_members,omitempty"`
 }
 
-// SatelliteConfig describes a configured Shinken daemon instance.
+// SatelliteConfig describes a configured Nezuban daemon instance.
 type SatelliteConfig struct {
 	Name            string        `json:"name"`
 	Role            DaemonRole    `json:"role"`
@@ -532,7 +532,7 @@ type SNMPTrapConfig struct {
 	Senders map[string][]string `json:"senders,omitempty"`
 }
 
-// PackManifest describes an installable Shinken monitoring pack.
+// PackManifest describes an installable monitoring pack.
 type PackManifest struct {
 	Name        string            `json:"name"`
 	Version     string            `json:"version"`

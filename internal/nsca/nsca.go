@@ -21,9 +21,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/memlimit"
-	"github.com/cepalle/shinken-go/internal/textenc"
+	"github.com/cepalle/nezuban/internal/clock"
+	"github.com/cepalle/nezuban/internal/memlimit"
+	"github.com/cepalle/nezuban/internal/textenc"
 )
 
 const (

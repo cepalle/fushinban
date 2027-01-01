@@ -30,11 +30,11 @@
   }
 }
 
-html.shinken-wall-mode .shinken-app-sidebar,
-html.shinken-wall-mode .shinken-app-header {
+html.nezuban-wall-mode .nezuban-app-sidebar,
+html.nezuban-wall-mode .nezuban-app-header {
   display: none;
 }
 
-html.shinken-wall-mode main {
+html.nezuban-wall-mode main {
   max-width: none;
 }

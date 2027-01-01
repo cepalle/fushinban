@@ -18,7 +18,7 @@ import (
 	"modernc.org/sqlite"
 	sqlitelib "modernc.org/sqlite/lib"
 
-	"github.com/cepalle/shinken-go/internal/store/docstore"
+	"github.com/cepalle/nezuban/internal/store/docstore"
 )
 
 var sqliteDialect = &dialect{
@@ -69,7 +69,7 @@ func OpenSQLite(rawURL string) (*Engine, error) {
 	path := strings.TrimPrefix(rawURL, "sqlite:")
 	if strings.HasPrefix(path, "//") {
 		path = path[2:]
-		// sqlite:///C:/shinken.db names a drive, not a folder at the root.
+		// sqlite:///C:/nezuban.db names a drive, not a folder at the root.
 		if runtime.GOOS == "windows" && len(path) > 2 && path[0] == '/' && path[2] == ':' {
 			path = path[1:]
 		}

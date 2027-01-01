@@ -29,16 +29,16 @@ Des tests automatiques arrêtent chaque élément, avec une vraie base, et véri
 
 ### Les alertes non confirmées
 
-Parfois, personne ne peut dire si une alerte est partie, par exemple quand un serveur s'arrête pendant l'envoi. Shinken-Go la signale comme **non confirmée** au lieu de la renvoyer. Demandez au destinataire avant de l'envoyer à la main.
+Parfois, personne ne peut dire si une alerte est partie, par exemple quand un serveur s'arrête pendant l'envoi. Nezuban la signale comme **non confirmée** au lieu de la renvoyer. Demandez au destinataire avant de l'envoyer à la main.
 
 ### Le dossier d'état
 
-`all-in-one` note les alertes envoyées pendant une panne de la base dans `SHINKEN_STATE_DIR` (par défaut `.shinken`, dans le dossier de configuration). Gardez-le sur un disque permanent et ne le supprimez jamais : après un redémarrage, c'est le seul moyen de savoir quelles alertes sont parties.
+`all-in-one` note les alertes envoyées pendant une panne de la base dans `NEZUBAN_STATE_DIR` (par défaut `.nezuban`, dans le dossier de configuration). Gardez-le sur un disque permanent et ne le supprimez jamais : après un redémarrage, c'est le seul moyen de savoir quelles alertes sont parties.
 
 ## Monter un cluster
 
-1. Préparez une [base de données](./storage.md#choisir-la-base) que chaque Arbiter, Scheduler et Broker peut joindre. Un Scheduler refuse de démarrer sans `SHINKEN_DATABASE_URL`.
-2. Donnez à tous les démons le même `SHINKEN_RPC_TOKEN`, et activez le [TLS mutuel](./security.md#entre-les-démons) si le réseau n'est pas à vous seul.
+1. Préparez une [base de données](./storage.md#choisir-la-base) que chaque Arbiter, Scheduler et Broker peut joindre. Un Scheduler refuse de démarrer sans `NEZUBAN_DATABASE_URL`.
+2. Donnez à tous les démons le même `NEZUBAN_RPC_TOKEN`, et activez le [TLS mutuel](./security.md#entre-les-démons) si le réseau n'est pas à vous seul.
 3. Décrivez les démons dans la configuration :
 
 ```cfg
@@ -82,9 +82,9 @@ define poller {
 5. Démarrez chaque démon avec son nom, et le second Arbiter avec `--spare` :
 
 ```bash
-shinken arbiter --name arbiter-spare --spare --config-dir /etc/shinken --advertise arbiter-2.internal
-shinken scheduler --name scheduler-1 --advertise scheduler-1.internal
-shinken broker --name broker-1 --arbiter-urls http://arbiter-1.internal:7770,http://arbiter-2.internal:7770
+nezuban arbiter --name arbiter-spare --spare --config-dir /etc/nezuban --advertise arbiter-2.internal
+nezuban scheduler --name scheduler-1 --advertise scheduler-1.internal
+nezuban broker --name broker-1 --arbiter-urls http://arbiter-1.internal:7770,http://arbiter-2.internal:7770
 ```
 
 Le chart Helm et `docker compose --profile cluster` font tout cela pour vous. Voyez [installer](./install.md).
@@ -117,18 +117,18 @@ docker compose --profile cluster stop scheduler-1
 docker compose --profile cluster start scheduler-1
 ```
 
-## Surveiller Shinken-Go
+## Surveiller Nezuban
 
-Autre chose doit vous avertir si Shinken-Go lui-même s'arrête. Chaque démon sert `/metrics` sur son propre port, même quand la base est en panne, à qui possède le `SHINKEN_METRICS_TOKEN`.
+Autre chose doit vous avertir si Nezuban lui-même s'arrête. Chaque démon sert `/metrics` sur son propre port, même quand la base est en panne, à qui possède le `NEZUBAN_METRICS_TOKEN`.
 
 | Métrique | Alertez quand |
 | --- | --- |
-| `shinken_ingest_lag_seconds` | Elle reste au-dessus de 60 : la Console web montre des données anciennes |
-| `shinken_alerts_held` | Elle n'est pas à 0 : des alertes attendent la base |
-| `shinken_alerts_unconfirmed_total` | Elle augmente : quelqu'un n'a peut-être pas été prévenu |
-| `shinken_database_up` | Elle est à 0 |
-| `shinken_daemons_healthy` | Elle est sous `shinken_daemons_total` |
-| `shinken_events_emitted_total` | Elle augmente plus vite que `shinken_events_stored_total` : [des mesures se perdent](./scaling.md#limites-connues) |
+| `nezuban_ingest_lag_seconds` | Elle reste au-dessus de 60 : la Console web montre des données anciennes |
+| `nezuban_alerts_held` | Elle n'est pas à 0 : des alertes attendent la base |
+| `nezuban_alerts_unconfirmed_total` | Elle augmente : quelqu'un n'a peut-être pas été prévenu |
+| `nezuban_database_up` | Elle est à 0 |
+| `nezuban_daemons_healthy` | Elle est sous `nezuban_daemons_total` |
+| `nezuban_events_emitted_total` | Elle augmente plus vite que `nezuban_events_stored_total` : [des mesures se perdent](./scaling.md#limites-connues) |
 
 `/healthz` et `/readyz` répondent `200` quand un démon est vivant et prêt. Une Console web en retard reste prête : des données anciennes valent mieux que rien.
 
@@ -143,8 +143,8 @@ Une maintenance de contact arrête les alertes d'une seule personne, en congé p
 Pour superviser un réseau isolé ou une DMZ sans ouvrir de port entrant depuis le centre, ajoutez `passive 1` sur le Poller ou le Reactionner et démarrez le satellite avec `--passive`, `--arbiter-url` et (pour un Poller) `--spool-dir` :
 
 ```bash
-shinken poller --name poller-dmz --realm DMZ --passive --listen none \
-  --arbiter-url https://arbiter-1.internal:7770 --spool-dir /var/lib/shinken/spool
+nezuban poller --name poller-dmz --realm DMZ --passive --listen none \
+  --arbiter-url https://arbiter-1.internal:7770 --spool-dir /var/lib/nezuban/spool
 ```
 
-Le satellite n'ouvre que des connexions sortantes HTTPS/mTLS pour récupérer sa configuration et son travail. En cas de coupure réseau, le Poller enregistre localement les résultats avec leur horodatage d'origine et les rejoue dans l'ordre au retour du lien ; `shinken_rpc_bytes_sent_total`, `shinken_rpc_bytes_received_total` et `shinken_spool_pending_results` exposent le trafic et la file locale sur `/metrics`.
+Le satellite n'ouvre que des connexions sortantes HTTPS/mTLS pour récupérer sa configuration et son travail. En cas de coupure réseau, le Poller enregistre localement les résultats avec leur horodatage d'origine et les rejoue dans l'ordre au retour du lien ; `nezuban_rpc_bytes_sent_total`, `nezuban_rpc_bytes_received_total` et `nezuban_spool_pending_results` exposent le trafic et la file locale sur `/metrics`.

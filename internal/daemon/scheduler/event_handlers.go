@@ -8,7 +8,7 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 const defaultActionTimeout = 10 * time.Second

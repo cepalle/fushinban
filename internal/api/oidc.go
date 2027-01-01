@@ -33,8 +33,8 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/netguard"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 const (
@@ -51,7 +51,7 @@ const (
 	oidcPasswordPlaceholder = "!oidc-managed"
 
 	// OIDCStateCookieName binds an OIDC authorization flow to the initiating browser session.
-	OIDCStateCookieName = "shinken_oidc_state"
+	OIDCStateCookieName = "nezuban_oidc_state"
 )
 
 var (
@@ -156,7 +156,7 @@ func parseEnvBool(name string) bool {
 	}
 }
 
-// OIDCConfigFromEnv builds an OIDCConfig from SHINKEN_OIDC_* environment variables.
+// OIDCConfigFromEnv builds an OIDCConfig from NEZUBAN_OIDC_* environment variables.
 func OIDCConfigFromEnv() OIDCConfig {
 	splitCSV := func(raw string) []string {
 		var out []string
@@ -167,23 +167,23 @@ func OIDCConfigFromEnv() OIDCConfig {
 		}
 		return out
 	}
-	allowedCIDRs, err := netguard.ParseCIDRs(os.Getenv("SHINKEN_OIDC_ALLOWED_CIDRS"))
+	allowedCIDRs, err := netguard.ParseCIDRs(os.Getenv("NEZUBAN_OIDC_ALLOWED_CIDRS"))
 	if err != nil {
-		slog.Warn("invalid SHINKEN_OIDC_ALLOWED_CIDRS ignored", "err", err)
+		slog.Warn("invalid NEZUBAN_OIDC_ALLOWED_CIDRS ignored", "err", err)
 	}
 	return OIDCConfig{
-		IssuerURL:         strings.TrimSpace(os.Getenv("SHINKEN_OIDC_ISSUER_URL")),
-		ClientID:          strings.TrimSpace(os.Getenv("SHINKEN_OIDC_CLIENT_ID")),
-		ClientSecret:      strings.TrimSpace(os.Getenv("SHINKEN_OIDC_CLIENT_SECRET")),
-		RedirectURL:       strings.TrimSpace(os.Getenv("SHINKEN_OIDC_REDIRECT_URL")),
-		Scopes:            strings.TrimSpace(os.Getenv("SHINKEN_OIDC_SCOPES")),
-		AdminGroups:       splitCSV(os.Getenv("SHINKEN_OIDC_ADMIN_GROUPS")),
-		OperatorGroups:    splitCSV(os.Getenv("SHINKEN_OIDC_OPERATOR_GROUPS")),
-		DefaultRole:       strings.TrimSpace(os.Getenv("SHINKEN_OIDC_DEFAULT_ROLE")),
-		DisplayName:       strings.TrimSpace(os.Getenv("SHINKEN_OIDC_DISPLAY_NAME")),
-		AllowFormPost:     parseEnvBool("SHINKEN_OIDC_ALLOW_FORM_POST"),
-		AllowHS256:        parseEnvBool("SHINKEN_OIDC_ALLOW_HS256"),
-		AllowInsecureHTTP: parseEnvBool("SHINKEN_OIDC_ALLOW_INSECURE_HTTP"),
+		IssuerURL:         strings.TrimSpace(os.Getenv("NEZUBAN_OIDC_ISSUER_URL")),
+		ClientID:          strings.TrimSpace(os.Getenv("NEZUBAN_OIDC_CLIENT_ID")),
+		ClientSecret:      strings.TrimSpace(os.Getenv("NEZUBAN_OIDC_CLIENT_SECRET")),
+		RedirectURL:       strings.TrimSpace(os.Getenv("NEZUBAN_OIDC_REDIRECT_URL")),
+		Scopes:            strings.TrimSpace(os.Getenv("NEZUBAN_OIDC_SCOPES")),
+		AdminGroups:       splitCSV(os.Getenv("NEZUBAN_OIDC_ADMIN_GROUPS")),
+		OperatorGroups:    splitCSV(os.Getenv("NEZUBAN_OIDC_OPERATOR_GROUPS")),
+		DefaultRole:       strings.TrimSpace(os.Getenv("NEZUBAN_OIDC_DEFAULT_ROLE")),
+		DisplayName:       strings.TrimSpace(os.Getenv("NEZUBAN_OIDC_DISPLAY_NAME")),
+		AllowFormPost:     parseEnvBool("NEZUBAN_OIDC_ALLOW_FORM_POST"),
+		AllowHS256:        parseEnvBool("NEZUBAN_OIDC_ALLOW_HS256"),
+		AllowInsecureHTTP: parseEnvBool("NEZUBAN_OIDC_ALLOW_INSECURE_HTTP"),
 		AllowedCIDRs:      allowedCIDRs,
 	}.normalized()
 }
@@ -310,7 +310,7 @@ type OIDCProvider struct {
 	states  map[string]oidcAuthState
 }
 
-// NewOIDCProvider constructs an OIDCProvider wired to the Shinken-Go AuthStore, AuthManager,
+// NewOIDCProvider constructs an OIDCProvider wired to the Nezuban AuthStore, AuthManager,
 // and an SSRF-safe netguard HTTP client by default.
 func NewOIDCProvider(cfg OIDCConfig, st store.AuthStore, auth *AuthManager, logger *slog.Logger) *OIDCProvider {
 	if logger == nil {

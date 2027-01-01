@@ -20,10 +20,10 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/lru"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/clock"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/lru"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 const (
@@ -70,7 +70,7 @@ func (r *LegacyDataImportReport) addWarning(msg string) {
 }
 
 // ImportLegacyData reads legacy Nagios/Shinken retention.dat/status.dat, archive logs,
-// and perfdata spool logs and imports them idempotently into a Shinken-Go Store.
+// and perfdata spool logs and imports them idempotently into a Nezuban Store.
 func ImportLegacyData(ctx context.Context, st store.Store, opts LegacyDataImportOptions) (*LegacyDataImportReport, error) {
 	now := time.Now().UTC()
 	if opts.Clock != nil {

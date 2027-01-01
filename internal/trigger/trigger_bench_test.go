@@ -5,7 +5,7 @@ package trigger
 import (
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func BenchmarkEvaluate_WithRegexAndMetric(b *testing.B) {

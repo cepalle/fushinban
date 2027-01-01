@@ -8,9 +8,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/nezuban/internal/bprule"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/macro"
 )
 
 // BusinessRule is the rule of a host or service, ready to use. Rule is nil when Err is not.

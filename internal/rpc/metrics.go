@@ -11,8 +11,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/runtimemetrics"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/formername"
+	"github.com/cepalle/nezuban/internal/runtimemetrics"
 )
 
 type daemonMetric struct {
@@ -22,71 +23,71 @@ type daemonMetric struct {
 }
 
 var daemonMetrics = []daemonMetric{
-	{"shinken_active", "gauge", "Whether this daemon is in charge (1) or a spare (0).", nil,
+	{"nezuban_active", "gauge", "Whether this daemon is in charge (1) or a spare (0).", nil,
 		func(i domain.DaemonInfo) float64 {
 			if i.Active {
 				return 1
 			}
 			return 0
 		}},
-	{"shinken_start_time_seconds", "gauge", "When this daemon started, in seconds since 1970.", nil,
+	{"nezuban_start_time_seconds", "gauge", "When this daemon started, in seconds since 1970.", nil,
 		func(i domain.DaemonInfo) float64 { return float64(i.StartedAt.Unix()) }},
-	{"shinken_errors_total", "counter", "Errors met by this daemon.", nil,
+	{"nezuban_errors_total", "counter", "Errors met by this daemon.", nil,
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.Errors) }},
-	{"shinken_checks_waiting", "gauge", "Checks planned and not started.", []domain.DaemonRole{domain.RoleScheduler},
+	{"nezuban_checks_waiting", "gauge", "Checks planned and not started.", []domain.DaemonRole{domain.RoleScheduler},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.ChecksScheduled) }},
-	{"shinken_checks_running", "gauge", "Checks being run.", []domain.DaemonRole{domain.RoleScheduler, domain.RolePoller},
+	{"nezuban_checks_running", "gauge", "Checks being run.", []domain.DaemonRole{domain.RoleScheduler, domain.RolePoller},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.ChecksInFlight) }},
-	{"shinken_checks_done_total", "counter", "Check results received or produced.", []domain.DaemonRole{domain.RoleScheduler, domain.RolePoller},
+	{"nezuban_checks_done_total", "counter", "Check results received or produced.", []domain.DaemonRole{domain.RoleScheduler, domain.RolePoller},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.ChecksExecuted) }},
-	{"shinken_alerts_waiting", "gauge", "Alerts and event handlers waiting to be sent.", []domain.DaemonRole{domain.RoleScheduler},
+	{"nezuban_alerts_waiting", "gauge", "Alerts and event handlers waiting to be sent.", []domain.DaemonRole{domain.RoleScheduler},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.ActionsQueued) }},
-	{"shinken_alerts_held", "gauge", "Alerts held back because another scheduler could send them too.", []domain.DaemonRole{domain.RoleScheduler},
+	{"nezuban_alerts_held", "gauge", "Alerts held back because another scheduler could send them too.", []domain.DaemonRole{domain.RoleScheduler},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.AlertsHeld) }},
-	{"shinken_alerts_sent_total", "counter", "Alerts and event handlers sent.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleReactionner},
+	{"nezuban_alerts_sent_total", "counter", "Alerts and event handlers sent.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleReactionner},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.ActionsSent) }},
-	{"shinken_alerts_unconfirmed_total", "counter", "Alerts that may not have been sent, and were not sent again.", []domain.DaemonRole{domain.RoleScheduler},
+	{"nezuban_alerts_unconfirmed_total", "counter", "Alerts that may not have been sent, and were not sent again.", []domain.DaemonRole{domain.RoleScheduler},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.AlertsUnconfirmed) }},
-	{"shinken_passive_results_total", "counter", "Passive check results received.", []domain.DaemonRole{domain.RoleReceiver},
+	{"nezuban_passive_results_total", "counter", "Passive check results received.", []domain.DaemonRole{domain.RoleReceiver},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.PassiveReceived) }},
-	{"shinken_events_emitted_total", "counter", "Events produced for the brokers.", []domain.DaemonRole{domain.RoleScheduler},
+	{"nezuban_events_emitted_total", "counter", "Events produced for the brokers.", []domain.DaemonRole{domain.RoleScheduler},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.BroksEmitted) }},
-	{"shinken_events_stored_total", "counter", "Events read from the schedulers and stored.", []domain.DaemonRole{domain.RoleBroker},
+	{"nezuban_events_stored_total", "counter", "Events read from the schedulers and stored.", []domain.DaemonRole{domain.RoleBroker},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.BroksProcessed) }},
-	{"shinken_ingest_lag_seconds", "gauge", "Age of the oldest data shown, because a scheduler or the database does not answer.", []domain.DaemonRole{domain.RoleBroker},
+	{"nezuban_ingest_lag_seconds", "gauge", "Age of the oldest data shown, because a scheduler or the database does not answer.", []domain.DaemonRole{domain.RoleBroker},
 		func(i domain.DaemonInfo) float64 { return i.Stats.IngestLagSeconds }},
-	{"shinken_hosts", "gauge", "Hosts known by this daemon.", []domain.DaemonRole{domain.RoleArbiter, domain.RoleScheduler},
+	{"nezuban_hosts", "gauge", "Hosts known by this daemon.", []domain.DaemonRole{domain.RoleArbiter, domain.RoleScheduler},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.HostCount) }},
-	{"shinken_services", "gauge", "Services known by this daemon.", []domain.DaemonRole{domain.RoleArbiter, domain.RoleScheduler},
+	{"nezuban_services", "gauge", "Services known by this daemon.", []domain.DaemonRole{domain.RoleArbiter, domain.RoleScheduler},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.ServiceCount) }},
-	{"shinken_output_dict_count", "gauge", "Number of cached output mutualization dictionaries.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+	{"nezuban_output_dict_count", "gauge", "Number of cached output mutualization dictionaries.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputDictCount) }},
-	{"shinken_output_encode_dict_total", "counter", "Long outputs compressed using a shared family dictionary.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+	{"nezuban_output_encode_dict_total", "counter", "Long outputs compressed using a shared family dictionary.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputEncodeDictTotal) }},
-	{"shinken_output_encode_standalone_total", "counter", "Long outputs compressed using standalone Zstd.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+	{"nezuban_output_encode_standalone_total", "counter", "Long outputs compressed using standalone Zstd.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputEncodeStandaloneTotal) }},
-	{"shinken_output_bytes_in_total", "counter", "Uncompressed long output bytes fed to the codec.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+	{"nezuban_output_bytes_in_total", "counter", "Uncompressed long output bytes fed to the codec.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputBytesInTotal) }},
-	{"shinken_output_bytes_out_total", "counter", "Compressed long output bytes emitted by the codec.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+	{"nezuban_output_bytes_out_total", "counter", "Compressed long output bytes emitted by the codec.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputBytesOutTotal) }},
-	{"shinken_output_dict_train_total", "counter", "Successful output dictionary trainings.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+	{"nezuban_output_dict_train_total", "counter", "Successful output dictionary trainings.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputDictTrainTotal) }},
-	{"shinken_output_dict_train_failures_total", "counter", "Failed output dictionary trainings.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+	{"nezuban_output_dict_train_failures_total", "counter", "Failed output dictionary trainings.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputDictTrainFailures) }},
-	{"shinken_rpc_bytes_sent_total", "counter", "Compressed RPC wire bytes sent by this daemon.", nil,
+	{"nezuban_rpc_bytes_sent_total", "counter", "Compressed RPC wire bytes sent by this daemon.", nil,
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.BytesSent) }},
-	{"shinken_rpc_bytes_received_total", "counter", "Compressed RPC wire bytes received by this daemon.", nil,
+	{"nezuban_rpc_bytes_received_total", "counter", "Compressed RPC wire bytes received by this daemon.", nil,
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.BytesReceived) }},
-	{"shinken_rpc_raw_bytes_sent_total", "counter", "Uncompressed RPC payload bytes produced before compression.", nil,
+	{"nezuban_rpc_raw_bytes_sent_total", "counter", "Uncompressed RPC payload bytes produced before compression.", nil,
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.RawBytesSent) }},
-	{"shinken_spool_pending_results", "gauge", "Check results queued in the local outage spool awaiting replay.", []domain.DaemonRole{domain.RolePoller},
+	{"nezuban_spool_pending_results", "gauge", "Check results queued in the local outage spool awaiting replay.", []domain.DaemonRole{domain.RolePoller},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.SpoolPending) }},
 }
 
 // FormatMetrics writes what a daemon knows about itself in the Prometheus text format.
 func FormatMetrics(info domain.DaemonInfo) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# HELP shinken_daemon_info Name, role and version of this daemon.\n# TYPE shinken_daemon_info gauge\nshinken_daemon_info{name=%q,role=%q,realm=%q,version=%q} 1\n",
+	fmt.Fprintf(&b, "# HELP nezuban_daemon_info Name, role and version of this daemon.\n# TYPE nezuban_daemon_info gauge\nnezuban_daemon_info{name=%q,role=%q,realm=%q,version=%q} 1\n",
 		info.Name, info.Role, info.Realm, info.Version)
 	for _, m := range daemonMetrics {
 		if m.roles != nil && !slices.Contains(m.roles, info.Role) {
@@ -96,7 +97,7 @@ func FormatMetrics(info domain.DaemonInfo) string {
 			strconv.FormatFloat(m.value(info), 'f', -1, 64))
 	}
 	runtimemetrics.WritePrometheus(&b)
-	return b.String()
+	return formername.Metrics(b.String())
 }
 
 // MetricsHandler serves GET /metrics from the memory of a daemon, so that it answers when the

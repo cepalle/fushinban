@@ -1,0 +1,34 @@
+[Unit]
+Description=Nezuban Monitoring Server (all-in-one)
+Documentation=https://cepalle.github.io/nezuban/docs/
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=nezuban
+Group=nezuban
+EnvironmentFile=-/etc/nezuban/nezuban.env
+ExecStart=/usr/local/bin/nezuban all-in-one --config-dir /etc/nezuban --state-dir /var/lib/nezuban
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+WatchdogSec=30
+TimeoutStopSec=30
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/nezuban /etc/nezuban
+
+[Install]
+WantedBy=multi-user.target

@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/cryptobox"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/docstore"
-	"github.com/cepalle/shinken-go/internal/store/docstore/sqlengine"
+	"github.com/cepalle/nezuban/internal/cryptobox"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/store/docstore"
+	"github.com/cepalle/nezuban/internal/store/docstore/sqlengine"
 )
 
 func TestLot1c_DocstoreEncryptionRotationAndStartupGuard(t *testing.T) {

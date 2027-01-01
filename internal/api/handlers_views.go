@@ -11,7 +11,7 @@ import (
 	"strings"
 	"uuid"
 
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 func (s *Server) savedViewStore() store.SavedViewStore {

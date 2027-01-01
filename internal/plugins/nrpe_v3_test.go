@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func TestCheckNRPE_V3VariableLengthAndFallbackToV2(t *testing.T) {

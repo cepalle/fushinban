@@ -12,13 +12,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/config"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 const (
-	requestIDKey ctxKey = "shinken_request_id"
+	requestIDKey ctxKey = "nezuban_request_id"
 
 	defaultPageLimit = 1000
 	maxPageLimit     = 5000
@@ -99,7 +99,7 @@ func writeProblemWithErrors(w http.ResponseWriter, r *http.Request, status int, 
 		reqID = RequestIDFromContext(r.Context())
 	}
 	p := ProblemDetails{
-		Type:      "https://shinken.dev/problems/" + code,
+		Type:      "https://cepalle.github.io/nezuban/problems/" + code,
 		Title:     http.StatusText(status),
 		Status:    status,
 		Detail:    detail,

@@ -2,7 +2,7 @@
 
 package config
 
-import "github.com/cepalle/shinken-go/internal/domain"
+import "github.com/cepalle/nezuban/internal/domain"
 
 // internalCommands are the commands that Shinken runs itself and that no configuration defines.
 var internalCommands = map[string]string{

@@ -7,7 +7,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // farm knows groups, templates, labels and states. Hosts and services are OK unless said otherwise.

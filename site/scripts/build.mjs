@@ -3,7 +3,7 @@
 //
 //   src/layout.html, src/*.html   templates: {{key}} is a text of src/i18n/<lang>.json, {{{name}}} raw HTML
 //   ../docs/<lang>/*.md           the documentation
-//   ../.agents/plugins/shinken-go the skills
+//   ../.agents/plugins/nezuban the skills
 //
 // The build fails when a text, a page, a link or an anchor is missing, or when the two languages
 // do not have the same headings, code blocks and inline codes.
@@ -29,10 +29,10 @@ const DOWNLOADS_DIR = path.join(DIST_DIR, 'downloads');
 const RAW_DIR = path.join(DOWNLOADS_DIR, 'raw');
 const REPO_ROOT = path.resolve(SITE_DIR, '..');
 const DOCS_DIR = path.join(REPO_ROOT, 'docs');
-const PLUGIN_ROOT = path.join(REPO_ROOT, '.agents', 'plugins', 'shinken-go');
+const PLUGIN_ROOT = path.join(REPO_ROOT, '.agents', 'plugins', 'nezuban');
 const OPENAPI_PATH = path.join(REPO_ROOT, 'api', 'openapi.yaml');
-const REPO_URL = 'https://github.com/cepalle/shinken-go';
-const PAGES_URL = 'https://cepalle.github.io/shinken-go/';
+const REPO_URL = 'https://github.com/cepalle/nezuban';
+const PAGES_URL = 'https://cepalle.github.io/nezuban/';
 
 const LANGS = ['en', 'fr'];
 const HOME = { en: '', fr: 'fr/' };
@@ -168,7 +168,7 @@ function formatBytes(bytes, lang) {
 /** Build the archives and the raw files, and describe them. */
 function buildSkills() {
   const pluginEntries = walkFilesSorted(PLUGIN_ROOT).map((f) => ({
-    name: `shinken-go/${f.rel}`,
+    name: `nezuban/${f.rel}`,
     data: fs.readFileSync(f.abs),
     executable: isExecutableEntry(f.rel),
   }));
@@ -178,9 +178,9 @@ function buildSkills() {
   };
 
   const zip = buildZip(pluginEntries);
-  verifyZipBuffer(zip, 'shinken-go-agent-plugin.zip', pluginEntries.length);
+  verifyZipBuffer(zip, 'nezuban-agent-plugin.zip', pluginEntries.length);
   const tarGz = buildTarGz(pluginEntries);
-  verifyTarGzBuffer(tarGz, 'shinken-go-agent-plugin.tar.gz');
+  verifyTarGzBuffer(tarGz, 'nezuban-agent-plugin.tar.gz');
 
   const scripts = [];
   const skillsDir = path.join(PLUGIN_ROOT, 'skills');
@@ -210,10 +210,10 @@ function buildSkills() {
     repoUrl: REPO_URL,
     pagesUrl: PAGES_URL,
     plugin: {
-      name: 'shinken-go',
+      name: 'nezuban',
       fileCount: pluginEntries.length,
-      zip: publish('shinken-go-agent-plugin.zip', zip),
-      tarGz: publish('shinken-go-agent-plugin.tar.gz', tarGz),
+      zip: publish('nezuban-agent-plugin.zip', zip),
+      tarGz: publish('nezuban-agent-plugin.tar.gz', tarGz),
       pluginJson: publish('raw/plugin.json', fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'))),
     },
     rules: { name: 'AGENTS.md', ...publish('raw/AGENTS.md', fs.readFileSync(path.join(PLUGIN_ROOT, 'rules', 'AGENTS.md'))) },
@@ -432,7 +432,7 @@ function main() {
         })
         .join('\n');
       writePage('docs', lang, address, {
-        title: name === 'index' ? `${page.title} — Shinken-Go` : `${page.title} — Shinken-Go documentation`,
+        title: name === 'index' ? `${page.title} — Nezuban` : `${page.title} — Nezuban documentation`,
         description: page.description,
         menu: 'docs',
         nav,
@@ -493,7 +493,7 @@ function main() {
             text: say(`skill_${skill.id}_p`),
             links: [
               [say('download_zip'), site(skill.zip.url), true],
-              [say('skill_read'), `${REPO_URL}/blob/main/.agents/plugins/shinken-go/skills/${skill.id}/SKILL.md`],
+              [say('skill_read'), `${REPO_URL}/blob/main/.agents/plugins/nezuban/skills/${skill.id}/SKILL.md`],
             ],
             sha256: skill.zip.sha256,
           })
@@ -507,7 +507,7 @@ function main() {
   }
 
   // GitHub Pages serves this page at any address: its links start from the domain.
-  writePage('404', 'en', '', { title: `${texts.en.nf_title} — Shinken-Go`, file: '404.html', root: new URL(PAGES_URL).pathname });
+  writePage('404', 'en', '', { title: `${texts.en.nf_title} — Nezuban`, file: '404.html', root: new URL(PAGES_URL).pathname });
 
   // Former addresses
   const redirect = (file, target, anchors = {}) => {
@@ -518,7 +518,7 @@ function main() {
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <title>Shinken-Go</title>
+    <title>Nezuban</title>
     <link rel="canonical" href="${PAGES_URL}${target}" />
     <script>
       location.replace('./' + (${map}[location.hash] || '${target}'));

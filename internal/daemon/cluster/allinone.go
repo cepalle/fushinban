@@ -17,21 +17,22 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/cepalle/shinken-go/internal/daemon/arbiter"
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
-	"github.com/cepalle/shinken-go/internal/daemon/poller"
-	"github.com/cepalle/shinken-go/internal/daemon/reactionner"
-	"github.com/cepalle/shinken-go/internal/daemon/receiver"
-	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/livestatus"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/plugins"
-	"github.com/cepalle/shinken-go/internal/queryhandler"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/nezuban/internal/daemon/arbiter"
+	"github.com/cepalle/nezuban/internal/daemon/broker"
+	"github.com/cepalle/nezuban/internal/daemon/poller"
+	"github.com/cepalle/nezuban/internal/daemon/reactionner"
+	"github.com/cepalle/nezuban/internal/daemon/receiver"
+	"github.com/cepalle/nezuban/internal/daemon/scheduler"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/formername"
+	"github.com/cepalle/nezuban/internal/livestatus"
+	"github.com/cepalle/nezuban/internal/netguard"
+	"github.com/cepalle/nezuban/internal/outputcodec"
+	"github.com/cepalle/nezuban/internal/plugins"
+	"github.com/cepalle/nezuban/internal/queryhandler"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/store/memory"
 )
 
 const (
@@ -39,10 +40,10 @@ const (
 	defaultAllInOneLeaseTTL   = 15 * time.Second
 )
 
-// AllInOneOptions configures a local 6-daemon Shinken cluster running over real loopback RPC.
+// AllInOneOptions configures a local 6-daemon Nezuban cluster running over real loopback RPC.
 type AllInOneOptions struct {
 	ConfigDir                  string
-	StateDir                   string // where to record the alerts sent during a database outage, default <ConfigDir>/.shinken
+	StateDir                   string // where to record the alerts sent during a database outage, default <ConfigDir>/.nezuban
 	Token                      string
 	TLS                        rpc.TLSConfig
 	AuthOptions                rpc.AuthOptions
@@ -91,7 +92,7 @@ type AllInOneOptions struct {
 	Logger                     *slog.Logger
 }
 
-// AllInOne composes all six real Shinken daemons communicating via HTTP/HTTPS RPC.
+// AllInOne composes all six real Nezuban daemons communicating via HTTP/HTTPS RPC.
 type AllInOne struct {
 	Arbiter     *arbiter.Daemon
 	Scheduler   *scheduler.Daemon
@@ -207,7 +208,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		opts.Version = "1.0.0"
 	}
 	if opts.StateDir == "" {
-		opts.StateDir = filepath.Join(opts.ConfigDir, arbiter.StateDirName)
+		opts.StateDir = filepath.Join(opts.ConfigDir, formername.StateDir(opts.ConfigDir))
 	}
 
 	if strings.TrimSpace(opts.NSCAAddr) != "" && !isLoopbackBindAddr(opts.NSCAAddr) && opts.NSCATLSConfig == nil && !opts.NSCAAllowInsecure {

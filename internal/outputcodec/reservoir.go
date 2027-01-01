@@ -8,7 +8,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/cepalle/shinken-go/internal/redact"
+	"github.com/cepalle/nezuban/internal/redact"
 )
 
 type sampleState struct {

@@ -13,7 +13,7 @@
 //     binding it to its table, row key, and column ("enc:v2:"), preventing
 //     cross-row/cross-table ciphertext swapping.
 //   - Legacy "enc:v1:" (nil AAD) values remain readable during migration.
-//   - Key rotation is supported via SHINKEN_DB_PREVIOUS_ENCRYPTION_KEYS.
+//   - Key rotation is supported via NEZUBAN_DB_PREVIOUS_ENCRYPTION_KEYS.
 package cryptobox
 
 import (
@@ -34,11 +34,11 @@ import (
 
 const (
 	// EnvEncryptionKey holds the active 32-byte AES-256 key (64 hex chars or base64).
-	EnvEncryptionKey = "SHINKEN_DB_ENCRYPTION_KEY"
+	EnvEncryptionKey = "NEZUBAN_DB_ENCRYPTION_KEY"
 	// EnvPreviousEncryptionKeys holds comma-separated retired keys kept for decryption during rotation.
-	EnvPreviousEncryptionKeys = "SHINKEN_DB_PREVIOUS_ENCRYPTION_KEYS"
+	EnvPreviousEncryptionKeys = "NEZUBAN_DB_PREVIOUS_ENCRYPTION_KEYS"
 	// EnvEncryptOutputs optionally enables encryption of live check output messages (default false).
-	EnvEncryptOutputs = "SHINKEN_DB_ENCRYPT_OUTPUTS"
+	EnvEncryptOutputs = "NEZUBAN_DB_ENCRYPT_OUTPUTS"
 
 	// DecryptionPlaceholder replaces unreadable operational fields instead of blocking reads/retention.
 	DecryptionPlaceholder = "[decryption error]"
@@ -142,8 +142,8 @@ func New(primaryRaw string, previousRaws ...string) (*Box, error) {
 	return &Box{primary: primary, readers: readers}, nil
 }
 
-// FromEnv builds a Box from SHINKEN_DB_ENCRYPTION_KEY and SHINKEN_DB_PREVIOUS_ENCRYPTION_KEYS.
-// Returns (nil, nil) when SHINKEN_DB_ENCRYPTION_KEY is unset.
+// FromEnv builds a Box from NEZUBAN_DB_ENCRYPTION_KEY and NEZUBAN_DB_PREVIOUS_ENCRYPTION_KEYS.
+// Returns (nil, nil) when NEZUBAN_DB_ENCRYPTION_KEY is unset.
 func FromEnv() (*Box, error) {
 	primary := os.Getenv(EnvEncryptionKey)
 	prevRaw := os.Getenv(EnvPreviousEncryptionKeys)
@@ -154,7 +154,7 @@ func FromEnv() (*Box, error) {
 	return New(primary, prevs...)
 }
 
-// EncryptOutputsFromEnv reports whether SHINKEN_DB_ENCRYPT_OUTPUTS is enabled (default false).
+// EncryptOutputsFromEnv reports whether NEZUBAN_DB_ENCRYPT_OUTPUTS is enabled (default false).
 func EncryptOutputsFromEnv() bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(EnvEncryptOutputs)))
 	return v == "true" || v == "1" || v == "yes"

@@ -1,7 +1,7 @@
 # Go binaries and test outputs
 /bin/
-/shinken
-/shinken.exe
+/nezuban
+/nezuban.exe
 *.exe
 *.test
 *.out
@@ -32,4 +32,4 @@ site/dist/
 Thumbs.db
 
 # Local state of a running instance
-.shinken/
+.nezuban/

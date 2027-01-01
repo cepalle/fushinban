@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func TestMetricsHandler(t *testing.T) {
@@ -34,18 +34,18 @@ func TestMetricsHandler(t *testing.T) {
 			t.Fatalf("%s: got %d", tc.header, rec.Code)
 		}
 		for _, want := range []string{
-			`shinken_daemon_info{name="s1",role="scheduler",realm="All",version=""} 1`,
-			`shinken_active{role="scheduler"} 1`,
-			`shinken_alerts_waiting{role="scheduler"} 5`,
-			`shinken_alerts_held{role="scheduler"} 4`,
-			`shinken_alerts_unconfirmed_total{role="scheduler"} 2`,
-			`shinken_alerts_sent_total{role="scheduler"} 12345678`,
+			`nezuban_daemon_info{name="s1",role="scheduler",realm="All",version=""} 1`,
+			`nezuban_active{role="scheduler"} 1`,
+			`nezuban_alerts_waiting{role="scheduler"} 5`,
+			`nezuban_alerts_held{role="scheduler"} 4`,
+			`nezuban_alerts_unconfirmed_total{role="scheduler"} 2`,
+			`nezuban_alerts_sent_total{role="scheduler"} 12345678`,
 		} {
 			if !strings.Contains(rec.Body.String(), want+"\n") {
 				t.Errorf("missing %q in:\n%s", want, rec.Body.String())
 			}
 		}
-		if strings.Contains(rec.Body.String(), "shinken_ingest_lag_seconds") {
+		if strings.Contains(rec.Body.String(), "nezuban_ingest_lag_seconds") {
 			t.Error("a scheduler has no ingestion lag")
 		}
 		for _, rtMetric := range []string{

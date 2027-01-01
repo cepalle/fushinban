@@ -9,15 +9,15 @@ import (
 	"sort"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/fsm"
-	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/macro"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/timeperiod"
-	"github.com/cepalle/shinken-go/internal/trigger"
+	"github.com/cepalle/nezuban/internal/bprule"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/fsm"
+	"github.com/cepalle/nezuban/internal/graph"
+	"github.com/cepalle/nezuban/internal/macro"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/timeperiod"
+	"github.com/cepalle/nezuban/internal/trigger"
 )
 
 // precompiledSlice holds all CPU-intensive compiled artifacts derived strictly from an

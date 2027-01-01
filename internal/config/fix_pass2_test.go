@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func TestStripComment_EscapedBackslashRuns(t *testing.T) {

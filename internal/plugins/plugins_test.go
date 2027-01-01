@@ -29,8 +29,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/netguard"
 )
 
 func loopbackMonitoringPolicy() netguard.Policy {
@@ -254,7 +254,7 @@ func TestMultiNotifier_SMTP_RealTCPMockServer(t *testing.T) {
 		Output:           "connection refused",
 		ContactName:      "dba-oncall",
 		CommandName:      "notify-smtp",
-		CommandLine:      fmt.Sprintf(`builtin://notify_smtp -H %s -p %s -f alerts@shinken.local -t dba@example.com,ops@example.com -s "CRITICAL db-primary-01/PostgreSQL"`, host, port),
+		CommandLine:      fmt.Sprintf(`builtin://notify_smtp -H %s -p %s -f alerts@nezuban.local -t dba@example.com,ops@example.com -s "CRITICAL db-primary-01/PostgreSQL"`, host, port),
 	})
 	if !res.Success {
 		t.Fatalf("SMTP delivery failed: %+v", res)
@@ -265,7 +265,7 @@ func TestMultiNotifier_SMTP_RealTCPMockServer(t *testing.T) {
 		t.Fatalf("expected 1 SMTP message, got %d", len(msgs))
 	}
 	m := msgs[0]
-	if m.MailFrom != "<alerts@shinken.local>" {
+	if m.MailFrom != "<alerts@nezuban.local>" {
 		t.Fatalf("unexpected MAIL FROM: %q", m.MailFrom)
 	}
 	if len(m.RcptTo) != 2 || m.RcptTo[0] != "<dba@example.com>" || m.RcptTo[1] != "<ops@example.com>" {
@@ -276,11 +276,11 @@ func TestMultiNotifier_SMTP_RealTCPMockServer(t *testing.T) {
 	}
 
 	// 2. Environment variable fallbacks (loaded once at construction) + SMTP AUTH PLAIN + ContactEmail fallback.
-	t.Setenv("SHINKEN_SMTP_HOST", host)
-	t.Setenv("SHINKEN_SMTP_PORT", port)
-	t.Setenv("SHINKEN_SMTP_FROM", "env-sender@shinken.local")
-	t.Setenv("SHINKEN_SMTP_USER", "smtp-user")
-	t.Setenv("SHINKEN_SMTP_PASSWORD", "smtp-secret")
+	t.Setenv("NEZUBAN_SMTP_HOST", host)
+	t.Setenv("NEZUBAN_SMTP_PORT", port)
+	t.Setenv("NEZUBAN_SMTP_FROM", "env-sender@nezuban.local")
+	t.Setenv("NEZUBAN_SMTP_USER", "smtp-user")
+	t.Setenv("NEZUBAN_SMTP_PASSWORD", "smtp-secret")
 
 	nEnv := NewMultiNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)), WithNotifierNetPolicy(loopbackWebhookPolicy()))
 	res2 := nEnv.Send(context.Background(), domain.NotificationRequest{
@@ -303,7 +303,7 @@ func TestMultiNotifier_SMTP_RealTCPMockServer(t *testing.T) {
 		t.Fatalf("expected 2 SMTP messages, got %d", len(msgs))
 	}
 	m2 := msgs[1]
-	if m2.MailFrom != "<env-sender@shinken.local>" {
+	if m2.MailFrom != "<env-sender@nezuban.local>" {
 		t.Fatalf("unexpected env MAIL FROM: %q", m2.MailFrom)
 	}
 	if len(m2.RcptTo) != 1 || m2.RcptTo[0] != "<sre@example.com>" {
@@ -313,7 +313,7 @@ func TestMultiNotifier_SMTP_RealTCPMockServer(t *testing.T) {
 	if m2.AuthRaw != expectedAuth {
 		t.Fatalf("expected AUTH PLAIN %q, got %q", expectedAuth, m2.AuthRaw)
 	}
-	if !strings.Contains(m2.Data, "[Shinken RECOVERY] edge-01 is UP") {
+	if !strings.Contains(m2.Data, "[Nezuban RECOVERY] edge-01 is UP") {
 		t.Fatalf("unexpected default subject in SMTP DATA:\n%s", m2.Data)
 	}
 }

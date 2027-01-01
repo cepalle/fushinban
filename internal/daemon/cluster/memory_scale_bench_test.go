@@ -14,13 +14,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/perfdata"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/nezuban/internal/clock"
+	"github.com/cepalle/nezuban/internal/config"
+	"github.com/cepalle/nezuban/internal/daemon/scheduler"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/outputcodec"
+	"github.com/cepalle/nezuban/internal/perfdata"
+	"github.com/cepalle/nezuban/internal/rpc"
 )
 
 func readHeapLiveBytes() (heapObjects, heapTotal uint64) {

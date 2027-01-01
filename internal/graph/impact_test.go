@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/timeperiod"
+	"github.com/cepalle/nezuban/internal/bprule"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/timeperiod"
 )
 
 func TestAnalyze_RootCauseAndBusinessImpactPropagation(t *testing.T) {

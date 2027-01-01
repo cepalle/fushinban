@@ -42,7 +42,7 @@ export const PerfdataPanel: React.FC<Props> = ({
     if (points.length === 0) return;
     const csv = buildPerfdataCsv(selectedMetric, points);
     const safeMetric = selectedMetric.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'metric';
-    downloadCsvFile(`shinken-perfdata-${safeMetric}-${range}.csv`, csv);
+    downloadCsvFile(`nezuban-perfdata-${safeMetric}-${range}.csv`, csv);
   };
 
   return (

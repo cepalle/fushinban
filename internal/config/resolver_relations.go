@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/bprule"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // applyExtInfo runs Pass 3.5: merges hostextinfo and serviceextinfo blocks

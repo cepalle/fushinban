@@ -21,8 +21,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/nezuban/internal/clock"
+	"github.com/cepalle/nezuban/internal/netguard"
 )
 
 const (
@@ -429,7 +429,7 @@ func probeRawICMPOpts(ctx context.Context, clk clock.Clock, ip, srcIP net.IP, co
 	}
 	id, baseSeq, token := nextICMPIdentity(count)
 	payload := make([]byte, payloadSize)
-	copy(payload[0:16], "shinken-go-icmp:")
+	copy(payload[0:16], "nezuban-icmp:")
 	binary.BigEndian.PutUint64(payload[16:24], token)
 
 	readBuf := make([]byte, 1500)

@@ -119,7 +119,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Monitoring Packs</h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Turnkey Shinken configuration packs with commands, templates, discovery rules, and triggers.
+            Turnkey configuration packs with commands, templates, discovery rules, and triggers.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

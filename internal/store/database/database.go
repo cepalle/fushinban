@@ -10,11 +10,11 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/docstore"
-	"github.com/cepalle/shinken-go/internal/store/docstore/mongoengine"
-	"github.com/cepalle/shinken-go/internal/store/docstore/sqlengine"
-	"github.com/cepalle/shinken-go/internal/store/postgres"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/store/docstore"
+	"github.com/cepalle/nezuban/internal/store/docstore/mongoengine"
+	"github.com/cepalle/nezuban/internal/store/docstore/sqlengine"
+	"github.com/cepalle/nezuban/internal/store/postgres"
 )
 
 // Options configures the connection. The options that only make sense for PostgreSQL are ignored by
@@ -92,7 +92,7 @@ func maxConns(opts Options) int {
 func Of(url string) (Database, error) {
 	scheme, _, found := strings.Cut(strings.TrimSpace(url), ":")
 	if !found || strings.ContainsAny(scheme, "= /") {
-		// PostgreSQL also has connection strings such as "host=db user=shinken".
+		// PostgreSQL also has connection strings such as "host=db user=nezuban".
 		if strings.Contains(url, "=") {
 			return databases[0], nil
 		}
@@ -108,7 +108,7 @@ func Of(url string) (Database, error) {
 	}
 	switch scheme {
 	case "redis", "rediss", "memcache", "memcached", "couchdb":
-		return Database{}, fmt.Errorf("%s cannot hold the state of Shinken: it has no transactions that cover several documents and "+
+		return Database{}, fmt.Errorf("%s cannot hold the state of Nezuban: it has no transactions that cover several documents and "+
 			"survive a crash, and without them an alert could be sent twice. Use one of %s", scheme, schemeList())
 	default:
 		return Database{}, fmt.Errorf("unsupported kind of database %q: use one of %s", scheme, schemeList())

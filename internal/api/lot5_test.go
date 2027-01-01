@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/collectors"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/nezuban/internal/collectors"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/netguard"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/store/memory"
 )
 
 func TestLot5_SourcesRunCreatesDraftAndHostAnalyze(t *testing.T) {

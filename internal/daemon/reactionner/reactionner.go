@@ -12,11 +12,11 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/daemon/satellite"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/plugins"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/nezuban/internal/clock"
+	"github.com/cepalle/nezuban/internal/daemon/satellite"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/plugins"
+	"github.com/cepalle/nezuban/internal/rpc"
 )
 
 const (
@@ -56,7 +56,7 @@ type Options struct {
 	Logger          *slog.Logger
 }
 
-// Daemon implements the Shinken Reactionner role: leases notification actions
+// Daemon implements the Nezuban Reactionner role: leases notification actions
 // and event handlers concurrently from active Schedulers, sends a bounded number
 // of them at the same time, and returns results via per-scheduler independent flush queues.
 type Daemon struct {

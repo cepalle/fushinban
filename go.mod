@@ -1,4 +1,4 @@
-module github.com/cepalle/shinken-go
+module github.com/cepalle/nezuban
 
 go 1.27.0
 

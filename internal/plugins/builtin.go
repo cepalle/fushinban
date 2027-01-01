@@ -24,9 +24,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/perfdata"
-	"github.com/cepalle/shinken-go/internal/textenc"
+	"github.com/cepalle/nezuban/internal/netguard"
+	"github.com/cepalle/nezuban/internal/perfdata"
+	"github.com/cepalle/nezuban/internal/textenc"
 )
 
 const (

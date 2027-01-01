@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/outputcodec"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 // Kind is a family of records that a mirror Store holds.

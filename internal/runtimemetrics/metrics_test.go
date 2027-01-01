@@ -63,8 +63,8 @@ func TestWritePrometheus_StandardRuntimeMetrics(t *testing.T) {
 		}
 	}
 
-	if strings.Contains(out, "shinken_cgroup_memory_limit_bytes") {
-		t.Error("expected shinken_cgroup_memory_limit_bytes omitted when cgroup limit is 0")
+	if strings.Contains(out, "nezuban_cgroup_memory_limit_bytes") {
+		t.Error("expected nezuban_cgroup_memory_limit_bytes omitted when cgroup limit is 0")
 	}
 	if strings.Contains(out, "process_resident_memory_bytes") {
 		t.Error("expected process_resident_memory_bytes omitted when unavailable")
@@ -108,8 +108,8 @@ func TestWritePrometheus_CgroupAndProcessRSS(t *testing.T) {
 	WritePrometheus(&b)
 	out := b.String()
 
-	if !strings.Contains(out, "# TYPE shinken_cgroup_memory_limit_bytes gauge\nshinken_cgroup_memory_limit_bytes 1073741824\n") {
-		t.Fatalf("missing shinken_cgroup_memory_limit_bytes in:\n%s", out)
+	if !strings.Contains(out, "# TYPE nezuban_cgroup_memory_limit_bytes gauge\nnezuban_cgroup_memory_limit_bytes 1073741824\n") {
+		t.Fatalf("missing nezuban_cgroup_memory_limit_bytes in:\n%s", out)
 	}
 	if !strings.Contains(out, "# TYPE process_resident_memory_bytes gauge\nprocess_resident_memory_bytes 67108864\n") {
 		t.Fatalf("missing process_resident_memory_bytes in:\n%s", out)

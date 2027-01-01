@@ -265,13 +265,13 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Services</h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Active checks, passive checks, and composite Shinken Business Process rules.
+            Active checks, passive checks, and composite Business Process rules.
           </p>
         </div>
         <button
           type="button"
           disabled={services.length === 0}
-          onClick={() => downloadCsvFile('shinken-services.csv', buildServicesCsv(services))}
+          onClick={() => downloadCsvFile('nezuban-services.csv', buildServicesCsv(services))}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
         >
           <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV

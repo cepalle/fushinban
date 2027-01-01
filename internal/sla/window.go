@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // DailyRollup stores aggregated SLA availability counters for one UTC calendar day

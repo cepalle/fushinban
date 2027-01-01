@@ -1,0 +1,373 @@
+{{- include "nezuban.validateReplicas" . -}}
+{{- include "nezuban.validateDatabase" . -}}
+{{- $fullname := include "nezuban.fullname" . -}}
+{{- $labels := include "nezuban.labels" . -}}
+{{- $cfgChecksum := include (print $.Template.BasePath "/configmap.yaml") . | sha256sum -}}
+{{- $secretChecksum := include "nezuban.secretChecksum" . -}}
+{{- $usePVC := and (not .Values.arbiter.readOnlyConfig) .Values.arbiter.persistence.enabled -}}
+{{- $needWaitMigrate := and .Values.postgresql.enabled .Values.arbiter.database.enabled (include "nezuban.migrateJobEnabled" .) -}}
+{{- if and $usePVC (not .Values.arbiter.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $fullname }}-arbiter-config
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "arbiter") | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml .Values.arbiter.persistence.accessModes | nindent 4 }}
+  {{- if .Values.arbiter.persistence.storageClass }}
+  storageClassName: {{ .Values.arbiter.persistence.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.arbiter.persistence.size | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-arbiter
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "arbiter") | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: rpc
+      port: {{ .Values.arbiter.primary.port }}
+      targetPort: rpc
+      protocol: TCP
+  selector:
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "arbiter") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-arbiter
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "arbiter") | nindent 4 }}
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  replicas: {{ .Values.arbiter.primary.replicas }}
+  selector:
+    matchLabels:
+      {{- include "nezuban.selectorLabels" (dict "root" . "component" "arbiter") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ $cfgChecksum }}
+        {{- if $secretChecksum }}
+        checksum/secret: {{ $secretChecksum }}
+        {{- end }}
+      labels:
+        {{- $labels | nindent 8 }}
+        {{- include "nezuban.selectorLabels" (dict "root" . "component" "arbiter") | nindent 8 }}
+        app.kubernetes.io/role: arbiter
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.arbiter.spare.enabled }}
+      {{- include "nezuban.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/component" "matchValue" "arbiter-spare") | nindent 6 }}
+      {{- end }}
+      initContainers:
+        {{- if $needWaitMigrate }}
+        {{- include "nezuban.waitAndMigrateInitContainer" . | nindent 8 }}
+        {{- end }}
+        - name: seed-config
+          image: {{ include "nezuban.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              {{- include "nezuban.arbiterSeedConfigScript" . | nindent 14 }}
+          volumeMounts:
+            - name: config-cm
+              mountPath: /etc/nezuban/config-cm
+              readOnly: true
+            - name: config
+              mountPath: /etc/nezuban/config
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+      containers:
+        - name: arbiter
+          image: {{ include "nezuban.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          args:
+            - arbiter
+            - --name
+            - arbiter-1
+            - --config-dir
+            - /etc/nezuban/config
+            - --satellites-file
+            - /etc/nezuban/satellites/satellites.cfg
+            - --exclude-canonical-files
+            - satellites.cfg
+            - --listen
+            - {{ printf ":%v" .Values.arbiter.primary.port | quote }}
+            - --advertise
+            - {{ printf "%s-arbiter" $fullname | quote }}
+            - --port
+            - {{ .Values.arbiter.primary.port | quote }}
+            - --heartbeat-interval
+            - {{ .Values.arbiter.primary.heartbeatInterval | quote }}
+            - --max-missed
+            - {{ .Values.arbiter.primary.maxMissed | quote }}
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.arbiter.primary.port }}
+              protocol: TCP
+          env:
+            - name: NEZUBAN_READ_ONLY_CONFIG
+              value: {{ .Values.arbiter.readOnlyConfig | quote }}
+            {{- if .Values.arbiter.database.enabled }}
+            {{- include "nezuban.databaseEnv" . | nindent 12 }}
+            {{- end }}
+            {{- include "nezuban.rpcEnv" . | nindent 12 }}
+            {{- include "nezuban.runtimeEnv" . | nindent 12 }}
+            {{- with .Values.arbiter.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.arbiter.primary.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- include "nezuban.preStopLifecycle" . | nindent 10 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nezuban/config
+              readOnly: {{ .Values.arbiter.readOnlyConfig }}
+            - name: satellites-cm
+              mountPath: /etc/nezuban/satellites
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- include "nezuban.rpcTLSVolumeMount" . | nindent 12 }}
+          {{- include "nezuban.rpcProbes" . | nindent 10 }}
+          resources:
+            {{- toYaml .Values.arbiter.primary.resources | nindent 12 }}
+      volumes:
+        - name: config-cm
+          configMap:
+            name: {{ $fullname }}-config
+        - name: satellites-cm
+          configMap:
+            name: {{ $fullname }}-config
+            items:
+              - key: satellites.cfg
+                path: satellites.cfg
+        - name: config
+          {{- if $usePVC }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-arbiter-config" $fullname) .Values.arbiter.persistence.existingClaim | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- include "nezuban.rpcTLSVolume" . | nindent 8 }}
+{{- if .Values.arbiter.spare.enabled }}
+{{- if and $usePVC (not .Values.arbiter.persistence.spareExistingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $fullname }}-arbiter-spare-config
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml .Values.arbiter.persistence.accessModes | nindent 4 }}
+  {{- if .Values.arbiter.persistence.storageClass }}
+  storageClassName: {{ .Values.arbiter.persistence.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.arbiter.persistence.size | quote }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-arbiter-spare
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: rpc
+      port: {{ .Values.arbiter.spare.port }}
+      targetPort: rpc
+      protocol: TCP
+  selector:
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-arbiter-spare
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 4 }}
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  replicas: {{ .Values.arbiter.spare.replicas }}
+  selector:
+    matchLabels:
+      {{- include "nezuban.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ $cfgChecksum }}
+        {{- if $secretChecksum }}
+        checksum/secret: {{ $secretChecksum }}
+        {{- end }}
+      labels:
+        {{- $labels | nindent 8 }}
+        {{- include "nezuban.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 8 }}
+        app.kubernetes.io/role: arbiter
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- include "nezuban.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/component" "matchValue" "arbiter") | nindent 6 }}
+      initContainers:
+        {{- if $needWaitMigrate }}
+        {{- include "nezuban.waitAndMigrateInitContainer" . | nindent 8 }}
+        {{- end }}
+        - name: seed-config
+          image: {{ include "nezuban.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              {{- include "nezuban.arbiterSeedConfigScript" . | nindent 14 }}
+          volumeMounts:
+            - name: config-cm
+              mountPath: /etc/nezuban/config-cm
+              readOnly: true
+            - name: config
+              mountPath: /etc/nezuban/config
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+      containers:
+        - name: arbiter-spare
+          image: {{ include "nezuban.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          args:
+            - arbiter
+            - --name
+            - arbiter-spare
+            - --config-dir
+            - /etc/nezuban/config
+            - --satellites-file
+            - /etc/nezuban/satellites/satellites.cfg
+            - --exclude-canonical-files
+            - satellites.cfg
+            - --listen
+            - {{ printf ":%v" .Values.arbiter.spare.port | quote }}
+            - --advertise
+            - {{ printf "%s-arbiter-spare" $fullname | quote }}
+            - --port
+            - {{ .Values.arbiter.spare.port | quote }}
+            - --heartbeat-interval
+            - {{ .Values.arbiter.primary.heartbeatInterval | quote }}
+            - --max-missed
+            - {{ .Values.arbiter.primary.maxMissed | quote }}
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.arbiter.spare.port }}
+              protocol: TCP
+          env:
+            - name: NEZUBAN_SPARE
+              value: "true"
+            - name: NEZUBAN_READ_ONLY_CONFIG
+              value: {{ .Values.arbiter.readOnlyConfig | quote }}
+            {{- if .Values.arbiter.database.enabled }}
+            {{- include "nezuban.databaseEnv" . | nindent 12 }}
+            {{- end }}
+            {{- include "nezuban.rpcEnv" . | nindent 12 }}
+            {{- include "nezuban.runtimeEnv" . | nindent 12 }}
+            {{- with .Values.arbiter.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.arbiter.spare.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- include "nezuban.preStopLifecycle" . | nindent 10 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nezuban/config
+              readOnly: {{ .Values.arbiter.readOnlyConfig }}
+            - name: satellites-cm
+              mountPath: /etc/nezuban/satellites
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- include "nezuban.rpcTLSVolumeMount" . | nindent 12 }}
+          {{- include "nezuban.rpcProbes" . | nindent 10 }}
+          resources:
+            {{- toYaml .Values.arbiter.spare.resources | nindent 12 }}
+      volumes:
+        - name: config-cm
+          configMap:
+            name: {{ $fullname }}-config
+        - name: satellites-cm
+          configMap:
+            name: {{ $fullname }}-config
+            items:
+              - key: satellites.cfg
+                path: satellites.cfg
+        - name: config
+          {{- if $usePVC }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-arbiter-spare-config" $fullname) .Values.arbiter.persistence.spareExistingClaim | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- include "nezuban.rpcTLSVolume" . | nindent 8 }}
+{{- end }}

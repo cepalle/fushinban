@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func TestSyslogModule_UDPAndTCP(t *testing.T) {
@@ -39,7 +39,7 @@ func TestSyslogModule_UDPAndTCP(t *testing.T) {
 		"addr":     pc.LocalAddr().String(),
 		"format":   "rfc5424",
 		"facility": 16,
-		"app_name": "shinken-test",
+		"app_name": "nezuban-test",
 		"hostname": "broker-1",
 	}); err != nil {
 		t.Fatalf("init syslog udp: %v", err)
@@ -57,7 +57,7 @@ func TestSyslogModule_UDPAndTCP(t *testing.T) {
 	}
 	gotUDP := string(buf[:n])
 	// facility 16 (local0) * 8 + severity 3 (err) = 131
-	if !strings.HasPrefix(gotUDP, "<131>1 ") || !strings.Contains(gotUDP, "broker-1 shinken-test") || !strings.Contains(gotUDP, "SERVICE ALERT: api-1;HTTP;CRITICAL;HARD;3;502 bad gateway") {
+	if !strings.HasPrefix(gotUDP, "<131>1 ") || !strings.Contains(gotUDP, "broker-1 nezuban-test") || !strings.Contains(gotUDP, "SERVICE ALERT: api-1;HTTP;CRITICAL;HARD;3;502 bad gateway") {
 		t.Fatalf("unexpected RFC5424 UDP message: %q", gotUDP)
 	}
 
@@ -86,7 +86,7 @@ func TestSyslogModule_UDPAndTCP(t *testing.T) {
 		"addr":     ln.Addr().String(),
 		"format":   "rfc3164",
 		"facility": 16,
-		"app_name": "shinken-tcp",
+		"app_name": "nezuban-tcp",
 		"hostname": "broker-2",
 	}); err != nil {
 		t.Fatalf("init syslog tcp: %v", err)
@@ -98,7 +98,7 @@ func TestSyslogModule_UDPAndTCP(t *testing.T) {
 	}
 	select {
 	case gotTCP := <-gotTCPCh:
-		if !strings.HasPrefix(gotTCP, "<131>") || !strings.Contains(gotTCP, "broker-2 shinken-tcp[") || !strings.Contains(gotTCP, "502 bad gateway") {
+		if !strings.HasPrefix(gotTCP, "<131>") || !strings.Contains(gotTCP, "broker-2 nezuban-tcp[") || !strings.Contains(gotTCP, "502 bad gateway") {
 			t.Fatalf("unexpected RFC3164 TCP message: %q", gotTCP)
 		}
 	case <-time.After(2 * time.Second):

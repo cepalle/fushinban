@@ -20,7 +20,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // serveTCP answers every connection with handle and returns the port.
@@ -162,9 +162,9 @@ func TestCheckPostgres_PreferWithoutTLS(t *testing.T) {
 }
 
 func TestCheckPostgres_UnprivilegedRole(t *testing.T) {
-	dsn := strings.TrimSpace(os.Getenv("SHINKEN_TEST_DATABASE_URL"))
+	dsn := strings.TrimSpace(os.Getenv("NEZUBAN_TEST_DATABASE_URL"))
 	if dsn == "" {
-		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
+		t.Skip("NEZUBAN_TEST_DATABASE_URL not set")
 	}
 	ctx := context.Background()
 	admin, err := pgx.Connect(ctx, dsn)
@@ -172,7 +172,7 @@ func TestCheckPostgres_UnprivilegedRole(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = admin.Close(ctx) }()
-	const role = "shinken_probe_test"
+	const role = "nezuban_probe_test"
 	drop := func() {
 		if _, err := admin.Exec(ctx, "DROP ROLE IF EXISTS "+role); err != nil {
 			t.Errorf("drop role: %v", err)

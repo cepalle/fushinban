@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// DaemonRole enumerates the six distributed Shinken daemon roles.
+// DaemonRole enumerates the six distributed Nezuban daemon roles.
 type DaemonRole string
 
 const (
@@ -53,7 +53,7 @@ type DaemonStats struct {
 	OutputDictTrainFailures     int64   `json:"output_dict_train_failures,omitempty"`
 }
 
-// DaemonInfo captures metadata and live state for a Shinken daemon.
+// DaemonInfo captures metadata and live state for a Nezuban daemon.
 type DaemonInfo struct {
 	Name          string      `json:"name"`
 	Role          DaemonRole  `json:"role"`
@@ -83,7 +83,7 @@ func ProgramIdentity(daemons []DaemonInfo) (started time.Time, version string) {
 			version = d.Version
 		}
 	}
-	return started, "shinken-go-" + cmp.Or(version, "unknown")
+	return started, "nezuban-" + cmp.Or(version, "unknown")
 }
 
 // RealmConfigSlice holds the immutable configuration slice pushed by the Arbiter to a Scheduler.

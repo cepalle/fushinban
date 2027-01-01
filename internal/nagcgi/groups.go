@@ -6,7 +6,7 @@ import (
 	"cmp"
 	"strconv"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // statusGroup is a group in the overview, summary and grid pages.

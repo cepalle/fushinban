@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/store/database/databasetest"
-	"github.com/cepalle/shinken-go/internal/store/docstore/sqlengine"
+	"github.com/cepalle/nezuban/internal/store/database/databasetest"
+	"github.com/cepalle/nezuban/internal/store/docstore/sqlengine"
 )
 
 func TestMySQL(t *testing.T) {
@@ -22,7 +22,7 @@ func TestMariaDB(t *testing.T) {
 
 // The error of a bad URL is shown to the administrator, and logged: it must not hold the password.
 func TestOpenMySQL_BadURL(t *testing.T) {
-	for _, u := range []string{"mysql://root:s3cret@db:x/shinken", "mysql://root:s3cret@db/", "mysql://root:s3cret@db/shinken?tls=none-such"} {
+	for _, u := range []string{"mysql://root:s3cret@db:x/nezuban", "mysql://root:s3cret@db/", "mysql://root:s3cret@db/nezuban?tls=none-such"} {
 		if _, err := sqlengine.OpenMySQL(u, 2); err == nil || strings.Contains(err.Error(), "s3cret") {
 			t.Errorf("OpenMySQL returned %v", err)
 		}

@@ -67,7 +67,7 @@
     check_command          check_http!/health
     normal_check_interval  5
 }</code></pre>
-              <pre><code>$ shinken check-config --config-dir ./nagios
+              <pre><code>$ nezuban check-config --config-dir ./nagios
 Objects: hosts=5 services=11 commands=6 contacts=2
 <span class="tok-ok">Configuration OK — zero errors.</span></code></pre>
             </div>
@@ -241,8 +241,8 @@ Objects: hosts=5 services=11 commands=6 contacts=2
             <p>{{qs_sub}}</p>
           </div>
           <div class="code-wrap">
-            <pre><code>git clone https://github.com/cepalle/shinken-go.git
-cd shinken-go
+            <pre><code>git clone https://github.com/cepalle/nezuban.git
+cd nezuban
 docker compose up -d --build</code></pre>
           </div>
           <p class="after">{{qs_after}}</p>

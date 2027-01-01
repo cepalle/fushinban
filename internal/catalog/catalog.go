@@ -14,7 +14,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // Objects is the compiled configuration as the Arbiter publishes it, with every object.

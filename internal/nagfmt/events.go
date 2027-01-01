@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // line joins the fields of an event the way Nagios logs them: only the last may hold a ";".

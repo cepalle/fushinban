@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 func slaRollupKey(r store.SLADailyRollup) string {

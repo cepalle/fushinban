@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/plugins"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/plugins"
 )
 
 func trapOf(oid string, values ...string) *plugins.Trap {

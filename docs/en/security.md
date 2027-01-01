@@ -1,12 +1,12 @@
 # Security
 
-What to set before opening Shinken-Go to others, and how accounts, encryption and network rules work.
+What to set before opening Nezuban to others, and how accounts, encryption and network rules work.
 
 ## Before production
 
-- [ ] Change the password of `admin`, or set `SHINKEN_ADMIN_PASSWORD`.
-- [ ] Set `SHINKEN_JWT_SECRET` (32 characters at least) and `SHINKEN_RPC_TOKEN` to random values: `openssl rand -hex 32`.
-- [ ] Check that `SHINKEN_DEV_MODE` is not `true`.
+- [ ] Change the password of `admin`, or set `NEZUBAN_ADMIN_PASSWORD`.
+- [ ] Set `NEZUBAN_JWT_SECRET` (32 characters at least) and `NEZUBAN_RPC_TOKEN` to random values: `openssl rand -hex 32`.
+- [ ] Check that `NEZUBAN_DEV_MODE` is not `true`.
 - [ ] Serve the Web Console and the API over HTTPS.
 - [ ] Protect the traffic [between the daemons](#between-the-daemons) if they are on several machines.
 - [ ] Put the secrets in environment variables or Kubernetes Secrets, never in a `.cfg` file under version control.
@@ -36,20 +36,20 @@ In **Users**, an administrator can let an account linked to a contact change the
 
 ## Single sign-on
 
-Shinken-Go works with OpenID Connect providers such as Keycloak, Okta, Entra ID or Authentik. Set these on the `broker`, or on `all-in-one`:
+Nezuban works with OpenID Connect providers such as Keycloak, Okta, Entra ID or Authentik. Set these on the `broker`, or on `all-in-one`:
 
 ```ini
-SHINKEN_OIDC_ISSUER_URL=https://auth.example.com/realms/ops
-SHINKEN_OIDC_CLIENT_ID=shinken
-SHINKEN_OIDC_CLIENT_SECRET=...
-SHINKEN_OIDC_REDIRECT_URL=https://monitoring.example.com/api/v1/auth/oidc/callback
-SHINKEN_OIDC_ADMIN_GROUPS=monitoring-admins
-SHINKEN_OIDC_OPERATOR_GROUPS=on-call,noc
-SHINKEN_OIDC_DEFAULT_ROLE=viewer
-SHINKEN_OIDC_DISPLAY_NAME=Company account
+NEZUBAN_OIDC_ISSUER_URL=https://auth.example.com/realms/ops
+NEZUBAN_OIDC_CLIENT_ID=nezuban
+NEZUBAN_OIDC_CLIENT_SECRET=...
+NEZUBAN_OIDC_REDIRECT_URL=https://monitoring.example.com/api/v1/auth/oidc/callback
+NEZUBAN_OIDC_ADMIN_GROUPS=monitoring-admins
+NEZUBAN_OIDC_OPERATOR_GROUPS=on-call,noc
+NEZUBAN_OIDC_DEFAULT_ROLE=viewer
+NEZUBAN_OIDC_DISPLAY_NAME=Company account
 ```
 
-If the provider has a private address, add it to `SHINKEN_OIDC_ALLOWED_CIDRS`. With Helm, use the `oidc.*` values.
+If the provider has a private address, add it to `NEZUBAN_OIDC_ALLOWED_CIDRS`. With Helm, use the `oidc.*` values.
 
 ## Existing htpasswd file
 
@@ -57,28 +57,28 @@ If the provider has a private address, add it to `SHINKEN_OIDC_ALLOWED_CIDRS`. W
 
 ## HTTPS
 
-Either let a reverse proxy handle HTTPS, or give a certificate to the API with `SHINKEN_API_TLS_CERT` and `SHINKEN_API_TLS_KEY`.
+Either let a reverse proxy handle HTTPS, or give a certificate to the API with `NEZUBAN_API_TLS_CERT` and `NEZUBAN_API_TLS_KEY`.
 
-Behind a proxy, list its addresses in `SHINKEN_TRUSTED_PROXIES`, so that the real addresses of the users are known.
+Behind a proxy, list its addresses in `NEZUBAN_TRUSTED_PROXIES`, so that the real addresses of the users are known.
 
 ## Between the daemons
 
-`SHINKEN_RPC_TOKEN` is shared by all the daemons. For more protection:
+`NEZUBAN_RPC_TOKEN` is shared by all the daemons. For more protection:
 
-- **Mutual TLS**: `SHINKEN_RPC_TLS_CERT`, `SHINKEN_RPC_TLS_KEY` and `SHINKEN_RPC_TLS_CA` on each daemon. Certificates are read again when they change.
-- **One token per role**: `SHINKEN_RPC_ROLE_TOKENS=arbiter=...,scheduler=...`, so that a stolen token only gives one role.
+- **Mutual TLS**: `NEZUBAN_RPC_TLS_CERT`, `NEZUBAN_RPC_TLS_KEY` and `NEZUBAN_RPC_TLS_CA` on each daemon. Certificates are read again when they change.
+- **One token per role**: `NEZUBAN_RPC_ROLE_TOKENS=arbiter=...,scheduler=...`, so that a stolen token only gives one role.
 
 ## Network rules
 
 | What | Default | Setting |
 | --- | --- | --- |
-| Livestatus | This machine only | `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, or certificates with `SHINKEN_LIVESTATUS_TLS_CA` |
-| NSCA | This machine only | `SHINKEN_NSCA_ALLOWED_CIDRS`, `SHINKEN_NSCA_TLS_CERT` |
-| SNMP traps | Not received | `SHINKEN_SNMP_TRAP_ADDR`, `SHINKEN_SNMP_TRAP_ALLOWED_CIDRS` |
-| Alerts to private addresses | Refused | `SHINKEN_NOTIFIER_ALLOWED_CIDRS` |
-| Discovery of private addresses | Refused | `SHINKEN_DISCOVERY_ALLOWED_CIDRS` |
-| Checks of the Poller's own machine | Refused | `SHINKEN_ALLOW_LOOPBACK_PROBES` |
-| `/metrics` of the API | Open | `SHINKEN_PROTECT_METRICS`, `SHINKEN_METRICS_TOKEN` |
+| Livestatus | This machine only | `NEZUBAN_LIVESTATUS_ALLOWED_CIDRS`, or certificates with `NEZUBAN_LIVESTATUS_TLS_CA` |
+| NSCA | This machine only | `NEZUBAN_NSCA_ALLOWED_CIDRS`, `NEZUBAN_NSCA_TLS_CERT` |
+| SNMP traps | Not received | `NEZUBAN_SNMP_TRAP_ADDR`, `NEZUBAN_SNMP_TRAP_ALLOWED_CIDRS` |
+| Alerts to private addresses | Refused | `NEZUBAN_NOTIFIER_ALLOWED_CIDRS` |
+| Discovery of private addresses | Refused | `NEZUBAN_DISCOVERY_ALLOWED_CIDRS` |
+| Checks of the Poller's own machine | Refused | `NEZUBAN_ALLOW_LOOPBACK_PROBES` |
+| `/metrics` of the API | Open | `NEZUBAN_PROTECT_METRICS`, `NEZUBAN_METRICS_TOKEN` |
 
 Checks can never reach the metadata address of the cloud providers, which gives credentials.
 
@@ -88,20 +88,20 @@ External programs are refused until you name their directory. See [your own plug
 
 ## Change a secret
 
-- **JWT**: put the old value in `SHINKEN_JWT_PREVIOUS_SECRET` and the new one in `SHINKEN_JWT_SECRET`. Sessions stay open. Remove the old one later.
+- **JWT**: put the old value in `NEZUBAN_JWT_PREVIOUS_SECRET` and the new one in `NEZUBAN_JWT_SECRET`. Sessions stay open. Remove the old one later.
 - **RPC token**: change it on every daemon, then restart them.
 
 ## Encrypt the database
 
-With `SHINKEN_DB_ENCRYPTION_KEY`, data is encrypted before it is written. PostgreSQL encrypts the configuration files and their versions, drafts, comments, the audit log and discoveries, and `SHINKEN_DB_ENCRYPT_OUTPUTS` adds the text of checks in the history. The current state, metrics and notifications remain in clear. The other databases encrypt the whole content of documents, but not their keys.
+With `NEZUBAN_DB_ENCRYPTION_KEY`, data is encrypted before it is written. PostgreSQL encrypts the configuration files and their versions, drafts, comments, the audit log and discoveries, and `NEZUBAN_DB_ENCRYPT_OUTPUTS` adds the text of checks in the history. The current state, metrics and notifications remain in clear. The other databases encrypt the whole content of documents, but not their keys.
 
 Create a key with `openssl rand -hex 32`, and give the same one to all daemons. **Keep a copy away from the server: without it, encrypted data is lost**, backups included.
 
 To encrypt an existing database, or to change the key:
 
 1. Back up the database.
-2. Set the new key in `SHINKEN_DB_ENCRYPTION_KEY` and the old one, if any, in `SHINKEN_DB_PREVIOUS_ENCRYPTION_KEYS`, on all daemons. Restart them.
-3. Run `shinken db-encrypt` with the same variables. PostgreSQL lets the daemons run meanwhile. For the other databases, stop them first and wait a minute: the command refuses to start otherwise.
+2. Set the new key in `NEZUBAN_DB_ENCRYPTION_KEY` and the old one, if any, in `NEZUBAN_DB_PREVIOUS_ENCRYPTION_KEYS`, on all daemons. Restart them.
+3. Run `nezuban db-encrypt` with the same variables. PostgreSQL lets the daemons run meanwhile. For the other databases, stop them first and wait a minute: the command refuses to start otherwise.
 4. Remove the old key once the command has succeeded. If it reports unreadable values, it left them untouched: an old key is missing.
 
 ## Verify what you install

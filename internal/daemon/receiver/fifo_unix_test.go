@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/rpc"
 )
 
 func TestReceiver_POSIXFIFOWatcherStreamsAndReopensOnEOF(t *testing.T) {
@@ -33,7 +33,7 @@ func TestReceiver_POSIXFIFOWatcherStreamsAndReopensOnEOF(t *testing.T) {
 	})))
 	defer sched.Close()
 
-	fifoPath := filepath.Join(t.TempDir(), "shinken.cmd")
+	fifoPath := filepath.Join(t.TempDir(), "nezuban.cmd")
 	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
 		t.Fatalf("Mkfifo: %v", err)
 	}

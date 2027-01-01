@@ -6,8 +6,8 @@ import (
 	"context"
 	"sort"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/redact"
+	"github.com/cepalle/nezuban/internal/catalog"
+	"github.com/cepalle/nezuban/internal/redact"
 )
 
 // CatalogProvider is implemented by stores that know the compiled configuration. It feeds the

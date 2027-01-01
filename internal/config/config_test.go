@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func TestCompile_InheritanceExpansionAndValidation(t *testing.T) {
@@ -586,7 +586,7 @@ define contact {
 define contact {
 	use              base-sre
 	contact_name     alice
-	email            alice@shinken.local
+	email            alice@nezuban.local
 	notificationways +pager-critical
 }
 

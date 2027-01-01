@@ -19,12 +19,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/fsutil"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/textenc"
+	"github.com/cepalle/nezuban/internal/config"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/formername"
+	"github.com/cepalle/nezuban/internal/fsutil"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/textenc"
 )
 
 const maxSymlinkDepth = 40
@@ -263,7 +264,7 @@ func listConfigFilesLocked(configDir string, includeContent bool, excluded canon
 			return walkErr
 		}
 		if entry.IsDir() {
-			if p != absBase && strings.EqualFold(entry.Name(), StateDirName) {
+			if p != absBase && formername.IsStateDir(entry.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -822,8 +823,8 @@ func confineConfigPathWithBase(absBase, resolvedBase, rel string) (string, error
 		if seg == ".." {
 			return "", fmt.Errorf("%w: path traversal is not allowed", errInvalidConfigPath)
 		}
-		if strings.EqualFold(seg, StateDirName) {
-			return "", fmt.Errorf("%w: internal state directory %s is not permitted", errInvalidConfigPath, StateDirName)
+		if formername.IsStateDir(seg) {
+			return "", fmt.Errorf("%w: internal state directory %s is not permitted", errInvalidConfigPath, seg)
 		}
 	}
 	cleaned := path.Clean(norm)
@@ -982,7 +983,7 @@ func isPathUnderDir(filePath, dirPath string) bool {
 
 func hasStateDirSegment(rel string) bool {
 	for seg := range strings.SplitSeq(rel, "/") {
-		if strings.EqualFold(seg, StateDirName) {
+		if formername.IsStateDir(seg) {
 			return true
 		}
 	}
@@ -1050,7 +1051,7 @@ func extractIncludeDirectives(content string) []virtualInclude {
 }
 
 // confineVirtualIncludeTarget validates a cfg_file, cfg_dir, or resource_file include target
-// lexically against UNC/device paths, volume mismatches, traversal, and .shinken segments,
+// lexically against UNC/device paths, volume mismatches, traversal, and .nezuban segments,
 // returning its normalized forward-slash relative path inside absBase.
 func confineVirtualIncludeTarget(absBase, baseRelDir, kind, rawTarget string) (string, error) {
 	v := strings.TrimSpace(rawTarget)
@@ -1271,7 +1272,7 @@ func collectVirtualConfigFiles(absBase string, overlay fileOverlay) (map[string]
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 		for _, e := range entries {
-			if strings.EqualFold(e.Name(), StateDirName) {
+			if formername.IsStateDir(e.Name()) {
 				continue
 			}
 			childRel := e.Name()

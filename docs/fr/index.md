@@ -1,6 +1,6 @@
 # Documentation
 
-Shinken-Go surveille vos serveurs, votre réseau et vos services. Il charge les fichiers de configuration de Nagios 3/4 et de Shinken 2.x tels quels. Un seul binaire et la [base de données](./storage.md#choisir-la-base) de votre choix suffisent.
+Nezuban surveille vos serveurs, votre réseau et vos services. Il charge les fichiers de configuration de Nagios 3/4 et de Shinken 2.x tels quels. Un seul binaire et la [base de données](./storage.md#choisir-la-base) de votre choix suffisent.
 
 ## Par où commencer
 
@@ -39,4 +39,4 @@ Les Pollers et les Reactionners viennent chercher leur travail auprès des Sched
 
 ## Aide
 
-Signalez un problème ou posez une question dans les [tickets GitHub](https://github.com/cepalle/shinken-go/issues). Un assistant IA peut aussi travailler avec Shinken-Go, une fois les [skills](https://cepalle.github.io/shinken-go/fr/skills/) installés.
+Signalez un problème ou posez une question dans les [tickets GitHub](https://github.com/cepalle/nezuban/issues). Un assistant IA peut aussi travailler avec Nezuban, une fois les [skills](https://cepalle.github.io/nezuban/fr/skills/) installés.

@@ -27,9 +27,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/store/memory"
 )
 
 type blockingOverviewStore struct {
@@ -219,14 +219,14 @@ func TestWave3_CSRFSchemeCORSPrecheckAndHostCookie(t *testing.T) {
 	_ = srv.Auth().SeedDefaultAdmin(context.Background(), st, "admin", "adminpass")
 
 	// 1. Scheme mismatch (http Origin against https request) MUST be rejected.
-	schemeMismatch := httptest.NewRequest(http.MethodPost, "https://shinken.local/api/v1/auth/logout", nil)
-	schemeMismatch.Header.Set("Origin", "http://shinken.local")
+	schemeMismatch := httptest.NewRequest(http.MethodPost, "https://nezuban.local/api/v1/auth/logout", nil)
+	schemeMismatch.Header.Set("Origin", "http://nezuban.local")
 	if err := srv.verifyCookieCSRF(schemeMismatch); err == nil {
 		t.Fatal("expected CSRF rejection on scheme mismatch (http vs https)")
 	}
 
 	// 2. Explicit CORS origin evaluated BEFORE Sec-Fetch-Site: cross-site.
-	corsCross := httptest.NewRequest(http.MethodPost, "https://shinken.local/api/v1/auth/logout", nil)
+	corsCross := httptest.NewRequest(http.MethodPost, "https://nezuban.local/api/v1/auth/logout", nil)
 	corsCross.Header.Set("Origin", "https://console.corp.example")
 	corsCross.Header.Set("Sec-Fetch-Site", "cross-site")
 	if err := srv.verifyCookieCSRF(corsCross); err != nil {
@@ -234,7 +234,7 @@ func TestWave3_CSRFSchemeCORSPrecheckAndHostCookie(t *testing.T) {
 	}
 
 	// 3. Disallowed Origin with Sec-Fetch-Site: cross-site still rejected.
-	evilCross := httptest.NewRequest(http.MethodPost, "https://shinken.local/api/v1/auth/logout", nil)
+	evilCross := httptest.NewRequest(http.MethodPost, "https://nezuban.local/api/v1/auth/logout", nil)
 	evilCross.Header.Set("Origin", "https://evil.example")
 	evilCross.Header.Set("Sec-Fetch-Site", "cross-site")
 	if err := srv.verifyCookieCSRF(evilCross); err == nil {
@@ -255,8 +255,8 @@ func TestWave3_CSRFSchemeCORSPrecheckAndHostCookie(t *testing.T) {
 		t.Fatalf("expected rightmost X-Forwarded-Host to be accepted, got %v", err)
 	}
 
-	// 5. HTTPS login sets __Host-shinken_session + Cache-Control: no-store, and extractAuthToken prefers it.
-	loginReq := httptest.NewRequest(http.MethodPost, "https://shinken.local/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"adminpass"}`))
+	// 5. HTTPS login sets __Host-nezuban_session + Cache-Control: no-store, and extractAuthToken prefers it.
+	loginReq := httptest.NewRequest(http.MethodPost, "https://nezuban.local/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"adminpass"}`))
 	loginReq.Header.Set("Content-Type", "application/json")
 	loginReq.TLS = &tls.ConnectionState{}
 	loginRec := httptest.NewRecorder()
@@ -577,13 +577,13 @@ func TestWave3_SSEPerfdataExcludedAndSlowConsumerResyncAndMetrics(t *testing.T) 
 	}
 	mBody := mRec.Body.String()
 	for _, want := range []string{
-		"# HELP shinken_root_problems",
-		"# HELP shinken_sse_active_connections",
-		"# HELP shinken_sse_client_drops_total",
-		"shinken_daemon_checks_executed_total 42",
-		"shinken_daemon_errors_total 3",
-		"shinken_http_requests_total",
-		"shinken_http_request_duration_seconds_sum",
+		"# HELP nezuban_root_problems",
+		"# HELP nezuban_sse_active_connections",
+		"# HELP nezuban_sse_client_drops_total",
+		"nezuban_daemon_checks_executed_total 42",
+		"nezuban_daemon_errors_total 3",
+		"nezuban_http_requests_total",
+		"nezuban_http_request_duration_seconds_sum",
 	} {
 		if !strings.Contains(mBody, want) {
 			t.Fatalf("/metrics missing %q:\n%s", want, mBody)
@@ -592,9 +592,9 @@ func TestWave3_SSEPerfdataExcludedAndSlowConsumerResyncAndMetrics(t *testing.T) 
 }
 
 func TestWave3_OIDCEnvFlagsSameKidRefreshBasicAuthAndUserInfo(t *testing.T) {
-	t.Setenv("SHINKEN_OIDC_ALLOW_FORM_POST", "true")
-	t.Setenv("SHINKEN_OIDC_ALLOW_HS256", "1")
-	t.Setenv("SHINKEN_OIDC_ALLOW_INSECURE_HTTP", "yes")
+	t.Setenv("NEZUBAN_OIDC_ALLOW_FORM_POST", "true")
+	t.Setenv("NEZUBAN_OIDC_ALLOW_HS256", "1")
+	t.Setenv("NEZUBAN_OIDC_ALLOW_INSECURE_HTTP", "yes")
 	envCfg := OIDCConfigFromEnv()
 	if !envCfg.AllowFormPost || !envCfg.AllowHS256 || !envCfg.AllowInsecureHTTP {
 		t.Fatalf("expected OIDC env bool flags parsed true, got %+v", envCfg)
@@ -672,7 +672,7 @@ func TestWave3_OIDCEnvFlagsSameKidRefreshBasicAuthAndUserInfo(t *testing.T) {
 	})
 	mux.HandleFunc("GET /userinfo", func(w http.ResponseWriter, r *http.Request) {
 		userInfoHits.Add(1)
-		_ = json.NewEncoder(w).Encode(map[string]any{"sub": "u-rotate", "groups": []string{"shinken-admins"}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"sub": "u-rotate", "groups": []string{"nezuban-admins"}})
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
@@ -685,7 +685,7 @@ func TestWave3_OIDCEnvFlagsSameKidRefreshBasicAuthAndUserInfo(t *testing.T) {
 		ClientID:          "cid",
 		ClientSecret:      "csec",
 		RedirectURL:       "https://app/cb",
-		AdminGroups:       []string{"shinken-admins"},
+		AdminGroups:       []string{"nezuban-admins"},
 		AllowInsecureHTTP: true,
 		HTTPClient:        ts.Client(),
 	}, st, auth, nil)
@@ -785,7 +785,7 @@ func TestWave4_WebhookSlashlessQueryAndUserInfoEmptySubFailClosed(t *testing.T) 
 	// fetchUserInfoGroups must fail closed when expectedSub is set and userinfo omits sub.
 	var srvURL string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"groups": []string{"shinken-admins"}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"groups": []string{"nezuban-admins"}})
 	}))
 	defer ts.Close()
 	srvURL = ts.URL

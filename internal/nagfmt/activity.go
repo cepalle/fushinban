@@ -7,7 +7,7 @@ import (
 	"hash/maphash"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // Activity counts what happened lately, which only status.dat tells. It is not safe for

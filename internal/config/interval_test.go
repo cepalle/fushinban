@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func TestIntervalsWithoutAUnitWhenIntervalLengthIsNotSet(t *testing.T) {
@@ -28,11 +28,11 @@ func TestIntervalsWithoutAUnitWhenIntervalLengthIsNotSet(t *testing.T) {
 		"Nagios with a pack":        {"nagios.cfg", "", command + builtin + host("check_interval 5"), 5 * time.Minute, "taken as minutes"},
 		"Nagios, set to seconds":    {"nagios.cfg", "interval_length=1\n", command + host("check_interval 5"), 5 * time.Second, ""},
 		"Nagios with units":         {"nagios.cfg", "", command + host("check_interval 30s"), 30 * time.Second, ""},
-		"Shinken main file":         {"shinken.cfg", "modules_dir=/var/lib/shinken/modules\n", command + host("check_interval 5"), 5 * time.Minute, "taken as minutes"},
+		"Shinken main file":         {"shinken.cfg", "modules_dir=/var/lib/nezuban/modules\n", command + host("check_interval 5"), 5 * time.Minute, "taken as minutes"},
 		"Shinken module":            {"shinken.cfg", "", "define module {\n module_name x\n module_type x\n}\n" + command + host("check_interval 5"), 5 * time.Minute, "taken as minutes"},
 		"old directive":             {"shinken.cfg", "", command + host("normal_check_interval 5"), 5 * time.Minute, "taken as minutes"},
-		"old directive, Shinken-Go": {"shinken.cfg", "", builtin + host("normal_check_interval 5"), 5 * time.Second, ""},
-		"Shinken-Go":                {"shinken.cfg", "", builtin + host("check_interval 5"), 5 * time.Second, ""},
+		"old directive, Nezuban":    {"shinken.cfg", "", builtin + host("normal_check_interval 5"), 5 * time.Second, ""},
+		"Nezuban":                   {"shinken.cfg", "", builtin + host("check_interval 5"), 5 * time.Second, ""},
 		"nothing tells":             {"shinken.cfg", "", command + host("check_interval 5"), 5 * time.Second, "taken as seconds"},
 		"nothing tells, with units": {"shinken.cfg", "", command + host("check_interval 5m"), 5 * time.Minute, ""},
 	} {

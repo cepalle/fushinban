@@ -10,15 +10,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/cryptobox"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/cryptobox"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 // A rotation must reach every encrypted value, or the ones it forgets are lost with the old key.
 func TestPostgresStore_KeyRotation(t *testing.T) {
 	ctx := context.Background()
-	dsn, _ := openIsolatedTestSchema(t, ctx, "shinken_rotation")
+	dsn, _ := openIsolatedTestSchema(t, ctx, "nezuban_rotation")
 	oldKey, newKey := strings.Repeat("11", 32), strings.Repeat("22", 32)
 	open := func(keys ...string) *Store {
 		t.Helper()

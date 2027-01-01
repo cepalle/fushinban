@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func buildScaleGraph(numHosts, svcsPerHost int) (*DependencyGraph, map[string]*domain.HostStatus, map[domain.ServiceKey]*domain.ServiceStatus) {

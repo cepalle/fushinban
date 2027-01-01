@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func dispatchConfig(hosts ...domain.Host) *CompiledConfig {
@@ -306,18 +306,18 @@ define host {
 	if err := os.WriteFile(filepath.Join(dir, "hosts.cfg"), []byte(validCfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	shinkenMeta := filepath.Join(dir, ".shinken", "backup")
-	if err := os.MkdirAll(shinkenMeta, 0o750); err != nil {
+	nezubanMeta := filepath.Join(dir, ".nezuban", "backup")
+	if err := os.MkdirAll(nezubanMeta, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	// Put an intentionally broken .cfg inside .shinken; parser must skip .shinken completely.
-	if err := os.WriteFile(filepath.Join(shinkenMeta, "stale.cfg"), []byte("define host { unclosed garbage"), 0o600); err != nil {
+	// Put an intentionally broken .cfg inside .nezuban; parser must skip .nezuban completely.
+	if err := os.WriteFile(filepath.Join(nezubanMeta, "stale.cfg"), []byte("define host { unclosed garbage"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	compiled, res, err := LoadDirectory(dir)
 	if err != nil || !res.Valid {
-		t.Fatalf("LoadDirectory must ignore .shinken dir, got err=%v errors=%+v", err, res.Errors)
+		t.Fatalf("LoadDirectory must ignore .nezuban dir, got err=%v errors=%+v", err, res.Errors)
 	}
 	if compiled.IntervalLength != 1 {
 		t.Fatalf("expected default IntervalLength=1, got %d", compiled.IntervalLength)

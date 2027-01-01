@@ -1,0 +1,72 @@
+{{- if .Values.serviceMonitor.enabled }}
+{{- $fullname := include "nezuban.fullname" . -}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $fullname }}-broker
+  {{- if .Values.serviceMonitor.namespace }}
+  namespace: {{ .Values.serviceMonitor.namespace | quote }}
+  {{- end }}
+  labels:
+    {{- include "nezuban.labels" . | nindent 4 }}
+    {{- with .Values.serviceMonitor.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      {{- include "nezuban.selectorLabels" (dict "root" . "component" "broker") | nindent 6 }}
+      nezuban.io/metrics: "true"
+  endpoints:
+    - port: api
+      path: /metrics
+      scheme: {{ .Values.serviceMonitor.scheme }}
+      interval: {{ .Values.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
+      {{- if and .Values.serviceMonitor.bearerTokenSecret .Values.serviceMonitor.bearerTokenSecret.name }}
+      bearerTokenSecret:
+        name: {{ .Values.serviceMonitor.bearerTokenSecret.name | quote }}
+        key: {{ default "token" .Values.serviceMonitor.bearerTokenSecret.key | quote }}
+      {{- end }}
+{{- if .Values.serviceMonitor.daemons.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ $fullname }}-daemons
+  {{- if .Values.serviceMonitor.namespace }}
+  namespace: {{ .Values.serviceMonitor.namespace | quote }}
+  {{- end }}
+  labels:
+    {{- include "nezuban.labels" . | nindent 4 }}
+    {{- with .Values.serviceMonitor.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "nezuban.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  podMetricsEndpoints:
+    - port: rpc
+      path: /metrics
+      scheme: {{ ternary "https" "http" .Values.rpcTLS.enabled }}
+      {{- if .Values.rpcTLS.enabled }}
+      tlsConfig:
+        {{- toYaml .Values.serviceMonitor.daemons.tlsConfig | nindent 8 }}
+      {{- end }}
+      interval: {{ .Values.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
+      {{- if and .Values.serviceMonitor.bearerTokenSecret .Values.serviceMonitor.bearerTokenSecret.name }}
+      bearerTokenSecret:
+        name: {{ .Values.serviceMonitor.bearerTokenSecret.name | quote }}
+        key: {{ default "token" .Values.serviceMonitor.bearerTokenSecret.key | quote }}
+      {{- end }}
+{{- end }}
+{{- end }}

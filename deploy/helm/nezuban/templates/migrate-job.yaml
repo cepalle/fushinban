@@ -1,0 +1,56 @@
+{{- $hasExternalDB := and (not .Values.postgresql.enabled) (or (and .Values.postgresql.externalSecretRef .Values.postgresql.externalSecretRef.name) .Values.postgresql.externalUrl) -}}
+{{- if and (include "nezuban.migrateJobEnabled" .) (or .Values.postgresql.enabled $hasExternalDB) -}}
+{{- $fullname := include "nezuban.fullname" . -}}
+{{- $labels := include "nezuban.labels" . -}}
+{{- $hooks := "pre-install,pre-upgrade" -}}
+{{- if .Values.postgresql.enabled -}}
+  {{- $hooks = "pre-upgrade" -}}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $fullname }}-migrate
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "nezuban.selectorLabels" (dict "root" . "component" "migrate") | nindent 4 }}
+  annotations:
+    "helm.sh/hook": {{ $hooks | quote }}
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  activeDeadlineSeconds: 300
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        {{- $labels | nindent 8 }}
+        {{- include "nezuban.selectorLabels" (dict "root" . "component" "migrate") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "nezuban.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          args:
+            - migrate
+          env:
+            {{- include "nezuban.databaseEnv" . | nindent 12 }}
+            {{- include "nezuban.runtimeEnv" . | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.migrateJob.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

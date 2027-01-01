@@ -9,10 +9,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/macro"
-	"github.com/cepalle/shinken-go/internal/sla"
-	"github.com/cepalle/shinken-go/internal/trigger"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/macro"
+	"github.com/cepalle/nezuban/internal/sla"
+	"github.com/cepalle/nezuban/internal/trigger"
 )
 
 var (

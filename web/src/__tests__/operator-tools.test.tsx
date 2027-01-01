@@ -48,7 +48,7 @@ function renderWithProviders(ui: React.ReactElement, initialEntries: string[] = 
 
 afterEach(() => {
   vi.restoreAllMocks();
-  document.documentElement.classList.remove('shinken-wall-mode');
+  document.documentElement.classList.remove('nezuban-wall-mode');
 });
 
 describe('CSV cells and bulk commands', () => {
@@ -552,7 +552,7 @@ describe('Layout GlobalSearchModal & Wall Mode', () => {
     });
   });
 
-  it('toggles shinken-wall-mode on TacticalOverviewPage and ProblemsPage', () => {
+  it('toggles nezuban-wall-mode on TacticalOverviewPage and ProblemsPage', () => {
     vi.spyOn(api, 'overview').mockResolvedValue({
       total_hosts: 0,
       total_services: 0,
@@ -570,14 +570,14 @@ describe('Layout GlobalSearchModal & Wall Mode', () => {
 
     const { unmount } = renderWithProviders(<TacticalOverviewPage />);
     fireEvent.click(screen.getByRole('button', { name: 'Wall Mode' }));
-    expect(document.documentElement.classList.contains('shinken-wall-mode')).toBe(true);
+    expect(document.documentElement.classList.contains('nezuban-wall-mode')).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'Exit Wall Mode' }));
-    expect(document.documentElement.classList.contains('shinken-wall-mode')).toBe(false);
+    expect(document.documentElement.classList.contains('nezuban-wall-mode')).toBe(false);
     unmount();
 
     renderWithProviders(<ProblemsPage user={adminUser} />);
     fireEvent.click(screen.getByRole('button', { name: 'Wall Mode' }));
-    expect(document.documentElement.classList.contains('shinken-wall-mode')).toBe(true);
+    expect(document.documentElement.classList.contains('nezuban-wall-mode')).toBe(true);
   });
 });
 

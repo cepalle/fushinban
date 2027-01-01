@@ -1,17 +1,17 @@
 # Storage
 
-Shinken-Go keeps states, history, measurements, accounts and configuration versions in a database of your choice. Old data is removed for you.
+Nezuban keeps states, history, measurements, accounts and configuration versions in a database of your choice. Old data is removed for you.
 
 ## Choose the database
 
-| Database | Address in `SHINKEN_DATABASE_URL` | Tested version | Installation |
+| Database | Address in `NEZUBAN_DATABASE_URL` | Tested version | Installation |
 | --- | --- | --- | --- |
-| PostgreSQL | `postgres://user:password@host:5432/shinken` | 16 | All |
-| MySQL | `mysql://user:password@host:3306/shinken` | 8.0 and 8.4 | All |
-| MariaDB | `mariadb://user:password@host:3306/shinken` | 11.4 | All |
-| MongoDB | `mongodb://user:password@host:27017/shinken?replicaSet=rs0` | 8.0, as a replica set | All |
+| PostgreSQL | `postgres://user:password@host:5432/nezuban` | 16 | All |
+| MySQL | `mysql://user:password@host:3306/nezuban` | 8.0 and 8.4 | All |
+| MariaDB | `mariadb://user:password@host:3306/nezuban` | 11.4 | All |
+| MongoDB | `mongodb://user:password@host:27017/nezuban?replicaSet=rs0` | 8.0, as a replica set | All |
 | Oracle | `oracle://user:password@host:1521/service` | 23ai | All |
-| SQLite | `sqlite:/var/lib/shinken/shinken.db` | Built in | `all-in-one` only |
+| SQLite | `sqlite:/var/lib/nezuban/nezuban.db` | Built in | `all-in-one` only |
 
 **Without a preference, take PostgreSQL.** The [reference figures](./scaling.md#reference-figures) were measured with it. Take SQLite for a single server that you do not want to add a database to.
 
@@ -24,7 +24,7 @@ Redis, Memcached and CouchDB, which some Shinken modules used, are refused. They
 Create an empty database and its user, who must be allowed to create tables. Then give the address to the daemons:
 
 ```bash
-export SHINKEN_DATABASE_URL="postgres://shinken:password@db.internal:5432/shinken?sslmode=require"
+export NEZUBAN_DATABASE_URL="postgres://nezuban:password@db.internal:5432/nezuban?sslmode=require"
 ```
 
 In the address, write the special characters of the password as in a web address: `%40` for `@`, `%2F` for `/`.
@@ -36,44 +36,44 @@ In the address, write the special characters of the password as in a web address
 | Oracle | The address names the service. The user needs `CREATE SESSION`, `CREATE TABLE` and a quota on its tablespace. Add `?SSL=true` to encrypt |
 | SQLite | The file is created for you. Put it on a local disk, never on a network share |
 
-If the database has replicas, make them synchronous. After a failover to a late replica, Shinken-Go could forget an alert that was sent.
+If the database has replicas, make them synchronous. After a failover to a late replica, Nezuban could forget an alert that was sent.
 
-The tables are created and upgraded at startup. To do it yourself, set `SHINKEN_AUTO_MIGRATE=false` and run `shinken migrate` before each new version.
+The tables are created and upgraded at startup. To do it yourself, set `NEZUBAN_AUTO_MIGRATE=false` and run `nezuban migrate` before each new version.
 
-With PostgreSQL behind PgBouncer in transaction mode, set `SHINKEN_DB_PGBOUNCER_TX_POOL=true`.
+With PostgreSQL behind PgBouncer in transaction mode, set `NEZUBAN_DB_PGBOUNCER_TX_POOL=true`.
 
 ## How long data is kept
 
 | Data | Variable | Default |
 | --- | --- | --- |
-| Detailed measurements | `SHINKEN_RETENTION_PERFDATA_DAYS` | 7 days |
-| Hourly measurements | `SHINKEN_RETENTION_ROLLUP_DAYS` | 90 days |
-| Changes of state | `SHINKEN_RETENTION_HISTORY_DAYS` | 90 days |
-| Alerts sent | `SHINKEN_RETENTION_NOTIFICATION_DAYS` | As changes of state |
-| Expired comments | `SHINKEN_RETENTION_COMMENTS_DAYS` | 90 days |
-| Audit log | `SHINKEN_RETENTION_AUDIT_DAYS` | 365 days |
+| Detailed measurements | `NEZUBAN_RETENTION_PERFDATA_DAYS` | 7 days |
+| Hourly measurements | `NEZUBAN_RETENTION_ROLLUP_DAYS` | 90 days |
+| Changes of state | `NEZUBAN_RETENTION_HISTORY_DAYS` | 90 days |
+| Alerts sent | `NEZUBAN_RETENTION_NOTIFICATION_DAYS` | As changes of state |
+| Expired comments | `NEZUBAN_RETENTION_COMMENTS_DAYS` | 90 days |
+| Audit log | `NEZUBAN_RETENTION_AUDIT_DAYS` | 365 days |
 
-Charts of more than a day use the hourly measurements. The clean-up runs every hour (`SHINKEN_RETENTION_INTERVAL`). An administrator can see the sizes with `GET /api/v1/admin/maintenance/stats`, and start a clean-up with `POST /api/v1/admin/maintenance/prune`.
+Charts of more than a day use the hourly measurements. The clean-up runs every hour (`NEZUBAN_RETENTION_INTERVAL`). An administrator can see the sizes with `GET /api/v1/admin/maintenance/stats`, and start a clean-up with `POST /api/v1/admin/maintenance/prune`.
 
 [Scale](./scaling.md#disk) helps you estimate the space needed.
 
 ## Without a database
 
-Without `SHINKEN_DATABASE_URL`, `all-in-one` keeps everything in memory, for a trial. A restart loses it all, and the durations are shorter: one day of detailed measurements, and seven days of history. The `SHINKEN_MEMORY_MAX_*` variables, listed in the [reference](./reference.md#memory-without-a-database), limit the memory used.
+Without `NEZUBAN_DATABASE_URL`, `all-in-one` keeps everything in memory, for a trial. A restart loses it all, and the durations are shorter: one day of detailed measurements, and seven days of history. The `NEZUBAN_MEMORY_MAX_*` variables, listed in the [reference](./reference.md#memory-without-a-database), limit the memory used.
 
 ## Back up
 
 Back up two things:
 
-- the database, with its usual tool, such as `pg_dump`, `mysqldump` or `mongodump`. For SQLite, use `sqlite3 shinken.db ".backup copy.db"` rather than copying the file;
-- the configuration directory, with its `.shinken` subdirectory.
+- the database, with its usual tool, such as `pg_dump`, `mysqldump` or `mongodump`. For SQLite, use `sqlite3 nezuban.db ".backup copy.db"` rather than copying the file;
+- the configuration directory, with its `.nezuban` subdirectory.
 
-To change databases (for example from SQLite to PostgreSQL, or from MySQL to PostgreSQL), stop the daemons and copy everything with `shinken db-copy`:
+To change databases (for example from SQLite to PostgreSQL, or from MySQL to PostgreSQL), stop the daemons and copy everything with `nezuban db-copy`:
 
 ```bash
-shinken db-copy \
-  --from sqlite:/var/lib/shinken/shinken.db \
-  --to postgres://shinken:password@db.example.com:5432/shinken?sslmode=require
+nezuban db-copy \
+  --from sqlite:/var/lib/nezuban/nezuban.db \
+  --to postgres://nezuban:password@db.example.com:5432/nezuban?sslmode=require
 ```
 
 It transfers accounts (including password hashes and OIDC bindings), configuration files and revisions, live states, downtimes, acknowledgements, comments, overrides, history, notifications, audit entries and performance data. Pass `--skip-history` or `--skip-perfdata` to move faster, and `--force` only to merge into a non-empty destination.
@@ -82,6 +82,6 @@ It transfers accounts (including password hashes and OIDC bindings), configurati
 
 - With PostgreSQL, measurements are stored in one partition per day, so a day is removed at once, whatever its size. The current states are in compact tables, separate from the descriptions that rarely change.
 - With the other databases, each Broker also keeps the current states in memory: count about 1 KB more per service.
-- These databases share one implementation of the rules. A new one only needs a [small adapter](https://github.com/cepalle/shinken-go/blob/main/internal/store/docstore/engine.go), checked by a ready-made test suite.
-- Long outputs that look alike are compressed together. `SHINKEN_OUTPUT_MUTUALIZATION=false` turns this off.
+- These databases share one implementation of the rules. A new one only needs a [small adapter](https://github.com/cepalle/nezuban/blob/main/internal/store/docstore/engine.go), checked by a ready-made test suite.
+- Long outputs that look alike are compressed together. `NEZUBAN_OUTPUT_MUTUALIZATION=false` turns this off.
 - Upgrades of the tables run one at a time, under a lock, and are verified by a checksum.

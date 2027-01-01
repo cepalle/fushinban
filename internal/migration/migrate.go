@@ -10,8 +10,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/fsutil"
+	"github.com/cepalle/nezuban/internal/config"
+	"github.com/cepalle/nezuban/internal/fsutil"
 )
 
 // MigrateOptions controls automatic legacy Shinken 2.x / Nagios 3/4 conversion.
@@ -41,7 +41,7 @@ type MigrationItem struct {
 	Message  string `json:"message"`
 }
 
-// MigratedFile holds one generated canonical Shinken-Go .cfg file.
+// MigratedFile holds one generated canonical Nezuban .cfg file.
 type MigratedFile struct {
 	Path    string `json:"path"`
 	Content string `json:"content"`
@@ -49,7 +49,7 @@ type MigratedFile struct {
 
 // MigrationReport summarizes an automated legacy Shinken/Nagios migration run.
 type MigrationReport struct {
-	SourceFormat   string                  `json:"source_format"` // "shinken-2.x" | "nagios" | "shinken-go"
+	SourceFormat   string                  `json:"source_format"` // "shinken-2.x" | "nagios" | "nezuban"
 	IntervalLength int                     `json:"interval_length"`
 	FilesRead      int                     `json:"files_read"`
 	BlocksRead     int                     `json:"blocks_read"`
@@ -62,7 +62,7 @@ type MigrationReport struct {
 }
 
 // MigrateLegacyDirectory loads a legacy Shinken 2.x / Nagios 3/4 directory and
-// produces canonical Shinken-Go .cfg files plus a structured migration report.
+// produces canonical Nezuban .cfg files plus a structured migration report.
 func MigrateLegacyDirectory(dir string, opts MigrateOptions) (*MigrationReport, error) {
 	raw, err := config.LoadRawDirectory(dir)
 	if err != nil {
@@ -128,7 +128,7 @@ func WriteMigratedDirectory(outDir string, report *MigrationReport) (config.Vali
 
 	// Stage into a temporary directory and validate via config.LoadDirectory before
 	// creating or modifying anything inside outDir.
-	stageDir, err := os.MkdirTemp("", "shinken-migrate-stage-*")
+	stageDir, err := os.MkdirTemp("", "nezuban-migrate-stage-*")
 	if err != nil {
 		return config.ValidationResult{}, fmt.Errorf("create migration staging dir: %w", err)
 	}
@@ -340,9 +340,9 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 			Object:   "global",
 			Before:   fmt.Sprintf("interval_length=%d", raw.IntervalLength),
 			After:    "explicit durations (e.g. 5m, 60s)",
-			Message:  fmt.Sprintf("Normalized numeric check/retry/notification intervals by interval_length=%ds into explicit Shinken-Go durations.", raw.IntervalLength),
+			Message:  fmt.Sprintf("Normalized numeric check/retry/notification intervals by interval_length=%ds into explicit Nezuban durations.", raw.IntervalLength),
 		})
-	} else if raw.IntervalLength == 0 && report.SourceFormat != "shinken-go" {
+	} else if raw.IntervalLength == 0 && report.SourceFormat != "nezuban" {
 		// Legacy Nagios/Shinken configs default interval_length to 60 seconds when omitted.
 		intervalScale = 60
 		report.IntervalLength = 60
@@ -352,7 +352,7 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 			Object:   "global",
 			Before:   "interval_length (omitted; Nagios default=60)",
 			After:    "explicit durations scaled by 60s",
-			Message:  "Defaulted omitted legacy interval_length to 60s and normalized numeric intervals into explicit Shinken-Go durations.",
+			Message:  "Defaulted omitted legacy interval_length to 60s and normalized numeric intervals into explicit Nezuban durations.",
 		})
 	}
 
@@ -374,7 +374,7 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 				Severity: "warning",
 				Category: "directive",
 				Object:   b.Type,
-				Message:  fmt.Sprintf("Legacy object type %q (from %s:%d) is not used by Shinken-Go and was omitted.", b.Type, filepath.Base(b.File), b.Line),
+				Message:  fmt.Sprintf("Legacy object type %q (from %s:%d) is not used by Nezuban and was omitted.", b.Type, filepath.Base(b.File), b.Line),
 			})
 			continue
 		}
@@ -393,7 +393,7 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 				Category: "module",
 				Object:   b.Type + ":" + name,
 				Before:   fmt.Sprintf("define %s { %s_name %s }", b.Type, b.Type, name),
-				After:    "shinken all-in-one (automatic loopback 6-daemon wiring)",
+				After:    "nezuban all-in-one (automatic loopback 6-daemon wiring)",
 				Message:  fmt.Sprintf("Omitted legacy %s daemon block for all-in-one mode (pass --target-mode=cluster to retain distributed satellites).", b.Type),
 			})
 			continue
@@ -429,7 +429,7 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 			Severity: "warning",
 			Category: "plugin",
 			Object:   "poller",
-			Message:  "One or more custom external plugin commands were preserved unchanged. Run Shinken-Go with --allow-external-plugins --plugin-dir <dir> (or replace them with builtin:// checks) so pollers can execute them.",
+			Message:  "One or more custom external plugin commands were preserved unchanged. Run Nezuban with --allow-external-plugins --plugin-dir <dir> (or replace them with builtin:// checks) so pollers can execute them.",
 		})
 	}
 
@@ -437,7 +437,7 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 	orderedNames := canonicalOutputOrder(buckets)
 
 	var mainBuf strings.Builder
-	fmt.Fprintf(&mainBuf, "# Shinken-Go configuration (auto-migrated from %s)\n", report.SourceFormat)
+	fmt.Fprintf(&mainBuf, "# Nezuban configuration (auto-migrated from %s)\n", report.SourceFormat)
 	var globalKeys []string
 	for k, v := range raw.GlobalSettings {
 		if supportedRuntimeGlobalDirectives[k] && strings.TrimSpace(v) != "" {
@@ -464,7 +464,7 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 	}
 
 	var combinedBuf strings.Builder
-	fmt.Fprintf(&combinedBuf, "# Shinken-Go converted configuration (source format: %s)\n", report.SourceFormat)
+	fmt.Fprintf(&combinedBuf, "# Nezuban converted configuration (source format: %s)\n", report.SourceFormat)
 	for _, k := range globalKeys {
 		fmt.Fprintf(&combinedBuf, "%s=%s\n", k, raw.GlobalSettings[k])
 	}
@@ -494,7 +494,7 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 	report.Files = append([]MigratedFile{{Path: "shinken.cfg", Content: mainBuf.String()}}, outFiles...)
 	report.CombinedCfg = strings.TrimSpace(combinedBuf.String()) + "\n"
 
-	// Validate the converted configuration immediately using the real Shinken-Go compiler.
+	// Validate the converted configuration immediately using the real Nezuban compiler.
 	valMap := make(map[string]string, len(outFiles)+2)
 	if len(globalKeys) > 0 || len(macroKeys) > 0 {
 		var mBuf strings.Builder
@@ -682,7 +682,7 @@ func detectSourceFormat(raw *config.RawConfig) string {
 	}
 
 	if hasBuiltin && !hasLegacyMarker {
-		return "shinken-go"
+		return "nezuban"
 	}
 	if hasShinkenMarker {
 		return "shinken-2.x"
@@ -699,19 +699,19 @@ func isDatabaseModule(modType string) bool {
 	return false
 }
 
-// databaseFor tells which SHINKEN_DATABASE_URL replaces a module that kept data.
+// databaseFor tells which NEZUBAN_DATABASE_URL replaces a module that kept data.
 func databaseFor(modType string) string {
 	switch {
 	case strings.Contains(modType, "mongodb"):
-		return "MongoDB, as a replica set (SHINKEN_DATABASE_URL=mongodb://...)"
+		return "MongoDB, as a replica set (NEZUBAN_DATABASE_URL=mongodb://...)"
 	case strings.Contains(modType, "oracle"):
-		return "Oracle (SHINKEN_DATABASE_URL=oracle://...)"
+		return "Oracle (NEZUBAN_DATABASE_URL=oracle://...)"
 	case strings.Contains(modType, "mysql"), strings.Contains(modType, "merlin"), strings.Contains(modType, "ndodb"):
-		return "MySQL or MariaDB (SHINKEN_DATABASE_URL=mysql://... or mariadb://...)"
+		return "MySQL or MariaDB (NEZUBAN_DATABASE_URL=mysql://... or mariadb://...)"
 	case strings.Contains(modType, "sqlite"):
-		return "SQLite, for all-in-one only (SHINKEN_DATABASE_URL=sqlite:/path/to/file), or any other database"
+		return "SQLite, for all-in-one only (NEZUBAN_DATABASE_URL=sqlite:/path/to/file), or any other database"
 	default:
-		return "the database (SHINKEN_DATABASE_URL): PostgreSQL, MySQL, MariaDB, MongoDB, Oracle, or SQLite for all-in-one"
+		return "the database (NEZUBAN_DATABASE_URL): PostgreSQL, MySQL, MariaDB, MongoDB, Oracle, or SQLite for all-in-one"
 	}
 }
 
@@ -733,27 +733,27 @@ func handleLegacyModule(b *config.RawBlock, report *MigrationReport) {
 	case strings.Contains(modType, "named_pipe") || strings.Contains(modType, "named-pipe") || strings.Contains(lowerName, "commandfile"):
 		mapped = "Built-in Receiver --command-file watcher & POST /api/v1/commands/raw"
 	case strings.Contains(modType, "status_dat") || strings.Contains(modType, "status-dat") || strings.Contains(lowerName, "status-dat") || strings.Contains(lowerName, "status_dat"):
-		mapped = "Built-in Broker module `status-dat` (enable via SHINKEN_BROKER_MODULES=status-dat)"
+		mapped = "Built-in Broker module `status-dat` (enable via NEZUBAN_BROKER_MODULES=status-dat)"
 	case strings.Contains(modType, "nagios_log") || strings.Contains(modType, "nagios-log") || strings.Contains(lowerName, "nagios-log") || strings.Contains(lowerName, "nagios_log") || strings.Contains(modType, "simple_log") || strings.Contains(modType, "simple-log") || strings.Contains(lowerName, "simple-log"):
-		mapped = "Built-in Broker module `nagios-log` / `simple-log` (enable via SHINKEN_BROKER_MODULES=nagios-log)"
+		mapped = "Built-in Broker module `nagios-log` / `simple-log` (enable via NEZUBAN_BROKER_MODULES=nagios-log)"
 	case strings.Contains(modType, "service_perfdata") || strings.Contains(modType, "service-perfdata") || strings.Contains(lowerName, "service-perfdata"):
-		mapped = "Built-in Broker module `service-perfdata` (enable via SHINKEN_BROKER_MODULES=service-perfdata)"
+		mapped = "Built-in Broker module `service-perfdata` (enable via NEZUBAN_BROKER_MODULES=service-perfdata)"
 	case strings.Contains(modType, "host_perfdata") || strings.Contains(modType, "host-perfdata") || strings.Contains(lowerName, "host-perfdata"):
-		mapped = "Built-in Broker module `host-perfdata` (enable via SHINKEN_BROKER_MODULES=host-perfdata)"
+		mapped = "Built-in Broker module `host-perfdata` (enable via NEZUBAN_BROKER_MODULES=host-perfdata)"
 	case strings.Contains(modType, "perfdata_file") || strings.Contains(modType, "perfdata-file") || strings.Contains(lowerName, "perfdata-file"):
-		mapped = "Built-in Broker module `perfdata-file` (enable via SHINKEN_BROKER_MODULES=perfdata-file)"
+		mapped = "Built-in Broker module `perfdata-file` (enable via NEZUBAN_BROKER_MODULES=perfdata-file)"
 	case strings.Contains(modType, "syslog") || strings.Contains(lowerName, "syslog"):
-		mapped = "Built-in Broker module `syslog` (enable via SHINKEN_BROKER_MODULES=syslog)"
+		mapped = "Built-in Broker module `syslog` (enable via NEZUBAN_BROKER_MODULES=syslog)"
 	case strings.Contains(modType, "graphite"):
-		mapped = "Built-in Broker module `graphite` (enable via SHINKEN_BROKER_MODULES=graphite)"
+		mapped = "Built-in Broker module `graphite` (enable via NEZUBAN_BROKER_MODULES=graphite)"
 	case strings.Contains(modType, "influx"):
-		mapped = "Built-in Broker module `influxdb` (enable via SHINKEN_BROKER_MODULES=influxdb)"
+		mapped = "Built-in Broker module `influxdb` (enable via NEZUBAN_BROKER_MODULES=influxdb)"
 	case strings.Contains(modType, "npcd") || strings.Contains(modType, "pnp"):
 		mapped = "Built-in measurements and hourly averages in the database + Prometheus /metrics"
 	case strings.Contains(modType, "log"):
 		mapped = "Built-in structured slog + history and audit log in the database"
 	case strings.Contains(modType, "ldap") || strings.Contains(modType, "active_directory") || strings.Contains(modType, "auth"):
-		mapped = "Built-in JWT/RBAC Users CRUD + OIDC/OAuth2 SSO (SHINKEN_OIDC_*)"
+		mapped = "Built-in JWT/RBAC Users CRUD + OIDC/OAuth2 SSO (NEZUBAN_OIDC_*)"
 	}
 
 	if mapped != "" {
@@ -763,7 +763,7 @@ func handleLegacyModule(b *config.RawBlock, report *MigrationReport) {
 			Object:   "module:" + name,
 			Before:   fmt.Sprintf("define module { module_name %s; module_type %s }", name, modType),
 			After:    mapped,
-			Message:  fmt.Sprintf("Replaced legacy Shinken Python module %q with native Shinken-Go capability.", name),
+			Message:  fmt.Sprintf("Replaced legacy Shinken Python module %q with native Nezuban capability.", name),
 		})
 		return
 	}

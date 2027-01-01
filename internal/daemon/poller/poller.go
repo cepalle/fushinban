@@ -11,14 +11,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/daemon/satellite"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/macro"
-	"github.com/cepalle/shinken-go/internal/memlimit"
-	"github.com/cepalle/shinken-go/internal/plugins"
-	"github.com/cepalle/shinken-go/internal/queryhandler"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/nezuban/internal/clock"
+	"github.com/cepalle/nezuban/internal/daemon/satellite"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/macro"
+	"github.com/cepalle/nezuban/internal/memlimit"
+	"github.com/cepalle/nezuban/internal/plugins"
+	"github.com/cepalle/nezuban/internal/queryhandler"
+	"github.com/cepalle/nezuban/internal/rpc"
 )
 
 const (
@@ -62,7 +62,7 @@ type Options struct {
 	Logger          *slog.Logger
 }
 
-// Daemon implements the Shinken Poller role: leases due checks from active
+// Daemon implements the Nezuban Poller role: leases due checks from active
 // Schedulers concurrently with strict capacity accounting, runs each one in its
 // own goroutine, and returns results via per-scheduler independent
 // micro-batching flush queues (with optional durable disk spooling for DMZ outages).

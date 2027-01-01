@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 var parseTime = time.Unix(1700000000, 0).UTC()

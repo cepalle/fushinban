@@ -5,8 +5,8 @@ package scheduler
 import (
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/fsm"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/fsm"
 )
 
 // effects collects what a change of state made under d.mu leads to. Every entry point that

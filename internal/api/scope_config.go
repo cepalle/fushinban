@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/cepalle/shinken-go/internal/catalog"
+	"github.com/cepalle/nezuban/internal/catalog"
 )
 
 type configObject = map[string]any

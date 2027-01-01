@@ -21,7 +21,7 @@ import (
 
 	ntlmssp "github.com/Azure/go-ntlmssp"
 
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/nezuban/internal/netguard"
 )
 
 const (

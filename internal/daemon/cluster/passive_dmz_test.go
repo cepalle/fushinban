@@ -22,12 +22,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/daemon/arbiter"
-	"github.com/cepalle/shinken-go/internal/daemon/poller"
-	"github.com/cepalle/shinken-go/internal/daemon/reactionner"
-	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/nezuban/internal/daemon/arbiter"
+	"github.com/cepalle/nezuban/internal/daemon/poller"
+	"github.com/cepalle/nezuban/internal/daemon/reactionner"
+	"github.com/cepalle/nezuban/internal/daemon/scheduler"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/rpc"
 )
 
 type dmzStubRunner struct {
@@ -357,8 +357,8 @@ define host {
 	if pollInfo.Stats.BytesSent == 0 || pollInfo.Stats.BytesReceived == 0 || pollInfo.Stats.RawBytesSent == 0 {
 		t.Fatalf("expected non-zero bandwidth metrics on passive poller, got %+v", pollInfo.Stats)
 	}
-	if !containsMetric(rpc.FormatMetrics(pollInfo), "shinken_rpc_bytes_sent_total") ||
-		!containsMetric(rpc.FormatMetrics(pollInfo), "shinken_spool_pending_results") {
+	if !containsMetric(rpc.FormatMetrics(pollInfo), "nezuban_rpc_bytes_sent_total") ||
+		!containsMetric(rpc.FormatMetrics(pollInfo), "nezuban_spool_pending_results") {
 		t.Fatalf("expected bandwidth & spool metrics in Prometheus output")
 	}
 

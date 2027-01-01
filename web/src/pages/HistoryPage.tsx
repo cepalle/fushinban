@@ -177,7 +177,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             disabled={rows.length === 0}
             onClick={() => {
               const csv = buildHistoryCsv(effectiveTab, rows);
-              downloadCsvFile(`shinken-history-${effectiveTab}.csv`, csv);
+              downloadCsvFile(`nezuban-history-${effectiveTab}.csv`, csv);
             }}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-sans font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >

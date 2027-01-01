@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // Topic sorts the entries of the event log the way the log_* directives do.

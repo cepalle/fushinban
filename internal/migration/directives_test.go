@@ -232,12 +232,12 @@ define host {
 		t.Fatalf("MigrateLegacyText: %v", err)
 	}
 	for _, want := range []string{
-		"SHINKEN_BROKER_MODULES=status-dat",
-		"SHINKEN_BROKER_MODULES=nagios-log",
-		"SHINKEN_BROKER_MODULES=service-perfdata",
-		"SHINKEN_BROKER_MODULES=host-perfdata",
-		"SHINKEN_BROKER_MODULES=perfdata-file",
-		"SHINKEN_BROKER_MODULES=syslog",
+		"NEZUBAN_BROKER_MODULES=status-dat",
+		"NEZUBAN_BROKER_MODULES=nagios-log",
+		"NEZUBAN_BROKER_MODULES=service-perfdata",
+		"NEZUBAN_BROKER_MODULES=host-perfdata",
+		"NEZUBAN_BROKER_MODULES=perfdata-file",
+		"NEZUBAN_BROKER_MODULES=syslog",
 	} {
 		found := false
 		for _, c := range rep.Conversions {

@@ -113,6 +113,7 @@ const sessionState: SessionState = {
   bearerToken: null,
 };
 
+// The former versions used these names.
 const LEGACY_TOKEN_KEY = 'shinken_token';
 const LEGACY_USER_KEY = 'shinken_user';
 
@@ -256,7 +257,7 @@ async function performFetch(path: string, init: RequestInit = {}): Promise<Respo
     !path.includes('/auth/me')
   ) {
     clearSession();
-    window.dispatchEvent(new Event('shinken:unauthorized'));
+    window.dispatchEvent(new Event('nezuban:unauthorized'));
   }
 
   if (!resp.ok) {

@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/cryptobox"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/cryptobox"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 const metaEncrypted = "encrypted"
@@ -177,7 +177,7 @@ func (s *Store) checkUnused(ctx context.Context) error {
 var errInUse = errors.New("stop all the services first: a service that writes at the same time could lose what it writes")
 
 // ReencryptAll re-writes every non-meta document across all docstore tables
-// using the active primary encryption key (used by `shinken db-encrypt`).
+// using the active primary encryption key (used by `nezuban db-encrypt`).
 // It refuses to run while a service uses the database: an alert marked as sent in the meantime
 // could be marked as unsent again.
 func (s *Store) ReencryptAll(ctx context.Context) (int64, error) {

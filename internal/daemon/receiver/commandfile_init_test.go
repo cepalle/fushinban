@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/rpc"
 )
 
 func TestReceiver_CommandFileCreatedOnStartupAndRecreatedAfterPoll(t *testing.T) {

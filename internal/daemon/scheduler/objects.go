@@ -5,7 +5,7 @@ package scheduler
 import (
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // checkKey designates a host or a service.

@@ -6,8 +6,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/macro"
 )
 
 // lockedOnDemandLookup finds the objects and the totals that macros name, with d.mu held.

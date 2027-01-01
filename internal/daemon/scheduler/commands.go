@@ -11,8 +11,8 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/outputcodec"
 )
 
 // ExecuteCommand carries out an operator command, entirely or not at all.

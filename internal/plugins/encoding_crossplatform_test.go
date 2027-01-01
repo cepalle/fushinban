@@ -19,8 +19,8 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/netguard"
 )
 
 func TestCheckHTTP_NonUTF8CharsetDecoding(t *testing.T) {
@@ -266,7 +266,7 @@ func TestMultiNotifier_SMTPSubjectRFC2047UTF8(t *testing.T) {
 		NotificationType: "PROBLEM",
 		ContactEmail:     "ops@example.com",
 		Output:           "Mémoire saturée à 98%",
-		CommandLine:      "builtin://notify_smtp -H " + host + " -p " + port + " -f shinken@example.com -t ops@example.com",
+		CommandLine:      "builtin://notify_smtp -H " + host + " -p " + port + " -f nezuban@example.com -t ops@example.com",
 	})
 	if !res.Success {
 		t.Fatalf("SMTP send failed: %+v", res)

@@ -15,8 +15,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/rpc"
 )
 
 func TestReceiver_PushConfigClonesHostRoutes(t *testing.T) {
@@ -61,7 +61,7 @@ func TestReceiver_ProcessSpoolFileQuarantinesOnScannerError(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	procPath := filepath.Join(dir, "shinken.cmd.processing")
+	procPath := filepath.Join(dir, "nezuban.cmd.processing")
 	// Exceed bufio.Scanner's 4 MiB max token size.
 	oversized := strings.Repeat("A", 5*1024*1024)
 	if err := os.WriteFile(procPath, []byte(oversized), 0o600); err != nil {

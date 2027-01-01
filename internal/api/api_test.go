@@ -23,14 +23,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/packs"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/nezuban/internal/daemon/broker"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/netguard"
+	"github.com/cepalle/nezuban/internal/outputcodec"
+	"github.com/cepalle/nezuban/internal/packs"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/store/memory"
 )
 
 func doAPIReq(handler http.Handler, method, path, token string, body any) *httptest.ResponseRecorder {
@@ -838,8 +838,8 @@ func TestAPI_OIDCConfigDisabledAndEnabled(t *testing.T) {
 		JWTSecret: "test-secret",
 		OIDC: &OIDCConfig{
 			IssuerURL:   "https://idp.example.test",
-			ClientID:    "shinken-web",
-			RedirectURL: "https://shinken.example.test/api/v1/auth/oidc/callback",
+			ClientID:    "nezuban-web",
+			RedirectURL: "https://nezuban.example.test/api/v1/auth/oidc/callback",
 			DisplayName: "Keycloak SSO",
 		},
 	})
@@ -855,10 +855,10 @@ func TestAPI_OIDCConfigDisabledAndEnabled(t *testing.T) {
 	}
 
 	// 3. Fallback to OIDCConfigFromEnv when Options.OIDC is nil.
-	t.Setenv("SHINKEN_OIDC_ISSUER_URL", "https://env-idp.example.test")
-	t.Setenv("SHINKEN_OIDC_CLIENT_ID", "env-client")
-	t.Setenv("SHINKEN_OIDC_REDIRECT_URL", "https://shinken.example.test/api/v1/auth/oidc/callback")
-	t.Setenv("SHINKEN_OIDC_DISPLAY_NAME", "Env Okta")
+	t.Setenv("NEZUBAN_OIDC_ISSUER_URL", "https://env-idp.example.test")
+	t.Setenv("NEZUBAN_OIDC_CLIENT_ID", "env-client")
+	t.Setenv("NEZUBAN_OIDC_REDIRECT_URL", "https://nezuban.example.test/api/v1/auth/oidc/callback")
+	t.Setenv("NEZUBAN_OIDC_DISPLAY_NAME", "Env Okta")
 
 	envSrv := NewServer(Options{
 		Broker:    brk,
@@ -1815,7 +1815,7 @@ func TestAuth_NarrowAuthStoreInterface(t *testing.T) {
 	provider := NewOIDCProvider(OIDCConfig{
 		IssuerURL:   "https://idp.example.com",
 		ClientID:    "client-1",
-		RedirectURL: "https://shinken.example.com/api/v1/auth/oidc/callback",
+		RedirectURL: "https://nezuban.example.com/api/v1/auth/oidc/callback",
 	}, narrow, authMgr, nil)
 	if !provider.Enabled() {
 		t.Fatal("expected OIDCProvider enabled with AuthStore-only")

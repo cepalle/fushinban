@@ -20,11 +20,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/graph"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/graph"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/store/memory"
 )
 
 // haStore wraps memory.Store with LeaseStore, BrokCursorStore, BrokBatchStore,
@@ -1590,7 +1590,7 @@ func TestBroker_ModulesRegistryIsolationAndLifecycle(t *testing.T) {
 		EnabledModules:    []string{"test-global-graphite", "healthy-sink"}, // healthy-sink skipped idempotently
 		ModuleConfigs: map[string]map[string]any{
 			"healthy-sink":         {"dsn": "http://metrics.local"},
-			"test-global-graphite": {"prefix": "shinken"},
+			"test-global-graphite": {"prefix": "nezuban"},
 		},
 	})
 
@@ -1608,7 +1608,7 @@ func TestBroker_ModulesRegistryIsolationAndLifecycle(t *testing.T) {
 	globalMu.Lock()
 	gm := globalModInst
 	globalMu.Unlock()
-	if gm == nil || gm.initCalls.Load() != 1 || gm.initCfg["prefix"] != "shinken" {
+	if gm == nil || gm.initCalls.Load() != 1 || gm.initCfg["prefix"] != "nezuban" {
 		t.Fatalf("expected global factory module initialized with config, got %+v", gm)
 	}
 	if localFactoryMod.initCalls.Load() != 1 {

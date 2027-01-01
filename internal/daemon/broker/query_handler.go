@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/queryhandler"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/queryhandler"
 )
 
 const coreHelp = "Query handler for manipulating nagios core.\n" +

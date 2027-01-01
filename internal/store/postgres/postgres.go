@@ -19,10 +19,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/cepalle/shinken-go/internal/cryptobox"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/cryptobox"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/outputcodec"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 // OpenOptions configures PostgreSQL connection pooling, protocol mode, and startup migrations.
@@ -53,10 +53,10 @@ type OpenOptions struct {
 	// SimpleProtocol explicitly enables pgx.QueryExecModeSimpleProtocol (equivalent to PgBouncerTransactionPool).
 	SimpleProtocol bool
 	// EncryptionBox optionally supplies an AES-256-GCM box for encrypting sensitive columns at rest.
-	// When nil, cryptobox.FromEnv() is consulted (SHINKEN_DB_ENCRYPTION_KEY).
+	// When nil, cryptobox.FromEnv() is consulted (NEZUBAN_DB_ENCRYPTION_KEY).
 	EncryptionBox *cryptobox.Box
 	// EncryptOutputs optionally encrypts check output messages in state_history.
-	// Defaults to false (SHINKEN_DB_ENCRYPT_OUTPUTS) so substring search remains fast.
+	// Defaults to false (NEZUBAN_DB_ENCRYPT_OUTPUTS) so substring search remains fast.
 	EncryptOutputs bool
 }
 

@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/timeperiod"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/timeperiod"
 )
 
 // buildCoreObjects runs Pass 1: constructs standalone core objects (realms,

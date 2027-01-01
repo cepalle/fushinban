@@ -13,10 +13,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/fsutil"
-	"github.com/cepalle/shinken-go/internal/macro"
-	"github.com/cepalle/shinken-go/internal/plugins"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/fsutil"
+	"github.com/cepalle/nezuban/internal/macro"
+	"github.com/cepalle/nezuban/internal/plugins"
 )
 
 const (

@@ -10,15 +10,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const SKILLS_DIR = path.join(ROOT, '.agents', 'plugins', 'shinken-go', 'skills');
-const PAGES_URL = 'https://cepalle.github.io/shinken-go/';
+const SKILLS_DIR = path.join(ROOT, '.agents', 'plugins', 'nezuban', 'skills');
+const PAGES_URL = 'https://cepalle.github.io/nezuban/';
 
 const REFERENCES = {
-  'shinken-configure': ['configuration'],
-  'shinken-customize': ['checks', 'extend'],
-  'shinken-deploy-security': ['install', 'security', 'reference'],
-  'shinken-ha-operations': ['high-availability', 'scaling', 'storage', 'integrations'],
-  'shinken-migrate-legacy': ['migration', 'compatibility'],
+  'nezuban-configure': ['configuration'],
+  'nezuban-customize': ['checks', 'extend'],
+  'nezuban-deploy-security': ['install', 'security', 'reference'],
+  'nezuban-ha-operations': ['high-availability', 'scaling', 'storage', 'integrations'],
+  'nezuban-migrate-legacy': ['migration', 'compatibility'],
 };
 
 const read = (file) => fs.readFileSync(file, 'utf8').replaceAll('\r\n', '\n');

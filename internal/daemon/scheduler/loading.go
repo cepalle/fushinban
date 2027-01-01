@@ -6,8 +6,8 @@ import (
 	"cmp"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/fsm"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/fsm"
 )
 
 // defaultSchedulingHorizon is the retention_scheduling_horizon of Nagios.

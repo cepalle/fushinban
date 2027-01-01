@@ -16,7 +16,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 const defaultMaxJournalBytes int64 = 16 << 20 // 16 MiB cap before in-place compaction

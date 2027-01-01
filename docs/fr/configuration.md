@@ -1,6 +1,6 @@
 # Configurer
 
-Shinken-Go lit les fichiers `.cfg` de Nagios et de Shinken. Si vous les connaissez, seules [la validation](#valider-avant-dappliquer) et [l'édition en direct](#modifier-un-système-en-marche) sont nouvelles.
+Nezuban lit les fichiers `.cfg` de Nagios et de Shinken. Si vous les connaissez, seules [la validation](#valider-avant-dappliquer) et [l'édition en direct](#modifier-un-système-en-marche) sont nouvelles.
 
 Les exemples ci-dessous sont des extraits : les commandes, plages horaires et contacts qu'ils citent doivent exister dans votre configuration.
 
@@ -20,7 +20,7 @@ cfg_file=services.cfg
 cfg_dir=packs
 ```
 
-Gardez `cfg_dir=packs` : c'est là que s'installent les [packs de surveillance](./extend.md#packs-de-surveillance). Ne touchez pas au dossier `.shinken`, et tenez-le hors du gestionnaire de versions : il appartient à Shinken-Go.
+Gardez `cfg_dir=packs` : c'est là que s'installent les [packs de surveillance](./extend.md#packs-de-surveillance). Ne touchez pas au dossier `.nezuban`, et tenez-le hors du gestionnaire de versions : il appartient à Nezuban.
 
 ## Hôtes, services et modèles
 
@@ -305,8 +305,8 @@ Attachez-les à un hôte ou à un service avec `check_modulations`, `result_modu
 ## Valider avant d'appliquer
 
 ```bash
-shinken check-config --config-dir /etc/shinken
-shinken check-config -s --config-dir /etc/shinken
+nezuban check-config --config-dir /etc/nezuban
+nezuban check-config -s --config-dir /etc/nezuban
 ```
 
 La commande ne fait que lire les fichiers. Elle se termine par `Configuration OK — zero errors.` et le code de sortie `0`, ou liste les erreurs. Lisez aussi ses avertissements : ils citent les directives sans effet, et les groupes trop gros pour un seul Scheduler. `-s` ajoute le nombre de contrôles par minute, qui aide à [dimensionner votre installation](./scaling.md#dimensionner-votre-installation).
@@ -327,4 +327,4 @@ La commande ne fait que lire les fichiers. Elle se termine par `Configuration OK
 
 Un fichier invalide est refusé avec le code `422`, et un fichier changé par quelqu'un d'autre avec `409` ou `412`. Rien n'est écrit dans ces deux cas.
 
-Les fichiers changés sur le disque et dans la Console web sont fusionnés au démarrage. Si le même fichier a changé des deux côtés, la version de la Console web l'emporte et l'autre est gardée dans `.shinken/backup` (les 20 dernières).
+Les fichiers changés sur le disque et dans la Console web sont fusionnés au démarrage. Si le même fichier a changé des deux côtés, la version de la Console web l'emporte et l'autre est gardée dans `.nezuban/backup` (les 20 dernières).

@@ -20,12 +20,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/nezuban/internal/config"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/netguard"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/store/memory"
 )
 
 func TestStageB_ViewerRedactionAndAuditLockdown(t *testing.T) {
@@ -527,9 +527,9 @@ func TestStageB_OIDCHardeningPasswordsCSRFIPv6AndRequestID(t *testing.T) {
 	// AllowFormPost sets SameSite=None; Secure on state cookie AND AllowedCIDRs lets netguard reach 127.0.0.1 mock IdP.
 	formPostProv := NewOIDCProvider(OIDCConfig{
 		IssuerURL:         idp.server.URL,
-		ClientID:          "shinken-web",
+		ClientID:          "nezuban-web",
 		ClientSecret:      "oidc-secret",
-		RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+		RedirectURL:       "https://nezuban.local/api/v1/auth/oidc/callback",
 		AllowInsecureHTTP: true,
 		AllowFormPost:     true,
 		AllowedCIDRs:      []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
@@ -551,9 +551,9 @@ func TestStageB_OIDCHardeningPasswordsCSRFIPv6AndRequestID(t *testing.T) {
 
 	provider := NewOIDCProvider(OIDCConfig{
 		IssuerURL:         idp.server.URL,
-		ClientID:          "shinken-web",
+		ClientID:          "nezuban-web",
 		ClientSecret:      "oidc-secret",
-		RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+		RedirectURL:       "https://nezuban.local/api/v1/auth/oidc/callback",
 		AllowInsecureHTTP: true,
 		AllowedCIDRs:      []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
 	}, tvStore, auth, nil)
@@ -564,7 +564,7 @@ func TestStageB_OIDCHardeningPasswordsCSRFIPv6AndRequestID(t *testing.T) {
 	idp.registerCode("code-empty-sub", challenge)
 	idp.mu.Lock()
 	idp.nextClaims = map[string]any{
-		"iss": idp.server.URL, "sub": "   ", "aud": "shinken-web",
+		"iss": idp.server.URL, "sub": "   ", "aud": "nezuban-web",
 		"exp": time.Now().UTC().Add(5 * time.Minute).Unix(), "nonce": nonce,
 	}
 	idp.mu.Unlock()
@@ -581,7 +581,7 @@ func TestStageB_OIDCHardeningPasswordsCSRFIPv6AndRequestID(t *testing.T) {
 	idp.registerCode("code-nbf-skew", challenge2)
 	idp.mu.Lock()
 	idp.nextClaims = map[string]any{
-		"iss": idp.server.URL, "sub": "oidc-sub-skew", "aud": "shinken-web",
+		"iss": idp.server.URL, "sub": "oidc-sub-skew", "aud": "nezuban-web",
 		"nbf":                time.Now().UTC().Add(30 * time.Second).Unix(),
 		"exp":                time.Now().UTC().Add(5 * time.Minute).Unix(),
 		"nonce":              nonce2,

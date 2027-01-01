@@ -1,6 +1,6 @@
 # Documentation
 
-Shinken-Go monitors your servers, network and services. It loads Nagios 3/4 and Shinken 2.x configuration files as they are, and runs from a single binary with the [database](./storage.md#choose-the-database) of your choice.
+Nezuban monitors your servers, network and services. It loads Nagios 3/4 and Shinken 2.x configuration files as they are, and runs from a single binary with the [database](./storage.md#choose-the-database) of your choice.
 
 ## Where to start
 
@@ -39,4 +39,4 @@ Pollers and Reactionners fetch their work from the Schedulers, and Brokers fetch
 
 ## Help
 
-Report a problem or ask a question in the [GitHub issues](https://github.com/cepalle/shinken-go/issues). An AI assistant can also work with Shinken-Go once it has the [skills](https://cepalle.github.io/shinken-go/skills/).
+Report a problem or ask a question in the [GitHub issues](https://github.com/cepalle/nezuban/issues). An AI assistant can also work with Nezuban once it has the [skills](https://cepalle.github.io/nezuban/skills/).

@@ -1,25 +1,25 @@
 # Install
 
-Start with Docker Compose to try Shinken-Go. In production, use a binary with systemd, or the Helm chart on Kubernetes.
+Start with Docker Compose to try Nezuban. In production, use a binary with systemd, or the Helm chart on Kubernetes.
 
 ## Docker Compose
 
 This starts the engine, the Web Console and the database, with a demonstration configuration:
 
 ```bash
-git clone https://github.com/cepalle/shinken-go.git
-cd shinken-go
+git clone https://github.com/cepalle/nezuban.git
+cd nezuban
 docker compose up -d --build
 ```
 
 | Address | What answers |
 | --- | --- |
-| `http://localhost:8085` | Web Console, user `admin`, password `shinken-admin` |
+| `http://localhost:8085` | Web Console, user `admin`, password `nezuban-admin` |
 | `http://localhost:8090` | API, `/healthz`, `/readyz` and `/metrics` |
 | `localhost:6557` | Livestatus |
 | `localhost:5667` | NSCA |
 
-The ports only listen on your machine. Before opening them to others, set your own `SHINKEN_ADMIN_PASSWORD`, `SHINKEN_JWT_SECRET`, `SHINKEN_RPC_TOKEN`, `SHINKEN_NSCA_PASSWORD` and `POSTGRES_PASSWORD`, and set `SHINKEN_DEV_MODE` to `false`.
+The ports only listen on your machine. Before opening them to others, set your own `NEZUBAN_ADMIN_PASSWORD`, `NEZUBAN_JWT_SECRET`, `NEZUBAN_RPC_TOKEN`, `NEZUBAN_NSCA_PASSWORD` and `POSTGRES_PASSWORD`, and set `NEZUBAN_DEV_MODE` to `false`.
 
 ## Cluster on one machine
 
@@ -35,12 +35,12 @@ The Web Console is then at `http://localhost:8086`, and the two Brokers answer o
 
 ## Binaries
 
-Each [release](https://github.com/cepalle/shinken-go/releases) has a binary for Linux, Windows and macOS (`amd64` and `arm64`), the files of the Web Console (`shinken-web-<tag>.tar.gz`), and signed checksums. Check what you downloaded:
+Each [release](https://github.com/cepalle/nezuban/releases) has a binary for Linux, Windows and macOS (`amd64` and `arm64`), the files of the Web Console (`nezuban-web-<tag>.tar.gz`), and signed checksums. Check what you downloaded:
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS.txt
 cosign verify-blob --bundle SHA256SUMS.txt.bundle \
-  --certificate-identity-regexp="^https://github.com/cepalle/shinken-go/.github/workflows/release\.yml@" \
+  --certificate-identity-regexp="^https://github.com/cepalle/nezuban/.github/workflows/release\.yml@" \
   --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
   SHA256SUMS.txt
 ```
@@ -48,46 +48,46 @@ cosign verify-blob --bundle SHA256SUMS.txt.bundle \
 Then check a configuration, and start:
 
 ```bash
-shinken check-config --config-dir ./configs/demo
-shinken all-in-one --config-dir ./configs/demo --dev-mode
+nezuban check-config --config-dir ./configs/demo
+nezuban all-in-one --config-dir ./configs/demo --dev-mode
 ```
 
-Without `SHINKEN_DATABASE_URL`, everything is kept in memory and lost when the process stops. That is enough for a trial, not for production. To keep it without installing a database, name a file: `SHINKEN_DATABASE_URL=sqlite:/var/lib/shinken/shinken.db`. For a server, [choose a database](./storage.md#choose-the-database).
+Without `NEZUBAN_DATABASE_URL`, everything is kept in memory and lost when the process stops. That is enough for a trial, not for production. To keep it without installing a database, name a file: `NEZUBAN_DATABASE_URL=sqlite:/var/lib/nezuban/nezuban.db`. For a server, [choose a database](./storage.md#choose-the-database).
 
 `--dev-mode` accepts the default password and plain HTTP. Never use it on a server that others can reach.
 
 ## systemd
 
-The units in [deploy/systemd](https://github.com/cepalle/shinken-go/tree/main/deploy/systemd) run `all-in-one`, or one role per server with `shinken@<role>`. They expect:
+The units in [deploy/systemd](https://github.com/cepalle/nezuban/tree/main/deploy/systemd) run `all-in-one`, or one role per server with `nezuban@<role>`. They expect:
 
-- the binary in `/usr/local/bin/shinken`, and a `shinken` user;
-- the configuration in `/etc/shinken`;
-- the settings in `/etc/shinken/shinken.env`, plus `/etc/shinken/<role>.env` for a single role;
-- `/var/lib/shinken`, writable by the `shinken` user.
+- the binary in `/usr/local/bin/nezuban`, and a `nezuban` user;
+- the configuration in `/etc/nezuban`;
+- the settings in `/etc/nezuban/nezuban.env`, plus `/etc/nezuban/<role>.env` for a single role;
+- `/var/lib/nezuban`, writable by the `nezuban` user.
 
 ```ini
-# /etc/shinken/shinken.env
-SHINKEN_DATABASE_URL=postgres://shinken:password@db.internal:5432/shinken?sslmode=require
-SHINKEN_JWT_SECRET=at-least-32-random-characters-here
-SHINKEN_RPC_TOKEN=another-random-secret
-SHINKEN_ADMIN_PASSWORD=your-password
+# /etc/nezuban/nezuban.env
+NEZUBAN_DATABASE_URL=postgres://nezuban:password@db.internal:5432/nezuban?sslmode=require
+NEZUBAN_JWT_SECRET=at-least-32-random-characters-here
+NEZUBAN_RPC_TOKEN=another-random-secret
+NEZUBAN_ADMIN_PASSWORD=your-password
 ```
 
 ```bash
-systemctl enable --now shinken-all-in-one
-systemctl reload shinken-all-in-one   # reads the configuration again
+systemctl enable --now nezuban-all-in-one
+systemctl reload nezuban-all-in-one   # reads the configuration again
 ```
 
 ## Kubernetes
 
 ```bash
-helm install shinken oci://ghcr.io/cepalle/shinken-go/charts/shinken-go \
+helm install nezuban oci://ghcr.io/cepalle/nezuban/charts/nezuban \
   --namespace monitoring --create-namespace \
   --set security.strictSecrets=true \
-  --set security.existingSecret=shinken-prod-secrets
+  --set security.existingSecret=nezuban-prod-secrets
 ```
 
-The chart is also in `deploy/helm/shinken-go`.
+The chart is also in `deploy/helm/nezuban`.
 
 | Subject | What the chart does | Value |
 | --- | --- | --- |
@@ -110,4 +110,4 @@ The chart runs one active Scheduler. For more than about 100,000 services, raise
 1. Sign in to the Web Console and change the password of the administrator.
 2. Give each person an account, or set up [single sign-on](./security.md#single-sign-on).
 3. Set the [mail server](./extend.md#notifications) for the alerts.
-4. Have another system [watch Shinken-Go itself](./high-availability.md#watch-shinken-go).
+4. Have another system [watch Nezuban itself](./high-availability.md#watch-nezuban).

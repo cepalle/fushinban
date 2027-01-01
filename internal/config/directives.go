@@ -101,7 +101,7 @@ const (
 	ownMap         = "the web console draws its own maps"
 	readForDisplay = "nothing here uses it"
 	resultLost     = "a check whose result does not come is run again by itself"
-	daemonLinks    = "the services of Shinken-Go connect to each other by themselves"
+	daemonLinks    = "the services of Nezuban connect to each other by themselves"
 )
 
 // inertDirectives are the directives of Nagios and Shinken that change nothing here, and why.

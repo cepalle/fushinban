@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/sla"
+	"github.com/cepalle/nezuban/internal/sla"
 )
 
 const trendsTitle = "Trends"

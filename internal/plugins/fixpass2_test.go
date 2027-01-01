@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/netguard"
 )
 
 func TestFixPass2_AllowExternalExplicitFalseNotOverriddenByDir(t *testing.T) {

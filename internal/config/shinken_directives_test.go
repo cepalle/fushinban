@@ -11,7 +11,7 @@ import (
 	"time"
 	_ "time/tzdata" // some systems no longer install the older names, such as US/Mountain
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func TestGlobalSettingsParsingAndDispatch(t *testing.T) {

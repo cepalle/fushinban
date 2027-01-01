@@ -56,7 +56,7 @@ func tooLargeForEnv(name string) bool {
 }
 
 // BuildEnvMacros materializes standard and custom macros as environment variables prefixed with
-// prefix (defaults to "NAGIOS_" when empty; e.g. "SHINKEN_"). As in Nagios, $USERn$ macros are
+// prefix (defaults to "NAGIOS_" when empty; e.g. "NEZUBAN_"). As in Nagios, $USERn$ macros are
 // left out: they hold passwords, and commands get those they use on their command line.
 func BuildEnvMacros(ctx Context, prefix string) map[string]string {
 	if prefix == "" {

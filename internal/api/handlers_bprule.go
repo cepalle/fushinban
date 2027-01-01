@@ -10,9 +10,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
-	"github.com/cepalle/shinken-go/internal/catalog"
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/bprule"
+	"github.com/cepalle/nezuban/internal/catalog"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 func (s *Server) handleBPRulePreview(w http.ResponseWriter, r *http.Request) {

@@ -29,16 +29,16 @@ Automated tests stop each part, with a real database, and verify that no alert i
 
 ### Unconfirmed alerts
 
-Sometimes nobody can tell whether an alert left, for example when a server stops while sending it. Shinken-Go reports it as **unconfirmed** instead of sending it again. Ask the recipient before sending it by hand.
+Sometimes nobody can tell whether an alert left, for example when a server stops while sending it. Nezuban reports it as **unconfirmed** instead of sending it again. Ask the recipient before sending it by hand.
 
 ### The state directory
 
-`all-in-one` notes the alerts sent during a database outage in `SHINKEN_STATE_DIR` (by default `.shinken`, in the configuration directory). Keep it on a permanent disk and never delete it: after a restart, it is the only way to know which alerts left.
+`all-in-one` notes the alerts sent during a database outage in `NEZUBAN_STATE_DIR` (by default `.nezuban`, in the configuration directory). Keep it on a permanent disk and never delete it: after a restart, it is the only way to know which alerts left.
 
 ## Set up a cluster
 
-1. Prepare a [database](./storage.md#choose-the-database) that every Arbiter, Scheduler and Broker can reach. A Scheduler refuses to start without `SHINKEN_DATABASE_URL`.
-2. Give all daemons the same `SHINKEN_RPC_TOKEN`, and [mutual TLS](./security.md#between-the-daemons) if the network is not yours alone.
+1. Prepare a [database](./storage.md#choose-the-database) that every Arbiter, Scheduler and Broker can reach. A Scheduler refuses to start without `NEZUBAN_DATABASE_URL`.
+2. Give all daemons the same `NEZUBAN_RPC_TOKEN`, and [mutual TLS](./security.md#between-the-daemons) if the network is not yours alone.
 3. Describe the daemons in the configuration:
 
 ```cfg
@@ -82,9 +82,9 @@ define poller {
 5. Start each daemon with its name, and the second Arbiter with `--spare`:
 
 ```bash
-shinken arbiter --name arbiter-spare --spare --config-dir /etc/shinken --advertise arbiter-2.internal
-shinken scheduler --name scheduler-1 --advertise scheduler-1.internal
-shinken broker --name broker-1 --arbiter-urls http://arbiter-1.internal:7770,http://arbiter-2.internal:7770
+nezuban arbiter --name arbiter-spare --spare --config-dir /etc/nezuban --advertise arbiter-2.internal
+nezuban scheduler --name scheduler-1 --advertise scheduler-1.internal
+nezuban broker --name broker-1 --arbiter-urls http://arbiter-1.internal:7770,http://arbiter-2.internal:7770
 ```
 
 The Helm chart and `docker compose --profile cluster` do all this for you. See [install](./install.md).
@@ -117,18 +117,18 @@ docker compose --profile cluster stop scheduler-1
 docker compose --profile cluster start scheduler-1
 ```
 
-## Watch Shinken-Go
+## Watch Nezuban
 
-Something else must warn you if Shinken-Go itself stops. Each daemon serves `/metrics` on its own port, even when the database is down, to whoever has the `SHINKEN_METRICS_TOKEN`.
+Something else must warn you if Nezuban itself stops. Each daemon serves `/metrics` on its own port, even when the database is down, to whoever has the `NEZUBAN_METRICS_TOKEN`.
 
 | Metric | Warn when |
 | --- | --- |
-| `shinken_ingest_lag_seconds` | It stays above 60: the Web Console shows old data |
-| `shinken_alerts_held` | It is not 0: alerts wait for the database |
-| `shinken_alerts_unconfirmed_total` | It increases: someone may not have been told |
-| `shinken_database_up` | It is 0 |
-| `shinken_daemons_healthy` | It is below `shinken_daemons_total` |
-| `shinken_events_emitted_total` | It grows faster than `shinken_events_stored_total`: [measurements are being lost](./scaling.md#known-limits) |
+| `nezuban_ingest_lag_seconds` | It stays above 60: the Web Console shows old data |
+| `nezuban_alerts_held` | It is not 0: alerts wait for the database |
+| `nezuban_alerts_unconfirmed_total` | It increases: someone may not have been told |
+| `nezuban_database_up` | It is 0 |
+| `nezuban_daemons_healthy` | It is below `nezuban_daemons_total` |
+| `nezuban_events_emitted_total` | It grows faster than `nezuban_events_stored_total`: [measurements are being lost](./scaling.md#known-limits) |
 
 `/healthz` and `/readyz` answer `200` when a daemon is alive and ready. A late Web Console stays ready: old data is better than none.
 
@@ -143,8 +143,8 @@ A contact downtime stops the alerts of one person, on leave for example, without
 To monitor an isolated network or DMZ without opening inbound ports from the center, set `passive 1` on the Poller or Reactionner definition and start the satellite with `--passive`, `--arbiter-url`, and (for a Poller) `--spool-dir`:
 
 ```bash
-shinken poller --name poller-dmz --realm DMZ --passive --listen none \
-  --arbiter-url https://arbiter-1.internal:7770 --spool-dir /var/lib/shinken/spool
+nezuban poller --name poller-dmz --realm DMZ --passive --listen none \
+  --arbiter-url https://arbiter-1.internal:7770 --spool-dir /var/lib/nezuban/spool
 ```
 
-The satellite opens only outbound HTTPS/mTLS connections to pull configuration and work. During a WAN outage, a Poller spools check results locally with their original timestamps and replays them in order when the link recovers; `shinken_rpc_bytes_sent_total`, `shinken_rpc_bytes_received_total`, and `shinken_spool_pending_results` expose per-site traffic and spool backlog on `/metrics`.
+The satellite opens only outbound HTTPS/mTLS connections to pull configuration and work. During a WAN outage, a Poller spools check results locally with their original timestamps and replays them in order when the link recovers; `nezuban_rpc_bytes_sent_total`, `nezuban_rpc_bytes_received_total`, and `nezuban_spool_pending_results` expose per-site traffic and spool backlog on `/metrics`.

@@ -1,12 +1,12 @@
 # Sécurité
 
-Ce qu'il faut régler avant d'ouvrir Shinken-Go à d'autres, et comment fonctionnent les comptes, le chiffrement et les règles réseau.
+Ce qu'il faut régler avant d'ouvrir Nezuban à d'autres, et comment fonctionnent les comptes, le chiffrement et les règles réseau.
 
 ## Avant la production
 
-- [ ] Changez le mot de passe de `admin`, ou définissez `SHINKEN_ADMIN_PASSWORD`.
-- [ ] Donnez à `SHINKEN_JWT_SECRET` (32 caractères au moins) et à `SHINKEN_RPC_TOKEN` des valeurs aléatoires : `openssl rand -hex 32`.
-- [ ] Vérifiez que `SHINKEN_DEV_MODE` n'est pas à `true`.
+- [ ] Changez le mot de passe de `admin`, ou définissez `NEZUBAN_ADMIN_PASSWORD`.
+- [ ] Donnez à `NEZUBAN_JWT_SECRET` (32 caractères au moins) et à `NEZUBAN_RPC_TOKEN` des valeurs aléatoires : `openssl rand -hex 32`.
+- [ ] Vérifiez que `NEZUBAN_DEV_MODE` n'est pas à `true`.
 - [ ] Servez la Console web et l'API en HTTPS.
 - [ ] Protégez le trafic [entre les démons](#entre-les-démons) s'ils sont sur plusieurs machines.
 - [ ] Mettez les secrets dans des variables d'environnement ou des Secrets Kubernetes, jamais dans un fichier `.cfg` versionné.
@@ -36,20 +36,20 @@ Dans **Utilisateurs**, un administrateur peut autoriser un compte lié à un con
 
 ## Connexion unique
 
-Shinken-Go fonctionne avec les fournisseurs OpenID Connect comme Keycloak, Okta, Entra ID ou Authentik. Définissez ces variables sur le `broker`, ou sur `all-in-one` :
+Nezuban fonctionne avec les fournisseurs OpenID Connect comme Keycloak, Okta, Entra ID ou Authentik. Définissez ces variables sur le `broker`, ou sur `all-in-one` :
 
 ```ini
-SHINKEN_OIDC_ISSUER_URL=https://auth.example.com/realms/ops
-SHINKEN_OIDC_CLIENT_ID=shinken
-SHINKEN_OIDC_CLIENT_SECRET=...
-SHINKEN_OIDC_REDIRECT_URL=https://monitoring.example.com/api/v1/auth/oidc/callback
-SHINKEN_OIDC_ADMIN_GROUPS=monitoring-admins
-SHINKEN_OIDC_OPERATOR_GROUPS=on-call,noc
-SHINKEN_OIDC_DEFAULT_ROLE=viewer
-SHINKEN_OIDC_DISPLAY_NAME=Company account
+NEZUBAN_OIDC_ISSUER_URL=https://auth.example.com/realms/ops
+NEZUBAN_OIDC_CLIENT_ID=nezuban
+NEZUBAN_OIDC_CLIENT_SECRET=...
+NEZUBAN_OIDC_REDIRECT_URL=https://monitoring.example.com/api/v1/auth/oidc/callback
+NEZUBAN_OIDC_ADMIN_GROUPS=monitoring-admins
+NEZUBAN_OIDC_OPERATOR_GROUPS=on-call,noc
+NEZUBAN_OIDC_DEFAULT_ROLE=viewer
+NEZUBAN_OIDC_DISPLAY_NAME=Company account
 ```
 
-Si le fournisseur a une adresse privée, ajoutez-la à `SHINKEN_OIDC_ALLOWED_CIDRS`. Avec Helm, utilisez les valeurs `oidc.*`.
+Si le fournisseur a une adresse privée, ajoutez-la à `NEZUBAN_OIDC_ALLOWED_CIDRS`. Avec Helm, utilisez les valeurs `oidc.*`.
 
 ## Fichier htpasswd existant
 
@@ -57,28 +57,28 @@ Si le fournisseur a une adresse privée, ajoutez-la à `SHINKEN_OIDC_ALLOWED_CID
 
 ## HTTPS
 
-Laissez un proxy inverse gérer le HTTPS, ou donnez un certificat à l'API avec `SHINKEN_API_TLS_CERT` et `SHINKEN_API_TLS_KEY`.
+Laissez un proxy inverse gérer le HTTPS, ou donnez un certificat à l'API avec `NEZUBAN_API_TLS_CERT` et `NEZUBAN_API_TLS_KEY`.
 
-Derrière un proxy, listez ses adresses dans `SHINKEN_TRUSTED_PROXIES`, pour que les vraies adresses des utilisateurs soient connues.
+Derrière un proxy, listez ses adresses dans `NEZUBAN_TRUSTED_PROXIES`, pour que les vraies adresses des utilisateurs soient connues.
 
 ## Entre les démons
 
-`SHINKEN_RPC_TOKEN` est partagé par tous les démons. Pour mieux vous protéger :
+`NEZUBAN_RPC_TOKEN` est partagé par tous les démons. Pour mieux vous protéger :
 
-- **TLS mutuel** : `SHINKEN_RPC_TLS_CERT`, `SHINKEN_RPC_TLS_KEY` et `SHINKEN_RPC_TLS_CA` sur chaque démon. Les certificats sont relus quand ils changent.
-- **Un jeton par rôle** : `SHINKEN_RPC_ROLE_TOKENS=arbiter=...,scheduler=...`, pour qu'un jeton volé ne donne qu'un seul rôle.
+- **TLS mutuel** : `NEZUBAN_RPC_TLS_CERT`, `NEZUBAN_RPC_TLS_KEY` et `NEZUBAN_RPC_TLS_CA` sur chaque démon. Les certificats sont relus quand ils changent.
+- **Un jeton par rôle** : `NEZUBAN_RPC_ROLE_TOKENS=arbiter=...,scheduler=...`, pour qu'un jeton volé ne donne qu'un seul rôle.
 
 ## Règles réseau
 
 | Quoi | Par défaut | Réglage |
 | --- | --- | --- |
-| Livestatus | Cette machine seulement | `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, ou des certificats avec `SHINKEN_LIVESTATUS_TLS_CA` |
-| NSCA | Cette machine seulement | `SHINKEN_NSCA_ALLOWED_CIDRS`, `SHINKEN_NSCA_TLS_CERT` |
-| Traps SNMP | Non reçus | `SHINKEN_SNMP_TRAP_ADDR`, `SHINKEN_SNMP_TRAP_ALLOWED_CIDRS` |
-| Alertes vers des adresses privées | Refusées | `SHINKEN_NOTIFIER_ALLOWED_CIDRS` |
-| Découverte d'adresses privées | Refusée | `SHINKEN_DISCOVERY_ALLOWED_CIDRS` |
-| Contrôles de la machine du Poller | Refusés | `SHINKEN_ALLOW_LOOPBACK_PROBES` |
-| `/metrics` de l'API | Ouvert | `SHINKEN_PROTECT_METRICS`, `SHINKEN_METRICS_TOKEN` |
+| Livestatus | Cette machine seulement | `NEZUBAN_LIVESTATUS_ALLOWED_CIDRS`, ou des certificats avec `NEZUBAN_LIVESTATUS_TLS_CA` |
+| NSCA | Cette machine seulement | `NEZUBAN_NSCA_ALLOWED_CIDRS`, `NEZUBAN_NSCA_TLS_CERT` |
+| Traps SNMP | Non reçus | `NEZUBAN_SNMP_TRAP_ADDR`, `NEZUBAN_SNMP_TRAP_ALLOWED_CIDRS` |
+| Alertes vers des adresses privées | Refusées | `NEZUBAN_NOTIFIER_ALLOWED_CIDRS` |
+| Découverte d'adresses privées | Refusée | `NEZUBAN_DISCOVERY_ALLOWED_CIDRS` |
+| Contrôles de la machine du Poller | Refusés | `NEZUBAN_ALLOW_LOOPBACK_PROBES` |
+| `/metrics` de l'API | Ouvert | `NEZUBAN_PROTECT_METRICS`, `NEZUBAN_METRICS_TOKEN` |
 
 Les contrôles ne peuvent jamais joindre l'adresse de métadonnées des fournisseurs cloud, qui donne des identifiants.
 
@@ -88,20 +88,20 @@ Les programmes externes sont refusés tant que vous ne désignez pas leur dossie
 
 ## Changer un secret
 
-- **JWT** : mettez l'ancienne valeur dans `SHINKEN_JWT_PREVIOUS_SECRET` et la nouvelle dans `SHINKEN_JWT_SECRET`. Les sessions restent ouvertes. Retirez l'ancienne plus tard.
+- **JWT** : mettez l'ancienne valeur dans `NEZUBAN_JWT_PREVIOUS_SECRET` et la nouvelle dans `NEZUBAN_JWT_SECRET`. Les sessions restent ouvertes. Retirez l'ancienne plus tard.
 - **Jeton RPC** : changez-le sur chaque démon, puis redémarrez-les.
 
 ## Chiffrer la base
 
-Avec `SHINKEN_DB_ENCRYPTION_KEY`, les données sont chiffrées avant d'être écrites. PostgreSQL chiffre les fichiers de configuration et leurs versions, les brouillons, les commentaires, le journal d'audit et les découvertes, et `SHINKEN_DB_ENCRYPT_OUTPUTS` y ajoute le texte des contrôles dans l'historique. L'état en cours, les mesures et les notifications restent en clair. Les autres bases chiffrent tout le contenu des documents, mais pas leurs clés.
+Avec `NEZUBAN_DB_ENCRYPTION_KEY`, les données sont chiffrées avant d'être écrites. PostgreSQL chiffre les fichiers de configuration et leurs versions, les brouillons, les commentaires, le journal d'audit et les découvertes, et `NEZUBAN_DB_ENCRYPT_OUTPUTS` y ajoute le texte des contrôles dans l'historique. L'état en cours, les mesures et les notifications restent en clair. Les autres bases chiffrent tout le contenu des documents, mais pas leurs clés.
 
 Créez une clé avec `openssl rand -hex 32`, et donnez la même à tous les démons. **Gardez-en une copie hors du serveur : sans elle, les données chiffrées sont perdues**, sauvegardes comprises.
 
 Pour chiffrer une base existante, ou changer de clé :
 
 1. Sauvegardez la base.
-2. Mettez la nouvelle clé dans `SHINKEN_DB_ENCRYPTION_KEY` et l'ancienne, s'il y en a une, dans `SHINKEN_DB_PREVIOUS_ENCRYPTION_KEYS`, sur tous les démons. Redémarrez-les.
-3. Lancez `shinken db-encrypt` avec les mêmes variables. PostgreSQL accepte que les démons tournent. Pour les autres bases, arrêtez-les d'abord et attendez une minute : la commande refuse de démarrer sinon.
+2. Mettez la nouvelle clé dans `NEZUBAN_DB_ENCRYPTION_KEY` et l'ancienne, s'il y en a une, dans `NEZUBAN_DB_PREVIOUS_ENCRYPTION_KEYS`, sur tous les démons. Redémarrez-les.
+3. Lancez `nezuban db-encrypt` avec les mêmes variables. PostgreSQL accepte que les démons tournent. Pour les autres bases, arrêtez-les d'abord et attendez une minute : la commande refuse de démarrer sinon.
 4. Retirez l'ancienne clé quand la commande a réussi. Si elle signale des valeurs illisibles, elle les a laissées intactes : il manque une ancienne clé.
 
 ## Vérifier ce que vous installez

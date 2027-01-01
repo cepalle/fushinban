@@ -13,7 +13,7 @@ const (
 	ObjectCategoryService    ObjectCategory = "service"    // Monitored services
 	ObjectCategoryRelation   ObjectCategory = "relation"   // Dependencies and escalations
 	ObjectCategoryExtInfo    ObjectCategory = "extinfo"    // Metadata overlays merged onto hosts or services
-	ObjectCategorySatellite  ObjectCategory = "satellite"  // Distributed Shinken daemon definitions
+	ObjectCategorySatellite  ObjectCategory = "satellite"  // Distributed Nezuban daemon definitions
 	ObjectCategoryModulation ObjectCategory = "modulation" // Runtime check/result/business-impact/macro modulations
 	ObjectCategoryLegacy     ObjectCategory = "legacy"     // Legacy Shinken 2.x directives handled by migration only
 )
@@ -36,7 +36,7 @@ type ObjectSpec struct {
 }
 
 // objectSpecs is the single declarative source of truth for every Shinken/Nagios
-// configuration object type supported by Shinken-Go.
+// configuration object type supported by Nezuban.
 var objectSpecs = []ObjectSpec{
 	{
 		Type:             "timeperiod",

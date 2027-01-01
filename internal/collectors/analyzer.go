@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/nezuban/internal/config"
+	"github.com/cepalle/nezuban/internal/netguard"
 )
 
 // HostAnalyzeRequest describes a targeted single-host inspection via WinRM or SNMP.
@@ -48,7 +48,7 @@ type HostAnalysisResult struct {
 }
 
 // AnalyzeHost inspects one remote host via WinRM/WMI or SNMPv2c to propose
-// concrete disks, services, interfaces, and matching Shinken monitoring packs.
+// concrete disks, services, interfaces, and matching monitoring packs.
 func AnalyzeHost(ctx context.Context, req HostAnalyzeRequest, client *http.Client, policy netguard.Policy) (HostAnalysisResult, error) {
 	addr := strings.TrimSpace(req.Address)
 	hostName := sanitizeCfgIdent(firstNonEmpty(req.HostName, addr))

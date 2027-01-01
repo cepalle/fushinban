@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // OutboxOwnerLostReason is recorded on alerts whose Scheduler disappeared before it

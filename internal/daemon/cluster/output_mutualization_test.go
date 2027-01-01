@@ -22,13 +22,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/api"
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/outputcodec"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/nezuban/internal/api"
+	"github.com/cepalle/nezuban/internal/daemon/broker"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/outputcodec"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/store/memory"
 )
 
 func buildDiagReport(host, svc string, round int) string {
@@ -185,7 +185,7 @@ define service {
 		isPG  bool
 		memSt *memory.Store
 	)
-	if dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL"); dsn != "" {
+	if dsn := os.Getenv("NEZUBAN_TEST_DATABASE_URL"); dsn != "" {
 		pg, cleanupPG := openIsolatedClusterPostgres(t, dsn)
 		defer cleanupPG()
 		st = pg

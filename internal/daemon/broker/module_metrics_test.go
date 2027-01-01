@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 var metricsTime = time.Unix(1700000000, 0).UTC()
@@ -149,7 +149,7 @@ func TestInfluxModule(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := &influxModule{}
-	if err := m.Init(t.Context(), map[string]any{"url": srv.URL + "/", "org": "ops", "bucket": "shinken", "token_file": secret}); err != nil {
+	if err := m.Init(t.Context(), map[string]any{"url": srv.URL + "/", "org": "ops", "bucket": "nezuban", "token_file": secret}); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = m.Close() }()
@@ -157,7 +157,7 @@ func TestInfluxModule(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := <-got
-	if req.path != "/api/v2/write?bucket=shinken&org=ops&precision=s" || req.auth != "Token s3cret" {
+	if req.path != "/api/v2/write?bucket=nezuban&org=ops&precision=s" || req.auth != "Token s3cret" {
 		t.Fatalf("got %+v", req)
 	}
 	want := `perfdata,host=web.example.com,metric=/\ used,service=Disk\ C:,unit=B value=1500000000,warn=2000000000,max=4000000000 1700000000
@@ -169,13 +169,13 @@ perfdata,host=web.example.com,metric=rta,unit=ms value=0.25 1700000000
 
 	// Version 1.
 	v1 := &influxModule{}
-	if err := v1.Init(t.Context(), map[string]any{"url": srv.URL, "database": "shinken", "username": "u", "password": "p", "measurement": "nagios"}); err != nil {
+	if err := v1.Init(t.Context(), map[string]any{"url": srv.URL, "database": "nezuban", "username": "u", "password": "p", "measurement": "nagios"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := v1.HandleBroks(t.Context(), perfBrok(t, samplePoints()[1])); err != nil {
 		t.Fatal(err)
 	}
-	if req = <-got; req.path != "/write?db=shinken&precision=s" || !strings.HasPrefix(req.auth, "Basic ") || !strings.HasPrefix(req.body, "nagios,") {
+	if req = <-got; req.path != "/write?db=nezuban&precision=s" || !strings.HasPrefix(req.auth, "Basic ") || !strings.HasPrefix(req.body, "nagios,") {
 		t.Fatalf("got %+v", req)
 	}
 

@@ -73,7 +73,7 @@ describe('safeRedirect utilities', () => {
     saveOidcReturnTo('/');
     expect(consumeOidcReturnTo()).toBeNull();
 
-    window.sessionStorage.setItem('shinken_oidc_return_to', '//evil.example.com');
+    window.sessionStorage.setItem('nezuban_oidc_return_to', '//evil.example.com');
     expect(consumeOidcReturnTo()).toBeNull();
   });
 });

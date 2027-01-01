@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/store"
 )
 
 type cgiAnswer struct {
@@ -190,7 +190,7 @@ func TestStatusJSON(t *testing.T) {
 	_, a = askCGI(t, srv, alice, "statusjson.cgi?query=programstatus")
 	expect(t, a.Data, "false", "programstatus", "enable_notifications")
 	expect(t, a.Data, "true", "programstatus", "execute_host_checks")
-	expect(t, a.Data, "shinken-go-9.9", "programstatus", "version")
+	expect(t, a.Data, "nezuban-9.9", "programstatus", "version")
 
 	_, a = askCGI(t, srv, alice, "statusjson.cgi?query=performancedata")
 	expect(t, a.Data, "map[15min:1 1hour:1 1min:0 5min:1 start:1]", "performancedata", "service_checks", "active", "checks")

@@ -25,16 +25,16 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/cepalle/shinken-go/internal/daemon/arbiter"
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
-	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/rpc"
-	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/postgres"
+	"github.com/cepalle/nezuban/internal/daemon/arbiter"
+	"github.com/cepalle/nezuban/internal/daemon/broker"
+	"github.com/cepalle/nezuban/internal/daemon/scheduler"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/rpc"
+	"github.com/cepalle/nezuban/internal/store"
+	"github.com/cepalle/nezuban/internal/store/postgres"
 )
 
-const chaosTestSchema = "shinken_ha_chaos_test"
+const chaosTestSchema = "nezuban_ha_chaos_test"
 
 const chaosBaseConfig = `
 define timeperiod {
@@ -85,7 +85,7 @@ func withSearchPath(dsn, schema string) (string, error) {
 }
 
 // openChaosPostgresStore connects to real PostgreSQL 16 using an isolated schema
-// (search_path=shinken_ha_chaos_test) and truncates all tables before each test so
+// (search_path=nezuban_ha_chaos_test) and truncates all tables before each test so
 // HA chaos tests never collide with postgres_test.go in parallel CI.
 func openChaosPostgresStore(t *testing.T) *postgres.Store {
 	t.Helper()
@@ -97,9 +97,9 @@ func openChaosPostgresStore(t *testing.T) *postgres.Store {
 func openPostgresSchema(t *testing.T, schema string) (*postgres.Store, string) {
 	t.Helper()
 
-	baseDSN := strings.TrimSpace(os.Getenv("SHINKEN_TEST_DATABASE_URL"))
+	baseDSN := strings.TrimSpace(os.Getenv("NEZUBAN_TEST_DATABASE_URL"))
 	if baseDSN == "" {
-		t.Skip("SHINKEN_TEST_DATABASE_URL not set; skipping real PostgreSQL 16 HA chaos test")
+		t.Skip("NEZUBAN_TEST_DATABASE_URL not set; skipping real PostgreSQL 16 HA chaos test")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

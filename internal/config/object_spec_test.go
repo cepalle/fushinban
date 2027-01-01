@@ -119,10 +119,10 @@ func TestObjectSpecs_RegistryInvariants(t *testing.T) {
 		}
 	}
 
-	if _, ok := LookupObjectSpec("no_such_shinken_object"); ok {
+	if _, ok := LookupObjectSpec("no_such_nezuban_object"); ok {
 		t.Error("LookupObjectSpec returned true for unknown object type")
 	}
-	if _, ok := CanonicalFileFor("no_such_shinken_object", false); ok {
+	if _, ok := CanonicalFileFor("no_such_nezuban_object", false); ok {
 		t.Error("CanonicalFileFor returned true for unknown object type")
 	}
 }

@@ -9,7 +9,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/nezuban/internal/domain"
 )
 
 // CopyOptions controls what store.Copy transfers from src to dst.

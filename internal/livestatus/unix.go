@@ -6,7 +6,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/cepalle/shinken-go/internal/unixsocket"
+	"github.com/cepalle/nezuban/internal/unixsocket"
 )
 
 // ListenAndServeUnix serves MK-Livestatus on a Unix domain socket until ctx is canceled.

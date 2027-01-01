@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/nagfmt"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/nagfmt"
 )
 
 const (
@@ -119,7 +119,7 @@ func (m *syslogModule) Init(_ context.Context, cfg map[string]any) error {
 	if timeout <= 0 {
 		timeout = defaultSyslogTimeout
 	}
-	appName := sanitizeSyslogToken(cfgString(cfg, "app_name", "tag"), "shinken-go", 48)
+	appName := sanitizeSyslogToken(cfgString(cfg, "app_name", "tag"), "nezuban", 48)
 	hostname := cfgString(cfg, "hostname")
 	if hostname == "" {
 		if h, herr := os.Hostname(); herr == nil && h != "" {

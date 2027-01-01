@@ -18,8 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/nezuban/internal/domain"
+	"github.com/cepalle/nezuban/internal/netguard"
 )
 
 func deliveryNotifier(t *testing.T, opts ...NotifierOption) *MultiNotifier {
@@ -171,5 +171,5 @@ func TestExternalCommand_ExitCodeTellsWhetherToRetry(t *testing.T) {
 	checkDelivery(t, run(append(helper, "0")...), true, false)
 	checkDelivery(t, run(append(helper, "75")...), false, true)
 	checkDelivery(t, run(append(helper, "1")...), false, false)
-	checkDelivery(t, run("shinken-no-such-command"), false, true)
+	checkDelivery(t, run("nezuban-no-such-command"), false, true)
 }

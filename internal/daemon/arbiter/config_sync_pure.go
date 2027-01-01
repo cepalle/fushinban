@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cepalle/shinken-go/internal/textenc"
+	"github.com/cepalle/nezuban/internal/textenc"
 )
 
 // contentHash ignores the encoding and the line endings, which the database does not keep.
