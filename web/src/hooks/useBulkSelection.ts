@@ -33,7 +33,12 @@ export function useBulkSelection<T>(
     [visibleItems, selectedMap, getKey],
   );
 
-  const selectedItems = useMemo(() => Array.from(selectedMap.values()), [selectedMap]);
+  // The list keeps refreshing: a selected item counts as it is now, not as it was when ticked.
+  const selectedItems = useMemo(() => {
+    if (selectedMap.size === 0) return [];
+    const current = new Map(visibleItems.map((item) => [getKey(item), item]));
+    return Array.from(selectedMap, ([key, item]) => current.get(key) ?? item);
+  }, [selectedMap, visibleItems, getKey]);
 
   const isSelected = useCallback((key: string) => selectedMap.has(key), [selectedMap]);
 

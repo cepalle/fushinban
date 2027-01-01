@@ -178,11 +178,14 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   };
 
   const handleBulkAck = async (params: BulkAckParams) => {
-    if (selectedProblems.length === 0) return;
+    const targets = params.includeAcknowledged
+      ? selectedProblems
+      : selectedProblems.filter((s) => !s.acknowledged);
+    if (targets.length === 0) return;
     setBulkBusy(true);
     try {
       const res = await runBounded(
-        selectedProblems,
+        targets,
         5,
         (s) =>
           api.acknowledge({
@@ -482,6 +485,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         kind={bulkModal}
         count={bulkModal === 'ack' ? selectedProblems.length : selectedCount}
         skippedCount={bulkModal === 'ack' ? selectedCount - selectedProblems.length : 0}
+        acknowledgedCount={selectedProblems.filter((s) => s.acknowledged).length}
         objectLabel="service(s)"
         busy={bulkBusy}
         onClose={() => setBulkModal(null)}

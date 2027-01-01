@@ -7,6 +7,7 @@ import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-rou
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ApiError, api } from '../api/client';
 import type { AuthUser, HostStatus, OverviewStats, SaveConfigFileResponse } from '../api/types';
+import { CommandModal } from '../components/CommandModals';
 import { ConfigFileEditor } from '../components/ConfigFileEditor';
 import { keepConfigDraft } from '../components/config/configDraftMemory';
 import { createInitialConfigEditorModel } from '../components/config/configEditorMachine';
@@ -299,6 +300,56 @@ describe('Hosts', () => {
     });
     await waitFor(() => expect(acknowledge).toHaveBeenCalledTimes(1));
     expect(acknowledge).toHaveBeenCalledWith(expect.objectContaining({ host_name: 'broken' }));
+  });
+
+  it('leaves the hosts already acknowledged alone unless told otherwise', async () => {
+    vi.spyOn(api, 'hostsPage').mockResolvedValue({
+      items: [host('new', 1), { ...host('known', 1), acknowledged: true }],
+      total: 2,
+      limit: 100,
+    });
+    const acknowledge = vi.spyOn(api, 'acknowledge').mockResolvedValue({ ok: true });
+    renderAt(<HostsPage user={admin} />, '/hosts');
+
+    fireEvent.click(await screen.findByLabelText('Select host known'));
+    fireEvent.click(screen.getByRole('button', { name: 'Bulk Ack' }));
+    expect(screen.getByRole('button', { name: 'Apply to 0' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    fireEvent.click(screen.getByLabelText('Select host new'));
+    fireEvent.click(screen.getByRole('button', { name: 'Bulk Ack' }));
+    const again = screen.getByLabelText(/Acknowledge them again/);
+    fireEvent.click(again);
+    expect(screen.getByRole('button', { name: 'Apply to 2' })).toBeEnabled();
+    fireEvent.click(again);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Apply to 1' }));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(acknowledge).toHaveBeenCalledTimes(1));
+    expect(acknowledge).toHaveBeenCalledWith(expect.objectContaining({ host_name: 'new' }));
+  });
+});
+
+describe('CommandModal', () => {
+  it('tells who already acknowledged the problem, and stays silent by default', () => {
+    renderAt(
+      <CommandModal
+        kind="ack"
+        objectType="host"
+        hostName="web-01"
+        currentAck={{ author: 'alice', comment: 'INC-7' }}
+        onClose={vi.fn()}
+        onSuccess={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('note')).toHaveTextContent('Already acknowledged by alice.');
+    expect(screen.getByRole('note')).toHaveTextContent('INC-7');
+    expect(screen.getByRole('note')).toHaveTextContent('will not be notified again');
+    const notify = screen.getByLabelText('Notify contacts');
+    expect(notify).not.toBeChecked();
+    fireEvent.click(notify);
+    expect(screen.getByRole('note')).toHaveTextContent('will be notified again');
   });
 });
 

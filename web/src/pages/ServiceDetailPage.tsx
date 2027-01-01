@@ -11,6 +11,7 @@ import { useFallbackRefetchInterval } from '../api/sse';
 import { serviceHasProblem, serviceStateName, type AuthUser } from '../api/types';
 import { BusinessImpactBar, ImpactTag, StateBadge, StateTypePill } from '../components/StateBadge';
 import { CommandModal, type ModalKind } from '../components/CommandModals';
+import { currentAckOf } from '../components/commands/commandModalMachine';
 import { ExtInfoCard } from '../components/ExtInfoCard';
 import { ObjectAnnotationsSection, RuntimeControlsStrip } from '../components/ObjectAnnotations';
 import { QueryStateGuard } from '../components/QueryStateGuard';
@@ -233,6 +234,7 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   hostName={s.host_name}
                   serviceDesc={s.description}
                   author={user.username}
+                  currentAck={currentAckOf(s)}
                   onClose={() => setModal(null)}
                   onSuccess={() => {
                     setNotice({ kind: 'success', message: 'Command dispatched successfully.' });

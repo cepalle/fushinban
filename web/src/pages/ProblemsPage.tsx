@@ -17,6 +17,7 @@ import {
   StateTypePill,
 } from '../components/StateBadge';
 import { CommandModal, type ModalKind } from '../components/CommandModals';
+import { currentAckOf } from '../components/commands/commandModalMachine';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
@@ -376,6 +377,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           hostName={modal.target.host_name}
           serviceDesc={modal.target.service_desc}
           author={user.username}
+          currentAck={currentAckOf(modal.target)}
           onClose={() => setModal(null)}
           onSuccess={() => {
             setNotice({ kind: 'success', message: 'Command dispatched successfully.' });

@@ -39,6 +39,22 @@ export const CONTACT_DOWNTIME_PRESETS: readonly DowntimePresetOption[] = [
   { id: 'custom', label: 'Custom' },
 ];
 
+export interface CurrentAck {
+  readonly author?: string;
+  readonly comment?: string;
+}
+
+/** Reads the acknowledgement in force from the state of a host, a service or a problem. */
+export function currentAckOf(status: {
+  acknowledged: boolean;
+  ack_author?: string;
+  ack_comment?: string;
+}): CurrentAck | undefined {
+  return status.acknowledged
+    ? { author: status.ack_author, comment: status.ack_comment }
+    : undefined;
+}
+
 export type CommandModalModel =
   | { readonly tag: 'closed' }
   | {
@@ -47,6 +63,8 @@ export type CommandModalModel =
       readonly sticky: boolean;
       readonly persistent: boolean;
       readonly notify: boolean;
+      /** Bulk: also acknowledge the objects that already are. */
+      readonly includeAcknowledged: boolean;
       readonly ackExpire: string;
       readonly validationError: string;
     }
@@ -80,12 +98,18 @@ export type CommandModalModel =
     };
 
 export type CommandModalMsg =
-  | { readonly type: 'open'; readonly kind: CommandModalKind; readonly nowMs: number }
+  | {
+      readonly type: 'open';
+      readonly kind: CommandModalKind;
+      readonly nowMs: number;
+      readonly alreadyAcknowledged?: boolean;
+    }
   | { readonly type: 'close' }
   | { readonly type: 'set_comment'; readonly value: string }
   | { readonly type: 'set_sticky'; readonly value: boolean }
   | { readonly type: 'set_persistent'; readonly value: boolean }
   | { readonly type: 'set_notify'; readonly value: boolean }
+  | { readonly type: 'set_include_acknowledged'; readonly value: boolean }
   | { readonly type: 'set_ack_expire'; readonly value: string }
   | { readonly type: 'set_duration_preset'; readonly value: DowntimePresetId }
   | { readonly type: 'set_custom_start'; readonly value: string }
@@ -104,6 +128,7 @@ export type CommandModalSubmission =
       readonly sticky: boolean;
       readonly persistent: boolean;
       readonly notify: boolean;
+      readonly includeAcknowledged: boolean;
       readonly expireAt?: string;
     }
   | {
@@ -129,9 +154,11 @@ export type CommandModalSubmission =
       readonly perfRaw?: string;
     };
 
+/** The contacts were told of the first acknowledgement: a second one stays silent unless asked. */
 export function createCommandModalModel(
   kind: CommandModalKind | null,
   nowMs: number,
+  alreadyAcknowledged = false,
 ): CommandModalModel {
   if (kind === null) {
     return { tag: 'closed' };
@@ -143,7 +170,8 @@ export function createCommandModalModel(
         comment: '',
         sticky: true,
         persistent: false,
-        notify: true,
+        notify: !alreadyAcknowledged,
+        includeAcknowledged: false,
         ackExpire: '',
         validationError: '',
       };
@@ -190,7 +218,7 @@ export function updateCommandModal(
 ): CommandModalModel {
   switch (msg.type) {
     case 'open':
-      return createCommandModalModel(msg.kind, msg.nowMs);
+      return createCommandModalModel(msg.kind, msg.nowMs, msg.alreadyAcknowledged);
     case 'close':
       return model.tag === 'closed' ? model : { tag: 'closed' };
     case 'set_comment':
@@ -204,6 +232,8 @@ export function updateCommandModal(
         : model;
     case 'set_notify':
       return model.tag === 'ack' ? { ...model, notify: msg.value } : model;
+    case 'set_include_acknowledged':
+      return model.tag === 'ack' ? { ...model, includeAcknowledged: msg.value } : model;
     case 'set_ack_expire':
       return model.tag === 'ack'
         ? { ...model, ackExpire: msg.value, validationError: '' }
@@ -262,6 +292,7 @@ export function validateCommandModalSubmission(
           sticky: model.sticky,
           persistent: model.persistent,
           notify: model.notify,
+          includeAcknowledged: model.includeAcknowledged,
           ...(expireTrimmed ? { expireAt: expireTrimmed } : {}),
         },
       };
