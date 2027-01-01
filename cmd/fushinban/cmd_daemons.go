@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -26,6 +27,59 @@ import (
 	"github.com/cepalle/fushinban/internal/rpc"
 	"github.com/cepalle/fushinban/internal/store"
 )
+
+type satelliteFlags struct {
+	Name      string
+	Realm     string
+	Listen    string
+	Advertise string
+	Port      int
+}
+
+func addSatelliteFlags(fs *flag.FlagSet, defaultName string, defaultPort int) *satelliteFlags {
+	cfg := &satelliteFlags{}
+	fs.StringVar(&cfg.Name, "name", envStr("FUSHINBAN_NAME", defaultName), "daemon name")
+	fs.StringVar(&cfg.Realm, "realm", envStr("FUSHINBAN_REALM", "All"), "realm")
+	fs.StringVar(&cfg.Listen, "listen", envStr("FUSHINBAN_LISTEN", fmt.Sprintf(":%d", defaultPort)), "RPC listen address")
+	fs.StringVar(&cfg.Advertise, "advertise", envStr("FUSHINBAN_ADVERTISE_ADDR", defaultName), "advertised address")
+	fs.IntVar(&cfg.Port, "port", envInt("FUSHINBAN_PORT", defaultPort), "advertised port")
+	return cfg
+}
+
+type daemonRuntime struct {
+	logger    *slog.Logger
+	authOpts  rpc.AuthOptions
+	serverTLS *tls.Config
+}
+
+func initDaemonRuntime(logCfg *logFlags, stdout io.Writer, rpcSec *rpcSecurityFlags, listenAddr string, noRPCListener bool, pprofCfg *pprofFlags) (*daemonRuntime, error) {
+	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
+	if err != nil {
+		return nil, err
+	}
+	slog.SetDefault(logger)
+
+	var (
+		authOpts  rpc.AuthOptions
+		serverTLS *tls.Config
+	)
+	if noRPCListener {
+		authOpts, err = rpcSec.buildAuthOptions()
+	} else {
+		authOpts, serverTLS, err = rpcSec.prepare(listenAddr, logger)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
+		return nil, err
+	}
+	return &daemonRuntime{
+		logger:    logger,
+		authOpts:  authOpts,
+		serverTLS: serverTLS,
+	}, nil
+}
 
 func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
 	fs := newFlagSet("arbiter", stderr)
@@ -54,17 +108,8 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 		return nil
 	}
 
-	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
+	rt, err := initDaemonRuntime(logCfg, stdout, rpcSec, *listen, false, pprofCfg)
 	if err != nil {
-		return err
-	}
-	slog.SetDefault(logger)
-
-	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
-	if err != nil {
-		return err
-	}
-	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
 		return err
 	}
 	dbOpts, err := dbCfg.openOptions(dbRoleArbiter, true)
@@ -83,14 +128,14 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	if *leaseTTL > 0 && *leaseTTL < 3*(*hb) {
 		return fmt.Errorf("invalid --lease-ttl %s: must be at least 3x --heartbeat-interval (%s)", *leaseTTL, *hb)
 	}
-	applyRuntimeMemLimit(logger)
+	applyRuntimeMemLimit(rt.logger)
 
 	ctx, cancel := signalContext()
 	defer cancel()
 
 	var arbStore store.Store
 	if strings.TrimSpace(dbCfg.DatabaseURL) != "" {
-		st, err := openDatabase(ctx, dbCfg.DatabaseURL, dbOpts, true, logger)
+		st, err := openDatabase(ctx, dbCfg.DatabaseURL, dbOpts, true, rt.logger)
 		if err != nil {
 			return err
 		}
@@ -111,35 +156,31 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 		Store:                 arbStore,
 		Token:                 rpcSec.Token,
 		TLS:                   *rpcSec.TLS,
-		AuthOptions:           authOpts,
+		AuthOptions:           rt.authOpts,
 		Version:               version,
 		HeartbeatInterval:     *hb,
 		MaxMissed:             *maxMissed,
 		LeaseTTL:              *leaseTTL,
 		FailoverDrainDelay:    *failoverDrainDelay,
-		Logger:                logger,
+		Logger:                rt.logger,
 	})
 	if err != nil {
 		return err
 	}
-	return serveDaemonWithContext(ctx, *listen, arb.Handler(), serverTLS, pprofCfg, nil, func(runCtx context.Context) error {
-		stopSIGHUP := startSIGHUPReloader(runCtx, logger, func(rCtx context.Context) (string, error) {
+	return serveDaemonWithContext(ctx, *listen, arb.Handler(), rt.serverTLS, pprofCfg, nil, func(runCtx context.Context) error {
+		stopSIGHUP := startSIGHUPReloader(runCtx, rt.logger, func(rCtx context.Context) (string, error) {
 			resp, rErr := arb.Reload(rCtx)
 			return resp.Message, rErr
 		})
 		defer stopSIGHUP()
 		return arb.Run(runCtx)
-	}, nil, logger, "arbiter", *name)
+	}, nil, rt.logger, "arbiter", *name)
 }
 
 func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
 	fs := newFlagSet("scheduler", stderr)
 	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
-	name := fs.String("name", envStr("FUSHINBAN_NAME", "scheduler-1"), "daemon name")
-	realm := fs.String("realm", envStr("FUSHINBAN_REALM", "All"), "realm")
-	listen := fs.String("listen", envStr("FUSHINBAN_LISTEN", ":7768"), "RPC listen address")
-	advAddr := fs.String("advertise", envStr("FUSHINBAN_ADVERTISE_ADDR", "scheduler-1"), "advertised address")
-	advPort := fs.Int("port", envInt("FUSHINBAN_PORT", 7768), "advertised port")
+	sat := addSatelliteFlags(fs, "scheduler-1", 7768)
 	heartbeatLeaseTTL := fs.Duration("heartbeat-lease-ttl", envDuration("FUSHINBAN_HEARTBEAT_LEASE_TTL", 0), "arbiter heartbeat lease TTL before passive step-down (0=daemon default)")
 	outputMut := fs.Bool("output-mutualization", envBool("FUSHINBAN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization and Zstd sidecars")
 	lateEvents := addLateEventsFlag(fs)
@@ -153,21 +194,12 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 		return nil
 	}
 
-	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
+	rt, err := initDaemonRuntime(logCfg, stdout, rpcSec, sat.Listen, false, pprofCfg)
 	if err != nil {
 		return err
 	}
-	slog.SetDefault(logger)
-
 	lateEventsBytes, err := lateEvents.bytes()
 	if err != nil {
-		return err
-	}
-	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
-	if err != nil {
-		return err
-	}
-	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
 		return err
 	}
 	dbOpts, err := dbCfg.openOptions(dbRoleScheduler, true)
@@ -178,32 +210,32 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	if strings.TrimSpace(dbCfg.DatabaseURL) == "" {
 		return errors.New("scheduler needs --database-url: schedulers record there who sends each alert, so that none is sent twice")
 	}
-	applyRuntimeMemLimit(logger)
+	applyRuntimeMemLimit(rt.logger)
 
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	st, err := openDatabase(ctx, dbCfg.DatabaseURL, dbOpts, true, logger)
+	st, err := openDatabase(ctx, dbCfg.DatabaseURL, dbOpts, true, rt.logger)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
 	sched, err := scheduler.New(scheduler.Options{
-		Name:                       *name,
-		Realm:                      *realm,
-		Address:                    *advAddr,
-		Port:                       *advPort,
+		Name:                       sat.Name,
+		Realm:                      sat.Realm,
+		Address:                    sat.Advertise,
+		Port:                       sat.Port,
 		Token:                      rpcSec.Token,
 		TLS:                        *rpcSec.TLS,
-		AuthOptions:                authOpts,
+		AuthOptions:                rt.authOpts,
 		Version:                    version,
 		HeartbeatLeaseTTL:          *heartbeatLeaseTTL,
 		Outbox:                     st,
 		SuppressImpactAlerts:       true,
 		MaxBrokBytes:               lateEventsBytes,
 		DisableOutputMutualization: !*outputMut,
-		Logger:                     logger,
+		Logger:                     rt.logger,
 	})
 	if err != nil {
 		return err
@@ -212,29 +244,25 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 
 	return serveDaemonWithContext(
 		ctx,
-		*listen,
+		sat.Listen,
 		sched.Handler(),
-		serverTLS,
+		rt.serverTLS,
 		pprofCfg,
 		nil,
 		sched.Run,
 		func(drainCtx context.Context) {
 			sched.DrainForShutdown(drainCtx, 2*time.Second)
 		},
-		logger,
+		rt.logger,
 		"scheduler",
-		*name,
+		sat.Name,
 	)
 }
 
 func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
 	fs := newFlagSet("poller", stderr)
 	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
-	name := fs.String("name", envStr("FUSHINBAN_NAME", "poller-1"), "daemon name")
-	realm := fs.String("realm", envStr("FUSHINBAN_REALM", "All"), "realm")
-	listen := fs.String("listen", envStr("FUSHINBAN_LISTEN", ":7771"), "RPC listen address")
-	advAddr := fs.String("advertise", envStr("FUSHINBAN_ADVERTISE_ADDR", "poller-1"), "advertised address")
-	advPort := fs.Int("port", envInt("FUSHINBAN_PORT", 7771), "advertised port")
+	sat := addSatelliteFlags(fs, "poller-1", 7771)
 	maxPlugins := addMaxPluginsFlag(fs)
 	tags := fs.String("tags", envStr("FUSHINBAN_TAGS", ""), "comma-separated poller_tag values (empty=untagged checks, Any=all)")
 	passive := fs.Bool("passive", false, "enable passive DMZ pull mode (outbound check-in to Arbiter; no inbound ports required)")
@@ -252,30 +280,13 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		return nil
 	}
 
-	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
+	noRPCListener := *passive && isDisabledListenAddr(sat.Listen)
+	rt, err := initDaemonRuntime(logCfg, stdout, rpcSec, sat.Listen, noRPCListener, pprofCfg)
 	if err != nil {
 		return err
 	}
-	slog.SetDefault(logger)
-
-	noRPCListener := *passive && isDisabledListenAddr(*listen)
-	var (
-		authOpts  rpc.AuthOptions
-		serverTLS *tls.Config
-	)
-	if noRPCListener {
-		authOpts, err = rpcSec.buildAuthOptions()
-	} else {
-		authOpts, serverTLS, err = rpcSec.prepare(*listen, logger)
-	}
-	if err != nil {
-		return err
-	}
-	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
-		return err
-	}
-	applyRuntimeMemLimit(logger)
-	warnIfUnconfinedExternalPlugins(plugCfg.AllowExternal, plugCfg.PluginDir, logger, "poller")
+	applyRuntimeMemLimit(rt.logger)
+	warnIfUnconfinedExternalPlugins(plugCfg.AllowExternal, plugCfg.PluginDir, rt.logger, "poller")
 
 	rOpts := []plugins.Option{plugins.WithAllowExternal(plugCfg.AllowExternal)}
 	if plugCfg.PluginDir != "" {
@@ -292,51 +303,47 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	runner := plugins.NewHybridRunner(rOpts...)
 	defer runner.Close()
 
-	workers := queryhandler.NewWorkers(logger)
+	workers := queryhandler.NewWorkers(rt.logger)
 	poll, err := poller.New(poller.Options{
-		Name:         *name,
-		Realm:        *realm,
-		Address:      *advAddr,
-		Port:         *advPort,
+		Name:         sat.Name,
+		Realm:        sat.Realm,
+		Address:      sat.Advertise,
+		Port:         sat.Port,
 		Passive:      *passive,
 		ArbiterURLs:  splitCSV(*arbiterURL),
 		SpoolDir:     *spoolDir,
 		Token:        rpcSec.Token,
 		TLS:          *rpcSec.TLS,
-		AuthOptions:  authOpts,
+		AuthOptions:  rt.authOpts,
 		Version:      version,
 		MaxPlugins:   *maxPlugins,
 		Tags:         splitCSV(*tags),
 		DrainTimeout: *drainTimeout,
 		Runner:       runner,
 		Workers:      workers,
-		Logger:       logger,
+		Logger:       rt.logger,
 	})
 	if err != nil {
 		return err
 	}
 	noOthers := func(context.Context) string { return "" }
 	var auxListeners []managedAuxListener
-	if qh := setupQueryHandlerAuxListener(*querySocket, queryhandler.New(workers.Handler(noOthers)), logger); qh != nil {
+	if qh := setupQueryHandlerAuxListener(*querySocket, queryhandler.New(workers.Handler(noOthers)), rt.logger); qh != nil {
 		auxListeners = append(auxListeners, *qh)
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
 	if noRPCListener {
-		logger.Info("starting passive DMZ poller without inbound RPC listener", "name", *name, "arbiters", splitCSV(*arbiterURL))
-		return servePassiveDaemonWithContext(ctx, pprofCfg, auxListeners, poll.Run, nil, logger, "poller", *name)
+		rt.logger.Info("starting passive DMZ poller without inbound RPC listener", "name", sat.Name, "arbiters", splitCSV(*arbiterURL))
+		return servePassiveDaemonWithContext(ctx, pprofCfg, auxListeners, poll.Run, nil, rt.logger, "poller", sat.Name)
 	}
-	return serveDaemonWithContext(ctx, *listen, poll.Handler(), serverTLS, pprofCfg, auxListeners, poll.Run, nil, logger, "poller", *name)
+	return serveDaemonWithContext(ctx, sat.Listen, poll.Handler(), rt.serverTLS, pprofCfg, auxListeners, poll.Run, nil, rt.logger, "poller", sat.Name)
 }
 
 func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
 	fs := newFlagSet("reactionner", stderr)
 	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
-	name := fs.String("name", envStr("FUSHINBAN_NAME", "reactionner-1"), "daemon name")
-	realm := fs.String("realm", envStr("FUSHINBAN_REALM", "All"), "realm")
-	listen := fs.String("listen", envStr("FUSHINBAN_LISTEN", ":7769"), "RPC listen address")
-	advAddr := fs.String("advertise", envStr("FUSHINBAN_ADVERTISE_ADDR", "reactionner-1"), "advertised address")
-	advPort := fs.Int("port", envInt("FUSHINBAN_PORT", 7769), "advertised port")
+	sat := addSatelliteFlags(fs, "reactionner-1", 7769)
 	maxAlerts := addMaxAlertsFlag(fs)
 	fs.IntVar(maxAlerts, "workers", *maxAlerts, "former name of --max-alerts")
 	tags := fs.String("tags", envStr("FUSHINBAN_TAGS", ""), "comma-separated reactionner_tag values (empty=untagged actions, Any=all)")
@@ -344,8 +351,7 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	arbiterURL := fs.String("arbiter-url", envStr("FUSHINBAN_ARBITER_URL", ""), "comma-separated Arbiter URL(s) for passive DMZ outbound check-in")
 	drainTimeout := fs.Duration("drain-timeout", envDuration("FUSHINBAN_DRAIN_TIMEOUT", 0), "graceful shutdown drain timeout (0=daemon default)")
 	rpcSec := addRPCSecurityFlags(fs)
-	allowExt := fs.Bool("allow-external-plugins", envBool("FUSHINBAN_ALLOW_EXTERNAL_PLUGINS", false), "allow external notification/remediation binaries")
-	pluginDir := fs.String("plugin-dir", envStr("FUSHINBAN_PLUGIN_DIR", ""), "allowed external plugin directory")
+	plugCfg := addExternalProgramFlags(fs)
 	notifierCfg := addNotifierFlags(fs)
 	pprofCfg := addPprofFlags(fs)
 
@@ -355,22 +361,8 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 		return nil
 	}
 
-	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
-	if err != nil {
-		return err
-	}
-	slog.SetDefault(logger)
-
-	noRPCListener := *passive && isDisabledListenAddr(*listen)
-	var (
-		authOpts  rpc.AuthOptions
-		serverTLS *tls.Config
-	)
-	if noRPCListener {
-		authOpts, err = rpcSec.buildAuthOptions()
-	} else {
-		authOpts, serverTLS, err = rpcSec.prepare(*listen, logger)
-	}
+	noRPCListener := *passive && isDisabledListenAddr(sat.Listen)
+	rt, err := initDaemonRuntime(logCfg, stdout, rpcSec, sat.Listen, noRPCListener, pprofCfg)
 	if err != nil {
 		return err
 	}
@@ -378,38 +370,35 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	if err != nil {
 		return err
 	}
-	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
-		return err
-	}
-	applyRuntimeMemLimit(logger)
-	warnIfUnconfinedExternalPlugins(*allowExt, *pluginDir, logger, "reactionner")
+	applyRuntimeMemLimit(rt.logger)
+	warnIfUnconfinedExternalPlugins(plugCfg.AllowExternal, plugCfg.PluginDir, rt.logger, "reactionner")
 
-	nOpts := []plugins.NotifierOption{plugins.WithNotifierAllowExternal(*allowExt)}
-	if *pluginDir != "" {
-		nOpts = append(nOpts, plugins.WithNotifierAllowedPluginDir(*pluginDir))
+	nOpts := []plugins.NotifierOption{plugins.WithNotifierAllowExternal(plugCfg.AllowExternal)}
+	if plugCfg.PluginDir != "" {
+		nOpts = append(nOpts, plugins.WithNotifierAllowedPluginDir(plugCfg.PluginDir))
 	}
 	if notifierConfigured {
 		nOpts = append(nOpts, plugins.WithNotifierNetPolicy(notifierPolicy))
 	}
-	notifier := plugins.NewMultiNotifier(logger, nOpts...)
+	notifier := plugins.NewMultiNotifier(rt.logger, nOpts...)
 	defer notifier.Close()
 
 	react, err := reactionner.New(reactionner.Options{
-		Name:         *name,
-		Realm:        *realm,
-		Address:      *advAddr,
-		Port:         *advPort,
+		Name:         sat.Name,
+		Realm:        sat.Realm,
+		Address:      sat.Advertise,
+		Port:         sat.Port,
 		Passive:      *passive,
 		ArbiterURLs:  splitCSV(*arbiterURL),
 		Token:        rpcSec.Token,
 		TLS:          *rpcSec.TLS,
-		AuthOptions:  authOpts,
+		AuthOptions:  rt.authOpts,
 		Version:      version,
 		MaxAlerts:    *maxAlerts,
 		Tags:         splitCSV(*tags),
 		DrainTimeout: *drainTimeout,
 		Notifier:     notifier,
-		Logger:       logger,
+		Logger:       rt.logger,
 	})
 	if err != nil {
 		return err
@@ -417,20 +406,16 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	ctx, cancel := signalContext()
 	defer cancel()
 	if noRPCListener {
-		logger.Info("starting passive DMZ reactionner without inbound RPC listener", "name", *name, "arbiters", splitCSV(*arbiterURL))
-		return servePassiveDaemonWithContext(ctx, pprofCfg, nil, react.Run, nil, logger, "reactionner", *name)
+		rt.logger.Info("starting passive DMZ reactionner without inbound RPC listener", "name", sat.Name, "arbiters", splitCSV(*arbiterURL))
+		return servePassiveDaemonWithContext(ctx, pprofCfg, nil, react.Run, nil, rt.logger, "reactionner", sat.Name)
 	}
-	return serveDaemonWithContext(ctx, *listen, react.Handler(), serverTLS, pprofCfg, nil, react.Run, nil, logger, "reactionner", *name)
+	return serveDaemonWithContext(ctx, sat.Listen, react.Handler(), rt.serverTLS, pprofCfg, nil, react.Run, nil, rt.logger, "reactionner", sat.Name)
 }
 
 func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
 	fs := newFlagSet("receiver", stderr)
 	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
-	name := fs.String("name", envStr("FUSHINBAN_NAME", "receiver-1"), "daemon name")
-	realm := fs.String("realm", envStr("FUSHINBAN_REALM", "All"), "realm")
-	listen := fs.String("listen", envStr("FUSHINBAN_LISTEN", ":7773"), "RPC listen address")
-	advAddr := fs.String("advertise", envStr("FUSHINBAN_ADVERTISE_ADDR", "receiver-1"), "advertised address")
-	advPort := fs.Int("port", envInt("FUSHINBAN_PORT", 7773), "advertised port")
+	sat := addSatelliteFlags(fs, "receiver-1", 7773)
 	nscaCfg := addNSCAFlags(fs)
 	trapCfg := addSNMPTrapFlags(fs)
 	cmdFile := fs.String("command-file", envStr("FUSHINBAN_COMMAND_FILE", ""), "optional Nagios external command file path to watch")
@@ -444,17 +429,11 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		return nil
 	}
 
-	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
+	rt, err := initDaemonRuntime(logCfg, stdout, rpcSec, sat.Listen, false, pprofCfg)
 	if err != nil {
 		return err
 	}
-	slog.SetDefault(logger)
-
-	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
-	if err != nil {
-		return err
-	}
-	nscaAllowedCIDRs, nscaTLS, err := nscaCfg.prepareWithLogger(logger)
+	nscaAllowedCIDRs, nscaTLS, err := nscaCfg.prepareWithLogger(rt.logger)
 	if err != nil {
 		return err
 	}
@@ -462,16 +441,13 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
-	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
-		return err
-	}
-	applyRuntimeMemLimit(logger)
+	applyRuntimeMemLimit(rt.logger)
 
 	recv, err := receiver.New(receiver.Options{
-		Name:              *name,
-		Realm:             *realm,
-		Address:           *advAddr,
-		Port:              *advPort,
+		Name:              sat.Name,
+		Realm:             sat.Realm,
+		Address:           sat.Advertise,
+		Port:              sat.Port,
 		NSCAAddr:          nscaCfg.Addr,
 		NSCAPassword:      nscaCfg.Password,
 		NSCAEncryption:    resolveNSCAEncryption(nscaCfg.Encryption, nscaCfg.Password),
@@ -483,9 +459,9 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		SNMPTraps:         trapOpts,
 		Token:             rpcSec.Token,
 		TLS:               *rpcSec.TLS,
-		AuthOptions:       authOpts,
+		AuthOptions:       rt.authOpts,
 		Version:           version,
-		Logger:            logger,
+		Logger:            rt.logger,
 	})
 	if err != nil {
 		return err
@@ -493,18 +469,14 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 
 	ctx, cancel := signalContext()
 	defer cancel()
-	return serveDaemonWithContext(ctx, *listen, recv.Handler(), serverTLS, pprofCfg, nil, recv.Run, nil, logger, "receiver", *name)
+	return serveDaemonWithContext(ctx, sat.Listen, recv.Handler(), rt.serverTLS, pprofCfg, nil, recv.Run, nil, rt.logger, "receiver", sat.Name)
 }
 
 func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
 	fs := newFlagSet("broker", stderr)
 	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
-	name := fs.String("name", envStr("FUSHINBAN_NAME", "broker-1"), "daemon name")
-	realm := fs.String("realm", envStr("FUSHINBAN_REALM", "All"), "realm")
+	sat := addSatelliteFlags(fs, "broker-1", 7772)
 	realmFilter := fs.Bool("broker-realm-filter", envBool("FUSHINBAN_BROKER_REALM_FILTER", false), "restrict broker ingestion to schedulers matching --realm / HostedRealms")
-	listen := fs.String("listen", envStr("FUSHINBAN_LISTEN", ":7772"), "RPC listen address")
-	advAddr := fs.String("advertise", envStr("FUSHINBAN_ADVERTISE_ADDR", "broker-1"), "advertised address")
-	advPort := fs.Int("port", envInt("FUSHINBAN_PORT", 7772), "advertised port")
 	arbURL := fs.String("arbiter-url", envStr("FUSHINBAN_ARBITER_URL", ""), "primary arbiter RPC URL")
 	arbURLsRaw := fs.String("arbiter-urls", envStr("FUSHINBAN_ARBITER_URLS", ""), "comma-separated primary+spare arbiter RPC URLs")
 	modCfg := addBrokerModuleFlags(fs)
@@ -525,39 +497,27 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		return nil
 	}
 
-	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
+	rt, err := initDaemonRuntime(logCfg, stdout, rpcSec, sat.Listen, false, pprofCfg)
 	if err != nil {
 		return err
 	}
-	slog.SetDefault(logger)
 
 	enabledModules, moduleConfigs, err := modCfg.parse()
 	if err != nil {
 		return err
 	}
-
-	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
+	trustedProxies, apiTLS, packReg, err := apiCfg.validateAndPrepare(rt.logger)
 	if err != nil {
 		return err
 	}
-	trustedProxies, apiTLS, packReg, err := apiCfg.validateAndPrepare(logger)
+	lsAllowedCIDRs, lsTLS, err := lsCfg.prepareWithLogger(rt.logger)
 	if err != nil {
-		return err
-	}
-	lsAllowedCIDRs, lsTLS, err := lsCfg.prepareWithLogger(logger)
-	if err != nil {
-		return err
-	}
-	if _, err := dbCfg.openOptions(dbRoleBroker, !*outputMut); err != nil {
 		return err
 	}
 	if err := memCfg.validate(); err != nil {
 		return err
 	}
-	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
-		return err
-	}
-	applyRuntimeMemLimit(logger)
+	applyRuntimeMemLimit(rt.logger)
 	memOpts, memAutoScaled, err := memCfg.options(!*outputMut, memlimit.Budget())
 	if err != nil {
 		return err
@@ -579,7 +539,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	st, err := openStoreWithCodecOption(ctx, *dbCfg, memOpts, memAutoScaled, dbRoleBroker, true, !*outputMut, logger)
+	st, err := openStoreWithCodecOption(ctx, *dbCfg, memOpts, memAutoScaled, dbRoleBroker, true, !*outputMut, rt.logger)
 	if err != nil {
 		return err
 	}
@@ -587,11 +547,11 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 
 	retPolicy := retCfg.PolicyForStore(strings.TrimSpace(dbCfg.DatabaseURL) != "")
 	brk, err := broker.New(broker.Options{
-		Name:                 *name,
-		Realm:                *realm,
+		Name:                 sat.Name,
+		Realm:                sat.Realm,
 		RealmFilterEnabled:   *realmFilter,
-		Address:              *advAddr,
-		Port:                 *advPort,
+		Address:              sat.Advertise,
+		Port:                 sat.Port,
 		ArbiterURL:           *arbURL,
 		ArbiterURLs:          arbURLs,
 		IngestLeaseTTL:       *ingestLeaseTTL,
@@ -605,18 +565,18 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		RetentionInterval:    retCfg.Interval,
 		Token:                rpcSec.Token,
 		TLS:                  *rpcSec.TLS,
-		AuthOptions:          authOpts,
+		AuthOptions:          rt.authOpts,
 		Version:              version,
 		Store:                st,
-		Logger:               logger,
+		Logger:               rt.logger,
 	})
 	if err != nil {
 		return err
 	}
 
-	apiSrv := apiCfg.buildServer(brk, st, trustedProxies, packReg, retPolicy, logger)
+	apiSrv := apiCfg.buildServer(brk, st, trustedProxies, packReg, retPolicy, rt.logger)
 	defer apiSrv.Close()
-	if err := apiCfg.seedAdmin(ctx, apiSrv, st, logger); err != nil {
+	if err := apiCfg.seedAdmin(ctx, apiSrv, st, rt.logger); err != nil {
 		return err
 	}
 
@@ -630,9 +590,9 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		}
 	}()
 
-	rpcLn, err := listenTCP(ctx, *listen)
+	rpcLn, err := listenTCP(ctx, sat.Listen)
 	if err != nil {
-		return fmt.Errorf("listen broker RPC %s: %w", *listen, err)
+		return fmt.Errorf("listen broker RPC %s: %w", sat.Listen, err)
 	}
 	cleanupListeners = append(cleanupListeners, rpcLn)
 
@@ -645,38 +605,38 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	var auxListeners []managedAuxListener
 	lsStore := brk.LivestatusStore()
 	lsCmdExec := brk.LivestatusCommandExecutor()
-	if lsLn, lsAux, err := setupLivestatusAuxListener(ctx, lsCfg, lsAllowedCIDRs, lsTLS, lsStore, lsCmdExec, logger); err != nil {
+	if lsLn, lsAux, err := setupLivestatusAuxListener(ctx, lsCfg, lsAllowedCIDRs, lsTLS, lsStore, lsCmdExec, rt.logger); err != nil {
 		return err
 	} else if lsAux != nil {
 		cleanupListeners = append(cleanupListeners, lsLn)
 		auxListeners = append(auxListeners, *lsAux)
 	}
-	if lsUnixAux := setupLivestatusUnixAuxListener(lsCfg, lsStore, lsCmdExec, logger); lsUnixAux != nil {
+	if lsUnixAux := setupLivestatusUnixAuxListener(lsCfg, lsStore, lsCmdExec, rt.logger); lsUnixAux != nil {
 		auxListeners = append(auxListeners, *lsUnixAux)
 	}
-	if qhAux := setupQueryHandlerAuxListener(*querySocket, broker.NewQueryHandler(brk, nil), logger); qhAux != nil {
+	if qhAux := setupQueryHandlerAuxListener(*querySocket, broker.NewQueryHandler(brk, nil), rt.logger); qhAux != nil {
 		auxListeners = append(auxListeners, *qhAux)
 	}
 
-	rpcSrv := newRPCServer(*listen, brk.Handler(), serverTLS)
+	rpcSrv := newRPCServer(sat.Listen, brk.Handler(), rt.serverTLS)
 	httpSrv := newHTTPServer(apiCfg.Addr, apiSrv.Handler(), apiTLS)
 	httpServers := []managedHTTPServer{
 		{
 			srv: rpcSrv,
 			ln:  rpcLn,
 			onListen: func() {
-				logger.Info("broker RPC listening", "addr", *listen, "tls", serverTLS != nil)
+				rt.logger.Info("broker RPC listening", "addr", sat.Listen, "tls", rt.serverTLS != nil)
 			},
 		},
 		{
 			srv: httpSrv,
 			ln:  apiLn,
 			onListen: func() {
-				logger.Info("broker HTTP API listening", "addr", apiCfg.Addr, "tls", apiTLS != nil)
+				rt.logger.Info("broker HTTP API listening", "addr", apiCfg.Addr, "tls", apiTLS != nil)
 			},
 		},
 	}
-	if pprofSrv, err := setupPprofServer(ctx, pprofCfg, logger); err != nil {
+	if pprofSrv, err := setupPprofServer(ctx, pprofCfg, rt.logger); err != nil {
 		return err
 	} else if pprofSrv != nil {
 		cleanupListeners = append(cleanupListeners, pprofSrv.ln)
@@ -691,7 +651,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		brk.Run,
 		func(drainCtx context.Context) {
 			if drainErr := brk.DrainForShutdown(drainCtx, 2*time.Second); drainErr != nil && !errors.Is(drainErr, context.Canceled) {
-				logger.Warn("broker shutdown drain did not complete cleanly", "err", drainErr)
+				rt.logger.Warn("broker shutdown drain did not complete cleanly", "err", drainErr)
 			}
 		},
 		defaultShutdownTimeout,

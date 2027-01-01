@@ -312,6 +312,43 @@ func dsnHasParam(dsn, key string) bool {
 func (s *Store) Pool() *pgxpool.Pool            { return s.pool }
 func (s *Store) Ping(ctx context.Context) error { return mapPGError(s.pool.Ping(ctx)) }
 
+// inTx runs fn inside a PostgreSQL transaction, rolling back on error or panic,
+// committing on success, and mapping every database/network error via mapPGError.
+func (s *Store) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return mapPGError(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	if err := fn(tx); err != nil {
+		return mapPGError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return mapPGError(err)
+	}
+	committed = true
+	return nil
+}
+
+// inReadOnlyTx runs fn inside a RepeatableRead read-only PostgreSQL snapshot transaction,
+// always rolling back before returning and mapping every error via mapPGError.
+func (s *Store) inReadOnlyTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return mapPGError(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	return mapPGError(fn(tx))
+}
+
 func (s *Store) encryptText(v string) (string, error) {
 	return s.crypto.Encrypt(v)
 }

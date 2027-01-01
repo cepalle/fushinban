@@ -3,20 +3,15 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"strings"
 
 	"github.com/cepalle/fushinban/internal/cryptobox"
+	"github.com/cepalle/fushinban/internal/store"
 	"github.com/cepalle/fushinban/internal/store/database"
 )
-
-type reencrypter interface {
-	ReencryptAll(ctx context.Context) (int64, error)
-}
 
 func runDBEncrypt(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
 	fs := newFlagSet("db-encrypt", stderr)
@@ -51,6 +46,7 @@ func runDBEncrypt(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 		return err
 	}
 	slog.SetDefault(logger)
+	applyRuntimeMemLimit(logger)
 
 	ctx, cancel := signalContext()
 	defer cancel()
@@ -61,7 +57,7 @@ func runDBEncrypt(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	}
 	defer st.Close()
 
-	re, ok := any(st).(reencrypter)
+	re, ok := st.(store.Reencrypter)
 	if !ok {
 		return fmt.Errorf("database backend does not support in-place re-encryption")
 	}
@@ -71,9 +67,7 @@ func runDBEncrypt(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	}
 
 	if *jsonOut {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(map[string]any{"reencrypted": count})
+		return writePrettyJSON(stdout, map[string]any{"reencrypted": count})
 	}
 	fmt.Fprintf(stdout, "Database encryption complete: reencrypted=%d\n", count)
 	return nil

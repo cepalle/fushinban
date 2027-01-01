@@ -406,32 +406,33 @@ func (s *Store) UpsertHostStatus(ctx context.Context, h domain.HostStatus) error
 		if err != nil {
 			return err
 		}
-		tx, err := s.pool.Begin(ctx)
+		var rawFK error
+		err = s.inTx(ctx, func(tx pgx.Tx) error {
+			tag, execErr := tx.Exec(ctx, hostHotUpsertSQL, hotArgs...)
+			if execErr != nil {
+				if isLongOutputDictFKViolation(execErr) {
+					rawFK = execErr
+				}
+				return execErr
+			}
+			if tag.RowsAffected() > 0 {
+				if _, execErr := tx.Exec(ctx, hostMetadataUpsertSQL, metaArgs...); execErr != nil {
+					return execErr
+				}
+			}
+			return nil
+		})
 		if err != nil {
-			return mapPGError(err)
-		}
-		tag, err := tx.Exec(ctx, hostHotUpsertSQL, hotArgs...)
-		if err != nil {
-			_ = tx.Rollback(ctx)
-			if isLongOutputDictFKViolation(err) {
+			if rawFK != nil {
 				if id, ok := hotArgs[8].(pgtype.Int4); ok && id.Valid && id.Int32 > 0 && s.outputCodec != nil {
 					s.outputCodec.EvictDictionary(id.Int32)
 				}
 				if attempt == 0 {
 					continue
 				}
-				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, err)
+				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, rawFK)
 			}
-			return mapPGError(err)
-		}
-		if tag.RowsAffected() > 0 {
-			if _, err := tx.Exec(ctx, hostMetadataUpsertSQL, metaArgs...); err != nil {
-				_ = tx.Rollback(ctx)
-				return mapPGError(err)
-			}
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return mapPGError(err)
+			return err
 		}
 		return nil
 	}
@@ -678,20 +679,24 @@ func (s *Store) ListImpactSubgraph(ctx context.Context, root string, maxNodes in
 		maxNodes = 1000
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
+	var (
+		hosts []domain.HostStatus
+		svcs  []domain.ServiceStatus
+	)
+	trimmedRoot := textenc.SanitizeUTF8(strings.TrimSpace(root))
+	err := s.inReadOnlyTx(ctx, func(tx pgx.Tx) error {
+		var err error
+		if trimmedRoot == "" {
+			hosts, svcs, err = listTopImpactSubgraphTx(ctx, tx, s.outputCodec, s.crypto, maxNodes)
+		} else {
+			hosts, svcs, err = listRootedImpactSubgraphTx(ctx, tx, s.outputCodec, s.crypto, trimmedRoot, maxNodes)
+		}
+		return err
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	trimmedRoot := textenc.SanitizeUTF8(strings.TrimSpace(root))
-	if trimmedRoot == "" {
-		return listTopImpactSubgraphTx(ctx, tx, s.outputCodec, s.crypto, maxNodes)
-	}
-	return listRootedImpactSubgraphTx(ctx, tx, s.outputCodec, s.crypto, trimmedRoot, maxNodes)
+	return hosts, svcs, nil
 }
 
 func listTopImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcodec.Codec, box *cryptobox.Box, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
@@ -753,24 +758,6 @@ func listTopImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcodec.
 	return hosts, svcs, nil
 }
 
-func parseSubgraphRef(ref string) (hostName, svcDesc string, isSvc bool) {
-	trimmed := strings.TrimSpace(ref)
-	if after, ok := strings.CutPrefix(trimmed, "host:"); ok {
-		return after, "", false
-	}
-	if after, ok := strings.CutPrefix(trimmed, "service:"); ok {
-		trimmed = after
-		if slash := strings.IndexByte(trimmed, '/'); slash >= 0 {
-			return trimmed[:slash], trimmed[slash+1:], true
-		}
-		return trimmed, "", false
-	}
-	if slash := strings.IndexByte(trimmed, '/'); slash >= 0 {
-		return trimmed[:slash], trimmed[slash+1:], true
-	}
-	return trimmed, "", false
-}
-
 func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcodec.Codec, box *cryptobox.Box, root string, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
 	visitedHosts := make(map[string]bool)
 	visitedSvcs := make(map[domain.ServiceKey]bool)
@@ -778,7 +765,7 @@ func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcod
 	var svcFrontier []domain.ServiceKey
 
 	enqueueRef := func(ref string) {
-		h, d, isSvc := parseSubgraphRef(ref)
+		h, d, isSvc := store.ParseSubgraphRef(ref)
 		if h == "" {
 			return
 		}

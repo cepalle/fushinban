@@ -146,11 +146,15 @@ func evictTickets[T any](ctx context.Context, s *Store, t Table, expiry func(T) 
 		return err
 	}
 	slices.SortFunc(all, func(a, b held) int { return a.expiry.Compare(b.expiry) })
-	now, n := time.Now(), 0
-	for n < len(all) && (!all[n].expiry.After(now) || len(all)-n > maxTickets*9/10) {
-		n++
-	}
 	return s.update(ctx, "", func(u *unit) error {
+		now, err := u.Now(ctx)
+		if err != nil {
+			return err
+		}
+		n := 0
+		for n < len(all) && (!all[n].expiry.After(now) || len(all)-n > maxTickets*9/10) {
+			n++
+		}
 		for _, h := range all[:n] {
 			u.remove(t, h.key)
 		}
@@ -159,19 +163,23 @@ func evictTickets[T any](ctx context.Context, s *Store, t Table, expiry func(T) 
 }
 
 // consumeTicket takes a ticket out, so that it serves only once.
-func consumeTicket[T any](ctx context.Context, s *Store, t Table, key string, expiry func(T) time.Time) (ticket T, valid bool, err error) {
+func consumeTicket[T any](ctx context.Context, s *Store, t Table, lock, key string, expiry func(T) time.Time) (ticket T, valid bool, err error) {
 	var none T
 	if strings.TrimSpace(key) == "" {
 		return none, false, ctx.Err()
 	}
-	err = s.update(ctx, t.Name, func(u *unit) error {
+	err = s.update(ctx, lock, func(u *unit) error {
 		valid = false
 		var exists bool
 		var err error
 		if ticket, exists, err = getJSON[T](ctx, u, t, nameKey(key)); err != nil || !exists {
 			return err
 		}
-		valid = expiry(ticket).After(time.Now())
+		now, err := u.Now(ctx)
+		if err != nil {
+			return err
+		}
+		valid = expiry(ticket).After(now)
 		u.remove(t, nameKey(key))
 		return nil
 	})
@@ -192,7 +200,7 @@ func (s *Store) SaveOIDCState(ctx context.Context, state string, data store.OIDC
 
 // ConsumeOIDCState implements store.AuthSecurityStore.
 func (s *Store) ConsumeOIDCState(ctx context.Context, state string) (store.OIDCState, bool, error) {
-	return consumeTicket(ctx, s, oidcTable, state, oidcExpiry)
+	return consumeTicket(ctx, s, oidcTable, lockOIDCStates, state, oidcExpiry)
 }
 
 // SaveSSETicket implements store.AuthSecurityStore.
@@ -209,5 +217,5 @@ func (s *Store) SaveSSETicket(ctx context.Context, ticketHash string, t store.SS
 
 // ConsumeSSETicket implements store.AuthSecurityStore.
 func (s *Store) ConsumeSSETicket(ctx context.Context, ticketHash string) (store.SSETicket, bool, error) {
-	return consumeTicket(ctx, s, ticketTable, ticketHash, ticketExpiry)
+	return consumeTicket(ctx, s, ticketTable, lockSSETickets, ticketHash, ticketExpiry)
 }

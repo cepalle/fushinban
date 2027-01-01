@@ -115,47 +115,46 @@ func (s *Store) UpdateUser(ctx context.Context, id int64, role, displayName, pas
 	if role != "" && !store.ValidateUserRole(role) {
 		return nil, store.ErrValidation
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, mapPGError(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	var out store.User
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		if role != "" && role != "admin" {
+			adminIDs, err := lockAdminIDsTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if len(adminIDs) == 1 && adminIDs[0] == id {
+				return store.ErrLastAdmin
+			}
+		}
 
-	if role != "" && role != "admin" {
-		adminIDs, err := lockAdminIDsTx(ctx, tx)
+		var err error
+		out, err = scanUser(tx.QueryRow(ctx, `
+			UPDATE users
+			SET role = CASE WHEN $2 <> '' THEN $2 ELSE role END,
+			    display_name = $3,
+			    password_hash = CASE WHEN $4 <> '' THEN $4 ELSE password_hash END,
+			    token_version = CASE
+			        WHEN ($2 <> '' AND $2 <> role) OR $4 <> '' THEN token_version + 1
+			        ELSE token_version
+			    END,
+			    updated_at = NOW()
+			WHERE id = $1
+			RETURNING `+userSelectCols,
+			id, role, displayName, passwordHash,
+		))
 		if err != nil {
-			return nil, err
+			if errors.Is(err, pgx.ErrNoRows) {
+				return store.ErrNotFound
+			}
+			if isUniqueViolation(err) {
+				return store.ErrConflict
+			}
+			return err
 		}
-		if len(adminIDs) == 1 && adminIDs[0] == id {
-			return nil, store.ErrLastAdmin
-		}
-	}
-
-	out, err := scanUser(tx.QueryRow(ctx, `
-		UPDATE users
-		SET role = CASE WHEN $2 <> '' THEN $2 ELSE role END,
-		    display_name = $3,
-		    password_hash = CASE WHEN $4 <> '' THEN $4 ELSE password_hash END,
-		    token_version = CASE
-		        WHEN ($2 <> '' AND $2 <> role) OR $4 <> '' THEN token_version + 1
-		        ELSE token_version
-		    END,
-		    updated_at = NOW()
-		WHERE id = $1
-		RETURNING `+userSelectCols,
-		id, role, displayName, passwordHash,
-	))
+		return nil
+	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, store.ErrNotFound
-		}
-		if isUniqueViolation(err) {
-			return nil, store.ErrConflict
-		}
-		return nil, mapPGError(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, mapPGError(err)
+		return nil, err
 	}
 	return &out, nil
 }
@@ -195,46 +194,42 @@ func (s *Store) SetUserCanManageConfig(ctx context.Context, id int64, allowed bo
 }
 
 func (s *Store) DeleteUser(ctx context.Context, id int64) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return mapPGError(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	return s.inTx(ctx, func(tx pgx.Tx) error {
+		adminIDs, err := lockAdminIDsTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if len(adminIDs) == 1 && adminIDs[0] == id {
+			return store.ErrLastAdmin
+		}
 
-	adminIDs, err := lockAdminIDsTx(ctx, tx)
-	if err != nil {
-		return err
-	}
-	if len(adminIDs) == 1 && adminIDs[0] == id {
-		return store.ErrLastAdmin
-	}
-
-	tag, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
-	if err != nil {
-		return mapPGError(err)
-	}
-	if tag.RowsAffected() == 0 {
-		return store.ErrNotFound
-	}
-	return mapPGError(tx.Commit(ctx))
+		tag, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return store.ErrNotFound
+		}
+		return nil
+	})
 }
 
 func (s *Store) ListUsers(ctx context.Context) ([]store.User, error) {
 	rows, err := s.pool.Query(ctx, "SELECT "+userSelectCols+" FROM users ORDER BY username ASC")
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	defer rows.Close()
 	var out []store.User
 	for rows.Next() {
 		u, err := scanUser(rows)
 		if err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		u.PasswordHash = ""
 		out = append(out, u)
 	}
-	return out, rows.Err()
+	return out, mapPGError(rows.Err())
 }
 
 func (s *Store) GetUserTokenVersion(ctx context.Context, userID int64) (int64, error) {
@@ -244,7 +239,7 @@ func (s *Store) GetUserTokenVersion(ctx context.Context, userID int64) (int64, e
 		if errors.Is(err, pgx.ErrNoRows) {
 			return 0, store.ErrNotFound
 		}
-		return 0, err
+		return 0, mapPGError(err)
 	}
 	return ver, nil
 }
@@ -254,7 +249,7 @@ func (s *Store) BumpUserTokenVersion(ctx context.Context, userID int64) error {
 		UPDATE users SET token_version = token_version + 1, updated_at = NOW() WHERE id = $1
 	`, userID)
 	if err != nil {
-		return err
+		return mapPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return store.ErrNotFound
@@ -291,7 +286,7 @@ func (s *Store) GetUserByOIDC(ctx context.Context, issuer, subject string) (*sto
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	return &out, nil
 }
@@ -341,7 +336,7 @@ func (s *Store) SaveOIDCState(ctx context.Context, state string, data store.OIDC
 			cookie_binding = EXCLUDED.cookie_binding,
 			expires_at = EXCLUDED.expires_at
 	`, state, encVerifier, data.Nonce, data.CookieBinding, data.ExpiresAt)
-	return err
+	return mapPGError(err)
 }
 
 func (s *Store) ConsumeOIDCState(ctx context.Context, state string) (store.OIDCState, bool, error) {
@@ -361,7 +356,7 @@ func (s *Store) ConsumeOIDCState(ctx context.Context, state string) (store.OIDCS
 		if errors.Is(err, pgx.ErrNoRows) {
 			return store.OIDCState{}, false, nil
 		}
-		return store.OIDCState{}, false, err
+		return store.OIDCState{}, false, mapPGError(err)
 	}
 	if !valid {
 		return store.OIDCState{}, false, nil
@@ -406,7 +401,7 @@ func (s *Store) SaveSSETicket(ctx context.Context, ticketHash string, t store.SS
 			expires_at = EXCLUDED.expires_at,
 			session_exp = EXCLUDED.session_exp
 	`, ticketHash, t.UserID, pg(t.Username), pg(t.Role), pg(t.AuthSource), pg(t.ContactName), t.TokenVersion, t.ExpiresAt, sessionExpPtr)
-	return err
+	return mapPGError(err)
 }
 
 func (s *Store) ConsumeSSETicket(ctx context.Context, ticketHash string) (store.SSETicket, bool, error) {
@@ -427,7 +422,7 @@ func (s *Store) ConsumeSSETicket(ctx context.Context, ticketHash string) (store.
 		if errors.Is(err, pgx.ErrNoRows) {
 			return store.SSETicket{}, false, nil
 		}
-		return store.SSETicket{}, false, err
+		return store.SSETicket{}, false, mapPGError(err)
 	}
 	if !valid {
 		return store.SSETicket{}, false, nil

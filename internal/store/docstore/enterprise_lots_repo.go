@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -88,8 +87,8 @@ func (s *Store) ListConfigDrafts(ctx context.Context, author, status string) ([]
 	slices.SortFunc(out, func(a, b store.ConfigDraft) int {
 		return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), cmp.Compare(a.ID, b.ID))
 	})
-	if len(out) > 200 {
-		out = out[:200]
+	if len(out) > store.MaxConfigDraftListRows {
+		out = out[:store.MaxConfigDraftListRows]
 	}
 	return out, nil
 }
@@ -106,35 +105,39 @@ func (s *Store) GetConfigDraft(ctx context.Context, id string) (*store.ConfigDra
 }
 
 func (s *Store) SaveConfigDraft(ctx context.Context, d store.ConfigDraft) (*store.ConfigDraft, error) {
-	d.ID = strings.TrimSpace(d.ID)
-	d.Title = strings.TrimSpace(d.Title)
-	d.Author = strings.TrimSpace(d.Author)
-	if d.Status == "" {
-		d.Status = "draft"
-	}
-	if d.ID == "" || d.Title == "" || d.Author == "" || !store.ValidateDraftStatus(d.Status) {
-		return nil, fmt.Errorf("%w: draft requires id, title, author, and valid status", store.ErrValidation)
+	d, err := store.NormalizeConfigDraft(d)
+	if err != nil {
+		return nil, err
 	}
 	if d.Changes == nil {
 		d.Changes = []store.ConfigDraftChange{}
 	}
-	err := s.update(ctx, "", func(u *unit) error {
-		now := time.Now().UTC()
-		if existing, exists, err := getJSON[store.ConfigDraft](ctx, u, draftTable, nameKey(d.ID)); err != nil {
+	var saved store.ConfigDraft
+	err = s.update(ctx, "", func(u *unit) error {
+		now, err := u.Now(ctx)
+		if err != nil {
+			return err
+		}
+		cur := d
+		if existing, exists, err := getJSON[store.ConfigDraft](ctx, u, draftTable, nameKey(cur.ID)); err != nil {
 			return err
 		} else if exists {
-			d.Author = existing.Author
-			d.CreatedAt = existing.CreatedAt
-		} else if d.CreatedAt.IsZero() {
-			d.CreatedAt = now
+			cur.Author = existing.Author
+			cur.CreatedAt = existing.CreatedAt
+		} else if cur.CreatedAt.IsZero() {
+			cur.CreatedAt = now
 		}
-		d.UpdatedAt = now
-		return putJSON(u, draftTable, nameKey(d.ID), "", d)
+		cur.UpdatedAt = now
+		if err := putJSON(u, draftTable, nameKey(cur.ID), "", cur); err != nil {
+			return err
+		}
+		saved = cur
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &d, nil
+	return &saved, nil
 }
 
 func (s *Store) DeleteConfigDraft(ctx context.Context, id string) error {
@@ -151,17 +154,22 @@ func (s *Store) DeleteConfigDraft(ctx context.Context, id string) error {
 }
 
 func (s *Store) SaveCollectorRun(ctx context.Context, run store.CollectorRun) error {
-	if run.StartedAt.IsZero() {
-		run.StartedAt = time.Now().UTC()
-	}
-	if run.CompletedAt.IsZero() {
-		run.CompletedAt = run.StartedAt
-	}
 	if len(run.Details) == 0 {
 		run.Details = json.RawMessage(`{}`)
 	}
 	return s.update(ctx, "", func(u *unit) error {
-		return putJSON(u, collectorTable, nameKey(run.ID), "", run)
+		cur := run
+		if cur.StartedAt.IsZero() {
+			now, err := u.Now(ctx)
+			if err != nil {
+				return err
+			}
+			cur.StartedAt = now
+		}
+		if cur.CompletedAt.IsZero() {
+			cur.CompletedAt = cur.StartedAt
+		}
+		return putJSON(u, collectorTable, nameKey(cur.ID), "", cur)
 	})
 }
 

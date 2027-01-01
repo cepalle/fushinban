@@ -84,9 +84,6 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
-	if _, err := dbCfg.openOptions(dbRoleAllInOne, !*outputMut); err != nil {
-		return err
-	}
 	if err := memCfg.validate(); err != nil {
 		return err
 	}

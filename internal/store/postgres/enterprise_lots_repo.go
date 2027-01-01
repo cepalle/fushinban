@@ -92,7 +92,7 @@ func (s *Store) ListSLADailyRollups(ctx context.Context, hostName, serviceDesc s
 		if err := rows.Scan(&r.Day, &obj, &r.HostName, &r.ServiceDesc, &r.TimePeriod,
 			&r.TotalSeconds, &r.AvailableSeconds, &r.UnplannedDowntimeSeconds,
 			&r.ScheduledDowntimeSeconds, &r.IndeterminateSeconds, &r.Transitions); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		r.ObjectType = domain.ObjectType(obj)
 		r.Day = r.Day.UTC().Truncate(24 * time.Hour)
@@ -146,7 +146,7 @@ func (s *Store) ListConfigDrafts(ctx context.Context, author, status string) ([]
 	if len(conds) > 0 {
 		sql += " WHERE " + strings.Join(conds, " AND ")
 	}
-	sql += " ORDER BY updated_at DESC, id ASC LIMIT 200"
+	sql += fmt.Sprintf(" ORDER BY updated_at DESC, id ASC LIMIT %d", store.MaxConfigDraftListRows)
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, mapPGError(err)
@@ -156,7 +156,7 @@ func (s *Store) ListConfigDrafts(ctx context.Context, author, status string) ([]
 	for rows.Next() {
 		d, err := s.scanConfigDraft(rows)
 		if err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		out = append(out, d)
 	}
@@ -175,14 +175,9 @@ func (s *Store) GetConfigDraft(ctx context.Context, id string) (*store.ConfigDra
 }
 
 func (s *Store) SaveConfigDraft(ctx context.Context, d store.ConfigDraft) (*store.ConfigDraft, error) {
-	d.ID = strings.TrimSpace(d.ID)
-	d.Title = strings.TrimSpace(d.Title)
-	d.Author = strings.TrimSpace(d.Author)
-	if d.Status == "" {
-		d.Status = "draft"
-	}
-	if d.ID == "" || d.Title == "" || d.Author == "" || !store.ValidateDraftStatus(d.Status) {
-		return nil, fmt.Errorf("%w: draft requires id, title, author, and valid status", store.ErrValidation)
+	d, err := store.NormalizeConfigDraft(d)
+	if err != nil {
+		return nil, err
 	}
 	now := time.Now().UTC()
 	if d.CreatedAt.IsZero() {
@@ -300,7 +295,7 @@ func (s *Store) ListCollectorRuns(ctx context.Context, sourceName string, limit 
 		if err := rows.Scan(&r.ID, &r.SourceName, &r.SourceType, &r.Status, &r.AssetsSeen,
 			&r.AddedCount, &r.ChangedCount, &r.MissingCount, &r.DraftID, &r.ErrorMessage,
 			&raw, &r.StartedAt, &r.CompletedAt); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		dec, err := s.crypto.DecryptJSONWithAAD(raw, "collector_runs|"+r.ID+"|details")
 		if err != nil {

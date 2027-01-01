@@ -76,7 +76,7 @@ func (s *Store) evictMissingDicts(ctx context.Context, ids []int32) ([]int32, er
 			var id int32
 			if scanErr := rows.Scan(&id); scanErr != nil {
 				rows.Close()
-				return nil, scanErr
+				return nil, mapPGError(scanErr)
 			}
 			existing[id] = struct{}{}
 		}
@@ -150,7 +150,7 @@ func (s *Store) SaveOutputDictionary(ctx context.Context, dict outputcodec.Dicti
 		WHERE output_dictionaries.content_sha256 = EXCLUDED.content_sha256
 	`, dict.ID, familyKey, dict.Kind, contentSHA, dict.Bytes, dict.SampleCount, createdAt, lastUsedAt)
 	if err != nil {
-		return err
+		return mapPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("%w: output dictionary %d exists with different content_sha256", store.ErrConflict, dict.ID)
@@ -170,7 +170,7 @@ func (s *Store) GetOutputDictionary(ctx context.Context, dictID int32) (*outputc
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	return &d, nil
 }
@@ -188,7 +188,7 @@ func (s *Store) latestOutputDictionaryForFamily(ctx context.Context, familyKey s
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	return &d, nil
 }
@@ -211,7 +211,7 @@ func (s *Store) listRecentOutputDictionaries(ctx context.Context, limit int) ([]
 		ORDER BY created_at ASC, dict_id ASC
 	`, limit)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	defer rows.Close()
 
@@ -219,11 +219,11 @@ func (s *Store) listRecentOutputDictionaries(ctx context.Context, limit int) ([]
 	for rows.Next() {
 		var d outputcodec.Dictionary
 		if err := rows.Scan(&d.ID, &d.FamilyKey, &d.Kind, &d.ContentSHA256, &d.Bytes, &d.SampleCount, &d.CreatedAt, &d.LastUsedAt); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	return out, mapPGError(rows.Err())
 }
 
 // ListOutputDictionaries returns all persisted output dictionaries ordered from oldest to newest
@@ -235,7 +235,7 @@ func (s *Store) ListOutputDictionaries(ctx context.Context) ([]outputcodec.Dicti
 		ORDER BY created_at ASC, dict_id ASC
 	`)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	defer rows.Close()
 
@@ -243,11 +243,11 @@ func (s *Store) ListOutputDictionaries(ctx context.Context) ([]outputcodec.Dicti
 	for rows.Next() {
 		var d outputcodec.Dictionary
 		if err := rows.Scan(&d.ID, &d.FamilyKey, &d.Kind, &d.ContentSHA256, &d.Bytes, &d.SampleCount, &d.CreatedAt, &d.LastUsedAt); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	return out, mapPGError(rows.Err())
 }
 
 // ListOutputDictionaryMeta returns dictionary metadata (omitting dict_bytes) ordered from oldest to newest.
@@ -258,7 +258,7 @@ func (s *Store) ListOutputDictionaryMeta(ctx context.Context) ([]outputcodec.Dic
 		ORDER BY created_at ASC, dict_id ASC
 	`)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	defer rows.Close()
 
@@ -266,17 +266,17 @@ func (s *Store) ListOutputDictionaryMeta(ctx context.Context) ([]outputcodec.Dic
 	for rows.Next() {
 		var d outputcodec.Dictionary
 		if err := rows.Scan(&d.ID, &d.FamilyKey, &d.Kind, &d.ContentSHA256, &d.CreatedAt, &d.LastUsedAt); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	return out, mapPGError(rows.Err())
 }
 
 // TouchOutputDictionary refreshes last_used_at for dictID to protect active dictionaries from pruning.
 func (s *Store) TouchOutputDictionary(ctx context.Context, dictID int32) error {
 	_, err := s.pool.Exec(ctx, "UPDATE output_dictionaries SET last_used_at = NOW() WHERE dict_id = $1", dictID)
-	return err
+	return mapPGError(err)
 }
 
 // DeleteOutputDictionary deletes an unreferenced output dictionary (returning ErrConflict if still
@@ -285,37 +285,34 @@ func (s *Store) DeleteOutputDictionary(ctx context.Context, dictID int32) error 
 	if dictID <= 0 {
 		return fmt.Errorf("%w: output dictionary id must be positive, got %d", store.ErrValidation, dictID)
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var exists int
-	if err := tx.QueryRow(ctx, "SELECT 1 FROM output_dictionaries WHERE dict_id = $1 FOR UPDATE", dictID).Scan(&exists); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return store.ErrNotFound
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		var exists int
+		if err := tx.QueryRow(ctx, "SELECT 1 FROM output_dictionaries WHERE dict_id = $1 FOR UPDATE", dictID).Scan(&exists); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return store.ErrNotFound
+			}
+			return err
 		}
-		return err
-	}
-	var referenced bool
-	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS (SELECT 1 FROM host_states WHERE long_output_dict_id = $1)
-		    OR EXISTS (SELECT 1 FROM service_states WHERE long_output_dict_id = $1)
-	`, dictID).Scan(&referenced); err != nil {
-		return err
-	}
-	if referenced {
-		return fmt.Errorf("%w: output dictionary %d is still referenced by live status rows", store.ErrConflict, dictID)
-	}
-	if _, err := tx.Exec(ctx, "DELETE FROM output_dictionaries WHERE dict_id = $1", dictID); err != nil {
-		if isForeignKeyViolation(err) {
+		var referenced bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM host_states WHERE long_output_dict_id = $1)
+			    OR EXISTS (SELECT 1 FROM service_states WHERE long_output_dict_id = $1)
+		`, dictID).Scan(&referenced); err != nil {
+			return err
+		}
+		if referenced {
 			return fmt.Errorf("%w: output dictionary %d is still referenced by live status rows", store.ErrConflict, dictID)
 		}
-		return mapPGError(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return mapPGError(err)
+		if _, err := tx.Exec(ctx, "DELETE FROM output_dictionaries WHERE dict_id = $1", dictID); err != nil {
+			if isForeignKeyViolation(err) {
+				return fmt.Errorf("%w: output dictionary %d is still referenced by live status rows", store.ErrConflict, dictID)
+			}
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	if s.outputCodec != nil {
 		s.outputCodec.EvictDictionary(dictID)
@@ -352,20 +349,20 @@ func fetchMissingDictsQ(ctx context.Context, q rowQuerier, codec *outputcodec.Co
 		WHERE dict_id = ANY($1)
 	`, missing)
 	if err != nil {
-		return err
+		return mapPGError(err)
 	}
 	var loaded []outputcodec.Dictionary
 	for rows.Next() {
 		var d outputcodec.Dictionary
 		if err := rows.Scan(&d.ID, &d.FamilyKey, &d.Kind, &d.ContentSHA256, &d.Bytes, &d.SampleCount, &d.CreatedAt, &d.LastUsedAt); err != nil {
 			rows.Close()
-			return err
+			return mapPGError(err)
 		}
 		loaded = append(loaded, d)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return err
+		return mapPGError(err)
 	}
 	rows.Close()
 

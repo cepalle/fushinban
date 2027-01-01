@@ -3,11 +3,14 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/macro"
@@ -85,8 +88,8 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 	}
 
 	workers := runtime.GOMAXPROCS(0)
-	validateHosts(cfg, workers, &errs, &warns, addErr, addWarn)
-	validateServices(cfg, workers, &errs, &warns, addErr, addWarn)
+	validateHosts(cfg, workers, &errs, &warns, addErr)
+	validateServices(cfg, workers, &errs, &warns)
 	validateContactsAndWays(cfg, addErr)
 	validateTimePeriods(cfg, addErr)
 	validateCommandsAndRules(cfg, addErr, addWarn)
@@ -141,166 +144,278 @@ func validateIllegalObjectNames(cfg *CompiledConfig, addErr func(obj, msg string
 	}
 }
 
-func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIssue, addErr, addWarn func(obj, msg string)) {
-	validateHost := func(name string, h domain.Host, pushErr, pushWarn func(obj, msg string)) {
-		if h.BPRule != "" {
-			// see validateBusinessRules
-		} else if h.CheckCommand != "" {
-			cmdName := commandNameOf(h.CheckCommand)
-			if _, ok := cfg.Commands[cmdName]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown check_command %q", cmdName))
-			}
-		} else if h.ActiveChecksEnabled {
-			pushWarn("host:"+name, "active_checks_enabled=1 without check_command")
+type checkableSpec struct {
+	bpRule               string
+	checkCommand         string
+	activeChecksEnabled  bool
+	noCmdWarnMsg         string
+	checkPeriod          string
+	notificationPeriod   string
+	objectOptions        *domain.ObjectOptions
+	contacts             []string
+	contactGroups        []string
+	maxCheckAttempts     int
+	checkInterval        time.Duration
+	retryInterval        time.Duration
+	checkTimeout         time.Duration
+	notificationInterval time.Duration
+	firstNotifDelay      time.Duration
+	freshnessThreshold   time.Duration
+	lowFlapThreshold     float64
+	highFlapThreshold    float64
+	slaTarget            float64
+	slaWarningMargin     float64
+	slaWindow            string
+	slaPeriod            string
+	notificationOptions  []string
+	flapDetectionOptions []string
+	stalkingOptions      []string
+	initialState         string
+	eventHandler         string
+	checkModulations     []string
+	resultModulations    []string
+	biModulations        []string
+	macroModulations     []string
+	triggers             []string
+	validNotifOpts       map[string]bool
+	validStateOpts       map[string]bool
+	validInitialState    map[string]bool
+}
+
+func validateCheckableCommon(cfg *CompiledConfig, c checkableSpec, getObj func() string, pushErr, pushWarn func(obj, msg string)) {
+	if c.bpRule != "" {
+		// see validateBusinessRules
+	} else if c.checkCommand != "" {
+		cmdName := commandNameOf(c.checkCommand)
+		if _, ok := cfg.Commands[cmdName]; !ok {
+			pushErr(getObj(), fmt.Sprintf("unknown check_command %q", cmdName))
 		}
-		if h.CheckPeriod != "" {
-			if _, ok := cfg.TimePeriod[h.CheckPeriod]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown check_period %q", h.CheckPeriod))
-			}
+	} else if c.activeChecksEnabled {
+		pushWarn(getObj(), c.noCmdWarnMsg)
+	}
+	if c.checkPeriod != "" {
+		if _, ok := cfg.TimePeriod[c.checkPeriod]; !ok {
+			pushErr(getObj(), fmt.Sprintf("unknown check_period %q", c.checkPeriod))
 		}
-		if h.NotificationPeriod != "" {
-			if _, ok := cfg.TimePeriod[h.NotificationPeriod]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown notification_period %q", h.NotificationPeriod))
-			}
+	}
+	if c.notificationPeriod != "" {
+		if _, ok := cfg.TimePeriod[c.notificationPeriod]; !ok {
+			pushErr(getObj(), fmt.Sprintf("unknown notification_period %q", c.notificationPeriod))
 		}
-		validateObjectOptions(cfg, &h.ObjectOptions, validHostStateOpts, func() string { return "host:" + name }, pushErr)
-		for _, p := range h.Parents {
-			if p == name {
-				pushErr("host:"+name, "host cannot list itself as a parent")
-			} else if _, ok := cfg.Hosts[p]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown parent host %q", p))
-			}
+	}
+	validateObjectOptions(cfg, c.objectOptions, c.validStateOpts, getObj, pushErr)
+	for _, ct := range c.contacts {
+		if _, ok := cfg.Contacts[ct]; !ok {
+			pushErr(getObj(), fmt.Sprintf("unknown contact %q", ct))
 		}
-		for _, c := range h.Contacts {
-			if _, ok := cfg.Contacts[c]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown contact %q", c))
-			}
+	}
+	for _, cg := range c.contactGroups {
+		if _, ok := cfg.ContactGrp[cg]; !ok {
+			pushErr(getObj(), fmt.Sprintf("unknown contact_group %q", cg))
 		}
-		for _, cg := range h.ContactGroups {
-			if _, ok := cfg.ContactGrp[cg]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown contact_group %q", cg))
-			}
+	}
+	if c.maxCheckAttempts < 1 {
+		pushErr(getObj(), "max_check_attempts must be >= 1")
+	}
+	if c.activeChecksEnabled && c.checkInterval <= 0 {
+		pushErr(getObj(), "check_interval must be > 0 when active_checks_enabled=1")
+	}
+	if c.retryInterval < 0 {
+		pushErr(getObj(), "retry_interval must be >= 0")
+	}
+	if c.checkTimeout < 0 {
+		pushErr(getObj(), "fushinban_check_timeout must be >= 0")
+	}
+	if c.notificationInterval < 0 {
+		pushErr(getObj(), "notification_interval must be >= 0")
+	}
+	if c.firstNotifDelay < 0 {
+		pushErr(getObj(), "first_notification_delay must be >= 0")
+	}
+	if c.freshnessThreshold < 0 {
+		pushErr(getObj(), "freshness_threshold must be >= 0")
+	}
+	if c.lowFlapThreshold < 0 || c.highFlapThreshold < 0 || c.lowFlapThreshold > c.highFlapThreshold {
+		pushErr(getObj(), fmt.Sprintf("invalid flap thresholds (low=%g, high=%g): require 0 <= low <= high", c.lowFlapThreshold, c.highFlapThreshold))
+	}
+	if c.slaTarget < 0 || c.slaTarget > 100 {
+		pushErr(getObj(), fmt.Sprintf("invalid fushinban_sla_target %g: must be between 0 and 100", c.slaTarget))
+	}
+	if c.slaWarningMargin < 0 || c.slaWarningMargin > 100 {
+		pushErr(getObj(), fmt.Sprintf("invalid fushinban_sla_warning_margin %g: must be between 0 and 100", c.slaWarningMargin))
+	}
+	if err := sla.ValidateWindow(c.slaWindow); err != nil {
+		pushErr(getObj(), err.Error())
+	}
+	if c.slaPeriod != "" {
+		if _, ok := cfg.TimePeriod[c.slaPeriod]; !ok {
+			pushErr(getObj(), fmt.Sprintf("unknown fushinban_sla_period %q", c.slaPeriod))
 		}
-		if h.MaxCheckAttempts < 1 {
-			pushErr("host:"+name, "max_check_attempts must be >= 1")
+	}
+	validateOptionLetters(c.notificationOptions, c.validNotifOpts, "notification_options", getObj, pushErr)
+	validateOptionLetters(c.flapDetectionOptions, c.validStateOpts, "flap_detection_options", getObj, pushErr)
+	validateStalkingOptionLetters(c.stalkingOptions, c.validStateOpts, "stalking_options", getObj, pushErr)
+	if c.initialState != "" && !c.validInitialState[strings.ToLower(strings.TrimSpace(c.initialState))] {
+		pushErr(getObj(), fmt.Sprintf("invalid initial_state %q", c.initialState))
+	}
+	if c.eventHandler != "" {
+		cmdName := commandNameOf(c.eventHandler)
+		if _, ok := cfg.Commands[cmdName]; !ok {
+			pushErr(getObj(), fmt.Sprintf("unknown event_handler %q", cmdName))
 		}
-		if h.ActiveChecksEnabled && h.CheckInterval <= 0 {
-			pushErr("host:"+name, "check_interval must be > 0 when active_checks_enabled=1")
+	}
+	for _, cm := range c.checkModulations {
+		if _, ok := cfg.CheckMods[cm]; !ok {
+			pushErr(getObj(), fmt.Sprintf("unknown check_modulation %q", cm))
 		}
-		if h.RetryInterval < 0 {
-			pushErr("host:"+name, "retry_interval must be >= 0")
+	}
+	for _, rm := range c.resultModulations {
+		if _, ok := cfg.ResultMods[rm]; !ok {
+			pushErr(getObj(), fmt.Sprintf("unknown result_modulation %q", rm))
 		}
-		if h.CheckTimeout < 0 {
-			pushErr("host:"+name, "fushinban_check_timeout must be >= 0")
+	}
+	for _, bm := range c.biModulations {
+		if _, ok := cfg.BIMods[bm]; !ok {
+			pushErr(getObj(), fmt.Sprintf("unknown business_impact_modulation %q", bm))
 		}
-		if h.NotificationInterval < 0 {
-			pushErr("host:"+name, "notification_interval must be >= 0")
+	}
+	for _, mm := range c.macroModulations {
+		if _, ok := cfg.MacroMods[mm]; !ok {
+			pushErr(getObj(), fmt.Sprintf("unknown macro_modulation %q", mm))
 		}
-		if h.FirstNotifDelay < 0 {
-			pushErr("host:"+name, "first_notification_delay must be >= 0")
+	}
+	for _, tr := range c.triggers {
+		if _, ok := cfg.Triggers[tr]; !ok {
+			pushErr(getObj(), fmt.Sprintf("unknown trigger %q", tr))
 		}
-		if h.FreshnessThreshold < 0 {
-			pushErr("host:"+name, "freshness_threshold must be >= 0")
+	}
+}
+
+// validateMapParallel validates every entry in m in deterministic sorted key order,
+// fanning out across workers when len(m) >= parallelThreshold while preserving
+// exact sorted output order regardless of worker scheduling.
+func validateMapParallel[K comparable, V any](
+	cfg *CompiledConfig,
+	m map[K]V,
+	parallelThreshold int,
+	workers int,
+	cmpKey func(a, b K) int,
+	errs, warns *[]ValidationIssue,
+	validate func(key K, val V, pushErr, pushWarn func(obj, msg string)),
+) {
+	if len(m) == 0 {
+		return
+	}
+	keys := make([]K, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, cmpKey)
+
+	if len(keys) < parallelThreshold || workers <= 1 {
+		addErr := func(obj, msg string) {
+			*errs = append(*errs, issueWithLoc(cfg, "error", obj, msg))
 		}
-		if h.LowFlapThreshold < 0 || h.HighFlapThreshold < 0 || h.LowFlapThreshold > h.HighFlapThreshold {
-			pushErr("host:"+name, fmt.Sprintf("invalid flap thresholds (low=%g, high=%g): require 0 <= low <= high", h.LowFlapThreshold, h.HighFlapThreshold))
+		addWarn := func(obj, msg string) {
+			*warns = append(*warns, issueWithLoc(cfg, "warning", obj, msg))
 		}
-		if h.SLATarget < 0 || h.SLATarget > 100 {
-			pushErr("host:"+name, fmt.Sprintf("invalid fushinban_sla_target %g: must be between 0 and 100", h.SLATarget))
+		for _, k := range keys {
+			validate(k, m[k], addErr, addWarn)
 		}
-		if h.SLAWarningMargin < 0 || h.SLAWarningMargin > 100 {
-			pushErr("host:"+name, fmt.Sprintf("invalid fushinban_sla_warning_margin %g: must be between 0 and 100", h.SLAWarningMargin))
-		}
-		if err := sla.ValidateWindow(h.SLAWindow); err != nil {
-			pushErr("host:"+name, err.Error())
-		}
-		if h.SLAPeriod != "" {
-			if _, ok := cfg.TimePeriod[h.SLAPeriod]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown fushinban_sla_period %q", h.SLAPeriod))
-			}
-		}
-		validateOptionLetters(h.NotificationOptions, validHostNotifOpts, "notification_options", func() string { return "host:" + name }, pushErr)
-		validateOptionLetters(h.FlapDetectionOptions, validHostStateOpts, "flap_detection_options", func() string { return "host:" + name }, pushErr)
-		validateStalkingOptionLetters(h.StalkingOptions, validHostStateOpts, "stalking_options", func() string { return "host:" + name }, pushErr)
-		if h.InitialState != "" && !validHostInitialState[strings.ToLower(strings.TrimSpace(h.InitialState))] {
-			pushErr("host:"+name, fmt.Sprintf("invalid initial_state %q", h.InitialState))
-		}
-		if _, ok := cfg.Realms[h.Realm]; !ok {
-			pushErr("host:"+name, fmt.Sprintf("unknown realm %q", h.Realm))
-		}
-		if h.EventHandler != "" {
-			cmdName := commandNameOf(h.EventHandler)
-			if _, ok := cfg.Commands[cmdName]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown event_handler %q", cmdName))
-			}
-		}
-		for _, cm := range h.CheckModulations {
-			if _, ok := cfg.CheckMods[cm]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown check_modulation %q", cm))
-			}
-		}
-		for _, rm := range h.ResultModulations {
-			if _, ok := cfg.ResultMods[rm]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown result_modulation %q", rm))
-			}
-		}
-		for _, bm := range h.BIModulations {
-			if _, ok := cfg.BIMods[bm]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown business_impact_modulation %q", bm))
-			}
-		}
-		for _, mm := range h.MacroModulations {
-			if _, ok := cfg.MacroMods[mm]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown macro_modulation %q", mm))
-			}
-		}
-		for _, tr := range h.Triggers {
-			if _, ok := cfg.Triggers[tr]; !ok {
-				pushErr("host:"+name, fmt.Sprintf("unknown trigger %q", tr))
-			}
-		}
+		return
 	}
 
-	if len(cfg.Hosts) < 1024 || workers <= 1 {
-		for name, h := range cfg.Hosts {
-			validateHost(name, h, addErr, addWarn)
+	wErrs := make([][]ValidationIssue, workers)
+	wWarns := make([][]ValidationIssue, workers)
+	chunk := (len(keys) + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := range workers {
+		lo := w * chunk
+		if lo >= len(keys) {
+			break
 		}
-	} else {
-		hostNames := make([]string, 0, len(cfg.Hosts))
-		for name := range cfg.Hosts {
-			hostNames = append(hostNames, name)
-		}
-		wErrs := make([][]ValidationIssue, workers)
-		wWarns := make([][]ValidationIssue, workers)
-		chunk := (len(hostNames) + workers - 1) / workers
-		var wg sync.WaitGroup
-		for w := range workers {
-			lo := w * chunk
-			if lo >= len(hostNames) {
-				break
+		hi := min(lo+chunk, len(keys))
+		wg.Add(1)
+		go func(id, start, end int) {
+			defer wg.Done()
+			pErr := func(obj, msg string) {
+				wErrs[id] = append(wErrs[id], issueWithLoc(cfg, "error", obj, msg))
 			}
-			hi := min(lo+chunk, len(hostNames))
-			wg.Add(1)
-			go func(id, start, end int) {
-				defer wg.Done()
-				pErr := func(obj, msg string) {
-					wErrs[id] = append(wErrs[id], issueWithLoc(cfg, "error", obj, msg))
-				}
-				pWarn := func(obj, msg string) {
-					wWarns[id] = append(wWarns[id], issueWithLoc(cfg, "warning", obj, msg))
-				}
-				for i := start; i < end; i++ {
-					name := hostNames[i]
-					validateHost(name, cfg.Hosts[name], pErr, pWarn)
-				}
-			}(w, lo, hi)
-		}
-		wg.Wait()
-		for w := range workers {
-			*errs = append(*errs, wErrs[w]...)
-			*warns = append(*warns, wWarns[w]...)
-		}
+			pWarn := func(obj, msg string) {
+				wWarns[id] = append(wWarns[id], issueWithLoc(cfg, "warning", obj, msg))
+			}
+			for i := start; i < end; i++ {
+				k := keys[i]
+				validate(k, m[k], pErr, pWarn)
+			}
+		}(w, lo, hi)
 	}
+	wg.Wait()
+	for w := range workers {
+		*errs = append(*errs, wErrs[w]...)
+		*warns = append(*warns, wWarns[w]...)
+	}
+}
+
+func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIssue, addErr func(obj, msg string)) {
+	validateMapParallel(cfg, cfg.Hosts, 1024, workers, cmp.Compare[string], errs, warns,
+		func(name string, h domain.Host, pushErr, pushWarn func(obj, msg string)) {
+			obj := ""
+			getObj := func() string {
+				if obj == "" {
+					obj = "host:" + name
+				}
+				return obj
+			}
+			validateCheckableCommon(cfg, checkableSpec{
+				bpRule:               h.BPRule,
+				checkCommand:         h.CheckCommand,
+				activeChecksEnabled:  h.ActiveChecksEnabled,
+				noCmdWarnMsg:         "active_checks_enabled=1 without check_command",
+				checkPeriod:          h.CheckPeriod,
+				notificationPeriod:   h.NotificationPeriod,
+				objectOptions:        &h.ObjectOptions,
+				contacts:             h.Contacts,
+				contactGroups:        h.ContactGroups,
+				maxCheckAttempts:     h.MaxCheckAttempts,
+				checkInterval:        h.CheckInterval,
+				retryInterval:        h.RetryInterval,
+				checkTimeout:         h.CheckTimeout,
+				notificationInterval: h.NotificationInterval,
+				firstNotifDelay:      h.FirstNotifDelay,
+				freshnessThreshold:   h.FreshnessThreshold,
+				lowFlapThreshold:     h.LowFlapThreshold,
+				highFlapThreshold:    h.HighFlapThreshold,
+				slaTarget:            h.SLATarget,
+				slaWarningMargin:     h.SLAWarningMargin,
+				slaWindow:            h.SLAWindow,
+				slaPeriod:            h.SLAPeriod,
+				notificationOptions:  h.NotificationOptions,
+				flapDetectionOptions: h.FlapDetectionOptions,
+				stalkingOptions:      h.StalkingOptions,
+				initialState:         h.InitialState,
+				eventHandler:         h.EventHandler,
+				checkModulations:     h.CheckModulations,
+				resultModulations:    h.ResultModulations,
+				biModulations:        h.BIModulations,
+				macroModulations:     h.MacroModulations,
+				triggers:             h.Triggers,
+				validNotifOpts:       validHostNotifOpts,
+				validStateOpts:       validHostStateOpts,
+				validInitialState:    validHostInitialState,
+			}, getObj, pushErr, pushWarn)
+			for _, p := range h.Parents {
+				if p == name {
+					pushErr(getObj(), "host cannot list itself as a parent")
+				} else if _, ok := cfg.Hosts[p]; !ok {
+					pushErr(getObj(), fmt.Sprintf("unknown parent host %q", p))
+				}
+			}
+			if _, ok := cfg.Realms[h.Realm]; !ok {
+				pushErr(getObj(), fmt.Sprintf("unknown realm %q", h.Realm))
+			}
+		},
+	)
 
 	// Detect circular host parent chains.
 	if cycle := detectParentCycle(cfg.Hosts); len(cycle) > 0 {
@@ -331,178 +446,70 @@ func validateObjectOptions(cfg *CompiledConfig, o *domain.ObjectOptions, states 
 	}
 }
 
-func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIssue, addErr, addWarn func(obj, msg string)) {
-	validateService := func(key domain.ServiceKey, s domain.Service, pushErr, pushWarn func(obj, msg string)) {
-		obj := ""
-		getObj := func() string {
-			if obj == "" {
-				obj = "service:" + key.String()
-			}
-			return obj
-		}
-		if _, ok := cfg.Hosts[s.HostName]; !ok {
-			pushErr(getObj(), fmt.Sprintf("unknown host %q", s.HostName))
-		}
-		if s.BPRule != "" {
-			// see validateBusinessRules
-		} else if s.CheckCommand != "" {
-			cmdName := commandNameOf(s.CheckCommand)
-			if _, ok := cfg.Commands[cmdName]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown check_command %q", cmdName))
-			}
-		} else if s.ActiveChecksEnabled {
-			pushWarn(getObj(), "active service has no check_command")
-		}
-		if s.SLATarget < 0 || s.SLATarget > 100 {
-			pushErr(getObj(), fmt.Sprintf("invalid fushinban_sla_target %g: must be between 0 and 100", s.SLATarget))
-		}
-		if s.SLAWarningMargin < 0 || s.SLAWarningMargin > 100 {
-			pushErr(getObj(), fmt.Sprintf("invalid fushinban_sla_warning_margin %g: must be between 0 and 100", s.SLAWarningMargin))
-		}
-		if err := sla.ValidateWindow(s.SLAWindow); err != nil {
-			pushErr(getObj(), err.Error())
-		}
-		if s.SLAPeriod != "" {
-			if _, ok := cfg.TimePeriod[s.SLAPeriod]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown fushinban_sla_period %q", s.SLAPeriod))
-			}
-		}
-		if s.CheckPeriod != "" {
-			if _, ok := cfg.TimePeriod[s.CheckPeriod]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown check_period %q", s.CheckPeriod))
-			}
-		}
-		if s.NotificationPeriod != "" {
-			if _, ok := cfg.TimePeriod[s.NotificationPeriod]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown notification_period %q", s.NotificationPeriod))
-			}
-		}
-		validateObjectOptions(cfg, &s.ObjectOptions, validServiceStateOpts, getObj, pushErr)
-		for _, c := range s.Contacts {
-			if _, ok := cfg.Contacts[c]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown contact %q", c))
-			}
-		}
-		for _, cg := range s.ContactGroups {
-			if _, ok := cfg.ContactGrp[cg]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown contact_group %q", cg))
-			}
-		}
-		if s.MaxCheckAttempts < 1 {
-			pushErr(getObj(), "max_check_attempts must be >= 1")
-		}
-		if s.ActiveChecksEnabled && s.CheckInterval <= 0 {
-			pushErr(getObj(), "check_interval must be > 0 when active_checks_enabled=1")
-		}
-		if s.RetryInterval < 0 {
-			pushErr(getObj(), "retry_interval must be >= 0")
-		}
-		if s.CheckTimeout < 0 {
-			pushErr(getObj(), "fushinban_check_timeout must be >= 0")
-		}
-		if s.NotificationInterval < 0 {
-			pushErr(getObj(), "notification_interval must be >= 0")
-		}
-		if s.FirstNotifDelay < 0 {
-			pushErr(getObj(), "first_notification_delay must be >= 0")
-		}
-		if s.FreshnessThreshold < 0 {
-			pushErr(getObj(), "freshness_threshold must be >= 0")
-		}
-		if s.LowFlapThreshold < 0 || s.HighFlapThreshold < 0 || s.LowFlapThreshold > s.HighFlapThreshold {
-			pushErr(getObj(), fmt.Sprintf("invalid flap thresholds (low=%g, high=%g): require 0 <= low <= high", s.LowFlapThreshold, s.HighFlapThreshold))
-		}
-		if s.Realm != "" {
-			if _, ok := cfg.Realms[s.Realm]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown realm %q", s.Realm))
-			}
-		}
-		validateOptionLetters(s.NotificationOptions, validServiceNotifOpts, "notification_options", getObj, pushErr)
-		validateOptionLetters(s.FlapDetectionOptions, validServiceStateOpts, "flap_detection_options", getObj, pushErr)
-		validateStalkingOptionLetters(s.StalkingOptions, validServiceStateOpts, "stalking_options", getObj, pushErr)
-		for _, p := range s.Parents {
-			if p == key {
-				pushErr(getObj(), "service cannot list itself as a parent")
-			} else if _, ok := cfg.Services[p]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown parent service %q", p.String()))
-			}
-		}
-		if s.InitialState != "" && !validSvcInitialState[strings.ToLower(strings.TrimSpace(s.InitialState))] {
-			pushErr(getObj(), fmt.Sprintf("invalid initial_state %q", s.InitialState))
-		}
-		if s.EventHandler != "" {
-			cmdName := commandNameOf(s.EventHandler)
-			if _, ok := cfg.Commands[cmdName]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown event_handler %q", cmdName))
-			}
-		}
-		for _, cm := range s.CheckModulations {
-			if _, ok := cfg.CheckMods[cm]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown check_modulation %q", cm))
-			}
-		}
-		for _, rm := range s.ResultModulations {
-			if _, ok := cfg.ResultMods[rm]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown result_modulation %q", rm))
-			}
-		}
-		for _, bm := range s.BIModulations {
-			if _, ok := cfg.BIMods[bm]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown business_impact_modulation %q", bm))
-			}
-		}
-		for _, mm := range s.MacroModulations {
-			if _, ok := cfg.MacroMods[mm]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown macro_modulation %q", mm))
-			}
-		}
-		for _, tr := range s.Triggers {
-			if _, ok := cfg.Triggers[tr]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown trigger %q", tr))
-			}
-		}
-	}
-
-	if len(cfg.Services) < 2048 || workers <= 1 {
-		for key, s := range cfg.Services {
-			validateService(key, s, addErr, addWarn)
-		}
-	} else {
-		svcKeys := make([]domain.ServiceKey, 0, len(cfg.Services))
-		for k := range cfg.Services {
-			svcKeys = append(svcKeys, k)
-		}
-		wErrs := make([][]ValidationIssue, workers)
-		wWarns := make([][]ValidationIssue, workers)
-		chunk := (len(svcKeys) + workers - 1) / workers
-		var wg sync.WaitGroup
-		for w := range workers {
-			lo := w * chunk
-			if lo >= len(svcKeys) {
-				break
-			}
-			hi := min(lo+chunk, len(svcKeys))
-			wg.Add(1)
-			go func(id, start, end int) {
-				defer wg.Done()
-				pErr := func(obj, msg string) {
-					wErrs[id] = append(wErrs[id], issueWithLoc(cfg, "error", obj, msg))
+func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIssue) {
+	validateMapParallel(cfg, cfg.Services, 2048, workers, compareServiceKeys, errs, warns,
+		func(key domain.ServiceKey, s domain.Service, pushErr, pushWarn func(obj, msg string)) {
+			obj := ""
+			getObj := func() string {
+				if obj == "" {
+					obj = "service:" + key.String()
 				}
-				pWarn := func(obj, msg string) {
-					wWarns[id] = append(wWarns[id], issueWithLoc(cfg, "warning", obj, msg))
+				return obj
+			}
+			if _, ok := cfg.Hosts[s.HostName]; !ok {
+				pushErr(getObj(), fmt.Sprintf("unknown host %q", s.HostName))
+			}
+			validateCheckableCommon(cfg, checkableSpec{
+				bpRule:               s.BPRule,
+				checkCommand:         s.CheckCommand,
+				activeChecksEnabled:  s.ActiveChecksEnabled,
+				noCmdWarnMsg:         "active service has no check_command",
+				checkPeriod:          s.CheckPeriod,
+				notificationPeriod:   s.NotificationPeriod,
+				objectOptions:        &s.ObjectOptions,
+				contacts:             s.Contacts,
+				contactGroups:        s.ContactGroups,
+				maxCheckAttempts:     s.MaxCheckAttempts,
+				checkInterval:        s.CheckInterval,
+				retryInterval:        s.RetryInterval,
+				checkTimeout:         s.CheckTimeout,
+				notificationInterval: s.NotificationInterval,
+				firstNotifDelay:      s.FirstNotifDelay,
+				freshnessThreshold:   s.FreshnessThreshold,
+				lowFlapThreshold:     s.LowFlapThreshold,
+				highFlapThreshold:    s.HighFlapThreshold,
+				slaTarget:            s.SLATarget,
+				slaWarningMargin:     s.SLAWarningMargin,
+				slaWindow:            s.SLAWindow,
+				slaPeriod:            s.SLAPeriod,
+				notificationOptions:  s.NotificationOptions,
+				flapDetectionOptions: s.FlapDetectionOptions,
+				stalkingOptions:      s.StalkingOptions,
+				initialState:         s.InitialState,
+				eventHandler:         s.EventHandler,
+				checkModulations:     s.CheckModulations,
+				resultModulations:    s.ResultModulations,
+				biModulations:        s.BIModulations,
+				macroModulations:     s.MacroModulations,
+				triggers:             s.Triggers,
+				validNotifOpts:       validServiceNotifOpts,
+				validStateOpts:       validServiceStateOpts,
+				validInitialState:    validSvcInitialState,
+			}, getObj, pushErr, pushWarn)
+			if s.Realm != "" {
+				if _, ok := cfg.Realms[s.Realm]; !ok {
+					pushErr(getObj(), fmt.Sprintf("unknown realm %q", s.Realm))
 				}
-				for i := start; i < end; i++ {
-					k := svcKeys[i]
-					validateService(k, cfg.Services[k], pErr, pWarn)
+			}
+			for _, p := range s.Parents {
+				if p == key {
+					pushErr(getObj(), "service cannot list itself as a parent")
+				} else if _, ok := cfg.Services[p]; !ok {
+					pushErr(getObj(), fmt.Sprintf("unknown parent service %q", p.String()))
 				}
-			}(w, lo, hi)
-		}
-		wg.Wait()
-		for w := range workers {
-			*errs = append(*errs, wErrs[w]...)
-			*warns = append(*warns, wWarns[w]...)
-		}
-	}
+			}
+		},
+	)
 }
 
 func validateContactsAndWays(cfg *CompiledConfig, addErr func(obj, msg string)) {

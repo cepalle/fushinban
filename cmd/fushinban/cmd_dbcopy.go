@@ -3,7 +3,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -74,9 +73,7 @@ func runDBCopy(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	}
 
 	if *jsonOut {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(rep)
+		return writePrettyJSON(stdout, rep)
 	}
 	fmt.Fprintf(stdout, "Database copy complete: users=%d (skipped=%d) hosts=%d services=%d downtimes=%d contact_downtimes=%d acks=%d comments=%d overrides=%d config_files=%d revisions=%d history=%d notifications=%d audit=%d perfdata=%d hourly_rollups=%d discovery=%d dicts=%d saved_views=%d sla_daily_rollups=%d config_drafts=%d collector_runs=%d\n",
 		rep.Users, rep.UsersSkipped, rep.Hosts, rep.Services, rep.Downtimes, rep.ContactDowntimes,

@@ -48,7 +48,10 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	}
 
 	policy = store.NormalizeRetentionPolicy(policy)
-	now := time.Now().UTC()
+	now, err := s.databaseTime(ctx)
+	if err != nil {
+		return domain.RetentionStats{}, err
+	}
 	daysAgo := func(days int) time.Time { return now.Add(-time.Duration(days) * 24 * time.Hour) }
 	history, notifications, hourly := daysAgo(policy.HistoryDays), daysAgo(policy.NotificationDays), daysAgo(policy.HourlyRollupDays)
 	perfdata, currentHour := daysAgo(policy.PerfdataDays), now.Truncate(time.Hour)
@@ -107,7 +110,11 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		return s.GetRetentionStats(ctx)
 	}
 	err = s.update(ctx, "", func(u *unit) error {
-		return putJSON(u, metaTable, metaMaintenance, "", maintenanceDoc{time.Now().UTC(), currentHour, pruned, rolledUp})
+		finishedAt, err := u.Now(ctx)
+		if err != nil {
+			return err
+		}
+		return putJSON(u, metaTable, metaMaintenance, "", maintenanceDoc{finishedAt, currentHour, pruned, rolledUp})
 	})
 	if err != nil {
 		return domain.RetentionStats{}, err

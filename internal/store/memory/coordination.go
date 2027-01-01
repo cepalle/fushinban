@@ -353,35 +353,9 @@ func (s *Store) ApplyCanonicalConfigBatchFenced(ctx context.Context, leaseKey st
 		return err
 	}
 	now := time.Now().UTC()
-	cleanPuts := make([]store.CanonicalConfigFile, len(puts))
-	for i, p := range puts {
-		path := strings.TrimSpace(p.Path)
-		if path == "" {
-			return store.ErrValidation
-		}
-		sum := p.SHA256
-		if sum == "" {
-			h := sha256.Sum256([]byte(p.Content))
-			sum = hex.EncodeToString(h[:])
-		}
-		ts := p.UpdatedAt
-		if ts.IsZero() {
-			ts = now
-		}
-		cleanPuts[i] = store.CanonicalConfigFile{
-			Path:      path,
-			Content:   p.Content,
-			SHA256:    sum,
-			UpdatedAt: ts,
-		}
-	}
-	cleanDeletes := make([]string, len(deletes))
-	for i, d := range deletes {
-		path := strings.TrimSpace(d)
-		if path == "" {
-			return store.ErrValidation
-		}
-		cleanDeletes[i] = path
+	cleanPuts, cleanDeletes, err := store.PrepareCanonicalConfigBatch(puts, deletes, now)
+	if err != nil {
+		return err
 	}
 
 	s.stateMu.Lock()

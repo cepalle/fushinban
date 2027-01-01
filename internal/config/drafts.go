@@ -8,20 +8,15 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/cepalle/fushinban/internal/domain"
 )
 
 // ErrDelegatedFileScope explains why a delegated user may not read or replace a file.
 const ErrDelegatedFileScope = "delegated users can only use configuration files whose objects are all within their contact scope"
 
-// DraftFileChange describes a single file upsert or delete staged inside a config draft.
-type DraftFileChange struct {
-	Path            string `json:"path"`
-	Action          string `json:"action"` // "upsert" | "delete"
-	Content         string `json:"content,omitempty"`
-	PreviousContent string `json:"previous_content,omitempty"`
-	ExpectedSHA256  string `json:"expected_sha256,omitempty"`
-	Summary         string `json:"summary,omitempty"`
-}
+// DraftFileChange aliases domain.ConfigDraftChange so config, store, and API share one struct.
+type DraftFileChange = domain.ConfigDraftChange
 
 // FileDiff holds the unified diff preview for one staged draft file change.
 type FileDiff struct {
@@ -44,20 +39,7 @@ type FormFieldSchema struct {
 // NormalizeDraftChanges trims paths, drops empty-path entries, and canonicalizes
 // every change action to either "delete" or "upsert".
 func NormalizeDraftChanges(in []DraftFileChange) []DraftFileChange {
-	out := make([]DraftFileChange, 0, len(in))
-	for _, ch := range in {
-		ch.Path = strings.TrimSpace(ch.Path)
-		if ch.Path == "" {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(ch.Action), "delete") {
-			ch.Action = "delete"
-		} else {
-			ch.Action = "upsert"
-		}
-		out = append(out, ch)
-	}
-	return out
+	return domain.NormalizeDraftChanges(in)
 }
 
 // ValidateDraftOverlay applies changes virtually on top of baseFiles without mutating

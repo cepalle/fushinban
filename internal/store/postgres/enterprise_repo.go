@@ -6,8 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -61,7 +59,7 @@ func (s *Store) ListSavedViews(ctx context.Context, owner string, includeShared 
 	for rows.Next() {
 		v, err := scanSavedView(rows)
 		if err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		out = append(out, v)
 	}
@@ -80,12 +78,9 @@ func (s *Store) GetSavedView(ctx context.Context, id string) (*store.SavedView, 
 }
 
 func (s *Store) SaveSavedView(ctx context.Context, v store.SavedView) (*store.SavedView, error) {
-	v.ID = strings.TrimSpace(v.ID)
-	v.Name = strings.TrimSpace(v.Name)
-	v.Kind = strings.TrimSpace(v.Kind)
-	v.Owner = strings.TrimSpace(v.Owner)
-	if v.ID == "" || v.Name == "" || v.Owner == "" || !store.ValidateSavedViewKind(v.Kind) {
-		return nil, fmt.Errorf("%w: saved view requires id, name, owner, and valid kind", store.ErrValidation)
+	v, err := store.ValidateSavedView(v)
+	if err != nil {
+		return nil, err
 	}
 	v = store.NormalizeSavedView(v)
 	now := time.Now().UTC()

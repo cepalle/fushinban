@@ -6,9 +6,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
@@ -112,6 +110,9 @@ func (s *Store) ListConfigDrafts(ctx context.Context, author, status string) ([]
 	slices.SortFunc(out, func(a, b store.ConfigDraft) int {
 		return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), cmp.Compare(a.ID, b.ID))
 	})
+	if len(out) > store.MaxConfigDraftListRows {
+		out = out[:store.MaxConfigDraftListRows]
+	}
 	return out, nil
 }
 
@@ -133,14 +134,9 @@ func (s *Store) SaveConfigDraft(ctx context.Context, d store.ConfigDraft) (*stor
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
-	d.ID = strings.TrimSpace(d.ID)
-	d.Title = strings.TrimSpace(d.Title)
-	d.Author = strings.TrimSpace(d.Author)
-	if d.Status == "" {
-		d.Status = "draft"
-	}
-	if d.ID == "" || d.Title == "" || d.Author == "" || !store.ValidateDraftStatus(d.Status) {
-		return nil, fmt.Errorf("%w: draft requires id, title, author, and valid status", store.ErrValidation)
+	d, err := store.NormalizeConfigDraft(d)
+	if err != nil {
+		return nil, err
 	}
 	s.opsMu.Lock()
 	defer s.opsMu.Unlock()

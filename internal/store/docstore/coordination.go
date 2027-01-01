@@ -264,9 +264,7 @@ func (s *Store) PutCanonicalConfigFileFenced(ctx context.Context, file store.Can
 		return nil, store.ErrValidation
 	}
 	file.SHA256 = contentSHA256(file)
-	if file.UpdatedAt.IsZero() {
-		file.UpdatedAt = time.Now().UTC()
-	}
+	var saved store.CanonicalConfigFile
 	err := s.updateConfig(ctx, leaseKey, leaderEpoch, func(u *unit) error {
 		current, exists, err := getJSON[configDoc](ctx, u, configTable, nameKey(file.Path))
 		if err != nil {
@@ -278,13 +276,25 @@ func (s *Store) PutCanonicalConfigFileFenced(ctx context.Context, file store.Can
 		if expectedSHA256 != "" && (!exists || current.File.SHA256 != expectedSHA256) {
 			return store.ErrConflict
 		}
-		file.Version = current.File.Version + 1
-		return putJSON(u, configTable, nameKey(file.Path), "", configDoc{File: file, Epoch: leaderEpoch})
+		f := file
+		if f.UpdatedAt.IsZero() {
+			now, err := u.Now(ctx)
+			if err != nil {
+				return err
+			}
+			f.UpdatedAt = now
+		}
+		f.Version = current.File.Version + 1
+		if err := putJSON(u, configTable, nameKey(f.Path), "", configDoc{File: f, Epoch: leaderEpoch}); err != nil {
+			return err
+		}
+		saved = f
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &file, nil
+	return &saved, nil
 }
 
 // DeleteCanonicalConfigFile implements store.CanonicalConfigStore.
@@ -325,6 +335,10 @@ func (s *Store) SeedCanonicalConfigFiles(ctx context.Context, files []store.Cano
 		if err != nil || len(held) > 0 {
 			return err
 		}
+		now, err := u.Now(ctx)
+		if err != nil {
+			return err
+		}
 		seen := make(map[string]bool, len(files))
 		for _, f := range files {
 			f.Path = strings.TrimSpace(f.Path)
@@ -337,7 +351,7 @@ func (s *Store) SeedCanonicalConfigFiles(ctx context.Context, files []store.Cano
 			seen[f.Path] = true
 			f.SHA256, f.Version = contentSHA256(f), 1
 			if f.UpdatedAt.IsZero() {
-				f.UpdatedAt = time.Now().UTC()
+				f.UpdatedAt = now
 			}
 			if err := putJSON(u, configTable, nameKey(f.Path), "", configDoc{File: f}); err != nil {
 				return err
@@ -351,35 +365,16 @@ func (s *Store) SeedCanonicalConfigFiles(ctx context.Context, files []store.Cano
 
 // ApplyCanonicalConfigBatchFenced implements store.CanonicalConfigBatchStore atomically in one transaction.
 func (s *Store) ApplyCanonicalConfigBatchFenced(ctx context.Context, leaseKey string, leaseEpoch int64, puts []domain.ConfigFileEntry, deletes []string) error {
-	now := time.Now().UTC()
-	cleanPuts := make([]store.CanonicalConfigFile, len(puts))
-	for i, p := range puts {
-		path := strings.TrimSpace(p.Path)
-		if path == "" {
-			return store.ErrValidation
-		}
-		f := store.CanonicalConfigFile{
-			Path:      path,
-			Content:   p.Content,
-			SHA256:    p.SHA256,
-			UpdatedAt: p.UpdatedAt,
-		}
-		f.SHA256 = contentSHA256(f)
-		if f.UpdatedAt.IsZero() {
-			f.UpdatedAt = now
-		}
-		cleanPuts[i] = f
-	}
-	cleanDeletes := make([]string, len(deletes))
-	for i, d := range deletes {
-		path := strings.TrimSpace(d)
-		if path == "" {
-			return store.ErrValidation
-		}
-		cleanDeletes[i] = path
+	cleanPuts, cleanDeletes, err := store.PrepareCanonicalConfigBatch(puts, deletes, time.Time{})
+	if err != nil {
+		return err
 	}
 
 	return s.updateConfig(ctx, leaseKey, leaseEpoch, func(u *unit) error {
+		now, err := u.Now(ctx)
+		if err != nil {
+			return err
+		}
 		keys := make([]string, 0, len(cleanPuts)+len(cleanDeletes))
 		for _, p := range cleanPuts {
 			keys = append(keys, nameKey(p.Path))
@@ -416,6 +411,9 @@ func (s *Store) ApplyCanonicalConfigBatchFenced(ctx context.Context, leaseKey st
 			current, _, err := getJSON[configDoc](ctx, u, configTable, nameKey(f.Path))
 			if err != nil {
 				return err
+			}
+			if f.UpdatedAt.IsZero() {
+				f.UpdatedAt = now
 			}
 			f.Version = current.File.Version + 1
 			if err := putJSON(u, configTable, nameKey(f.Path), "", configDoc{File: f, Epoch: leaseEpoch}); err != nil {

@@ -71,7 +71,7 @@ func scanDowntimes(rows pgx.Rows, box *cryptobox.Box, out []domain.Downtime) ([]
 		var obj string
 		if err := rows.Scan(&d.ID, &obj, &d.HostName, &d.ServiceDesc, &d.Author, &d.Comment, &d.StartTime, &d.EndTime, &d.Active, &d.Cancelled, &d.CreatedAt,
 			&d.Fixed, &d.Duration, &d.TriggerID, &d.TriggeredBy, &d.StartedAt, &d.Propagated); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		d.Comment = box.DecryptOrPlaceholder(d.Comment, "downtimes|"+d.ID+"|comment")
 		d.ObjectType = domain.ObjectType(obj)
@@ -111,7 +111,7 @@ func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string,
 }
 
 func (s *Store) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error {
-	return upsertAcknowledgementExec(ctx, s.pool.Exec, s.crypto, a)
+	return mapPGError(upsertAcknowledgementExec(ctx, s.pool.Exec, s.crypto, a))
 }
 
 func upsertAcknowledgementExec(ctx context.Context, execFn execFunc, box *cryptobox.Box, a domain.Acknowledgement) error {
@@ -129,7 +129,7 @@ func upsertAcknowledgementExec(ctx context.Context, execFn execFunc, box *crypto
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		ON CONFLICT (id) DO UPDATE SET active=EXCLUDED.active, comment=EXCLUDED.comment, expires_at=EXCLUDED.expires_at
 	`, pg(a.ID), string(a.ObjectType), pg(a.HostName), pg(a.ServiceDesc), pg(a.Author), comment, a.Sticky, a.Persistent, a.Notify, a.Active, created, a.ExpiresAt)
-	return err
+	return mapPGError(err)
 }
 
 func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Acknowledgement, error) {
@@ -165,17 +165,17 @@ func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc 
 		var a domain.Acknowledgement
 		var obj string
 		if err := rows.Scan(&a.ID, &obj, &a.HostName, &a.ServiceDesc, &a.Author, &a.Comment, &a.Sticky, &a.Persistent, &a.Notify, &a.Active, &a.CreatedAt, &a.ExpiresAt); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		a.Comment = s.crypto.DecryptOrPlaceholder(a.Comment, "acknowledgements|"+a.ID+"|comment")
 		a.ObjectType = domain.ObjectType(obj)
 		out = append(out, a)
 	}
-	return out, rows.Err()
+	return out, mapPGError(rows.Err())
 }
 
 func (s *Store) UpsertComment(ctx context.Context, c domain.Comment) error {
-	return upsertCommentExec(ctx, s.pool.Exec, s.crypto, c)
+	return mapPGError(upsertCommentExec(ctx, s.pool.Exec, s.crypto, c))
 }
 
 func upsertCommentExec(ctx context.Context, execFn execFunc, box *cryptobox.Box, c domain.Comment) error {
@@ -193,12 +193,12 @@ func upsertCommentExec(ctx context.Context, execFn execFunc, box *cryptobox.Box,
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 		ON CONFLICT (id) DO UPDATE SET content=EXCLUDED.content, persistent=EXCLUDED.persistent
 	`, pg(c.ID), string(c.ObjectType), pg(c.HostName), pg(c.ServiceDesc), pg(c.Author), content, c.Persistent, created)
-	return err
+	return mapPGError(err)
 }
 
 func (s *Store) DeleteComment(ctx context.Context, id string) error {
 	_, err := s.pool.Exec(ctx, "DELETE FROM comments WHERE id = $1", textenc.SanitizeUTF8(id))
-	return err
+	return mapPGError(err)
 }
 
 func (s *Store) ListComments(ctx context.Context, hostName, serviceDesc string) ([]domain.Comment, error) {
@@ -231,17 +231,17 @@ func (s *Store) ListComments(ctx context.Context, hostName, serviceDesc string) 
 		var c domain.Comment
 		var obj string
 		if err := rows.Scan(&c.ID, &obj, &c.HostName, &c.ServiceDesc, &c.Author, &c.Content, &c.Persistent, &c.CreatedAt); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		c.Content = s.crypto.DecryptOrPlaceholder(c.Content, "comments|"+c.ID+"|content")
 		c.ObjectType = domain.ObjectType(obj)
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	return out, mapPGError(rows.Err())
 }
 
 func (s *Store) UpsertDaemon(ctx context.Context, d domain.DaemonInfo) error {
-	return upsertDaemonExec(ctx, s.pool.Exec, d)
+	return mapPGError(upsertDaemonExec(ctx, s.pool.Exec, d))
 }
 
 func upsertDaemonExec(ctx context.Context, execFn execFunc, d domain.DaemonInfo) error {
@@ -254,7 +254,7 @@ func upsertDaemonExec(ctx context.Context, execFn execFunc, d domain.DaemonInfo)
 			config_hash=EXCLUDED.config_hash, version=EXCLUDED.version,
 			last_heartbeat=EXCLUDED.last_heartbeat, started_at=EXCLUDED.started_at, stats=EXCLUDED.stats
 	`, d.Name, string(d.Role), d.Realm, d.Address, d.Port, d.Spare, d.Active, d.Healthy, d.ConfigHash, d.Version, d.LastHeartbeat, d.StartedAt, mustJSON(d.Stats, "{}"))
-	return err
+	return mapPGError(err)
 }
 
 func (s *Store) ListDaemons(ctx context.Context) ([]domain.DaemonInfo, error) {
@@ -263,7 +263,7 @@ func (s *Store) ListDaemons(ctx context.Context) ([]domain.DaemonInfo, error) {
 		FROM daemons ORDER BY role ASC, realm ASC, name ASC
 	`)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	defer rows.Close()
 	var out []domain.DaemonInfo
@@ -272,7 +272,7 @@ func (s *Store) ListDaemons(ctx context.Context) ([]domain.DaemonInfo, error) {
 		var role string
 		var statsRaw []byte
 		if err := rows.Scan(&d.Name, &role, &d.Realm, &d.Address, &d.Port, &d.Spare, &d.Active, &d.Healthy, &d.ConfigHash, &d.Version, &d.LastHeartbeat, &d.StartedAt, &statsRaw); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		d.Role = domain.DaemonRole(role)
 		if err := unmarshalJSONB(statsRaw, &d.Stats); err != nil {
@@ -280,11 +280,11 @@ func (s *Store) ListDaemons(ctx context.Context) ([]domain.DaemonInfo, error) {
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	return out, mapPGError(rows.Err())
 }
 
 func (s *Store) SaveConfigSnapshot(ctx context.Context, snap domain.ConfigSnapshot) error {
-	return saveConfigSnapshotExec(ctx, s.pool.Exec, s.crypto, snap)
+	return mapPGError(saveConfigSnapshotExec(ctx, s.pool.Exec, s.crypto, snap))
 }
 
 func saveConfigSnapshotExec(ctx context.Context, execFn execFunc, box *cryptobox.Box, snap domain.ConfigSnapshot) error {
@@ -304,7 +304,7 @@ func saveConfigSnapshotExec(ctx context.Context, execFn execFunc, box *cryptobox
 		INSERT INTO config_snapshots (hash, source, loaded_at, host_count, service_count, command_count, contact_count, realm_count, raw_summary)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 	`, snap.Hash, snap.Source, loaded, snap.HostCount, snap.ServiceCount, snap.CommandCount, snap.ContactCount, snap.RealmCount, encRaw)
-	return err
+	return mapPGError(err)
 }
 
 func (s *Store) LatestConfigSnapshot(ctx context.Context) (*domain.ConfigSnapshot, error) {
@@ -317,7 +317,7 @@ func (s *Store) LatestConfigSnapshot(ctx context.Context) (*domain.ConfigSnapsho
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	dec, err := s.crypto.DecryptJSONWithAAD(snap.RawSummary, "config_snapshots|"+snap.Hash+"|raw_summary")
 	if err != nil {
@@ -359,7 +359,7 @@ func (s *Store) SaveDiscoveryRun(ctx context.Context, run domain.DiscoveryRun) e
 			results=EXCLUDED.results,
 			generated_cfg=EXCLUDED.generated_cfg
 	`, pg(run.ID), pg(run.Targets), mustJSON(run.Ports, "[]"), pg(run.TriggeredBy), started, completed, run.HostsFound, encResults, encCfg)
-	return err
+	return mapPGError(err)
 }
 
 func (s *Store) ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.DiscoveryRun, error) {
@@ -375,7 +375,7 @@ func (s *Store) ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.Disc
 		LIMIT $1
 	`, limit)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	defer rows.Close()
 	var out []domain.DiscoveryRun
@@ -383,7 +383,7 @@ func (s *Store) ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.Disc
 		var run domain.DiscoveryRun
 		var portsRaw, resultsRaw []byte
 		if err := rows.Scan(&run.ID, &run.Targets, &portsRaw, &run.TriggeredBy, &run.StartedAt, &run.CompletedAt, &run.HostsFound, &resultsRaw, &run.GeneratedCfg); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		if err := unmarshalJSONB(portsRaw, &run.Ports); err != nil {
 			return nil, fmt.Errorf("decode discovery run %s ports: %w", run.ID, err)
@@ -402,7 +402,7 @@ func (s *Store) ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.Disc
 		run.GeneratedCfg = decCfg
 		out = append(out, run)
 	}
-	return out, rows.Err()
+	return out, mapPGError(rows.Err())
 }
 
 // LoadRetention hydrates a Scheduler's full state snapshot across 6 tables inside a single
@@ -422,67 +422,94 @@ const (
 	retentionHostChunkSize        = 2000
 )
 
+func buildRetentionHostChunks(hostNames []string) [][]string {
+	if len(hostNames) == 0 {
+		return [][]string{nil}
+	}
+	cleanHosts := sortedUnique(hostNames)
+	chunks := make([][]string, 0, (len(cleanHosts)+retentionHostChunkSize-1)/retentionHostChunkSize)
+	for start := 0; start < len(cleanHosts); start += retentionHostChunkSize {
+		end := min(start+retentionHostChunkSize, len(cleanHosts))
+		chunks = append(chunks, cleanHosts[start:end])
+	}
+	return chunks
+}
+
 func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar bool) (domain.RetentionSnapshot, error) {
 	var snap domain.RetentionSnapshot
+	hostChunks := buildRetentionHostChunks(hostNames)
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	})
-	if err != nil {
-		return snap, mapPGError(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// Large failover hydrations may scan tens of thousands of hosts/services; grant a
-	// dedicated transaction-local timeout so normal 30s API limits do not abort recovery.
-	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = '"+retentionLoadStatementTimeout+"'"); err != nil {
-		return snap, mapPGError(err)
-	}
-
-	var hostChunks [][]string
-	if len(hostNames) > 0 {
-		cleanHosts := sortedUnique(hostNames)
-		for start := 0; start < len(cleanHosts); start += retentionHostChunkSize {
-			end := min(start+retentionHostChunkSize, len(cleanHosts))
-			hostChunks = append(hostChunks, cleanHosts[start:end])
+	err := s.inReadOnlyTx(ctx, func(tx pgx.Tx) error {
+		// Large failover hydrations may scan tens of thousands of hosts/services; grant a
+		// dedicated transaction-local timeout so normal 30s API limits do not abort recovery.
+		if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = '"+retentionLoadStatementTimeout+"'"); err != nil {
+			return err
 		}
-	} else {
-		hostChunks = [][]string{nil}
-	}
+		var err error
+		if snap.Hosts, snap.HostLongSidecars, err = s.loadRetentionHostsTx(ctx, tx, hostChunks, sidecar); err != nil {
+			return err
+		}
+		if snap.Services, snap.ServiceLongSidecars, err = s.loadRetentionServicesTx(ctx, tx, hostChunks, sidecar); err != nil {
+			return err
+		}
+		if snap.Downtimes, err = s.loadRetentionDowntimesTx(ctx, tx, hostChunks); err != nil {
+			return err
+		}
+		if snap.Acknowledgements, err = s.loadRetentionAcknowledgementsTx(ctx, tx, hostChunks); err != nil {
+			return err
+		}
+		if snap.Comments, err = s.loadRetentionCommentsTx(ctx, tx, hostChunks); err != nil {
+			return err
+		}
+		if snap.ContactDowntimes, err = s.loadRetentionContactDowntimesTx(ctx, tx); err != nil {
+			return err
+		}
+		snap.Overrides, err = s.loadRetentionOverridesTx(ctx, tx, hostChunks)
+		return err
+	})
+	return snap, err
+}
 
-	var hasHostSidecars bool
+func (s *Store) loadRetentionHostsTx(ctx context.Context, tx pgx.Tx, hostChunks [][]string, sidecar bool) ([]domain.HostStatus, []domain.LongOutputSidecar, error) {
+	var (
+		hosts       []domain.HostStatus
+		sidecars    []domain.LongOutputSidecar
+		hasSidecars bool
+	)
 	for _, chunk := range hostChunks {
-		var rows pgx.Rows
+		var (
+			rows pgx.Rows
+			err  error
+		)
 		if len(chunk) > 0 {
 			rows, err = tx.Query(ctx, "SELECT "+hostSelectCols+hostFromSQL+" WHERE hs.name = ANY($1) ORDER BY hs.name ASC", chunk)
 		} else {
 			rows, err = tx.Query(ctx, "SELECT "+hostSelectCols+hostFromSQL+" ORDER BY hs.name ASC")
 		}
 		if err != nil {
-			return snap, mapPGError(err)
+			return nil, nil, err
 		}
-		chunkRaw, scanErr := scanRows(rows, scanHostRawWithBox(s.crypto))
-		if scanErr != nil {
-			return snap, mapPGError(scanErr)
+		chunkRaw, err := scanRows(rows, scanHostRawWithBox(s.crypto))
+		if err != nil {
+			return nil, nil, err
 		}
 		if len(chunkRaw) == 0 {
 			continue
 		}
 		if sidecar {
-			base := len(snap.Hosts)
-			snap.Hosts = append(snap.Hosts, make([]domain.HostStatus, len(chunkRaw))...)
-			if hasHostSidecars {
-				snap.HostLongSidecars = append(snap.HostLongSidecars, make([]domain.LongOutputSidecar, len(chunkRaw))...)
+			base := len(hosts)
+			hosts = append(hosts, make([]domain.HostStatus, len(chunkRaw))...)
+			if hasSidecars {
+				sidecars = append(sidecars, make([]domain.LongOutputSidecar, len(chunkRaw))...)
 			}
 			for i := range chunkRaw {
-				snap.Hosts[base+i] = chunkRaw[i].host
+				hosts[base+i] = chunkRaw[i].host
 				if len(chunkRaw[i].blob) > 0 {
-					if !hasHostSidecars {
-						hasHostSidecars = true
-						snap.HostLongSidecars = make([]domain.LongOutputSidecar, len(snap.Hosts))
+					if !hasSidecars {
+						hasSidecars = true
+						sidecars = make([]domain.LongOutputSidecar, len(hosts))
 					}
-					snap.HostLongSidecars[base+i] = domain.LongOutputSidecar{
+					sidecars[base+i] = domain.LongOutputSidecar{
 						Mode:   domain.BrokLongOutputZstd,
 						DictID: chunkRaw[i].dictID,
 						SHA256: chunkRaw[i].sha,
@@ -491,47 +518,57 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 				}
 				chunkRaw[i].blob = nil
 			}
-		} else {
-			chunkHosts, hydrateErr := hydrateHostsLongOutputs(ctx, tx, s.outputCodec, chunkRaw)
-			if hydrateErr != nil {
-				return snap, mapPGError(hydrateErr)
-			}
-			snap.Hosts = append(snap.Hosts, chunkHosts...)
+			continue
 		}
+		chunkHosts, err := hydrateHostsLongOutputs(ctx, tx, s.outputCodec, chunkRaw)
+		if err != nil {
+			return nil, nil, err
+		}
+		hosts = append(hosts, chunkHosts...)
 	}
+	return hosts, sidecars, nil
+}
 
-	var hasSvcSidecars bool
+func (s *Store) loadRetentionServicesTx(ctx context.Context, tx pgx.Tx, hostChunks [][]string, sidecar bool) ([]domain.ServiceStatus, []domain.LongOutputSidecar, error) {
+	var (
+		svcs        []domain.ServiceStatus
+		sidecars    []domain.LongOutputSidecar
+		hasSidecars bool
+	)
 	for _, chunk := range hostChunks {
-		var rows pgx.Rows
+		var (
+			rows pgx.Rows
+			err  error
+		)
 		if len(chunk) > 0 {
 			rows, err = tx.Query(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = ANY($1) ORDER BY ss.host_name ASC, ss.description ASC", chunk)
 		} else {
 			rows, err = tx.Query(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" ORDER BY ss.host_name ASC, ss.description ASC")
 		}
 		if err != nil {
-			return snap, mapPGError(err)
+			return nil, nil, err
 		}
-		chunkRaw, scanErr := scanRows(rows, scanServiceRawWithBox(s.crypto))
-		if scanErr != nil {
-			return snap, mapPGError(scanErr)
+		chunkRaw, err := scanRows(rows, scanServiceRawWithBox(s.crypto))
+		if err != nil {
+			return nil, nil, err
 		}
 		if len(chunkRaw) == 0 {
 			continue
 		}
 		if sidecar {
-			base := len(snap.Services)
-			snap.Services = append(snap.Services, make([]domain.ServiceStatus, len(chunkRaw))...)
-			if hasSvcSidecars {
-				snap.ServiceLongSidecars = append(snap.ServiceLongSidecars, make([]domain.LongOutputSidecar, len(chunkRaw))...)
+			base := len(svcs)
+			svcs = append(svcs, make([]domain.ServiceStatus, len(chunkRaw))...)
+			if hasSidecars {
+				sidecars = append(sidecars, make([]domain.LongOutputSidecar, len(chunkRaw))...)
 			}
 			for i := range chunkRaw {
-				snap.Services[base+i] = chunkRaw[i].svc
+				svcs[base+i] = chunkRaw[i].svc
 				if len(chunkRaw[i].blob) > 0 {
-					if !hasSvcSidecars {
-						hasSvcSidecars = true
-						snap.ServiceLongSidecars = make([]domain.LongOutputSidecar, len(snap.Services))
+					if !hasSidecars {
+						hasSidecars = true
+						sidecars = make([]domain.LongOutputSidecar, len(svcs))
 					}
-					snap.ServiceLongSidecars[base+i] = domain.LongOutputSidecar{
+					sidecars[base+i] = domain.LongOutputSidecar{
 						Mode:   domain.BrokLongOutputZstd,
 						DictID: chunkRaw[i].dictID,
 						SHA256: chunkRaw[i].sha,
@@ -540,40 +577,54 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 				}
 				chunkRaw[i].blob = nil
 			}
-		} else {
-			chunkSvcs, hydrateErr := hydrateServicesLongOutputs(ctx, tx, s.outputCodec, chunkRaw)
-			if hydrateErr != nil {
-				return snap, mapPGError(hydrateErr)
-			}
-			snap.Services = append(snap.Services, chunkSvcs...)
+			continue
 		}
+		chunkSvcs, err := hydrateServicesLongOutputs(ctx, tx, s.outputCodec, chunkRaw)
+		if err != nil {
+			return nil, nil, err
+		}
+		svcs = append(svcs, chunkSvcs...)
 	}
+	return svcs, sidecars, nil
+}
 
+func (s *Store) loadRetentionDowntimesTx(ctx context.Context, tx pgx.Tx, hostChunks [][]string) ([]domain.Downtime, error) {
+	var out []domain.Downtime
 	for _, chunk := range hostChunks {
-		var rows pgx.Rows
+		var (
+			rows pgx.Rows
+			err  error
+		)
 		if len(chunk) > 0 {
 			rows, err = tx.Query(ctx, downtimeSelectSQL+" WHERE "+downtimePendingSQL+" AND host_name = ANY($1) ORDER BY start_time DESC, id ASC", chunk)
 		} else {
 			rows, err = tx.Query(ctx, downtimeSelectSQL+" WHERE "+downtimePendingSQL+" ORDER BY start_time DESC, id ASC")
 		}
 		if err != nil {
-			return snap, mapPGError(err)
+			return nil, err
 		}
-		if snap.Downtimes, err = scanDowntimes(rows, s.crypto, snap.Downtimes); err != nil {
-			return snap, err
+		if out, err = scanDowntimes(rows, s.crypto, out); err != nil {
+			return nil, err
 		}
 	}
-	if len(hostChunks) > 1 && len(snap.Downtimes) > 1 {
-		sort.Slice(snap.Downtimes, func(i, j int) bool {
-			if !snap.Downtimes[i].StartTime.Equal(snap.Downtimes[j].StartTime) {
-				return snap.Downtimes[i].StartTime.After(snap.Downtimes[j].StartTime)
+	if len(hostChunks) > 1 && len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool {
+			if !out[i].StartTime.Equal(out[j].StartTime) {
+				return out[i].StartTime.After(out[j].StartTime)
 			}
-			return snap.Downtimes[i].ID < snap.Downtimes[j].ID
+			return out[i].ID < out[j].ID
 		})
 	}
+	return out, nil
+}
 
+func (s *Store) loadRetentionAcknowledgementsTx(ctx context.Context, tx pgx.Tx, hostChunks [][]string) ([]domain.Acknowledgement, error) {
+	var out []domain.Acknowledgement
 	for _, chunk := range hostChunks {
-		var rows pgx.Rows
+		var (
+			rows pgx.Rows
+			err  error
+		)
 		if len(chunk) > 0 {
 			rows, err = tx.Query(ctx, `
 				SELECT id, object_type, host_name, service_desc, author, comment, sticky, persistent, notify, active, created_at, expires_at
@@ -590,36 +641,43 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 			`)
 		}
 		if err != nil {
-			return snap, mapPGError(err)
+			return nil, err
 		}
 		for rows.Next() {
 			var a domain.Acknowledgement
 			var obj string
 			if scanErr := rows.Scan(&a.ID, &obj, &a.HostName, &a.ServiceDesc, &a.Author, &a.Comment, &a.Sticky, &a.Persistent, &a.Notify, &a.Active, &a.CreatedAt, &a.ExpiresAt); scanErr != nil {
 				rows.Close()
-				return snap, scanErr
+				return nil, scanErr
 			}
 			a.Comment = s.crypto.DecryptOrPlaceholder(a.Comment, "acknowledgements|"+a.ID+"|comment")
 			a.ObjectType = domain.ObjectType(obj)
-			snap.Acknowledgements = append(snap.Acknowledgements, a)
+			out = append(out, a)
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return snap, mapPGError(err)
+			return nil, err
 		}
 		rows.Close()
 	}
-	if len(hostChunks) > 1 && len(snap.Acknowledgements) > 1 {
-		sort.Slice(snap.Acknowledgements, func(i, j int) bool {
-			if !snap.Acknowledgements[i].CreatedAt.Equal(snap.Acknowledgements[j].CreatedAt) {
-				return snap.Acknowledgements[i].CreatedAt.After(snap.Acknowledgements[j].CreatedAt)
+	if len(hostChunks) > 1 && len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool {
+			if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+				return out[i].CreatedAt.After(out[j].CreatedAt)
 			}
-			return snap.Acknowledgements[i].ID < snap.Acknowledgements[j].ID
+			return out[i].ID < out[j].ID
 		})
 	}
+	return out, nil
+}
 
+func (s *Store) loadRetentionCommentsTx(ctx context.Context, tx pgx.Tx, hostChunks [][]string) ([]domain.Comment, error) {
+	var out []domain.Comment
 	for _, chunk := range hostChunks {
-		var rows pgx.Rows
+		var (
+			rows pgx.Rows
+			err  error
+		)
 		if len(chunk) > 0 {
 			rows, err = tx.Query(ctx, `
 				SELECT id, object_type, host_name, service_desc, author, content, persistent, created_at
@@ -635,34 +693,37 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 			`)
 		}
 		if err != nil {
-			return snap, mapPGError(err)
+			return nil, err
 		}
 		for rows.Next() {
 			var c domain.Comment
 			var obj string
 			if scanErr := rows.Scan(&c.ID, &obj, &c.HostName, &c.ServiceDesc, &c.Author, &c.Content, &c.Persistent, &c.CreatedAt); scanErr != nil {
 				rows.Close()
-				return snap, scanErr
+				return nil, scanErr
 			}
 			c.Content = s.crypto.DecryptOrPlaceholder(c.Content, "comments|"+c.ID+"|content")
 			c.ObjectType = domain.ObjectType(obj)
-			snap.Comments = append(snap.Comments, c)
+			out = append(out, c)
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return snap, mapPGError(err)
+			return nil, err
 		}
 		rows.Close()
 	}
-	if len(hostChunks) > 1 && len(snap.Comments) > 1 {
-		sort.Slice(snap.Comments, func(i, j int) bool {
-			if !snap.Comments[i].CreatedAt.Equal(snap.Comments[j].CreatedAt) {
-				return snap.Comments[i].CreatedAt.After(snap.Comments[j].CreatedAt)
+	if len(hostChunks) > 1 && len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool {
+			if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+				return out[i].CreatedAt.After(out[j].CreatedAt)
 			}
-			return snap.Comments[i].ID < snap.Comments[j].ID
+			return out[i].ID < out[j].ID
 		})
 	}
+	return out, nil
+}
 
+func (s *Store) loadRetentionContactDowntimesTx(ctx context.Context, tx pgx.Tx) ([]domain.ContactDowntime, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT id, contact_name, author, comment, start_time, end_time, active, cancelled, created_at
 		FROM contact_downtimes
@@ -670,37 +731,37 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 		ORDER BY start_time DESC, id ASC
 	`)
 	if err != nil {
-		return snap, mapPGError(err)
+		return nil, err
 	}
+	defer rows.Close()
+	var out []domain.ContactDowntime
 	for rows.Next() {
 		var cd domain.ContactDowntime
 		if scanErr := rows.Scan(&cd.ID, &cd.ContactName, &cd.Author, &cd.Comment, &cd.StartTime, &cd.EndTime, &cd.Active, &cd.Cancelled, &cd.CreatedAt); scanErr != nil {
-			rows.Close()
-			return snap, scanErr
+			return nil, scanErr
 		}
 		cd.Comment = s.crypto.DecryptOrPlaceholder(cd.Comment, "contact_downtimes|"+cd.ID+"|comment")
-		snap.ContactDowntimes = append(snap.ContactDowntimes, cd)
+		out = append(out, cd)
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return snap, mapPGError(err)
-	}
-	rows.Close()
+	return out, rows.Err()
+}
 
+func (s *Store) loadRetentionOverridesTx(ctx context.Context, tx pgx.Tx, hostChunks [][]string) ([]domain.RuntimeOverride, error) {
+	var (
+		out []domain.RuntimeOverride
+		err error
+	)
 	for _, chunk := range hostChunks {
 		sql, args := overrideSelectSQL+" WHERE NOT removed AND host_name <> ''", []any(nil)
 		if len(chunk) > 0 {
 			sql, args = sql+" AND host_name = ANY($1)", []any{chunk}
 		}
-		if snap.Overrides, err = queryOverrides(ctx, tx, snap.Overrides, sql, args...); err != nil {
-			return snap, err
+		if out, err = queryOverrides(ctx, tx, out, sql, args...); err != nil {
+			return nil, err
 		}
 	}
 	// The overrides of contacts and of the whole installation belong to every Scheduler.
-	if snap.Overrides, err = queryOverrides(ctx, tx, snap.Overrides, overrideSelectSQL+" WHERE NOT removed AND host_name = ''"); err != nil {
-		return snap, err
-	}
-	return snap, nil
+	return queryOverrides(ctx, tx, out, overrideSelectSQL+" WHERE NOT removed AND host_name = ''")
 }
 
 const overrideSelectSQL = `
@@ -716,7 +777,7 @@ func queryOverrides(ctx context.Context, q rowQuerier, out []domain.RuntimeOverr
 	for rows.Next() {
 		var o domain.RuntimeOverride
 		if err := rows.Scan(&o.Scope, &o.HostName, &o.ServiceDesc, &o.ContactName, &o.Attribute, &o.Value, &o.Author, &o.Removed, &o.UpdatedAt); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		out = append(out, o)
 	}
@@ -817,12 +878,12 @@ func (s *Store) ListContactDowntimes(ctx context.Context, contactName string, ac
 	for rows.Next() {
 		var d domain.ContactDowntime
 		if err := rows.Scan(&d.ID, &d.ContactName, &d.Author, &d.Comment, &d.StartTime, &d.EndTime, &d.Active, &d.Cancelled, &d.CreatedAt); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		d.Comment = s.crypto.DecryptOrPlaceholder(d.Comment, "contact_downtimes|"+d.ID+"|comment")
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	return out, mapPGError(rows.Err())
 }
 
 func (s *Store) SaveConfigRevision(ctx context.Context, rev domain.ConfigRevision) (*domain.ConfigRevision, error) {
@@ -911,7 +972,7 @@ func (s *Store) ListConfigRevisions(ctx context.Context, path string, limit int)
 		`, limit)
 	}
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	defer rows.Close()
 
@@ -919,7 +980,7 @@ func (s *Store) ListConfigRevisions(ctx context.Context, path string, limit int)
 	for rows.Next() {
 		var rev domain.ConfigRevision
 		if err := rows.Scan(&rev.ID, &rev.Path, &rev.Content, &rev.PreviousContent, &rev.Author, &rev.Message, &rev.SHA256, &rev.CreatedAt); err != nil {
-			return nil, err
+			return nil, mapPGError(err)
 		}
 		idStr := strconv.FormatInt(rev.ID, 10)
 		if dec, err := s.crypto.DecryptWithAADOrLegacy(rev.Content, "config_revisions|"+idStr+"|content"); err != nil {
@@ -934,7 +995,7 @@ func (s *Store) ListConfigRevisions(ctx context.Context, path string, limit int)
 		}
 		out = append(out, rev)
 	}
-	return out, rows.Err()
+	return out, mapPGError(rows.Err())
 }
 
 func (s *Store) GetConfigRevision(ctx context.Context, id int64) (*domain.ConfigRevision, error) {
@@ -948,7 +1009,7 @@ func (s *Store) GetConfigRevision(ctx context.Context, id int64) (*domain.Config
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	idStr := strconv.FormatInt(rev.ID, 10)
 	if dec, err := s.crypto.DecryptWithAADOrLegacy(rev.Content, "config_revisions|"+idStr+"|content"); err != nil {

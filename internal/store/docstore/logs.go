@@ -113,7 +113,7 @@ func (l logTable[T]) groups(f store.HistoryFilter) []string {
 	case f.AllowedHosts == nil && f.AllowedServices == nil:
 		return []string{""}
 	}
-	hosts := hostSet(f.AllowedHosts)
+	hosts := store.HostSet(f.AllowedHosts)
 	for _, k := range f.AllowedServices {
 		hosts[k.HostName] = true
 	}
