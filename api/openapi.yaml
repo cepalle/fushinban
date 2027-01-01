@@ -601,8 +601,14 @@ paths:
             type: string
         - name: sort
           in: query
+          description: >-
+            Order of the list: `impact` (highest effective business impact first), `state` (worst
+            state first) or `name` (A to Z). Any other value means `name`. A cursor is only valid
+            for the order it was made with.
           schema:
             type: string
+            enum: [name, state, impact]
+            default: name
         - name: include_long_output
           in: query
           description: Include full long_output field in list responses (omitted by default on list endpoints; always returned on detail endpoints or when include_long_output=true)
@@ -716,8 +722,14 @@ paths:
             type: string
         - name: sort
           in: query
+          description: >-
+            Order of the list: `impact` (highest effective business impact first), `state` (worst
+            state first) or `name` (A to Z). Any other value means `name`. A cursor is only valid
+            for the order it was made with.
           schema:
             type: string
+            enum: [name, state, impact]
+            default: name
         - name: include_long_output
           in: query
           description: Include full long_output field in list responses (omitted by default on list endpoints; always returned on detail endpoints or when include_long_output=true)

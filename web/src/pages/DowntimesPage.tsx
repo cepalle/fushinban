@@ -10,6 +10,7 @@ import type { AuthUser } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { DowntimeStatusBadge } from '../components/StateBadge';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { Timestamp } from '../components/Timestamp';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
@@ -187,7 +188,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       <td className="px-4 py-2.5">{dt.author}</td>
                       <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
                         {formatNagiosDate(dt.start_time, dateFormat)} →{' '}
-                        {formatNagiosDate(dt.end_time, dateFormat)}
+                        <Timestamp value={dt.end_time} />
                       </td>
                       <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
                         {dt.comment || '—'}
@@ -256,7 +257,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       </td>
                       <td className="px-4 py-2.5">{c.author}</td>
                       <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
-                        {formatNagiosDate(c.created_at, dateFormat)}
+                        <Timestamp value={c.created_at} />
                       </td>
                       <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">{c.content}</td>
                       {canOperate && (
@@ -321,7 +322,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       </td>
                       <td className="px-4 py-2.5">{ack.author}</td>
                       <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
-                        {formatNagiosDate(ack.created_at, dateFormat)}
+                        <Timestamp value={ack.created_at} />
                       </td>
                       <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
                         {ack.comment || '—'}

@@ -5,9 +5,9 @@ import { useEffect, useMemo, useRef } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, History, RotateCcw } from 'lucide-react';
 import type { ConfigRevision } from '../../api/types';
 import { useVirtualList } from '../../hooks/useVirtualList';
-import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
 import { computeLineDiff, diffLinePresentation, type DiffLine } from '../../utils/lineDiff';
 import { QueryStateGuard } from '../QueryStateGuard';
+import { Timestamp } from '../Timestamp';
 
 const VirtualizedDiffViewer: React.FC<{ lines: readonly DiffLine[] }> = ({ lines }) => {
   const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
@@ -97,7 +97,6 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
   onRequestRollback,
   onRetry,
 }) => {
-  const [dateFormat] = useDateFormat();
 
   const activeDiffLines = useMemo(() => {
     if (expandedDiffId === null) return [];
@@ -203,7 +202,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
                           by {rev.author} · {rev.sha256.slice(0, 8)} ·{' '}
-                          {formatNagiosDate(rev.created_at, dateFormat)}
+                          <Timestamp value={rev.created_at} />
                         </span>
                         <button
                           type="button"

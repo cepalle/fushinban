@@ -333,6 +333,46 @@ describe('Hosts', () => {
   });
 });
 
+describe('Sorting and ages of a list', () => {
+  it('sorts on the server by the chosen column and keeps the order in the address', async () => {
+    const list = vi
+      .spyOn(api, 'hostsPage')
+      .mockResolvedValue({ items: [host('alpha', 1)], total: 1, limit: 100 });
+    renderAt(
+      <>
+        <HostsPage user={admin} />
+        <Where />
+      </>,
+      '/hosts',
+    );
+
+    const impact = await screen.findByRole('columnheader', { name: 'BI' });
+    expect(impact).toHaveAttribute('aria-sort', 'descending');
+    const name = screen.getByRole('columnheader', { name: 'Host' });
+    expect(name).not.toHaveAttribute('aria-sort');
+
+    fireEvent.click(within(name).getByRole('button'));
+    await waitFor(() => expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ sort: 'name' })));
+    expect(await screen.findByRole('columnheader', { name: 'Host' })).toHaveAttribute(
+      'aria-sort',
+      'ascending',
+    );
+    expect(screen.getByTestId('where')).toHaveTextContent('/hosts?sort=name');
+  });
+
+  it('tells how long a host has been in its state and when it was last checked', async () => {
+    const minutesAgo = (n: number) => new Date(Date.now() - n * 60_000 - 5_000).toISOString();
+    vi.spyOn(api, 'hostsPage').mockResolvedValue({
+      items: [{ ...host('alpha', 1), last_state_change: minutesAgo(135), last_check: minutesAgo(3) }],
+      total: 1,
+      limit: 100,
+    });
+    renderAt(<HostsPage user={admin} />, '/hosts');
+    expect(await screen.findByText('for 2h 15m')).toBeInTheDocument();
+    expect(screen.getByText('3m ago')).toBeInTheDocument();
+  });
+});
+
 describe('CommandModal', () => {
   it('tells who already acknowledged the problem, and stays silent by default', () => {
     renderAt(

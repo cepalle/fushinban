@@ -10,7 +10,7 @@ import { useFallbackRefetchInterval, useStreamEvents } from '../api/sse';
 import { BusinessImpactBar, StateBadge } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { WallModeButton } from '../components/WallModeButton';
-import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
+import { Timestamp } from '../components/Timestamp';
 import { objectPath } from '../utils/objectLink';
 
 function readStringField(data: unknown, key: string): string | undefined {
@@ -24,7 +24,6 @@ function readStringField(data: unknown, key: string): string | undefined {
  * this panel instead of TacticalOverviewPage or the root AppShell.
  */
 const LiveBrokStreamPanel: React.FC = () => {
-  const [dateFormat] = useDateFormat();
   const events = useStreamEvents();
 
   return (
@@ -55,7 +54,7 @@ const LiveBrokStreamPanel: React.FC = () => {
                     {ev.type}
                   </span>
                   <span className="font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
-                    {formatNagiosDate(ev.timestamp, dateFormat)}
+                    <Timestamp value={ev.timestamp} />
                   </span>
                 </div>
                 <div className="mt-0.5 truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">

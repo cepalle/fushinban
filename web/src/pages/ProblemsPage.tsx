@@ -23,6 +23,7 @@ import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { WallModeButton } from '../components/WallModeButton';
+import { StateAge } from '../components/Timestamp';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useFilterValues } from '../hooks/useFilterValues';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
@@ -288,6 +289,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                               </button>
                               <StateBadge state={p.state} />
                               <StateTypePill stateType={p.state_type} />
+                              <StateAge since={p.problem_started_at} />
                               <ImpactTag isProblem />
                               <Link
                                 to={objectPath(p.host_name, p.service_desc)}

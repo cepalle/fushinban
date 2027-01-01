@@ -3855,7 +3855,8 @@ export interface operations {
                 unhandled?: boolean;
                 /** @description Free-text search filter across host name, alias, address, and output */
                 q?: string;
-                sort?: string;
+                /** @description Order of the list: `impact` (highest effective business impact first), `state` (worst state first) or `name` (A to Z). Any other value means `name`. A cursor is only valid for the order it was made with. */
+                sort?: "name" | "state" | "impact";
                 /** @description Include full long_output field in list responses (omitted by default on list endpoints; always returned on detail endpoints or when include_long_output=true) */
                 include_long_output?: boolean;
                 /** @description Maximum items per page (1..5000, default 1000) */
@@ -3929,7 +3930,8 @@ export interface operations {
                 unhandled?: boolean;
                 /** @description Free-text search filter across host, description, and output */
                 q?: string;
-                sort?: string;
+                /** @description Order of the list: `impact` (highest effective business impact first), `state` (worst state first) or `name` (A to Z). Any other value means `name`. A cursor is only valid for the order it was made with. */
+                sort?: "name" | "state" | "impact";
                 /** @description Include full long_output field in list responses (omitted by default on list endpoints; always returned on detail endpoints or when include_long_output=true) */
                 include_long_output?: boolean;
                 /** @description Maximum items per page (1..5000, default 1000) */

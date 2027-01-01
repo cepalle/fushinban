@@ -20,6 +20,7 @@ import { ObjectCommandBar } from '../components/detail/ObjectCommandBar';
 import { LongOutputPanel } from '../components/detail/LongOutputPanel';
 import { PerfdataPanel, type PerfdataRange } from '../components/detail/PerfdataPanel';
 import { StateHistoryCard } from '../components/detail/StateHistoryCard';
+import { StateAge, Timestamp } from '../components/Timestamp';
 import { graphNodePath, listReturnPath } from '../utils/objectLink';
 
 export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
@@ -108,6 +109,7 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       <h1 className="font-mono text-2xl font-bold">{h.name}</h1>
                       <StateBadge state={hostStateName(h.state)} />
                       <StateTypePill stateType={h.state_type} />
+                      <StateAge since={h.last_state_change} />
                       <ImpactTag isProblem={h.is_problem} isImpact={h.is_impact} />
                       <BusinessImpactBar
                         value={h.effective_business_impact}
@@ -116,6 +118,12 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     </div>
                     <div className="font-mono text-xs text-slate-600 dark:text-slate-400">
                       {h.alias} · {h.address} · realm={h.realm} · attempt {h.attempt}/{h.max_attempts}
+                      {h.last_check && (
+                        <>
+                          {' · last check '}
+                          <Timestamp value={h.last_check} />
+                        </>
+                      )}
                     </div>
                     <div className="rounded-lg bg-slate-100 dark:bg-slate-950 px-3 py-2 font-mono text-xs text-slate-800 dark:text-slate-200">
                       {h.output}
