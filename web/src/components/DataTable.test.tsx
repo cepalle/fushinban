@@ -71,4 +71,23 @@ describe('DataTable', () => {
     expect(screen.getByText('web-02').closest('tr')).toHaveAttribute('data-index', '1');
     expect(document.querySelectorAll('tr[aria-hidden]')).toHaveLength(1);
   });
+
+  it('keeps column DOM nodes mounted when translated labels change', () => {
+    const { rerender } = render(
+      <DataTable items={rows} columns={columns} rowKey={(r) => r.name} />,
+    );
+    const firstHeader = screen.getByRole('columnheader', { name: 'Host' });
+    const firstStateCell = screen.getByRole('cell', { name: 'DOWN' });
+
+    const translatedColumns: readonly (TableColumn<Row> | false)[] = [
+      false,
+      { label: 'Hôte', sort: 'name', card: 'title', cell: (r) => r.name },
+      { label: 'État', cell: (r) => r.state },
+    ];
+    rerender(<DataTable items={rows} columns={translatedColumns} rowKey={(r) => r.name} />);
+
+    expect(screen.getByRole('columnheader', { name: 'Hôte' })).toBe(firstHeader);
+    expect(screen.getByRole('cell', { name: 'DOWN' })).toBe(firstStateCell);
+    expect(firstStateCell).toHaveAttribute('data-label', 'État');
+  });
 });

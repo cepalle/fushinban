@@ -6,6 +6,8 @@ import type { ListSort } from '../utils/listSort';
 import { SortableHeader } from './SortableHeader';
 
 export interface TableColumn<T> {
+  /** Stable React key when columns reorder dynamically; defaults to column slot index. */
+  readonly id?: string;
   /** Header of the column, and name of the value on a card. */
   readonly label: string;
   /** What the header shows when the label alone does not do: an abbreviation, a checkbox. */
@@ -64,7 +66,12 @@ export function DataTable<T>({
   cellPadding = 'px-4 py-2.5',
   rowClassName = '',
 }: Props<T>) {
-  const columns = allColumns.filter((column) => column !== false);
+  const columns: Array<{ readonly key: string; readonly column: TableColumn<T> }> = [];
+  allColumns.forEach((column, idx) => {
+    if (column !== false) {
+      columns.push({ key: column.id ?? String(idx), column });
+    }
+  });
   const cellClass = ({ padding, align }: TableColumn<T>, rest = '') =>
     `${padding ?? cellPadding} ${align === 'right' ? 'text-right' : ''} ${rest}`;
 
@@ -79,9 +86,9 @@ export function DataTable<T>({
         data-index={rows && index}
         className={`border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40 ${extra}`}
       >
-        {columns.map((column) => (
+        {columns.map(({ key, column }) => (
           <td
-            key={column.label}
+            key={key}
             data-card={column.card}
             data-label={column.card ? undefined : column.label}
             className={cellClass(column, column.className)}
@@ -95,10 +102,10 @@ export function DataTable<T>({
 
   return (
     <table className={`card-table w-full text-left ${className}`}>
-      {columns.some((c) => c.width) && (
+      {columns.some(({ column }) => column.width) && (
         <colgroup>
-          {columns.map((c) => (
-            <col key={c.label} className={c.width} />
+          {columns.map(({ key, column }) => (
+            <col key={key} className={column.width} />
           ))}
         </colgroup>
       )}
@@ -108,10 +115,10 @@ export function DataTable<T>({
         }`}
       >
         <tr>
-          {columns.map((column) =>
+          {columns.map(({ key, column }) =>
             column.sort && sorting ? (
               <SortableHeader
-                key={column.label}
+                key={key}
                 column={column.sort}
                 className={cellClass(column)}
                 {...sorting}
@@ -119,7 +126,7 @@ export function DataTable<T>({
                 {column.header ?? column.label}
               </SortableHeader>
             ) : (
-              <th key={column.label} className={cellClass(column)}>
+              <th key={key} className={cellClass(column)}>
                 {column.header ?? column.label}
               </th>
             ),
