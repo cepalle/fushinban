@@ -250,7 +250,7 @@ func TestNSCA_MultiPacketPerPacketIVDerivation_AndStaticIVReuseRejected(t *testi
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
-	for srv.Stats().BadCRC < 1 && time.Now().Before(deadline) {
+	for (srv.Stats().BadCRC < 1 || srv.Stats().Accepted < 6) && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	select {
