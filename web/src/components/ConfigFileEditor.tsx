@@ -114,7 +114,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     >
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
         <div className="flex items-center gap-2.5">
-          <FileCode2 className="h-4 w-4 text-sky-500" aria-hidden="true" />
+          <FileCode2 className="h-4 w-4 shrink-0 text-sky-500" aria-hidden="true" />
           <div>
             <h2 className="text-base font-semibold">{t('Config File Editor & Revisions')}</h2>
             <p className="text-xs text-slate-600 dark:text-slate-400">
