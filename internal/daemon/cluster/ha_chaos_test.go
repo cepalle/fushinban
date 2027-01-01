@@ -898,12 +898,12 @@ func TestHAChaos_DualActiveActiveBrokersNoDuplicateRowsAndSharedSSE(t *testing.T
 		remainingCol  *sseCollector
 		stopElected   func()
 	)
-	switch electedName {
-	case "broker-1":
+	switch {
+	case strings.HasPrefix(electedName, "broker-1:"):
 		remainingName = "broker-2"
 		remainingCol = col2
 		stopElected = stop1
-	case "broker-2":
+	case strings.HasPrefix(electedName, "broker-2:"):
 		remainingName = "broker-1"
 		remainingCol = col1
 		stopElected = stop2
@@ -929,7 +929,7 @@ func TestHAChaos_DualActiveActiveBrokersNoDuplicateRowsAndSharedSSE(t *testing.T
 		l, lerr := st.GetLease(ctx, ingestLeaseKey)
 		svc, serr := st.GetService(ctx, hostName, serviceDesc)
 		cur, cerr := st.GetBrokCursor(ctx, schedName)
-		if lerr == nil && l.Holder == remainingName &&
+		if lerr == nil && strings.HasPrefix(l.Holder, remainingName+":") &&
 			serr == nil && svc.State == domain.ServiceOK && svc.Output == "OK - recovered after broker failover" &&
 			cerr == nil && cur.LastSeq >= int64(phase2SchedSeq) {
 			break
@@ -944,7 +944,7 @@ func TestHAChaos_DualActiveActiveBrokersNoDuplicateRowsAndSharedSSE(t *testing.T
 	if err != nil {
 		t.Fatalf("GetLease after failover: %v", err)
 	}
-	if leasePhase2.Holder != remainingName {
+	if !strings.HasPrefix(leasePhase2.Holder, remainingName+":") {
 		t.Fatalf("expected remaining broker %q to hold ingest lease after failover, got %q", remainingName, leasePhase2.Holder)
 	}
 	if leasePhase2.Epoch <= leaseEpochBefore {
