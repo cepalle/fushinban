@@ -478,17 +478,21 @@ func (s *Server) validateDraftBundle(ctx context.Context, cf ConfigFileBroker, d
 	}
 
 	// Parse & compile the full virtual config bundle.
+	var (
+		afterCfg *config.CompiledConfig
+		val      config.ValidationResult
+	)
 	rawAfter, parseErr := config.ParseFiles(nextFiles)
 	if parseErr != nil {
-		return config.ValidationResult{
-			Valid:  false,
-			Errors: []domain.ValidationIssue{{Severity: "error", Message: parseErr.Error()}},
-		}, diffs, nil
-	}
-	afterCfg, val, compErr := config.Compile(rawAfter)
-	if compErr != nil {
 		val.Valid = false
-		val.Errors = append(val.Errors, domain.ValidationIssue{Severity: "error", Message: compErr.Error()})
+		val.Errors = []domain.ValidationIssue{{Severity: "error", Message: parseErr.Error()}}
+	} else {
+		var compErr error
+		afterCfg, val, compErr = config.Compile(rawAfter)
+		if compErr != nil {
+			val.Valid = false
+			val.Errors = append(val.Errors, domain.ValidationIssue{Severity: "error", Message: compErr.Error()})
+		}
 	}
 
 	// Enforce semantic delegation across the full before/after compiled configs if delegated.

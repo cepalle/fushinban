@@ -220,7 +220,8 @@ func SyncSource(
 	if len(currentFiles) > 0 {
 		if raw, pErr := config.ParseFiles(currentFiles); pErr == nil {
 			for _, blk := range raw.Blocks {
-				if blk.Type == "host" {
+				switch blk.Type {
+				case "host":
 					hn := strings.TrimSpace(blk.Directives["host_name"].Value)
 					addr := strings.TrimSpace(blk.Directives["address"].Value)
 					ext := strings.TrimSpace(blk.Directives["_external_id"].Value)
@@ -236,7 +237,7 @@ func SyncSource(
 					if addr != "" {
 						existingByAddr[strings.ToLower(addr)] = blk
 					}
-				} else if blk.Type == "contact" {
+				case "contact":
 					cn := strings.TrimSpace(blk.Directives["contact_name"].Value)
 					if cn != "" {
 						existingContacts[strings.ToLower(cn)] = blk

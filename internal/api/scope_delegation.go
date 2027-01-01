@@ -95,7 +95,8 @@ func (s *Server) checkDelegatedWrite(w http.ResponseWriter, r *http.Request, rel
 			objType := strings.ToLower(strings.TrimSpace(blk.Type))
 			hName := strings.TrimSpace(blk.Directives["host_name"].Value)
 			hasSelf := containsCSVToken(blk.Directives["contacts"].Value, contact)
-			if objType == "host" {
+			switch objType {
+			case "host":
 				if hName == "" {
 					writeProblemReq(w, r, http.StatusForbidden, "delegation_scope_violation", "delegated host must specify host_name")
 					return false
@@ -109,7 +110,7 @@ func (s *Server) checkDelegatedWrite(w http.ResponseWriter, r *http.Request, rel
 					writeProblemReq(w, r, http.StatusForbidden, "delegation_scope_violation", "cannot redefine a host outside your contact scope")
 					return false
 				}
-			} else if objType == "service" {
+			case "service":
 				if !scope.AllowsHost(hName) && s.hostExistsOutsideScope(r.Context(), hName, scope) {
 					writeProblemReq(w, r, http.StatusForbidden, "delegation_scope_violation", "cannot add or edit a service on a host outside your contact scope")
 					return false

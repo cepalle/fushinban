@@ -199,6 +199,8 @@ func (d *Daemon) EvaluateSLAOnce(ctx context.Context, now time.Time, submit SLAP
 		exitCode := 0
 		prefix := "SLA OK"
 		switch comp.Status {
+		case sla.ComplianceMet:
+			// Keep default OK exitCode/prefix.
 		case sla.ComplianceWarning:
 			exitCode = 1
 			prefix = "SLA WARNING"

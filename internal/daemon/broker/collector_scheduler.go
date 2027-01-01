@@ -66,7 +66,10 @@ func (d *Daemon) RunDueCollectorsOnce(ctx context.Context, now time.Time, reg *c
 		Sources []domain.CollectorSource `json:"collector_sources"`
 		Rules   []domain.DiscoveryRule   `json:"discovery_rules"`
 	}
-	if err := json.Unmarshal(rawBytes, &parsed); err != nil || len(parsed.Sources) == 0 {
+	if err := json.Unmarshal(rawBytes, &parsed); err != nil {
+		return fmt.Errorf("decode collector sources: %w", err)
+	}
+	if len(parsed.Sources) == 0 {
 		return nil
 	}
 	if reg == nil {

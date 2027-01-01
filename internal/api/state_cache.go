@@ -32,12 +32,6 @@ type stateSnapshotCache struct {
 	cur *liveStateSnapshot
 }
 
-func (c *stateSnapshotCache) invalidate() {
-	c.mu.Lock()
-	c.cur = nil
-	c.mu.Unlock()
-}
-
 func (c *stateSnapshotCache) load(ctx context.Context, st store.StateStore, now time.Time) (*liveStateSnapshot, error) {
 	ttl := c.ttl
 	if ttl <= 0 {

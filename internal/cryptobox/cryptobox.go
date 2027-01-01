@@ -361,7 +361,7 @@ func (b *Box) DecryptJSONWithAAD(raw json.RawMessage, aad string) (json.RawMessa
 	}
 	var env encryptedJSONEnvelope
 	if json.Unmarshal(raw, &env) != nil || !IsEncrypted(env.Enc) {
-		return raw, nil
+		return raw, nil //nolint:nilerr // Plaintext JSON that is not an encrypted envelope passes through unchanged.
 	}
 	plain, err := b.DecryptWithAAD(env.Enc, aad)
 	if err != nil {
