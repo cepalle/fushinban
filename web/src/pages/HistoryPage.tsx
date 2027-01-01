@@ -148,9 +148,9 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     goToPage(nextStack, pageIndex + 1);
   };
 
-  const { scrollRef, virtualItems, paddingTop, paddingBottom } = useVirtualList({
+  const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
     count: rows.length,
-    estimateSize: 40,
+    estimateSize: 46,
     overscan: 8,
   });
 
@@ -278,7 +278,12 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         const e = rows[vItem.index];
                         if (!isStateHistoryEntry(e)) return null;
                         return (
-                          <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                          <tr
+                            key={e.id}
+                            ref={virtualizer.measureElement}
+                            data-index={vItem.index}
+                            className="border-b border-slate-200 dark:border-slate-800/70"
+                          >
                             <td className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
                               <Timestamp value={e.occurred_at} stacked />
                             </td>
@@ -333,7 +338,12 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         const e = rows[vItem.index];
                         if (!isNotificationLogEntry(e)) return null;
                         return (
-                          <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                          <tr
+                            key={e.id}
+                            ref={virtualizer.measureElement}
+                            data-index={vItem.index}
+                            className="border-b border-slate-200 dark:border-slate-800/70"
+                          >
                             <td className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
                               <Timestamp value={e.occurred_at} stacked />
                             </td>
@@ -385,7 +395,12 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         if (!isAuditEntry(e)) return null;
                         const detailsText = formatAuditDetails(e.details);
                         return (
-                          <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                          <tr
+                            key={e.id}
+                            ref={virtualizer.measureElement}
+                            data-index={vItem.index}
+                            className="border-b border-slate-200 dark:border-slate-800/70"
+                          >
                             <td className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
                               <Timestamp value={e.occurred_at} stacked />
                             </td>
