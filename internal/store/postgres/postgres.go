@@ -316,18 +316,6 @@ func (s *Store) encryptText(v string) (string, error) {
 	return s.crypto.Encrypt(v)
 }
 
-func (s *Store) decryptText(v string) (string, error) {
-	return s.crypto.Decrypt(v)
-}
-
-func (s *Store) encryptJSON(raw json.RawMessage) (json.RawMessage, error) {
-	return s.crypto.EncryptJSON(raw)
-}
-
-func (s *Store) decryptJSON(raw json.RawMessage) (json.RawMessage, error) {
-	return s.crypto.DecryptJSON(raw)
-}
-
 // EncryptionEnabled reports whether at-rest AES-256-GCM encryption is active.
 func (s *Store) EncryptionEnabled() bool {
 	return s != nil && s.crypto.Enabled()

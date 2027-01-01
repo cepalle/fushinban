@@ -695,7 +695,8 @@ func (d *Daemon) reloadWithoutReconcile(ctx context.Context) (rpc.ReloadResponse
 	defer d.mutateMu.Unlock()
 
 	var (
-		renewCtx    context.Context
+		hasRenewer  bool
+		renewCtx    = ctx
 		renewCancel context.CancelFunc
 		stopRenewer = func() {}
 	)
@@ -703,6 +704,7 @@ func (d *Daemon) reloadWithoutReconcile(ctx context.Context) (rpc.ReloadResponse
 		renewBase, cancelBase := d.detachReconcileContext(ctx)
 		renewCancel = cancelBase
 		renewCtx, stopRenewer = d.startLeaseRenewer(renewBase, d.leaderEpoch.Load())
+		hasRenewer = true
 		defer func() {
 			stopRenewer()
 			renewCancel()
@@ -727,7 +729,7 @@ func (d *Daemon) reloadWithoutReconcile(ctx context.Context) (rpc.ReloadResponse
 	if listErr != nil {
 		return rpc.ReloadResponse{OK: false, Message: listErr.Error()}, listErr
 	}
-	if renewCtx != nil && (renewCtx.Err() != nil || !d.Active()) {
+	if hasRenewer && (renewCtx.Err() != nil || !d.Active()) {
 		if !d.Active() {
 			return rpc.ReloadResponse{OK: false, Message: errNotActiveLeader.Error()}, errNotActiveLeader
 		}
@@ -739,7 +741,7 @@ func (d *Daemon) reloadWithoutReconcile(ctx context.Context) (rpc.ReloadResponse
 	if needCanonicalSync {
 		syncCtx := renewCtx
 		var syncCancel context.CancelFunc
-		if syncCtx == nil {
+		if !hasRenewer {
 			syncCtx, syncCancel = d.detachReconcileContext(ctx)
 			defer syncCancel()
 		}
@@ -752,7 +754,7 @@ func (d *Daemon) reloadWithoutReconcile(ctx context.Context) (rpc.ReloadResponse
 			}, syncErr
 		}
 	}
-	if renewCtx != nil && (renewCtx.Err() != nil || !d.Active()) {
+	if hasRenewer && (renewCtx.Err() != nil || !d.Active()) {
 		if !d.Active() {
 			return rpc.ReloadResponse{OK: false, Message: errNotActiveLeader.Error()}, errNotActiveLeader
 		}

@@ -327,7 +327,9 @@ func parseSNMPv2FirstString(pkt []byte) (string, bool) {
 
 func xmlEscapeText(s string) string {
 	var buf bytes.Buffer
-	_ = xml.EscapeText(&buf, []byte(s))
+	if err := xml.EscapeText(&buf, []byte(s)); err != nil {
+		return ""
+	}
 	return buf.String()
 }
 

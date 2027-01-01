@@ -443,7 +443,7 @@ func (s *batchCountingCanonicalStore) ApplyCanonicalConfigBatchFenced(ctx contex
 		}
 	}
 	for _, del := range deletes {
-		if err := s.haMemoryStore.DeleteCanonicalConfigFileFenced(ctx, del, "", leaseKey, leaseEpoch); err != nil {
+		if err := s.DeleteCanonicalConfigFileFenced(ctx, del, "", leaseKey, leaseEpoch); err != nil {
 			return err
 		}
 	}

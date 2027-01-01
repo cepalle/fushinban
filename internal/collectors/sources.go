@@ -389,7 +389,7 @@ func (c *ldapInventoryCollector) Collect(ctx context.Context, src domain.Collect
 	if err != nil {
 		return nil, fmt.Errorf("ldap connect %s: %w", hostPort, err)
 	}
-	var conn net.Conn = rawConn
+	conn := rawConn
 	if useTLS {
 		tlsConn := tls.Client(rawConn, &tls.Config{
 			ServerName:         host,

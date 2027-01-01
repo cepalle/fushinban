@@ -26,6 +26,12 @@ func setServiceContext(ctx context.Context) {
 	winSvcMu.Unlock()
 }
 
+func clearServiceContext() {
+	winSvcMu.Lock()
+	winSvcCtx = nil
+	winSvcMu.Unlock()
+}
+
 func serviceStopContext() (context.Context, context.CancelFunc) {
 	winSvcMu.RLock()
 	parent := winSvcCtx
@@ -42,7 +48,7 @@ func serviceStopContext() (context.Context, context.CancelFunc) {
 func runAsWindowsServiceIfNeeded(args []string, stdout, stderr io.Writer) (bool, error) {
 	inService, err := svc.IsWindowsService()
 	if err != nil || !inService {
-		return false, nil
+		return false, nil //nolint:nilerr // if SCM probing fails, fall back to interactive CLI execution
 	}
 	handler := &windowsServiceHandler{
 		runFn: func() error {
@@ -68,7 +74,7 @@ func (h *windowsServiceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, 
 	setServiceContext(ctx)
 	defer func() {
 		cancel()
-		setServiceContext(nil)
+		clearServiceContext()
 	}()
 
 	done := make(chan error, 1)

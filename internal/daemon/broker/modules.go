@@ -441,9 +441,6 @@ func (d *Daemon) dispatchModules(broks []domain.Brok) {
 }
 
 func (d *Daemon) materializeBroksForModules(ctx context.Context, broks []domain.Brok) []domain.Brok {
-	if ctx == nil {
-		ctx = d.modCtx
-	}
 	needs := false
 	for i := range broks {
 		if broks[i].LongOutputMode != "" || broks[i].Type == domain.BrokInitialSync {

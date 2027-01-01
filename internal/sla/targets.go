@@ -39,15 +39,7 @@ func (t ConfiguredTarget) Object() Object {
 
 // Target converts this ConfiguredTarget into a compliance evaluation Target.
 func (t ConfiguredTarget) Target() Target {
-	return Target{
-		ObjectType:    t.ObjectType,
-		HostName:      t.HostName,
-		ServiceDesc:   t.ServiceDesc,
-		TargetPct:     t.TargetPct,
-		WarningMargin: t.WarningMargin,
-		Window:        t.Window,
-		Period:        t.Period,
-	}
+	return Target(t)
 }
 
 // CompareConfiguredTargets defines a deterministic total ordering over ConfiguredTarget

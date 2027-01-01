@@ -522,6 +522,7 @@ func (p *OIDCProvider) stateCookieConfig(r *http.Request) (name, path string, se
 func (p *OIDCProvider) clearOIDCStateCookie(w http.ResponseWriter, r *http.Request) {
 	_, _, clearSecure, clearSameSite := p.stateCookieConfig(r)
 	if clearSecure && p.requestIsHTTPS(r) {
+		// #nosec G124 -- Secure is true and SameSite is always Lax or None (set by stateCookieConfig)
 		http.SetCookie(w, &http.Cookie{
 			Name:     HostOIDCStateCookieName,
 			Value:    "",

@@ -86,7 +86,7 @@ func (d *Daemon) LivestatusCommandExecutor() livestatus.CommandExecutor {
 			if target == "" {
 				target = "program"
 			}
-			details, _ := json.Marshal(map[string]any{
+			details, marshalErr := json.Marshal(map[string]any{
 				"source":       "livestatus",
 				"role":         normRole,
 				"kind":         cmd.Kind,
@@ -95,6 +95,10 @@ func (d *Daemon) LivestatusCommandExecutor() livestatus.CommandExecutor {
 				"service_desc": cmd.ServiceDesc,
 				"command":      cmd.LogLine(),
 			})
+			if marshalErr != nil {
+				d.logger.Warn("failed to marshal livestatus audit details", "kind", cmd.Kind, "target", target, "err", marshalErr)
+				details = nil
+			}
 			if auditErr := d.store.AppendAudit(ctx, "livestatus:"+normRole, "LIVESTATUS_"+strings.ToUpper(string(cmd.Kind)), target, details); auditErr != nil && ctx.Err() == nil {
 				d.logger.Warn("audit log append failed for livestatus command", "kind", cmd.Kind, "target", target, "err", auditErr)
 			}

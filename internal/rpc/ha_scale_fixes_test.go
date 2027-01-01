@@ -98,7 +98,7 @@ func TestWriteJSONForRequest_MidStreamErrorAbortsInsteadOfTruncatedGzip(t *testi
 				defer func() { panicked = recover() }()
 				WriteJSONForRequest(fw, req, http.StatusOK, payload)
 			}()
-			if panicked != http.ErrAbortHandler {
+			if err, ok := panicked.(error); !ok || !errors.Is(err, http.ErrAbortHandler) {
 				t.Fatalf("expected panic(http.ErrAbortHandler) on mid-stream write error, got %v", panicked)
 			}
 			if acceptEnc != "" {

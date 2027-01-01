@@ -596,14 +596,6 @@ func (e *Evaluator) IsActive(periodName string, t time.Time) bool {
 	return res
 }
 
-func (e *Evaluator) isActive(periodName string, t time.Time, visited []string, memo *map[string]bool, hitCycle *bool) bool {
-	cp, ok := e.compiled[periodName]
-	if !ok {
-		return true
-	}
-	return e.isActiveCompiled(cp, t, visited, memo, hitCycle)
-}
-
 func (e *Evaluator) isActiveCompiled(cp *compiledPeriod, t time.Time, visited []string, memo *map[string]bool, hitCycle *bool) bool {
 	if cp.alwaysActive {
 		return true
@@ -694,26 +686,6 @@ func dayRangesForCompiled(cp *compiledPeriod, t time.Time) []domain.TimeRange {
 		}
 	}
 	return cp.weekdays[t.Weekday()]
-}
-
-func dayRangesFor(tp domain.TimePeriod, t time.Time) []domain.TimeRange {
-	if len(tp.Exceptions) > 0 {
-		for _, kind := range exceptionSpecificity {
-			var matched []domain.TimeRange
-			found := false
-			for _, exc := range tp.Exceptions {
-				if exc.Kind != kind || !matchesException(exc, t) {
-					continue
-				}
-				found = true
-				matched = append(matched, exc.Ranges...)
-			}
-			if found {
-				return matched
-			}
-		}
-	}
-	return tp.Weekdays[t.Weekday()]
 }
 
 // NextValidTime returns the earliest minute >= after where periodName is active,

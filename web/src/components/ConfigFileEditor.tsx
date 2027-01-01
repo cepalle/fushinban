@@ -61,11 +61,22 @@ const LineNumberGutter = memo(function LineNumberGutter({
 });
 
 const VirtualizedDiffViewer: React.FC<{ lines: readonly DiffLine[] }> = ({ lines }) => {
-  const { scrollRef, virtualItems, paddingTop, paddingBottom } = useVirtualList({
+  const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
     count: lines.length,
     estimateSize: 20,
     overscan: 16,
   });
+
+  const firstChangedIndex = useMemo(() => lines.findIndex((line) => line.kind !== 'same'), [lines]);
+  const didAutoScrollRef = useRef(false);
+
+  useEffect(() => {
+    if (didAutoScrollRef.current || firstChangedIndex <= 0) return;
+    const el = scrollRef.current;
+    if (!el || typeof el.scrollTo !== 'function') return;
+    didAutoScrollRef.current = true;
+    virtualizer.scrollToIndex(firstChangedIndex, { align: 'center' });
+  }, [firstChangedIndex, scrollRef, virtualizer]);
 
   if (lines.length === 0) {
     return <div className="px-3 py-2 text-slate-500">No line changes detected.</div>;

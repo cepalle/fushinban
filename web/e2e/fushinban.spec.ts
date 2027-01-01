@@ -112,7 +112,9 @@ test.describe('RBAC Enforcement (Viewer Restrictions)', () => {
       // Config: viewer sees read-only notice and no Hot Reload / Save button.
       await page.getByRole('link', { name: 'Config & Validator' }).click();
       await expect(page.getByRole('button', { name: /Hot Reload Arbiter/i })).toHaveCount(0);
-      await expect(page.getByText(/Admin role required to save changes/i)).toBeVisible();
+      await expect(
+        page.getByText(/Admin or delegated config editor role required to save changes/i),
+      ).toBeVisible();
 
       await page.getByRole('button', { name: 'Sign out' }).click();
       await expect(page).toHaveURL(/\/login$/);
