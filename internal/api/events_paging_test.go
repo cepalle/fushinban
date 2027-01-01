@@ -125,7 +125,7 @@ func TestEventConsole_FindsProblemsBeyondAFullPage(t *testing.T) {
 	defer st.Close()
 	const noise = store.MaxProblemPage + 20
 	services := []domain.ServiceStatus{
-		{HostName: "app", Description: "last", State: domain.ServiceUnknown, IsProblem: true, Output: "needle password=TopSecretDB"},
+		{HostName: "app", Description: "last", State: domain.ServiceUnknown, IsProblem: true, Realm: "Pacific", Output: "needle password=TopSecretDB"},
 	}
 	for i := range noise {
 		services = append(services, domain.ServiceStatus{
@@ -155,6 +155,8 @@ func TestEventConsole_FindsProblemsBeyondAFullPage(t *testing.T) {
 		for query, want := range map[string]int{
 			"":                 noise + 1,
 			"q=needle":         1,
+			"q=pacific":        1,
+			"q=unknown":        1,
 			"q=TopSecretDB":    secret,
 			"state=unknown":    1,
 			"unhandled=true":   1,

@@ -56,6 +56,8 @@ func testRootProblemsPage(t *testing.T, st FullStore) {
 		{"the least important is found", store.ProblemFilter{Query: " LAST_one "}, 1, []string{"app/last_one"}},
 		{"wildcards are plain text", store.ProblemFilter{Query: "100%"}, 1, []string{"app/Login"}},
 		{"realm", store.ProblemFilter{Realm: "us"}, 1, []string{"gw-cut/"}},
+		{"query matches realm", store.ProblemFilter{Query: "asia"}, 1, []string{"app/last_one"}},
+		{"query matches state", store.ProblemFilter{Query: "unreachable"}, 1, []string{"gw-cut/"}},
 		{"realm and query", store.ProblemFilter{Realm: "ASIA", Query: "app"}, 1, []string{"app/last_one"}},
 		{"state of a host", store.ProblemFilter{State: "unreachable"}, 1, []string{"gw-cut/"}},
 		{"state of a service", store.ProblemFilter{State: " CRITICAL "}, 2, []string{"app/Login", "app/last_one"}},

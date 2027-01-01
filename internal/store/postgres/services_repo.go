@@ -1044,19 +1044,23 @@ func (s *Store) ListRootProblemsPage(ctx context.Context, f store.ProblemFilter)
 }
 
 // searchRedactedProblems reads every problem that contains the query, and keeps those in which it
-// can still be seen once the output is redacted.
+// can still be seen once the output is redacted. Impacts JSONB is decoded only for the returned page.
 func (s *Store) searchRedactedProblems(ctx context.Context, f store.ProblemFilter) ([]store.ProblemSummary, int, error) {
 	all := f
 	all.Limit, all.Offset = 0, 0
 	out, total, query := []store.ProblemSummary{}, 0, strings.ToLower(f.Query)
-	err := eachRootProblem(ctx, s.pool, all, func(p store.ProblemSummary) {
-		if !f.MatchesText(query, p.HostName, p.ServiceDesc, p.Output) {
-			return
+	err := scanRootProblems(ctx, s.pool, all, func(p *store.ProblemSummary, impactsRaw []byte) error {
+		if !f.MatchesText(query, p.HostName, p.ServiceDesc, p.State, p.Realm, p.Output) {
+			return nil
 		}
 		if total >= f.Offset && len(out) < f.Limit {
-			out = append(out, p)
+			if err := unmarshalJSONB(impactsRaw, &p.Impacts); err != nil {
+				return fmt.Errorf("decode root problem impacts: %w", err)
+			}
+			out = append(out, *p)
 		}
 		total++
+		return nil
 	})
 	return out, total, err
 }
@@ -1078,8 +1082,8 @@ func rootProblemWheres(f store.ProblemFilter) (hostWhere, svcWhere string, args 
 	}
 	if f.Query != "" {
 		p := arg(escapeLikePattern(pg(f.Query)))
-		hosts = append(hosts, fmt.Sprintf(`(hs.name ILIKE %[1]s ESCAPE '\' OR hs.output ILIKE %[1]s ESCAPE '\')`, p))
-		svcs = append(svcs, fmt.Sprintf(`(ss.host_name ILIKE %[1]s ESCAPE '\' OR ss.description ILIKE %[1]s ESCAPE '\' OR ss.output ILIKE %[1]s ESCAPE '\')`, p))
+		hosts = append(hosts, fmt.Sprintf(`(hs.name ILIKE %[1]s ESCAPE '\' OR hs.realm ILIKE %[1]s ESCAPE '\' OR CASE hs.state WHEN 1 THEN 'DOWN' ELSE 'UNREACHABLE' END ILIKE %[1]s ESCAPE '\' OR hs.output ILIKE %[1]s ESCAPE '\')`, p))
+		svcs = append(svcs, fmt.Sprintf(`(ss.host_name ILIKE %[1]s ESCAPE '\' OR ss.description ILIKE %[1]s ESCAPE '\' OR ss.realm ILIKE %[1]s ESCAPE '\' OR CASE ss.state WHEN 1 THEN 'WARNING' WHEN 2 THEN 'CRITICAL' ELSE 'UNKNOWN' END ILIKE %[1]s ESCAPE '\' OR ss.output ILIKE %[1]s ESCAPE '\')`, p))
 	}
 	if f.State != "" {
 		p := arg(strings.ToUpper(pg(f.State)))
@@ -1101,16 +1105,23 @@ func rootProblemWheres(f store.ProblemFilter) (hostWhere, svcWhere string, args 
 
 func rootProblemsQ(ctx context.Context, q rowQuerier, f store.ProblemFilter) ([]store.ProblemSummary, error) {
 	out := []store.ProblemSummary{}
-	err := eachRootProblem(ctx, q, f, func(p store.ProblemSummary) { out = append(out, p) })
+	err := scanRootProblems(ctx, q, f, func(p *store.ProblemSummary, impactsRaw []byte) error {
+		if err := unmarshalJSONB(impactsRaw, &p.Impacts); err != nil {
+			return fmt.Errorf("decode root problem impacts: %w", err)
+		}
+		out = append(out, *p)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-// eachRootProblem calls fn with the root problems that match f, in the order of
-// store.CompareProblems. Without a limit it goes through all of them.
-func eachRootProblem(ctx context.Context, q rowQuerier, f store.ProblemFilter, fn func(store.ProblemSummary)) error {
+// scanRootProblems streams root problems that match f, in the order of store.CompareProblems,
+// deferring impacts JSONB decoding to fn so skipped rows avoid allocations and JSON parsing.
+// Inner ORDER BY clauses match the partial expression indexes in 0022_root_problems_severity_indexes.sql.
+func scanRootProblems(ctx context.Context, q rowQuerier, f store.ProblemFilter, fn func(*store.ProblemSummary, []byte) error) error {
 	hostWhere, svcWhere, args := rootProblemWheres(f)
 	var inner, outer string
 	if f.Limit > 0 {
@@ -1129,20 +1140,20 @@ func eachRootProblem(ctx context.Context, q rowQuerier, f store.ProblemFilter, f
 				SELECT 'host'::TEXT AS object_type, hs.name AS host_name, ''::TEXT AS service_desc,
 				       hs.state AS state_code, hs.state_type, hs.output, hs.business_impact, hs.effective_business_impact,
 				       hs.acknowledged, hs.in_downtime, hs.flapping, hs.impacts, hs.problem_started_at, hs.last_check, hs.realm,
-				       CASE hs.state WHEN 1 THEN 5 ELSE 3 END AS severity
+				       (CASE hs.state WHEN 1 THEN 5 ELSE 3 END) AS severity
 				FROM host_states hs
 				WHERE `+hostWhere+`
-				ORDER BY hs.effective_business_impact DESC, severity DESC, hs.name COLLATE "C" ASC`+inner+`
+				ORDER BY hs.effective_business_impact DESC, (CASE hs.state WHEN 1 THEN 5 ELSE 3 END) DESC, hs.name COLLATE "C" ASC`+inner+`
 			)
 			UNION ALL
 			(
 				SELECT 'service'::TEXT AS object_type, ss.host_name, ss.description AS service_desc,
 				       ss.state AS state_code, ss.state_type, ss.output, ss.business_impact, ss.effective_business_impact,
 				       ss.acknowledged, ss.in_downtime, ss.flapping, ss.impacts, ss.problem_started_at, ss.last_check, ss.realm,
-				       CASE ss.state WHEN 2 THEN 4 WHEN 3 THEN 2 ELSE 1 END AS severity
+				       (CASE ss.state WHEN 2 THEN 4 WHEN 3 THEN 2 ELSE 1 END) AS severity
 				FROM service_states ss
 				WHERE `+svcWhere+`
-				ORDER BY ss.effective_business_impact DESC, severity DESC, ss.host_name COLLATE "C" ASC, ss.description COLLATE "C" ASC`+inner+`
+				ORDER BY ss.effective_business_impact DESC, (CASE ss.state WHEN 2 THEN 4 WHEN 3 THEN 2 ELSE 1 END) DESC, ss.host_name COLLATE "C" ASC, ss.description COLLATE "C" ASC`+inner+`
 			)
 		) p
 		ORDER BY effective_business_impact DESC, severity DESC, host_name COLLATE "C" ASC, service_desc COLLATE "C" ASC`+outer, args...)
@@ -1176,10 +1187,9 @@ func eachRootProblem(ctx context.Context, q rowQuerier, f store.ProblemFilter, f
 		p.StateType = domain.StateType(stateType)
 		p.BusinessImpact = domain.BusinessImpact(bi)
 		p.EffectiveBusinessImpact = domain.BusinessImpact(effBI)
-		if err := unmarshalJSONB(impactsRaw, &p.Impacts); err != nil {
-			return fmt.Errorf("decode root problem impacts: %w", err)
+		if err := fn(&p, impactsRaw); err != nil {
+			return err
 		}
-		fn(p)
 	}
 	return rows.Err()
 }

@@ -593,53 +593,27 @@ func (s *Store) GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey,
 	return out, nil
 }
 
-// rootProblemsLocked returns a page of root problems. Only the problems of the page are copied
-// whole: an outage makes a lot of them.
-func (s *Store) rootProblemsLocked(f store.ProblemFilter) ([]store.ProblemSummary, int) {
-	f = f.Normalized()
-	query := strings.ToLower(f.Query)
-	visible := store.VisibilityOf(f.AllowedHosts, f.AllowedServices)
-	kept := func(host, desc, realm, state string, handled bool) bool {
-		return (f.Realm == "" || strings.EqualFold(realm, f.Realm)) && (f.State == "" || strings.EqualFold(state, f.State)) &&
-			(!f.UnhandledOnly || !handled) && visible.Allows(host, desc)
+func hostProblemSummary(h *domain.HostStatus) store.ProblemSummary {
+	return store.ProblemSummary{
+		ObjectType: domain.ObjectHost, HostName: h.Name, State: h.State.String(),
+		StateType: h.StateType, Output: h.Output, BusinessImpact: h.BusinessImpact,
+		EffectiveBusinessImpact: h.EffectiveBusinessImpact, Acknowledged: h.Acknowledged,
+		InDowntime: h.InDowntime, Flapping: h.Flapping, Impacts: h.Impacts,
+		ProblemStartedAt: h.ProblemStartedAt, LastCheck: h.LastCheck, Realm: h.Realm,
 	}
-	var out []store.ProblemSummary
-	for _, h := range s.hosts {
-		if !h.State.IsProblem() || !h.IsProblem || !kept(h.Name, "", h.Realm, h.State.String(), h.Acknowledged || h.InDowntime) {
-			continue
-		}
-		if query != "" && !f.MatchesText(query, h.Name, "", s.materializeHostOutputLocked(h.Name, h.Output)) {
-			continue
-		}
-		out = append(out, store.ProblemSummary{
-			ObjectType: domain.ObjectHost, HostName: h.Name, State: h.State.String(),
-			StateType: h.StateType, Output: h.Output, BusinessImpact: h.BusinessImpact,
-			EffectiveBusinessImpact: h.EffectiveBusinessImpact, Acknowledged: h.Acknowledged,
-			InDowntime: h.InDowntime, Flapping: h.Flapping, Impacts: h.Impacts,
-			ProblemStartedAt: h.ProblemStartedAt, LastCheck: h.LastCheck, Realm: h.Realm,
-		})
+}
+
+func serviceProblemSummary(svc *domain.ServiceStatus) store.ProblemSummary {
+	return store.ProblemSummary{
+		ObjectType: domain.ObjectService, HostName: svc.HostName, ServiceDesc: svc.Description,
+		State: svc.State.String(), StateType: svc.StateType, Output: svc.Output,
+		BusinessImpact: svc.BusinessImpact, EffectiveBusinessImpact: svc.EffectiveBusinessImpact,
+		Acknowledged: svc.Acknowledged, InDowntime: svc.InDowntime, Flapping: svc.Flapping,
+		Impacts: svc.Impacts, ProblemStartedAt: svc.ProblemStartedAt, LastCheck: svc.LastCheck, Realm: svc.Realm,
 	}
-	for _, svc := range s.services {
-		if !svc.State.IsProblem() || !svc.IsProblem || !kept(svc.HostName, svc.Description, svc.Realm, svc.State.String(), svc.Acknowledged || svc.InDowntime) {
-			continue
-		}
-		if query != "" && !f.MatchesText(query, svc.HostName, svc.Description, s.materializeServiceOutputLocked(svc.Key(), svc.Output)) {
-			continue
-		}
-		out = append(out, store.ProblemSummary{
-			ObjectType: domain.ObjectService, HostName: svc.HostName, ServiceDesc: svc.Description,
-			State: svc.State.String(), StateType: svc.StateType, Output: svc.Output,
-			BusinessImpact: svc.BusinessImpact, EffectiveBusinessImpact: svc.EffectiveBusinessImpact,
-			Acknowledged: svc.Acknowledged, InDowntime: svc.InDowntime, Flapping: svc.Flapping,
-			Impacts: svc.Impacts, ProblemStartedAt: svc.ProblemStartedAt, LastCheck: svc.LastCheck, Realm: svc.Realm,
-		})
-	}
-	total := len(out)
-	if f.Offset >= total {
-		return []store.ProblemSummary{}, total
-	}
-	slices.SortFunc(out, func(a, b store.ProblemSummary) int { return store.CompareProblems(&a, &b) })
-	page := slices.Clone(out[f.Offset:min(f.Offset+f.Limit, total)])
+}
+
+func (s *Store) hydrateProblemPageLocked(page []store.ProblemSummary) []store.ProblemSummary {
 	for i := range page {
 		p := &page[i]
 		if p.ObjectType == domain.ObjectHost {
@@ -653,7 +627,69 @@ func (s *Store) rootProblemsLocked(f store.ProblemFilter) ([]store.ProblemSummar
 			p.Impacts = slices.Clone(p.Impacts)
 		}
 	}
-	return page, total
+	return page
+}
+
+// rootProblemsLocked returns a page of root problems. Only the problems of the page are copied
+// whole: an outage makes a lot of them. When Offset+Limit fits in a page window, a bounded top-K
+// heap avoids O(N) allocations and O(N log N) sorting under stateMu.RLock().
+func (s *Store) rootProblemsLocked(f store.ProblemFilter) ([]store.ProblemSummary, int) {
+	f = f.Normalized()
+	query := strings.ToLower(f.Query)
+	visible := store.VisibilityOf(f.AllowedHosts, f.AllowedServices)
+	kept := func(host, desc, realm, state string, handled bool) bool {
+		return (f.Realm == "" || strings.EqualFold(realm, f.Realm)) && (f.State == "" || strings.EqualFold(state, f.State)) &&
+			(!f.UnhandledOnly || !handled) && visible.Allows(host, desc)
+	}
+	bounded := f.Offset <= store.MaxProblemPage && f.Offset+f.Limit <= store.MaxProblemPage
+	var (
+		top   store.TopProblems
+		out   []store.ProblemSummary
+		total int
+	)
+	if bounded {
+		top = store.NewTopProblems(f.Offset + f.Limit)
+	}
+	add := func(p store.ProblemSummary) {
+		total++
+		if bounded {
+			top.Add(p)
+		} else {
+			out = append(out, p)
+		}
+	}
+	for _, h := range s.hosts {
+		state := h.State.String()
+		if !h.State.IsProblem() || !h.IsProblem || !kept(h.Name, "", h.Realm, state, h.Acknowledged || h.InDowntime) {
+			continue
+		}
+		if query != "" && !f.MatchesText(query, h.Name, "", state, h.Realm, s.materializeHostOutputLocked(h.Name, h.Output)) {
+			continue
+		}
+		add(hostProblemSummary(&h))
+	}
+	for _, svc := range s.services {
+		state := svc.State.String()
+		if !svc.State.IsProblem() || !svc.IsProblem || !kept(svc.HostName, svc.Description, svc.Realm, state, svc.Acknowledged || svc.InDowntime) {
+			continue
+		}
+		if query != "" && !f.MatchesText(query, svc.HostName, svc.Description, state, svc.Realm, s.materializeServiceOutputLocked(svc.Key(), svc.Output)) {
+			continue
+		}
+		add(serviceProblemSummary(&svc))
+	}
+	if f.Offset >= total {
+		return []store.ProblemSummary{}, total
+	}
+	var page []store.ProblemSummary
+	if bounded {
+		sorted := top.Sorted()
+		page = slices.Clone(sorted[f.Offset:min(f.Offset+f.Limit, len(sorted))])
+	} else {
+		slices.SortFunc(out, func(a, b store.ProblemSummary) int { return store.CompareProblems(&a, &b) })
+		page = slices.Clone(out[f.Offset:min(f.Offset+f.Limit, total)])
+	}
+	return s.hydrateProblemPageLocked(page), total
 }
 
 // ListRootProblemsPage implements store.StateStore.
@@ -676,6 +712,7 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 		ServicesByState: map[string]int{"OK": 0, "WARNING": 0, "CRITICAL": 0, "UNKNOWN": 0, "PENDING": 0},
 		StorageBackend:  "In-Memory",
 	}
+	top := store.NewTopProblems(store.MaxTopImpacts)
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
 	stats.TotalHosts = len(s.hosts)
@@ -683,8 +720,11 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 		stats.HostsByState[h.State.String()]++
 		if h.IsProblem {
 			stats.RootProblems++
-			if h.State.IsProblem() && !h.Acknowledged && !h.InDowntime {
-				stats.UnhandledProblems++
+			if h.State.IsProblem() {
+				if !h.Acknowledged && !h.InDowntime {
+					stats.UnhandledProblems++
+				}
+				top.Add(hostProblemSummary(&h))
 			}
 		}
 		if h.IsImpact {
@@ -699,8 +739,11 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 		}
 		if svc.IsProblem {
 			stats.RootProblems++
-			if svc.State.IsProblem() && !svc.Acknowledged && !svc.InDowntime {
-				stats.UnhandledProblems++
+			if svc.State.IsProblem() {
+				if !svc.Acknowledged && !svc.InDowntime {
+					stats.UnhandledProblems++
+				}
+				top.Add(serviceProblemSummary(&svc))
 			}
 		}
 		if svc.IsImpact {
@@ -713,7 +756,7 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 			stats.DaemonsHealthy++
 		}
 	}
-	stats.TopImpacts, _ = s.rootProblemsLocked(store.ProblemFilter{Limit: store.MaxTopImpacts})
+	stats.TopImpacts = s.hydrateProblemPageLocked(top.Sorted())
 	return stats, nil
 }
 

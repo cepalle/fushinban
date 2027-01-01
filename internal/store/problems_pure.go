@@ -4,6 +4,7 @@ package store
 
 import (
 	"cmp"
+	"slices"
 	"strings"
 
 	"github.com/cepalle/fushinban/internal/domain"
@@ -19,7 +20,7 @@ const MaxTopImpacts = 10
 // page counts every problem that matches.
 type ProblemFilter struct {
 	Realm string // letter case ignored
-	Query string // found in the host, the service or the output, letter case ignored
+	Query string // found in the host, service, state, realm, or output, letter case ignored
 	State string // name of the state, letter case ignored
 	// UnhandledOnly leaves out the problems acknowledged or in downtime.
 	UnhandledOnly bool
@@ -44,8 +45,12 @@ func (f ProblemFilter) Normalized() ProblemFilter {
 }
 
 // MatchesText reports whether Query, in lower case, is found in a problem as the caller sees it.
-func (f ProblemFilter) MatchesText(query, host, service, output string) bool {
-	if query == "" || strings.Contains(strings.ToLower(host), query) || strings.Contains(strings.ToLower(service), query) {
+func (f ProblemFilter) MatchesText(query, host, service, state, realm, output string) bool {
+	if query == "" ||
+		strings.Contains(strings.ToLower(host), query) ||
+		strings.Contains(strings.ToLower(service), query) ||
+		strings.Contains(strings.ToLower(state), query) ||
+		strings.Contains(strings.ToLower(realm), query) {
 		return true
 	}
 	if f.Redact != nil {
@@ -80,4 +85,75 @@ func CompareProblems(a, b *ProblemSummary) int {
 		cmp.Compare(a.HostName, b.HostName),
 		cmp.Compare(a.ServiceDesc, b.ServiceDesc),
 	)
+}
+
+// TopProblems keeps only the K highest-priority root problems (according to CompareProblems) in a
+// single pass using a bounded max-heap of size K, avoiding O(N) allocations and O(N log N) sorts
+// when only a small prefix (such as Overview's top 10 or the first pages) is needed.
+type TopProblems struct {
+	limit int
+	heap  []ProblemSummary // max-heap: heap[0] is the lowest-priority kept item
+}
+
+// NewTopProblems returns a bounded collector keeping at most limit problems.
+func NewTopProblems(limit int) TopProblems {
+	if limit <= 0 {
+		return TopProblems{}
+	}
+	return TopProblems{limit: limit, heap: make([]ProblemSummary, 0, min(limit, 64))}
+}
+
+// Add considers p for inclusion in the top K in O(log K) time.
+func (tp *TopProblems) Add(p ProblemSummary) {
+	if tp.limit <= 0 {
+		return
+	}
+	if len(tp.heap) < tp.limit {
+		tp.heap = append(tp.heap, p)
+		tp.siftUp(len(tp.heap) - 1)
+		return
+	}
+	if CompareProblems(&p, &tp.heap[0]) < 0 {
+		tp.heap[0] = p
+		tp.siftDown(0)
+	}
+}
+
+// Sorted returns the kept problems ordered by CompareProblems.
+func (tp *TopProblems) Sorted() []ProblemSummary {
+	if len(tp.heap) == 0 {
+		return []ProblemSummary{}
+	}
+	slices.SortFunc(tp.heap, func(a, b ProblemSummary) int { return CompareProblems(&a, &b) })
+	return tp.heap
+}
+
+func (tp *TopProblems) siftUp(i int) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if CompareProblems(&tp.heap[i], &tp.heap[parent]) <= 0 {
+			break
+		}
+		tp.heap[i], tp.heap[parent] = tp.heap[parent], tp.heap[i]
+		i = parent
+	}
+}
+
+func (tp *TopProblems) siftDown(i int) {
+	n := len(tp.heap)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		worst := left
+		if right := left + 1; right < n && CompareProblems(&tp.heap[right], &tp.heap[left]) > 0 {
+			worst = right
+		}
+		if CompareProblems(&tp.heap[worst], &tp.heap[i]) <= 0 {
+			break
+		}
+		tp.heap[i], tp.heap[worst] = tp.heap[worst], tp.heap[i]
+		i = worst
+	}
 }

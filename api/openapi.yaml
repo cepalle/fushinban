@@ -796,7 +796,7 @@ paths:
             type: string
         - name: q
           in: query
-          description: Free-text search filter across host, service description, and output
+          description: Free-text search filter across host, service description, state, realm, and output
           schema:
             type: string
         - $ref: "#/components/parameters/LimitParam"

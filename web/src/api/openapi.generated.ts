@@ -3966,7 +3966,7 @@ export interface operations {
             query?: {
                 /** @description Realm name, letter case ignored */
                 realm?: string;
-                /** @description Free-text search filter across host, service description, and output */
+                /** @description Free-text search filter across host, service description, state, realm, and output */
                 q?: string;
                 /** @description Maximum items per page (1..5000, default 1000) */
                 limit?: components["parameters"]["LimitParam"];
