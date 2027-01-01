@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { PerfdataBatchSeries, SavedView } from '../../api/enterprise';
+import { setLocale } from '../../i18n/i18n';
 import {
   computeMultiSeriesGeometry,
   extractWidgets,
@@ -9,6 +10,7 @@ import {
   parseBatchTargets,
   parsePortalWidgetType,
   parseWeatherGroupBy,
+  widgetTitle,
 } from './portalWidgets';
 
 function makeView(layout: Record<string, unknown>): SavedView {
@@ -24,6 +26,19 @@ function makeView(layout: Record<string, unknown>): SavedView {
     updated_at: '2027-01-01T00:00:00Z',
   };
 }
+
+describe('widget titles', () => {
+  afterEach(() => setLocale('en'));
+
+  it('saves them in English and translates only those nobody changed', async () => {
+    await setLocale('fr');
+    const [counters] = extractWidgets(makeView({}));
+    if (!counters) throw new Error('expected the default widgets');
+    expect(counters.title).toBe('Infrastructure Overview');
+    expect(widgetTitle(counters)).toBe('Vue de l’infrastructure');
+    expect(widgetTitle({ ...counters, title: 'Service Weather' })).toBe('Service Weather');
+  });
+});
 
 describe('portalWidgets', () => {
   it('validates widgets via Zod, drops malformed/unknown types, and falls back to defaults when empty', () => {
