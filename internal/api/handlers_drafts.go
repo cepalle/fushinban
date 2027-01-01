@@ -421,22 +421,6 @@ func (s *Server) handleDeleteConfigDraft(w http.ResponseWriter, r *http.Request)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func toConfigDraftChanges(in []store.ConfigDraftChange) []config.DraftFileChange {
-	out := make([]config.DraftFileChange, len(in))
-	for i, ch := range in {
-		out[i] = config.DraftFileChange(ch)
-	}
-	return out
-}
-
-func fromConfigDraftChanges(in []config.DraftFileChange) []store.ConfigDraftChange {
-	out := make([]store.ConfigDraftChange, len(in))
-	for i, ch := range in {
-		out[i] = store.ConfigDraftChange(ch)
-	}
-	return out
-}
-
 func (s *Server) validateDraftBundle(ctx context.Context, cf ConfigFileBroker, d *store.ConfigDraft, delegated string, scope *catalog.Scope) (config.ValidationResult, []config.FileDiff, map[string]string, error) {
 	baseFiles, _, err := s.loadAllConfigFileContents(ctx, cf, false)
 	if err != nil {
@@ -448,7 +432,7 @@ func (s *Server) validateDraftBundle(ctx context.Context, cf ConfigFileBroker, d
 			return canDelegatedReadFile(path, content, scope)
 		}
 	}
-	val, diffs := config.ValidateDraftOverlay(baseFiles, toConfigDraftChanges(d.Changes), delegated, canRead)
+	val, diffs := config.ValidateDraftOverlay(baseFiles, d.Changes, delegated, canRead)
 	return val, diffs, baseFiles, nil
 }
 
@@ -687,7 +671,6 @@ func (s *Server) handleBulkConfigDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	changes := fromConfigDraftChanges(draftChanges)
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = fmt.Sprintf("Bulk update %d %s(s)", touched, req.ObjectType)
@@ -699,7 +682,7 @@ func (s *Server) handleBulkConfigDraft(w http.ResponseWriter, r *http.Request) {
 		Author:           claims.Username,
 		DelegatedContact: delegatedContact(r),
 		Status:           "draft",
-		Changes:          changes,
+		Changes:          draftChanges,
 	})
 	if err != nil {
 		s.writeInternalError(w, r, "save bulk draft failed", err)

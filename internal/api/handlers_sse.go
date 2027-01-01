@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -460,12 +461,12 @@ drainLoop:
 	return sess.writeFrame("event: resync\ndata: {\"reason\":\"slow_consumer\",\"latest_id\":%d}\n\n", sess.server.sseHub.LatestID())
 }
 
-func (sess *sseStreamSession) handleHeartbeat() bool {
+func (sess *sseStreamSession) handleHeartbeat(ctx context.Context) bool {
 	if sess.claims != nil {
-		err := sess.server.verifyTokenVersion(sess.r.Context(), sess.claims)
+		err := sess.server.verifyTokenVersion(ctx, sess.claims)
 		if err == nil {
 			// The contact of the user or the configuration may have changed.
-			sess.scope, err = sess.server.refreshScope(sess.r.Context(), sess.claims, sess.scope)
+			sess.scope, err = sess.server.refreshScope(ctx, sess.claims, sess.scope)
 		}
 		if err != nil {
 			if errors.Is(err, errTokenRevoked) {
@@ -474,7 +475,7 @@ func (sess *sseStreamSession) handleHeartbeat() bool {
 			}
 			sess.consecutiveVerifyFailures++
 			sess.server.logger.Warn("SSE heartbeat token version check failed",
-				"request_id", RequestIDFromContext(sess.r.Context()),
+				"request_id", RequestIDFromContext(ctx),
 				"consecutive_failures", sess.consecutiveVerifyFailures,
 				"err", err,
 			)
@@ -597,7 +598,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-heartbeat.C:
-			if !sess.handleHeartbeat() {
+			if !sess.handleHeartbeat(r.Context()) {
 				return
 			}
 		case rec := <-cli.ch:

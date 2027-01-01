@@ -315,8 +315,8 @@ func doSingleflight[T any](ctx context.Context, g *singleflight.Group, key strin
 }
 
 func cachedArbiterGet[T any](
-	d *Daemon,
 	ctx context.Context,
+	d *Daemon,
 	sfPrefix string,
 	cacheHash *string,
 	cacheVal *T,
@@ -327,9 +327,6 @@ func cachedArbiterGet[T any](
 ) (T, error) {
 	if len(d.arbiterCandidates()) == 0 {
 		return emptyVal, nil
-	}
-	if ctx == nil {
-		ctx = context.Background() //nolint:contextcheck // defensive fallback for nil caller context
 	}
 	d.mu.RLock()
 	curHash := d.configHash
@@ -374,7 +371,7 @@ func cachedArbiterGet[T any](
 // with singleflight deduplication and a detached RPC context.
 func (d *Daemon) GetEdges(ctx context.Context) ([]graph.Edge, error) {
 	return cachedArbiterGet(
-		d, ctx, "edges:", &d.edgesCacheHash, &d.edgesCache,
+		ctx, d, "edges:", &d.edgesCacheHash, &d.edgesCache,
 		func(v []graph.Edge) bool { return v != nil },
 		slices.Clone[[]graph.Edge],
 		nil,

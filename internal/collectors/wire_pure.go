@@ -82,8 +82,12 @@ func ldapResult(val []byte) error {
 	if code[0] == 0 {
 		return nil
 	}
-	_, _, rest, _ = ber.DecodeTLV(rest) // matched DN
-	_, diag, _, _ := ber.DecodeTLV(rest)
+	var diag []byte
+	if _, _, next, dnErr := ber.DecodeTLV(rest); dnErr == nil {
+		if _, d, _, diagErr := ber.DecodeTLV(next); diagErr == nil {
+			diag = d
+		}
+	}
 	name := map[byte]string{
 		3: "timeLimitExceeded", 4: "sizeLimitExceeded", 8: "strongerAuthRequired", 10: "referral", 32: "noSuchObject",
 		34: "invalidDNSyntax", 48: "inappropriateAuthentication", 49: "invalidCredentials", 50: "insufficientAccessRights",
@@ -120,7 +124,10 @@ func ldapPageCookie(controls []byte) []byte {
 		if err != nil {
 			return nil
 		}
-		_, cookie, _, _ := ber.DecodeTLV(seqRest)
+		_, cookie, _, err := ber.DecodeTLV(seqRest)
+		if err != nil {
+			return nil
+		}
 		return cookie
 	}
 	return nil
@@ -134,7 +141,10 @@ func ldapEntry(val []byte) (map[string]string, bool) {
 		return nil, false
 	}
 	attrs := map[string]string{"dn": string(dnBytes)}
-	_, attrList, _, _ := ber.DecodeTLV(rest)
+	_, attrList, _, err := ber.DecodeTLV(rest)
+	if err != nil {
+		return attrs, true
+	}
 	for len(attrList) > 0 {
 		_, pa, next, errPA := ber.DecodeTLV(attrList)
 		if errPA != nil {

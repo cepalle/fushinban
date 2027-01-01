@@ -136,12 +136,13 @@ func (r *Registry) fetchHTTP(ctx context.Context, src domain.CollectorSource, ta
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 300 {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxCollectorErrorSnippetBytes))
-		if detail := strings.Join(strings.Fields(string(snippet)), " "); detail != "" {
-			if len(detail) > 160 {
-				detail = detail[:160] + "..."
+		if snippet, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCollectorErrorSnippetBytes)); readErr == nil {
+			if detail := strings.Join(strings.Fields(string(snippet)), " "); detail != "" {
+				if len(detail) > 160 {
+					detail = detail[:160] + "..."
+				}
+				return nil, fmt.Errorf("%s HTTP %d: %s", cfg.label, resp.StatusCode, detail)
 			}
-			return nil, fmt.Errorf("%s HTTP %d: %s", cfg.label, resp.StatusCode, detail)
 		}
 		return nil, fmt.Errorf("%s HTTP %d", cfg.label, resp.StatusCode)
 	}
@@ -191,7 +192,7 @@ func (c *vmwareCollector) Collect(ctx context.Context, src domain.CollectorSourc
 			}
 			delReq.Header.Set("vmware-api-session-id", sessionID)
 			if delResp, doErr := c.reg.httpClient(isInsecureOption(src)).Do(delReq); doErr == nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(delResp.Body, 4096))
+				_, _ = io.Copy(io.Discard, io.LimitReader(delResp.Body, 4096)) //nolint:errcheck // best-effort drain of CIS logout response
 				_ = delResp.Body.Close()
 			}
 		}()

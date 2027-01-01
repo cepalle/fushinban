@@ -151,7 +151,7 @@ func queryWinRMWQL(ctx context.Context, client *http.Client, endpoint, user, pas
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxCollectorErrorSnippetBytes))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxCollectorErrorSnippetBytes)) //nolint:errcheck // best-effort drain before returning HTTP status error
 		return nil, fmt.Errorf("winrm HTTP %d", resp.StatusCode)
 	}
 	body, err := fsutil.ReadBounded(resp.Body, 4<<20, "winrm response")

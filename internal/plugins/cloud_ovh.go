@@ -89,15 +89,18 @@ func ovhTimestamp(ctx context.Context, env PluginEnv, insecure bool, baseURL str
 		if delta, ok := cache.ovhClocks.get(baseURL, reqNow); ok {
 			return reqNow.Unix() + delta, nil
 		}
-		code, _, body, _, err := doCloudRequest(sfCtx, env, insecure, http.MethodGet, baseURL+"/auth/time", map[string]string{
+		code, _, body, _, reqErr := doCloudRequest(sfCtx, env, insecure, http.MethodGet, baseURL+"/auth/time", map[string]string{
 			"Accept": "application/json",
 		}, nil)
-		if err != nil || code != http.StatusOK {
-			return reqNow.Unix(), nil
+		if reqErr != nil {
+			return 0, reqErr
+		}
+		if code != http.StatusOK {
+			return 0, fmt.Errorf("ovh /auth/time HTTP %d", code)
 		}
 		serverUnix, pErr := strconv.ParseInt(strings.TrimSpace(string(body)), 10, 64)
 		if pErr != nil {
-			return reqNow.Unix(), nil
+			return 0, pErr
 		}
 		delta := serverUnix - reqNow.Unix()
 		cache.ovhClocks.set(baseURL, delta, reqNow.Add(ovhClockCacheTTL))

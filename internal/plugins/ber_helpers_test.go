@@ -22,11 +22,3 @@ var (
 func encodeSNMPv2cGetRequest(community string, reqID int32, oid string) ([]byte, error) {
 	return ber.EncodeSNMPGetRequestMulti(ber.SNMPVersion2c, community, reqID, []string{oid})
 }
-
-func encodeSNMPGetRequest(version int64, community string, reqID int32, oid string) ([]byte, error) {
-	return ber.EncodeSNMPGetRequestMulti(version, community, reqID, []string{oid})
-}
-
-func encodeSNMPGetRequestMulti(version int64, community string, reqID int32, oids []string) ([]byte, error) {
-	return ber.EncodeSNMPGetRequestMulti(version, community, reqID, oids)
-}

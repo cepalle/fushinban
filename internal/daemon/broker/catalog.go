@@ -85,7 +85,7 @@ func (d *Daemon) settings(ctx context.Context) domain.GlobalSettings {
 // empty when there is no Arbiter to ask. Callers must not modify it.
 func (d *Daemon) compressedConfig(ctx context.Context) ([]byte, error) {
 	return cachedArbiterGet(
-		d, ctx, "cfg:", &d.cfgCacheHash, &d.cfgCache,
+		ctx, d, "cfg:", &d.cfgCacheHash, &d.cfgCache,
 		func(v []byte) bool { return len(v) > 0 },
 		func(v []byte) []byte { return v }, // immutable
 		nil,
