@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/redact"
 	"github.com/cepalle/fushinban/internal/store"
 )
 
@@ -105,6 +106,7 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 
 	var (
 		openProblems []ConsoleEvent
+		openTotal    int // those left out of the page included
 		hist         []domain.StateHistoryEntry
 		histNext     string
 		notifs       []store.NotificationLogEntry
@@ -114,15 +116,23 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 
 	if cur.Page == 0 && (kindFilter == "" || kindFilter == "problem") {
 		g.Go(func() error {
-			problems, _, pErr := s.stateStore.ListRootProblemsPage(gCtx, store.ProblemFilter{
+			f := store.ProblemFilter{
 				Realm:           filter.Realm,
+				Query:           filter.Query,
+				State:           filter.State,
+				UnhandledOnly:   filter.UnhandledOnly,
 				AllowedHosts:    scope.Hosts(),
 				AllowedServices: scope.Services(),
-			})
+			}
+			if isViewerRole(role) {
+				f.Redact = redact.SecretOutputString
+			}
+			problems, total, pErr := s.stateStore.ListRootProblemsPage(gCtx, f)
 			if pErr != nil {
 				return pErr
 			}
-			openProblems = buildProblemConsoleEvents(problems, filter, role, now)
+			openTotal = total
+			openProblems = problemConsoleEvents(redactProblemsForRole(problems, role), now)
 			return nil
 		})
 	}
@@ -179,7 +189,7 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"total":               len(events),
-		"open_problems_count": len(openProblems),
+		"open_problems_count": openTotal,
 		"next_cursor":         encodedNext,
 		"events":              events,
 	})

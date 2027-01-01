@@ -51,7 +51,7 @@ func TestEventCursorCodec(t *testing.T) {
 	}
 }
 
-func TestEventMatchesFilter(t *testing.T) {
+func TestEventMatches(t *testing.T) {
 	ev := ConsoleEvent{
 		HostName:    "Web-01",
 		ServiceDesc: "HTTPS",
@@ -60,25 +60,22 @@ func TestEventMatchesFilter(t *testing.T) {
 		Message:     "TLS certificate expires in 2d",
 	}
 	tests := []struct {
-		name  string
-		state string
-		q     string
-		want  bool
+		name string
+		q    string
+		want bool
 	}{
-		{"empty filters match", "", "", true},
-		{"matching state case-insensitive", "critical", "", true},
-		{"non-matching state", "WARNING", "", false},
-		{"query matches host", "", "web-01", true},
-		{"query matches service", "", "https", true},
-		{"query matches message", "", "certificate", true},
-		{"query matches state", "", "crit", true},
-		{"query matches realm", "", "eu-west", true},
-		{"query miss", "", "postgres", false},
+		{"empty query matches", "", true},
+		{"query matches host", "web-01", true},
+		{"query matches service", "https", true},
+		{"query matches message", "certificate", true},
+		{"query matches state", "crit", true},
+		{"query matches realm", "eu-west", true},
+		{"query miss", "postgres", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := eventMatchesFilter(ev, tc.state, tc.q); got != tc.want {
-				t.Errorf("eventMatchesFilter(state=%q, q=%q) = %v, want %v", tc.state, tc.q, got, tc.want)
+			if got := eventMatches(ev, tc.q); got != tc.want {
+				t.Errorf("eventMatches(q=%q) = %v, want %v", tc.q, got, tc.want)
 			}
 		})
 	}
@@ -120,7 +117,7 @@ func TestCutCursor(t *testing.T) {
 	}
 }
 
-func TestBuildProblemConsoleEvents(t *testing.T) {
+func TestProblemConsoleEvents(t *testing.T) {
 	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-2 * time.Hour)
 	checked := now.Add(-5 * time.Minute)
@@ -143,8 +140,8 @@ func TestBuildProblemConsoleEvents(t *testing.T) {
 		},
 	}
 
-	// Default admin order: impact 5 first, newest occurredAt first (web-01 checked > db-01 started), then impact 2 (now fallback).
-	all := buildProblemConsoleEvents(problems, EventConsoleFilter{}, "admin", now)
+	// Order: impact 5 first, newest occurredAt first (web-01 checked > db-01 started), then impact 2 (now fallback).
+	all := problemConsoleEvents(problems, now)
 	if len(all) != 3 {
 		t.Fatalf("got %d events, want 3", len(all))
 	}
@@ -156,28 +153,6 @@ func TestBuildProblemConsoleEvents(t *testing.T) {
 	}
 	if all[2].HostName != "cache-01" || !all[2].OccurredAt.Equal(now) {
 		t.Errorf("all[2] = %+v, want cache-01 falling back to now %v", all[2], now)
-	}
-
-	// UnhandledOnly excludes acknowledged & in-downtime problems.
-	unhandled := buildProblemConsoleEvents(problems, EventConsoleFilter{UnhandledOnly: true}, "admin", now)
-	if len(unhandled) != 1 || unhandled[0].HostName != "db-01" {
-		t.Fatalf("unhandledOnly expected only db-01, got %+v", unhandled)
-	}
-
-	// Realm + state filter.
-	staging := buildProblemConsoleEvents(problems, EventConsoleFilter{Realm: "STAGING", State: "WARNING"}, "admin", now)
-	if len(staging) != 1 || staging[0].HostName != "cache-01" {
-		t.Fatalf("staging filter expected only cache-01, got %+v", staging)
-	}
-
-	// Viewer redaction prevents blind secret oracle via ?q=TopSecretDB.
-	viewerOracle := buildProblemConsoleEvents(problems, EventConsoleFilter{Query: "TopSecretDB"}, "viewer", now)
-	if len(viewerOracle) != 0 {
-		t.Fatalf("viewer secret query must return 0 events, got %+v", viewerOracle)
-	}
-	adminSearch := buildProblemConsoleEvents(problems, EventConsoleFilter{Query: "TopSecretDB"}, "admin", now)
-	if len(adminSearch) != 1 || adminSearch[0].HostName != "db-01" {
-		t.Fatalf("admin search should match db-01, got %+v", adminSearch)
 	}
 }
 

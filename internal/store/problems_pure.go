@@ -20,6 +20,9 @@ const MaxTopImpacts = 10
 type ProblemFilter struct {
 	Realm string // letter case ignored
 	Query string // found in the host, the service or the output, letter case ignored
+	State string // name of the state, letter case ignored
+	// UnhandledOnly leaves out the problems acknowledged or in downtime.
+	UnhandledOnly bool
 	// AllowedHosts and AllowedServices restrict the problems as they do in ServiceFilter.
 	AllowedHosts    []string
 	AllowedServices []domain.ServiceKey
@@ -32,7 +35,7 @@ type ProblemFilter struct {
 
 // Normalized returns the filter with its texts trimmed and its page within bounds.
 func (f ProblemFilter) Normalized() ProblemFilter {
-	f.Realm, f.Query = strings.TrimSpace(f.Realm), strings.TrimSpace(f.Query)
+	f.Realm, f.Query, f.State = strings.TrimSpace(f.Realm), strings.TrimSpace(f.Query), strings.TrimSpace(f.State)
 	if f.Limit <= 0 || f.Limit > MaxProblemPage {
 		f.Limit = MaxProblemPage
 	}

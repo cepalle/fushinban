@@ -198,11 +198,6 @@ func (s *Store) GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey,
 	})
 }
 
-// ListRootProblems implements store.StateStore.
-func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, error) {
-	return query(ctx, s, func(m *memory.Store) ([]store.ProblemSummary, error) { return m.ListRootProblems(ctx) })
-}
-
 // ListRootProblemsPage implements store.StateStore.
 func (s *Store) ListRootProblemsPage(ctx context.Context, f store.ProblemFilter) ([]store.ProblemSummary, int, error) {
 	total := 0

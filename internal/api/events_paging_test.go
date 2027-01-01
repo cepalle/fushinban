@@ -118,3 +118,63 @@ func TestEventConsole_TimeRangeValidationAndRelativeFrom(t *testing.T) {
 		t.Fatalf("expected 200 for from=1h&to=2h (from relative to to), got %d: %s", wRel.Code, wRel.Body.String())
 	}
 }
+
+// The whole state is searched and counted, however many problems matter more.
+func TestEventConsole_FindsProblemsBeyondAFullPage(t *testing.T) {
+	st := memory.New()
+	defer st.Close()
+	const noise = store.MaxProblemPage + 20
+	services := []domain.ServiceStatus{
+		{HostName: "app", Description: "last", State: domain.ServiceUnknown, IsProblem: true, Output: "needle password=TopSecretDB"},
+	}
+	for i := range noise {
+		services = append(services, domain.ServiceStatus{
+			HostName: "app", Description: fmt.Sprintf("noise %d", i), State: domain.ServiceCritical,
+			IsProblem: true, EffectiveBusinessImpact: 5, Acknowledged: true,
+		})
+	}
+	if err := st.SyncSchedulerState(t.Context(), "scheduler-1", nil, services); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Options{Broker: &stubEnterpriseBroker{}, Store: st, JWTSecret: "0123456789abcdef0123456789abcdef"})
+	defer srv.Close()
+
+	for _, role := range []string{"admin", "viewer"} {
+		user, err := st.CreateUser(t.Context(), store.User{Username: role, Role: role})
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, _, err := srv.Auth().IssueToken(user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		secret := 1
+		if role == "viewer" {
+			secret = 0
+		}
+		for query, want := range map[string]int{
+			"":                 noise + 1,
+			"q=needle":         1,
+			"q=TopSecretDB":    secret,
+			"state=unknown":    1,
+			"unhandled=true":   1,
+			"state=WARNING":    0,
+			"q=needle&state=x": 0,
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/events?kind=problem&"+query, nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(w, req)
+			var got struct {
+				Count  int            `json:"open_problems_count"`
+				Events []ConsoleEvent `json:"events"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
+				t.Fatalf("status %d: %v", w.Code, err)
+			}
+			if got.Count != want || len(got.Events) != min(want, store.MaxProblemPage) {
+				t.Errorf("%s, %q: %d problems, %d shown; want %d", role, query, got.Count, len(got.Events), want)
+			}
+		}
+	}
+}

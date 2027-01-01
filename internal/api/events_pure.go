@@ -81,21 +81,11 @@ func decodeEventCursor(raw string) (eventConsoleCursor, error) {
 	return c, nil
 }
 
-// buildProblemConsoleEvents converts scoped root problems into role-redacted, filtered,
-// severity/recency-ordered ConsoleEvents.
-func buildProblemConsoleEvents(problems []store.ProblemSummary, filter EventConsoleFilter, role string, now time.Time) []ConsoleEvent {
-	qLower := strings.ToLower(strings.TrimSpace(filter.Query))
-	stateFilter := strings.ToUpper(strings.TrimSpace(filter.State))
-	realmFilter := strings.TrimSpace(filter.Realm)
-
-	var openProblems []ConsoleEvent
-	for _, p := range redactProblemsForRole(problems, role) {
-		if filter.UnhandledOnly && (p.Acknowledged || p.InDowntime) {
-			continue
-		}
-		if realmFilter != "" && !strings.EqualFold(p.Realm, realmFilter) {
-			continue
-		}
+// problemConsoleEvents converts root problems, already filtered and redacted, into events: the
+// highest impact first, then the newest.
+func problemConsoleEvents(problems []store.ProblemSummary, now time.Time) []ConsoleEvent {
+	events := make([]ConsoleEvent, 0, len(problems))
+	for _, p := range problems {
 		var occurredAt time.Time
 		switch {
 		case p.ProblemStartedAt != nil && !p.ProblemStartedAt.IsZero():
@@ -105,7 +95,7 @@ func buildProblemConsoleEvents(problems []store.ProblemSummary, filter EventCons
 		default:
 			occurredAt = now
 		}
-		ev := ConsoleEvent{
+		events = append(events, ConsoleEvent{
 			ID:            fmt.Sprintf("prob:%s:%s:%s", p.ObjectType, p.HostName, p.ServiceDesc),
 			Kind:          "problem",
 			ObjectType:    p.ObjectType,
@@ -120,20 +110,16 @@ func buildProblemConsoleEvents(problems []store.ProblemSummary, filter EventCons
 			InDowntime:    p.InDowntime,
 			Impact:        int(p.EffectiveBusinessImpact),
 			OccurredAt:    occurredAt,
-		}
-		if eventMatchesFilter(ev, stateFilter, qLower) {
-			openProblems = append(openProblems, ev)
-		}
+		})
 	}
-	// Order active root problems by severity/impact first, then newest occurrence.
-	slices.SortFunc(openProblems, func(a, b ConsoleEvent) int {
+	slices.SortFunc(events, func(a, b ConsoleEvent) int {
 		return cmp.Or(
 			cmp.Compare(b.Impact, a.Impact),
 			b.OccurredAt.Compare(a.OccurredAt),
 			cmp.Compare(a.ID, b.ID),
 		)
 	})
-	return openProblems
+	return events
 }
 
 // mergeConsoleHistoryPage redacts, viewer-filters, merges, truncates to filter.Limit, and
@@ -163,7 +149,7 @@ func mergeConsoleHistoryPage(
 			Message:     h.Output,
 			OccurredAt:  h.OccurredAt,
 		}
-		if viewerRole && qLower != "" && !eventMatchesFilter(ev, "", qLower) {
+		if viewerRole && qLower != "" && !eventMatches(ev, qLower) {
 			continue
 		}
 		historyEvents = append(historyEvents, consoleHistoryEvent{ev, store.StateChangePosition(&h)})
@@ -180,7 +166,7 @@ func mergeConsoleHistoryPage(
 			Message:     fmt.Sprintf("[%s -> %s] %s", n.NotificationType, n.ContactName, n.Output),
 			OccurredAt:  n.OccurredAt,
 		}
-		if viewerRole && qLower != "" && !eventMatchesFilter(ev, "", qLower) {
+		if viewerRole && qLower != "" && !eventMatches(ev, qLower) {
 			continue
 		}
 		historyEvents = append(historyEvents, consoleHistoryEvent{ev, store.NotificationPosition(&n)})
@@ -218,13 +204,7 @@ func cutCursor(left []consoleHistoryEvent, kind string, cursor *string) {
 	}
 }
 
-func eventMatchesFilter(ev ConsoleEvent, stateFilter, q string) bool {
-	if stateFilter != "" && !strings.EqualFold(ev.State, stateFilter) {
-		return false
-	}
-	if q == "" {
-		return true
-	}
+func eventMatches(ev ConsoleEvent, q string) bool {
 	return strings.Contains(strings.ToLower(ev.HostName), q) ||
 		strings.Contains(strings.ToLower(ev.ServiceDesc), q) ||
 		strings.Contains(strings.ToLower(ev.Message), q) ||

@@ -185,8 +185,6 @@ type StateStore interface {
 	ListServices(ctx context.Context, f ServiceFilter) ([]domain.ServiceStatus, error)
 	GetService(ctx context.Context, hostName, desc string) (*domain.ServiceStatus, error)
 	GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey, omitLongOutput bool) ([]domain.ServiceStatus, error)
-	// ListRootProblems returns the first MaxProblemPage root problems.
-	ListRootProblems(ctx context.Context) ([]ProblemSummary, error)
 	// ListRootProblemsPage returns a page of the root problems that match f, in the order of
 	// CompareProblems, and how many match in all.
 	ListRootProblemsPage(ctx context.Context, f ProblemFilter) ([]ProblemSummary, int, error)

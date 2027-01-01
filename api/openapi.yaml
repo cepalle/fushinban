@@ -7046,6 +7046,8 @@ components:
           type: integer
         open_problems_count:
           type: integer
+          description: >-
+            Root problems that match the filters. `events` holds the 1000 most important of them at most.
         next_cursor:
           type: string
         events:

@@ -1015,12 +1015,6 @@ func (s *Store) GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey,
 	return out, mapPGError(err)
 }
 
-// ListRootProblems implements store.StateStore.
-func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, error) {
-	out, err := rootProblemsQ(ctx, s.pool, store.ProblemFilter{}.Normalized())
-	return out, mapPGError(err)
-}
-
 // ListRootProblemsPage implements store.StateStore.
 func (s *Store) ListRootProblemsPage(ctx context.Context, f store.ProblemFilter) ([]store.ProblemSummary, int, error) {
 	f = f.Normalized()
@@ -1086,6 +1080,15 @@ func rootProblemWheres(f store.ProblemFilter) (hostWhere, svcWhere string, args 
 		p := arg(escapeLikePattern(pg(f.Query)))
 		hosts = append(hosts, fmt.Sprintf(`(hs.name ILIKE %[1]s ESCAPE '\' OR hs.output ILIKE %[1]s ESCAPE '\')`, p))
 		svcs = append(svcs, fmt.Sprintf(`(ss.host_name ILIKE %[1]s ESCAPE '\' OR ss.description ILIKE %[1]s ESCAPE '\' OR ss.output ILIKE %[1]s ESCAPE '\')`, p))
+	}
+	if f.State != "" {
+		p := arg(strings.ToUpper(pg(f.State)))
+		hosts = append(hosts, "CASE hs.state WHEN 1 THEN 'DOWN' ELSE 'UNREACHABLE' END = "+p+"::TEXT")
+		svcs = append(svcs, "CASE ss.state WHEN 1 THEN 'WARNING' WHEN 2 THEN 'CRITICAL' ELSE 'UNKNOWN' END = "+p+"::TEXT")
+	}
+	if f.UnhandledOnly {
+		hosts = append(hosts, "NOT hs.acknowledged", "NOT hs.in_downtime")
+		svcs = append(svcs, "NOT ss.acknowledged", "NOT ss.in_downtime")
 	}
 	if cond := visibilityCondition("hs.name", "''", f.AllowedHosts, f.AllowedServices, arg); cond != "" {
 		hosts = append(hosts, cond)

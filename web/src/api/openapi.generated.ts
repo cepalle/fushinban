@@ -3026,6 +3026,7 @@ export interface components {
         };
         EventConsoleResponse: {
             total: number;
+            /** @description Root problems that match the filters. `events` holds the 1000 most important of them at most. */
             open_problems_count: number;
             next_cursor: string;
             events: components["schemas"]["ConsoleEvent"][];

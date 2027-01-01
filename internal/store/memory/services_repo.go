@@ -599,12 +599,13 @@ func (s *Store) rootProblemsLocked(f store.ProblemFilter) ([]store.ProblemSummar
 	f = f.Normalized()
 	query := strings.ToLower(f.Query)
 	visible := store.VisibilityOf(f.AllowedHosts, f.AllowedServices)
-	kept := func(host, desc, realm string) bool {
-		return (f.Realm == "" || strings.EqualFold(realm, f.Realm)) && visible.Allows(host, desc)
+	kept := func(host, desc, realm, state string, handled bool) bool {
+		return (f.Realm == "" || strings.EqualFold(realm, f.Realm)) && (f.State == "" || strings.EqualFold(state, f.State)) &&
+			(!f.UnhandledOnly || !handled) && visible.Allows(host, desc)
 	}
 	var out []store.ProblemSummary
 	for _, h := range s.hosts {
-		if !h.State.IsProblem() || !h.IsProblem || !kept(h.Name, "", h.Realm) {
+		if !h.State.IsProblem() || !h.IsProblem || !kept(h.Name, "", h.Realm, h.State.String(), h.Acknowledged || h.InDowntime) {
 			continue
 		}
 		if query != "" && !f.MatchesText(query, h.Name, "", s.materializeHostOutputLocked(h.Name, h.Output)) {
@@ -619,7 +620,7 @@ func (s *Store) rootProblemsLocked(f store.ProblemFilter) ([]store.ProblemSummar
 		})
 	}
 	for _, svc := range s.services {
-		if !svc.State.IsProblem() || !svc.IsProblem || !kept(svc.HostName, svc.Description, svc.Realm) {
+		if !svc.State.IsProblem() || !svc.IsProblem || !kept(svc.HostName, svc.Description, svc.Realm, svc.State.String(), svc.Acknowledged || svc.InDowntime) {
 			continue
 		}
 		if query != "" && !f.MatchesText(query, svc.HostName, svc.Description, s.materializeServiceOutputLocked(svc.Key(), svc.Output)) {
@@ -653,12 +654,6 @@ func (s *Store) rootProblemsLocked(f store.ProblemFilter) ([]store.ProblemSummar
 		}
 	}
 	return page, total
-}
-
-// ListRootProblems implements store.StateStore.
-func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, error) {
-	page, _, err := s.ListRootProblemsPage(ctx, store.ProblemFilter{})
-	return page, err
 }
 
 // ListRootProblemsPage implements store.StateStore.
