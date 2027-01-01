@@ -3,6 +3,7 @@
 import type React from 'react';
 import { ExternalLink, FileText, Image, MapPin, Wrench } from 'lucide-react';
 import { isSafeHttpUrl, parseActionLinks } from '../utils/actionLinks';
+import { show, t } from '../i18n/i18n';
 
 export interface ExtInfoMetadata {
   notes?: string;
@@ -34,7 +35,7 @@ export const ExtInfoCard: React.FC<{ info: ExtInfoMetadata }> = ({ info }) => {
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-          Extended Info &amp; Runbooks
+          {t('Extended Info & Runbooks')}
         </span>
         <div className="flex flex-wrap items-center gap-2">
           {hasIcon && (
@@ -50,7 +51,7 @@ export const ExtInfoCard: React.FC<{ info: ExtInfoMetadata }> = ({ info }) => {
           {hasCoords && (
             <span className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">
               <MapPin className="h-3 w-3 text-emerald-500" />
-              coords: {info.coords_2d}
+              {t('coords: {coords}', { coords: info.coords_2d })}
             </span>
           )}
         </div>
@@ -73,19 +74,19 @@ export const ExtInfoCard: React.FC<{ info: ExtInfoMetadata }> = ({ info }) => {
               className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-500/20"
             >
               <ExternalLink className="h-3 w-3" />
-              Notes / Runbook
+              {t('Notes / Runbook')}
             </a>
           )}
-          {actionLinks.map((link) => (
+          {actionLinks.map((link, idx) => (
             <a
-              key={`${link.url} ${link.label}`}
+              key={`${link.url}-${idx}`}
               href={link.url}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2.5 py-1 font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20"
             >
               <Wrench className="h-3 w-3" />
-              {link.label}
+              {show(link.label)}
               <ExternalLink className="h-3 w-3" />
             </a>
           ))}

@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { MigrateConfigResponse, MigrationReport } from '../api/types';
+import { phrase } from '../i18n/i18n';
 import {
   DEFAULT_LEGACY_TARGET_PATH,
   LEGACY_SAMPLE_CFG,
@@ -71,7 +72,10 @@ describe('legacyImporterMachine', () => {
     });
     expect(m.notice).toEqual({
       kind: 'success',
-      message: 'Imported converted configuration into packs/custom.cfg & hot-reloaded Arbiter (hash cafebabe).',
+      message: phrase(
+        'Imported converted configuration into {path} & hot-reloaded Arbiter (hash {hash}).',
+        { path: 'packs/custom.cfg', hash: 'cafebabe' },
+      ),
     });
   });
 

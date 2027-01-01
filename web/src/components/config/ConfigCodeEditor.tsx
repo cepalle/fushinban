@@ -13,6 +13,8 @@ import {
   type ConfigEditorModel,
   type ConfigEditorMsg,
 } from './configEditorMachine';
+import { Trans } from '../../i18n/Trans';
+import { msg, show, t } from '../../i18n/i18n';
 
 const LineNumberGutter = memo(function LineNumberGutter({
   lineCount,
@@ -133,7 +135,7 @@ export const ConfigCodeEditor: React.FC<Props> = ({
               htmlFor="new-cfg-path"
               className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
             >
-              New .cfg File Path
+              {t('New .cfg File Path')}
             </label>
             <input
               id="new-cfg-path"
@@ -147,19 +149,18 @@ export const ConfigCodeEditor: React.FC<Props> = ({
         ) : (
           <div>
             <div className="font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
-              {model.selectedPath || 'Select a .cfg file'}
+              {model.selectedPath || t('Select a .cfg file')}
               {isConfigEditorDirty(model) && (
                 <span className="ml-2 rounded bg-amber-500/20 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-800 dark:text-amber-300">
-                  Unsaved changes
+                  {t('Unsaved changes')}
                 </span>
               )}
             </div>
             {model.loadedSha && (
               <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
                 sha256={model.loadedSha.slice(0, 16)}
-                {model.loadedUpdatedAt
-                  ? ` · updated ${formatNagiosDate(model.loadedUpdatedAt, dateFormat)}`
-                  : ''}
+                {model.loadedUpdatedAt &&
+                  ` · ${t('updated {date}', { date: formatNagiosDate(model.loadedUpdatedAt, dateFormat) })}`}
               </div>
             )}
           </div>
@@ -176,7 +177,7 @@ export const ConfigCodeEditor: React.FC<Props> = ({
                   className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  {deleting ? 'Deleting…' : 'Confirm Delete'}
+                  {deleting ? t('Deleting…') : t('Confirm Delete')}
                 </button>
                 <button
                   type="button"
@@ -184,7 +185,7 @@ export const ConfigCodeEditor: React.FC<Props> = ({
                   onClick={() => dispatch({ type: 'cancel_delete' })}
                   className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs disabled:opacity-50"
                 >
-                  Cancel
+                  {t('Cancel')}
                 </button>
               </>
             ) : (
@@ -194,7 +195,7 @@ export const ConfigCodeEditor: React.FC<Props> = ({
                 onClick={() => dispatch({ type: 'prompt_delete' })}
                 className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-800 dark:text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Delete File
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Delete File')}
               </button>
             )}
           </div>
@@ -205,7 +206,7 @@ export const ConfigCodeEditor: React.FC<Props> = ({
         <LineNumberGutter lineCount={lineCount} gutterRef={gutterRef} />
         <textarea
           ref={textareaRef}
-          aria-label="Config file content"
+          aria-label={t('Config file content')}
           aria-describedby={canEditConfig ? 'cfg-editor-kbd-hint' : undefined}
           wrap="off"
           rows={14}
@@ -217,23 +218,29 @@ export const ConfigCodeEditor: React.FC<Props> = ({
           disabled={loadingFile || !hasLoadedSelected}
           placeholder={
             loadingFile
-              ? 'Loading file content…'
-              : 'Select a file on the left or click New .cfg File.'
+              ? t('Loading file content…')
+              : t('Select a file on the left or click New .cfg File.')
           }
           className="w-full resize-y bg-transparent p-3 font-mono text-xs leading-5 text-slate-200 focus:outline-none disabled:opacity-60"
         />
       </div>
       {canEditConfig && (
         <p id="cfg-editor-kbd-hint" className="text-[11px] text-slate-600 dark:text-slate-400">
-          Keyboard: press{' '}
-          <kbd className="rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px]">
-            Tab
-          </kbd>{' '}
-          to insert 2 spaces, or{' '}
-          <kbd className="rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px]">
-            Esc
-          </kbd>{' '}
-          to exit the editor.
+          <Trans
+            message={msg('Keyboard: press {tab} to insert 2 spaces, or {escape} to exit the editor.')}
+            values={{
+              tab: (
+                <kbd className="rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px]">
+                  Tab
+                </kbd>
+              ),
+              escape: (
+                <kbd className="rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px]">
+                  Esc
+                </kbd>
+              ),
+            }}
+          />
         </p>
       )}
 
@@ -243,14 +250,14 @@ export const ConfigCodeEditor: React.FC<Props> = ({
             htmlFor="cfg-commit-message"
             className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
           >
-            Commit Message
+            {t('Commit Message')}
           </label>
           <input
             id="cfg-commit-message"
             value={model.commitMessage}
             onChange={(e) => dispatch({ type: 'set_commit_message', message: e.target.value })}
             disabled={!canEditConfig || loadingFile || !hasLoadedSelected}
-            placeholder="Describe this configuration change…"
+            placeholder={t('Describe this configuration change…')}
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs focus:border-sky-500 focus:outline-none disabled:opacity-60"
           />
         </div>
@@ -262,11 +269,11 @@ export const ConfigCodeEditor: React.FC<Props> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" aria-hidden="true" />
-            {saving ? 'Validating & Reloading…' : 'Save & Hot Reload'}
+            {saving ? t('Validating & Reloading…') : t('Save & Hot Reload')}
           </button>
         ) : (
           <span className="text-xs text-slate-600 dark:text-slate-400">
-            Admin or delegated config editor role required to save changes.
+            {t('Admin or delegated config editor role required to save changes.')}
           </span>
         )}
       </div>
@@ -274,12 +281,12 @@ export const ConfigCodeEditor: React.FC<Props> = ({
       {model.pendingIntent && (
         <div
           role="alertdialog"
-          aria-label="Discard unsaved changes"
+          aria-label={t('Discard unsaved changes')}
           data-testid="discard-confirm-banner"
           className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200"
         >
           <span>
-            You have unsaved changes. Discard them and {pendingIntentLabel(model.pendingIntent)}?
+            {t('You have unsaved changes. Discard them and {pendingIntent}?', { pendingIntent: pendingIntentLabel(model.pendingIntent) })}
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -287,14 +294,14 @@ export const ConfigCodeEditor: React.FC<Props> = ({
               onClick={() => dispatch({ type: 'confirm_pending_intent', isAdmin })}
               className="rounded-md bg-amber-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-800"
             >
-              Discard &amp; Continue
+              {t('Discard & Continue')}
             </button>
             <button
               type="button"
               onClick={() => dispatch({ type: 'dismiss_pending_intent' })}
               className="rounded-md border border-amber-500/40 px-2.5 py-1 text-[11px] font-semibold hover:bg-amber-500/20"
             >
-              Keep Editing
+              {t('Keep Editing')}
             </button>
           </div>
         </div>
@@ -306,7 +313,7 @@ export const ConfigCodeEditor: React.FC<Props> = ({
           className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-800 dark:text-emerald-300"
         >
           <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{model.saveSuccess}</span>
+          <span>{show(model.saveSuccess)}</span>
         </div>
       )}
 
@@ -320,8 +327,8 @@ export const ConfigCodeEditor: React.FC<Props> = ({
               <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span>
                 {isConflictError
-                  ? 'Concurrent modification conflict detected'
-                  : 'Arbiter rejected configuration change'}
+                  ? t('Concurrent modification conflict detected')
+                  : t('Arbiter rejected configuration change')}
               </span>
             </div>
             {isConflictError && model.selectedPath && (
@@ -330,12 +337,12 @@ export const ConfigCodeEditor: React.FC<Props> = ({
                 onClick={() => dispatch({ type: 'reload_selected_file' })}
                 className="rounded-md border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/30"
               >
-                Reload Latest Version
+                {t('Reload Latest Version')}
               </button>
             )}
           </div>
           {model.saveError && (
-            <div className="whitespace-pre-wrap font-mono text-[11px]">{model.saveError}</div>
+            <div className="whitespace-pre-wrap font-mono text-[11px]">{show(model.saveError)}</div>
           )}
           {model.saveIssues.length > 0 && (
             <div className="space-y-1.5 pt-1">

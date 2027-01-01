@@ -3,6 +3,7 @@
 import type React from 'react';
 import { List, Maximize2, ZoomIn, ZoomOut } from 'lucide-react';
 import type { ImpactGraphNode } from '../../api/types';
+import { t } from '../../i18n/i18n';
 
 export interface ImpactGraphFilterState {
   root: string;
@@ -41,13 +42,13 @@ export const ImpactGraphToolbar: React.FC<Props> = ({
     {filter && onFilterChange ? (
       <div className="flex flex-wrap items-center gap-2.5">
         <label className="inline-flex items-center gap-1.5">
-          <span className="text-slate-600 dark:text-slate-400">Root:</span>
+          <span className="text-slate-600 dark:text-slate-400">{t('Root:')}</span>
           <input
-            aria-label="Root node filter"
+            aria-label={t('Root node filter')}
             list="impact-graph-root-options"
             value={filter.root}
             onChange={(e) => onFilterChange({ ...filter, root: e.target.value })}
-            placeholder="All nodes"
+            placeholder={t('All nodes')}
             className="w-36 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 font-mono text-xs focus:border-sky-500 focus:outline-none"
           />
           <datalist id="impact-graph-root-options">
@@ -58,25 +59,25 @@ export const ImpactGraphToolbar: React.FC<Props> = ({
         </label>
 
         <label className="inline-flex items-center gap-1.5">
-          <span className="text-slate-600 dark:text-slate-400">Radius:</span>
+          <span className="text-slate-600 dark:text-slate-400">{t('Radius:')}</span>
           <select
-            aria-label="Subgraph radius"
+            aria-label={t('Subgraph radius')}
             value={filter.radius}
             onChange={(e) => onFilterChange({ ...filter, radius: Number(e.target.value) })}
             className="rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 font-mono text-xs"
           >
             {[1, 2, 3, 4, 6].map((r) => (
               <option key={r} value={r}>
-                {r} hop{r === 1 ? '' : 's'}
+                {t(r === 1 ? '{count} hop' : '{count} hops', { count: r })}
               </option>
             ))}
           </select>
         </label>
 
         <label className="inline-flex items-center gap-1.5">
-          <span className="text-slate-600 dark:text-slate-400">Max Nodes:</span>
+          <span className="text-slate-600 dark:text-slate-400">{t('Max Nodes:')}</span>
           <select
-            aria-label="Maximum nodes"
+            aria-label={t('Maximum nodes')}
             value={filter.maxNodes}
             onChange={(e) => onFilterChange({ ...filter, maxNodes: Number(e.target.value) })}
             className="rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 font-mono text-xs"
@@ -91,14 +92,14 @@ export const ImpactGraphToolbar: React.FC<Props> = ({
       </div>
     ) : (
       <span className="font-mono text-slate-600 dark:text-slate-400">
-        {nodeCount} nodes · {edgeCount} edges
+        {t('{nodes} nodes · {edges} edges', { nodes: nodeCount, edges: edgeCount })}
       </span>
     )}
 
     <div className="flex flex-wrap items-center gap-1.5">
       <button
         type="button"
-        aria-label="Zoom out"
+        aria-label={t('Zoom out')}
         onClick={onZoomOut}
         className="rounded-md border border-slate-300 dark:border-slate-700 p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"
       >
@@ -109,7 +110,7 @@ export const ImpactGraphToolbar: React.FC<Props> = ({
       </span>
       <button
         type="button"
-        aria-label="Zoom in"
+        aria-label={t('Zoom in')}
         onClick={onZoomIn}
         className="rounded-md border border-slate-300 dark:border-slate-700 p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"
       >
@@ -117,7 +118,7 @@ export const ImpactGraphToolbar: React.FC<Props> = ({
       </button>
       <button
         type="button"
-        aria-label="Reset graph view"
+        aria-label={t('Reset graph view')}
         onClick={onResetView}
         className="rounded-md border border-slate-300 dark:border-slate-700 p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"
       >
@@ -134,7 +135,7 @@ export const ImpactGraphToolbar: React.FC<Props> = ({
         }`}
       >
         <List className="h-3.5 w-3.5" aria-hidden="true" />
-        Accessible Node List ({nodeCount})
+        {t('Accessible Node List ({count})', { count: nodeCount })}
       </button>
     </div>
   </div>

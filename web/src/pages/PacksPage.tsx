@@ -20,6 +20,7 @@ import { invalidateAfterConfigChange, queryKeys } from '../api/queryKeys';
 import type { AuthUser, InstallPackResponse, PackManifest } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { ToastBanner } from '../components/ToastBanner';
+import { t } from '../i18n/i18n';
 
 const categoryStyles: Record<string, string> = {
   web: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300',
@@ -108,7 +109,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       setBanner(res);
       await invalidateAfterConfigChange(qc, { includePacks: true, includeRevisions: false });
     } catch (err) {
-      setInstallError(getErrorMessage(err, `Failed to install pack ${packName}`));
+      setInstallError(getErrorMessage(err, t('Failed to install pack {name}', { name: packName })));
     } finally {
       setInstallingPack(null);
     }
@@ -118,21 +119,21 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Monitoring Packs</h1>
+          <h1 className="text-2xl font-bold tracking-tight">{t('Monitoring Packs')}</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Turnkey configuration packs with commands, templates, discovery rules, and triggers.
+            {t('Turnkey configuration packs with commands, templates, discovery rules, and triggers.')}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono text-xs font-semibold text-emerald-800 dark:text-emerald-300 tabular-nums">
-            {installedCount} / {packs.length} installed
+            {t('{installed} / {total} installed', { installed: installedCount, total: packs.length })}
           </span>
           <button
             type="button"
             onClick={() => void qc.invalidateQueries({ queryKey: queryKeys.packs })}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            <RefreshCw className="h-3.5 w-3.5" /> Refresh
+            <RefreshCw className="h-3.5 w-3.5" />{' '}{t('Refresh')}
           </button>
         </div>
       </div>
@@ -146,7 +147,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
             <div className="space-y-1">
               <div className="font-semibold">
-                Installed pack <span className="font-mono">{banner.pack}</span> →{' '}
+                {t('Installed pack')}{' '}<span className="font-mono">{banner.pack}</span> →{' '}
                 <span className="font-mono">{banner.path}</span>
               </div>
               <div className="font-mono text-[11px] text-emerald-800 dark:text-emerald-300">
@@ -158,7 +159,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           </div>
           <button
             type="button"
-            aria-label="Dismiss notification"
+            aria-label={t('Dismiss notification')}
             onClick={() => setBanner(null)}
             className="rounded-md p-1 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20"
           >
@@ -174,7 +175,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       {/* Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-3">
-        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter packs by category">
+        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t('Filter packs by category')}>
           {categories.map((cat) => (
             <button
               key={cat}
@@ -195,10 +196,10 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <div className="relative w-full sm:w-64">
           <Search className="absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
           <input
-            aria-label="Filter monitoring packs"
+            aria-label={t('Filter monitoring packs')}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Filter packs or tags…"
+            placeholder={t('Filter packs or tags…')}
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-8 pr-3 py-1.5 text-xs focus:border-sky-500 focus:outline-none"
           />
         </div>
@@ -209,13 +210,13 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         isError={loadIsError}
         error={loadError}
         hasData={packsData !== undefined}
-        loadingLabel="Loading monitoring packs…"
-        title="Unable to load monitoring packs"
+        loadingLabel={t('Loading monitoring packs…')}
+        title={t('Unable to load monitoring packs')}
         onRetry={() => void refetch()}
       >
       {filteredPacks.length === 0 ? (
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-12 text-center text-sm text-slate-600 dark:text-slate-400">
-          No monitoring packs match your filter.
+          {t('No monitoring packs match your filter.')}
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
@@ -258,11 +259,11 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
                   {pack.installed ? (
                     <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-emerald-800 dark:text-emerald-300">
-                      <CheckCircle2 className="h-3 w-3" /> Installed
+                      <CheckCircle2 className="h-3 w-3" />{' '}{t('Installed')}
                     </span>
                   ) : (
                     <span className="inline-flex shrink-0 items-center rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-sky-700 dark:text-sky-300">
-                      Available
+                      {t('Available')}
                     </span>
                   )}
                 </div>
@@ -294,7 +295,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     >
                       {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                       <FileCode2 className="h-3.5 w-3.5" />
-                      {isExpanded ? 'Hide' : 'Preview'} .cfg files ({fileEntries.length})
+                      {t(isExpanded ? 'Hide .cfg files ({count})' : 'Preview .cfg files ({count})', { count: fileEntries.length })}
                     </button>
 
                     {isExpanded && (
@@ -330,7 +331,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
                 <div className="flex items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800 pt-3">
                   <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                    {fileEntries.length} config file{fileEntries.length === 1 ? '' : 's'}
+                    {t(fileEntries.length === 1 ? '{count} config file' : '{count} config files', { count: fileEntries.length })}
                   </span>
 
                   {isAdmin ? (
@@ -346,13 +347,13 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     >
                       <Download className="h-3.5 w-3.5" />
                       {isInstalling
-                        ? 'Installing…'
+                        ? t('Installing…')
                         : pack.installed
-                          ? 'Reinstall Pack'
-                          : 'Install Pack'}
+                          ? t('Reinstall Pack')
+                          : t('Install Pack')}
                     </button>
                   ) : (
-                    <span className="text-[11px] text-slate-600 dark:text-slate-400">Admin role required</span>
+                    <span className="text-[11px] text-slate-600 dark:text-slate-400">{t('Admin role required')}</span>
                   )}
                 </div>
               </article>

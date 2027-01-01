@@ -21,6 +21,7 @@ import {
   type CommandModalSubmission,
   type CurrentAck,
 } from './commands/commandModalMachine';
+import { type Message, msg, show, t } from '../i18n/i18n';
 
 export type ModalKind = CommandModalKind | null;
 
@@ -36,12 +37,12 @@ interface Props {
   onSuccess: () => void;
 }
 
-const MODAL_TITLES: Record<CommandModalKind, string> = {
-  ack: 'Acknowledge Problem',
-  downtime: 'Schedule Downtime',
-  comment: 'Add Operator Comment',
-  custom_notification: 'Send Custom Notification',
-  passive: 'Submit Passive Check Result',
+const MODAL_TITLES: Record<CommandModalKind, Message> = {
+  ack: msg('Acknowledge Problem'),
+  downtime: msg('Schedule Downtime'),
+  comment: msg('Add Operator Comment'),
+  custom_notification: msg('Send Custom Notification'),
+  passive: msg('Submit Passive Check Result'),
 };
 
 export const CommandModal: React.FC<Props> = ({
@@ -98,7 +99,7 @@ export const CommandModal: React.FC<Props> = ({
               nowMs,
             );
             if (!cmd.ok) {
-              throw new Error(cmd.error);
+              throw new Error(show(cmd.error));
             }
             return api.sendRawCommand(cmd.value);
           }
@@ -143,7 +144,7 @@ export const CommandModal: React.FC<Props> = ({
             nowMs,
           );
           if (!cmd.ok) {
-            throw new Error(cmd.error);
+            throw new Error(show(cmd.error));
           }
           return api.sendRawCommand(cmd.value);
         }
@@ -181,15 +182,15 @@ export const CommandModal: React.FC<Props> = ({
   };
 
   const errMsg =
-    model.validationError ||
-    (mutation.error ? getErrorMessage(mutation.error, 'Command failed') : '');
+    show(model.validationError) ||
+    (mutation.error ? getErrorMessage(mutation.error, t('Command failed')) : '');
 
   return (
     <ModalDialog
       open
       busy={busy}
       onClose={onClose}
-      title={MODAL_TITLES[model.tag]}
+      title={t(MODAL_TITLES[model.tag])}
       subtitle={target}
     >
       <form onSubmit={submit} className="space-y-4">
@@ -199,13 +200,15 @@ export const CommandModal: React.FC<Props> = ({
             className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
           >
             <p className="font-semibold">
-              Already acknowledged{currentAck.author ? ` by ${currentAck.author}` : ''}.
+              {currentAck.author
+                ? t('Already acknowledged by {author}.', { author: currentAck.author })
+                : t('Already acknowledged.')}
             </p>
             {currentAck.comment && <p className="break-words">“{currentAck.comment}”</p>}
             <p>
               {model.notify
-                ? 'The contacts will be notified again.'
-                : 'The contacts will not be notified again.'}
+                ? t('The contacts will be notified again.')
+                : t('The contacts will not be notified again.')}
             </p>
           </div>
         )}
@@ -226,7 +229,7 @@ export const CommandModal: React.FC<Props> = ({
           <>
             <div>
               <label htmlFor="cmd-exit-state" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Exit State
+                {t('Exit State')}
               </label>
               <select
                 id="cmd-exit-state"
@@ -243,7 +246,7 @@ export const CommandModal: React.FC<Props> = ({
             </div>
             <div>
               <label htmlFor="cmd-passive-output" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Output
+                {t('Output')}
               </label>
               <input
                 id="cmd-passive-output"
@@ -256,7 +259,7 @@ export const CommandModal: React.FC<Props> = ({
             </div>
             <div>
               <label htmlFor="cmd-passive-perf" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Perfdata (optional)
+                {t('Perfdata (optional)')}
               </label>
               <input
                 id="cmd-passive-perf"
@@ -271,7 +274,7 @@ export const CommandModal: React.FC<Props> = ({
         ) : (
           <div>
             <label htmlFor="cmd-note" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-              {model.tag === 'comment' || model.tag === 'custom_notification' ? 'Comment' : 'Note'}
+              {model.tag === 'comment' || model.tag === 'custom_notification' ? t('Comment') : t('Note')}
             </label>
             <textarea
               id="cmd-note"
@@ -280,7 +283,7 @@ export const CommandModal: React.FC<Props> = ({
               disabled={busy}
               onChange={(e) => dispatch({ type: 'set_comment', value: e.target.value })}
               required={model.tag === 'comment' || model.tag === 'custom_notification'}
-              placeholder="Reason or ticket reference..."
+              placeholder={t('Reason or ticket reference...')}
               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
             />
           </div>
@@ -309,8 +312,7 @@ export const CommandModal: React.FC<Props> = ({
                 checked={model.broadcast}
                 disabled={busy}
                 onChange={(e) => dispatch({ type: 'set_broadcast', value: e.target.checked })}
-              />{' '}
-              Broadcast (all contacts)
+              />{' '}{t('Broadcast (all contacts)')}
             </label>
             <label className="flex items-center gap-1.5">
               <input
@@ -318,8 +320,7 @@ export const CommandModal: React.FC<Props> = ({
                 checked={model.forced}
                 disabled={busy}
                 onChange={(e) => dispatch({ type: 'set_forced', value: e.target.checked })}
-              />{' '}
-              Forced (ignore downtime/period)
+              />{' '}{t('Forced (ignore downtime/period)')}
             </label>
           </div>
         )}
@@ -331,8 +332,7 @@ export const CommandModal: React.FC<Props> = ({
               checked={model.persistent}
               disabled={busy}
               onChange={(e) => dispatch({ type: 'set_persistent', value: e.target.checked })}
-            />{' '}
-            Persistent
+            />{' '}{t('Persistent')}
           </label>
         )}
 
@@ -352,14 +352,14 @@ export const CommandModal: React.FC<Props> = ({
             onClick={onClose}
             className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
           >
-            Cancel
+            {t('Cancel')}
           </button>
           <button
             type="submit"
             disabled={busy}
             className="rounded-lg bg-sky-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
           >
-            {busy ? 'Sending…' : 'Submit'}
+            {busy ? t('Sending…') : t('Submit')}
           </button>
         </div>
       </form>

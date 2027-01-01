@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import { ExternalLink, Share2, Star, Trash2, Users } from 'lucide-react';
 import type { SavedView } from '../../api/enterprise';
 import { launchPathFor, shareBadgeText, viewKindLabel } from './savedViewHelpers';
+import { t } from '../../i18n/i18n';
 
 interface Props {
   view: SavedView;
@@ -33,7 +34,7 @@ export const SavedViewCard: React.FC<Props> = ({
         <span className="inline-flex items-center gap-1">
           {viewKindLabel(view)}
           {view.default_for_team && (
-            <Star className="h-3 w-3 text-amber-500" aria-label="Default team portal" />
+            <Star className="h-3 w-3 text-amber-500" aria-label={t('Default team portal')} />
           )}
         </span>
         <span className="inline-flex items-center gap-1 truncate">
@@ -50,8 +51,8 @@ export const SavedViewCard: React.FC<Props> = ({
         <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">{view.description}</p>
       )}
       <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-400">
-        <span>owner: {view.owner}</span>
-        {view.team && <span>· team: {view.team}</span>}
+        <span>{t('owner: {owner}', { owner: view.owner })}</span>
+        {view.team && <span>{t('· team: {team}', { team: view.team })}</span>}
       </div>
     </div>
     <div className="mt-4 flex items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
@@ -61,7 +62,7 @@ export const SavedViewCard: React.FC<Props> = ({
           onClick={() => onOpenPortal(view.id)}
           className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 dark:text-sky-400 hover:underline"
         >
-          Open live portal
+          {t('Open live portal')}
           <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       ) : (
@@ -69,7 +70,7 @@ export const SavedViewCard: React.FC<Props> = ({
           to={launchPathFor(view)}
           className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 dark:text-sky-400 hover:underline"
         >
-          Open view
+          {t('Open view')}
           <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
         </Link>
       )}
@@ -77,7 +78,7 @@ export const SavedViewCard: React.FC<Props> = ({
         <button
           type="button"
           onClick={() => onDelete(view.id)}
-          aria-label={`Delete ${view.name}`}
+          aria-label={t('Delete {name}', { name: view.name })}
           className="rounded-lg p-1.5 text-slate-600 dark:text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
         >
           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />

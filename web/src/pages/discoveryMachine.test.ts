@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { DiscoveryRun } from '../api/types';
+import { phrase, show } from '../i18n/i18n';
 import {
   createInitialDiscoveryModel,
   isApplyingConfig,
@@ -31,13 +32,13 @@ describe('discoveryMachine', () => {
     m = updateDiscoveryModel(m, { type: 'submit_scan', isAdmin: true });
     expect(m.runOp).toEqual({
       kind: 'idle',
-      error: 'Enter at least one target IP, hostname, or CIDR block.',
+      error: phrase('Enter at least one target IP, hostname, or CIDR block.'),
     });
 
     m = updateDiscoveryModel(m, { type: 'set_targets', value: '10.0.0.0/24' });
     m = updateDiscoveryModel(m, { type: 'set_ports_input', value: '80,bad' });
     m = updateDiscoveryModel(m, { type: 'submit_scan', isAdmin: true });
-    expect(m.runOp).toEqual({ kind: 'idle', error: 'Invalid port value: "bad"' });
+    expect(m.runOp).toEqual({ kind: 'idle', error: phrase('Invalid port value: "{port}"', { port: 'bad' }) });
 
     m = updateDiscoveryModel(m, { type: 'set_ports_input', value: '80, 443' });
     const scan1 = updateDiscoveryModel(m, { type: 'submit_scan', isAdmin: true });
@@ -71,7 +72,7 @@ describe('discoveryMachine', () => {
     m = updateDiscoveryModel(m, { type: 'submit_analyze', isAdmin: true });
     expect(m.runOp).toEqual({
       kind: 'idle',
-      error: 'Provide a non-empty JSON array of assets.',
+      error: phrase('Provide a non-empty JSON array of assets.'),
     });
 
     m = updateDiscoveryModel(m, {
@@ -124,7 +125,7 @@ describe('discoveryMachine', () => {
     m = updateDiscoveryModel(m, { type: 'set_apply_path', path: 'bad.txt' });
     m = updateDiscoveryModel(m, { type: 'submit_apply', isAdmin: true, run: sampleRun });
     expect(isApplyingConfig(m.apply.op)).toBe(false);
-    expect(m.apply.error).toContain('.cfg');
+    expect(show(m.apply.error)).toContain('.cfg');
 
     // Valid path starts Step 1: validating
     m = updateDiscoveryModel(m, { type: 'set_apply_path', path: 'discovery-run-42.cfg' });
@@ -170,7 +171,7 @@ describe('discoveryMachine', () => {
     });
     expect(m.apply.open).toBe(false);
     expect(m.apply.op).toEqual({ step: 'idle' });
-    expect(m.apply.success).toBe('Applied discovery-run-42.cfg · SHA-256 newsha567890 · config cfg-2');
+    expect(show(m.apply.success)).toBe('Applied discovery-run-42.cfg · SHA-256 newsha567890 · config cfg-2');
 
     // Failed validation aborts before Step 2
     m = updateDiscoveryModel(m, { type: 'toggle_apply_form', run: sampleRun });
@@ -181,7 +182,7 @@ describe('discoveryMachine', () => {
       result: { valid: false, errors: [{ message: 'bad syntax' }] },
     });
     expect(m.apply.op).toEqual({ step: 'idle' });
-    expect(m.apply.error).toBe('Validation failed; generated configuration was not applied.');
+    expect(show(m.apply.error)).toBe('Validation failed; generated configuration was not applied.');
   });
 
   it('tracks copy banner transitions cleanly', () => {

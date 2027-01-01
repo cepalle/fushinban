@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Check, ChevronDown, ChevronRight, Clock, Download, RefreshCw, Search } from 'lucide-react';
-import { api, getErrorMessage } from '../api/client';
+import { api, errorText } from '../api/client';
 import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuthUser, ProblemSummary } from '../api/types';
@@ -32,6 +32,7 @@ import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSynced
 import { useVirtualList } from '../hooks/useVirtualList';
 import { buildProblemsCsv, downloadCsvFile } from '../utils/bulkActions';
 import { graphNodePath, objectPath } from '../utils/objectLink';
+import { phrase, t } from '../i18n/i18n';
 
 const DEFAULT_PAGE_SIZE = 100;
 const getProblemKey = (p: ProblemSummary) => `${p.object_type}:${p.host_name}/${p.service_desc || ''}`;
@@ -95,7 +96,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     isFetchingNextPage,
     isFetchNextPageError,
     error,
-    fallbackErrorMessage: 'Failed to load more root problems',
+    fallbackErrorMessage: t('Failed to load more root problems'),
     fetchNextPage,
   });
 
@@ -113,13 +114,13 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     mutationFn: (p: ProblemSummary) => api.forceCheck(p.object_type, p.host_name, p.service_desc),
     onSuccess: (_res, p) => {
       const label = p.service_desc ? `${p.host_name} / ${p.service_desc}` : p.host_name;
-      setNotice({ kind: 'success', message: `Forced check scheduled for ${label}.` });
+      setNotice({ kind: 'success', message: phrase('Forced check scheduled for {label}.', { label }) });
       refresh();
     },
     onError: (err) => {
       setNotice({
         kind: 'error',
-        message: getErrorMessage(err, 'Force check failed'),
+        message: errorText(err, phrase('Force check failed')),
       });
     },
   });
@@ -142,10 +143,9 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Root Problems</h1>
+          <h1 className="text-2xl font-bold tracking-tight">{t('Root Problems')}</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Noise-reduced incident triage — downstream impacts are grouped beneath their causal root
-            problem and ranked by effective business impact.
+            {t('Noise-reduced incident triage — downstream impacts are grouped beneath their causal root problem and ranked by effective business impact.')}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -156,7 +156,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             onClick={() => downloadCsvFile('fushinban-problems.csv', buildProblemsCsv(problems))}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Export CSV')}
           </button>
           <WallModeButton />
           <button
@@ -164,7 +164,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             onClick={refresh}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Refresh
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Refresh')}
           </button>
         </div>
       </div>
@@ -178,14 +178,14 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             type="search"
             value={filters.q}
             onChange={(e) => setFilter('q', e.target.value)}
-            aria-label="Filter root problems"
-            placeholder="Filter root problems by host, service, output…"
+            aria-label={t('Filter root problems')}
+            placeholder={t('Filter root problems by host, service, output…')}
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent py-1.5 pl-8 pr-3 text-xs"
           />
         </div>
         <FilterCombobox
-          label="Filter problems by realm"
-          placeholder="Realm…"
+          label={t('Filter problems by realm')}
+          placeholder={t('Realm…')}
           value={filters.realm}
           options={filterValues.realms}
           onChange={(value) => setFilter('realm', value)}
@@ -198,8 +198,8 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         isError={isError && !isFetchNextPageError}
         error={error}
         hasData={data !== undefined}
-        loadingLabel="Analyzing causal graph…"
-        title="Unable to verify root problems — Broker API error"
+        loadingLabel={t('Analyzing causal graph…')}
+        title={t('Unable to verify root problems — Broker API error')}
         onRetry={() => void refetch()}
       >
         {data && (
@@ -215,7 +215,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               onPrev={handlePrev}
               onNext={() => void handleNext()}
               onLoadMore={handleLoadMore}
-              label="root problems"
+              label={t('root problems')}
             />
             {loadMoreError && (
               <div
@@ -228,18 +228,18 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
             {problems.length === 0 && filtered ? (
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-12 text-center text-sm text-slate-600 dark:text-slate-400 space-y-3">
-                <p>No root problem matches these filters. There may be others.</p>
+                <p>{t('No root problem matches these filters. There may be others.')}</p>
                 <button
                   type="button"
                   onClick={() => resetFilters()}
                   className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
                 >
-                  Clear filters
+                  {t('Clear filters')}
                 </button>
               </div>
             ) : problems.length === 0 ? (
               <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-12 text-center text-emerald-800 dark:text-emerald-400">
-                Zero root problems detected across the cluster.
+                {t('Zero root problems detected across the cluster.')}
               </div>
             ) : (
               <div
@@ -279,7 +279,10 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                               <button
                                 type="button"
                                 aria-expanded={isOpen}
-                                aria-label={`${isOpen ? 'Collapse' : 'Expand'} impacts for ${targetLabel}`}
+                                aria-label={t(
+                                  isOpen ? 'Collapse impacts for {name}' : 'Expand impacts for {name}',
+                                  { name: targetLabel },
+                                )}
                                 onClick={() => setExpanded((prev) => ({ ...prev, [key]: !isOpen }))}
                                 className="rounded p-1 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
                               >
@@ -323,21 +326,21 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                                     onClick={() => forceCheckMutation.mutate(p)}
                                     className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
                                   >
-                                    {isRechecking ? 'Checking…' : 'Recheck'}
+                                    {isRechecking ? t('Checking…') : t('Recheck')}
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => setModal({ kind: 'ack', target: p })}
                                     className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-500/20"
                                   >
-                                    <Check className="h-3 w-3" aria-hidden="true" /> Ack
+                                    <Check className="h-3 w-3" aria-hidden="true" />{' '}{t('Ack')}
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => setModal({ kind: 'downtime', target: p })}
                                     className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-500/20"
                                   >
-                                    <Clock className="h-3 w-3" aria-hidden="true" /> Downtime
+                                    <Clock className="h-3 w-3" aria-hidden="true" />{' '}{t('Downtime')}
                                   </button>
                                 </div>
                               )}
@@ -351,7 +354,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                           {isOpen && p.impacts && p.impacts.length > 0 && (
                             <div className="mt-3 ml-9 rounded-xl border border-violet-500/20 bg-violet-500/5 p-3">
                               <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-violet-700 dark:text-violet-300">
-                                Suppressed Downstream Impacts ({p.impacts.length})
+                                {t('Suppressed Downstream Impacts ({count})', { count: p.impacts.length })}
                               </div>
                               <div className="flex flex-wrap gap-2">
                                 {p.impacts.map((imp) => (
@@ -387,7 +390,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           currentAck={currentAckOf(modal.target)}
           onClose={() => setModal(null)}
           onSuccess={() => {
-            setNotice({ kind: 'success', message: 'Command dispatched successfully.' });
+            setNotice({ kind: 'success', message: phrase('Command dispatched successfully.') });
             refresh();
           }}
         />

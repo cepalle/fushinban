@@ -16,6 +16,7 @@ import { assertNever } from '../../utils/assertNever';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { ToastBanner, type ToastNotice } from '../ToastBanner';
 import { ValidationResultPanel } from './ValidationResultPanel';
+import { t } from '../../i18n/i18n';
 
 interface DraftStatusPresentation {
   readonly badgeClass: string;
@@ -30,33 +31,33 @@ function draftStatusPresentation(status: ConfigDraft['status']): DraftStatusPres
     case 'applied':
       return {
         badgeClass: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-400 border-emerald-500/30',
-        label: 'applied',
+        label: t('applied'),
         actionable: false,
-        applyLabel: 'Apply & Reload',
+        applyLabel: t('Apply & Reload'),
         canSubmitForReview: false,
       };
     case 'pending_review':
       return {
         badgeClass: 'bg-amber-500/15 text-amber-800 dark:text-amber-400 border-amber-500/30',
-        label: 'pending review',
+        label: t('pending review'),
         actionable: true,
-        applyLabel: 'Approve & Apply',
+        applyLabel: t('Approve & Apply'),
         canSubmitForReview: false,
       };
     case 'discarded':
       return {
         badgeClass: 'bg-slate-500/15 text-slate-600 dark:text-slate-400 border-slate-500/30',
-        label: 'discarded',
+        label: t('discarded'),
         actionable: false,
-        applyLabel: 'Apply & Reload',
+        applyLabel: t('Apply & Reload'),
         canSubmitForReview: false,
       };
     case 'draft':
       return {
         badgeClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-400 border-sky-500/30',
-        label: 'draft',
+        label: t('draft'),
         actionable: true,
-        applyLabel: 'Apply & Reload',
+        applyLabel: t('Apply & Reload'),
         canSubmitForReview: true,
       };
     default:
@@ -98,23 +99,23 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
       setNotice({
         kind: res.valid ? 'success' : 'error',
         message: res.valid
-          ? 'Draft validated cleanly against the live configuration.'
-          : `Validation failed with ${res.errors.length} error(s).`,
+          ? t('Draft validated cleanly against the live configuration.')
+          : t('Validation failed with {count} error(s).', { count: res.errors.length }),
       });
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: getErrorMessage(err, 'Validation failed') });
+      setNotice({ kind: 'error', message: getErrorMessage(err, t('Validation failed')) });
     },
   });
 
   const submitMutation = useMutation({
     mutationFn: (id: string) => enterpriseApi.submitConfigDraft(id),
     onSuccess: (d) => {
-      setNotice({ kind: 'success', message: `Draft "${d.title}" submitted for admin review.` });
+      setNotice({ kind: 'success', message: t('Draft "{title}" submitted for admin review.', { title: d.title }) });
       void qc.invalidateQueries({ queryKey: queryKeys.configDrafts });
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: getErrorMessage(err, 'Submit failed') });
+      setNotice({ kind: 'error', message: getErrorMessage(err, t('Submit failed')) });
     },
   });
 
@@ -123,25 +124,25 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
     onSuccess: (res) => {
       setNotice({
         kind: 'success',
-        message: `Applied "${res.draft.title}" (${res.applied_paths.join(', ')}) and reloaded Arbiter.`,
+        message: t('Applied "{title}" ({paths}) and reloaded Arbiter.', { title: res.draft.title, paths: res.applied_paths.join(', ') }),
       });
       void invalidateAfterConfigChange(qc, { includePacks: true, includeRuntime: true });
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: getErrorMessage(err, 'Apply failed') });
+      setNotice({ kind: 'error', message: getErrorMessage(err, t('Apply failed')) });
     },
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => enterpriseApi.deleteConfigDraft(id),
     onSuccess: () => {
-      setNotice({ kind: 'success', message: 'Draft removed.' });
+      setNotice({ kind: 'success', message: t('Draft removed.') });
       void qc.invalidateQueries({ queryKey: queryKeys.configDrafts });
     },
     onError: (err) => {
       setNotice({
         kind: 'error',
-        message: getErrorMessage(err, 'Failed to delete draft'),
+        message: getErrorMessage(err, t('Failed to delete draft')),
       });
     },
   });
@@ -151,7 +152,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
   if (!canEditConfig) {
     return (
       <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-6 text-xs text-amber-800 dark:text-amber-300">
-        Administrator or delegated config editor access is required to manage configuration drafts.
+        {t('Administrator or delegated config editor access is required to manage configuration drafts.')}
       </div>
     );
   }
@@ -165,13 +166,13 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
         isError={draftsQuery.isError}
         error={draftsQuery.error}
         hasData={Boolean(draftsQuery.data)}
-        loadingLabel="Loading configuration drafts…"
-        title="Unable to load configuration drafts"
+        loadingLabel={t('Loading configuration drafts…')}
+        title={t('Unable to load configuration drafts')}
         onRetry={() => void draftsQuery.refetch()}
       >
         {drafts.length === 0 ? (
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-10 text-center text-sm text-slate-600 dark:text-slate-400">
-            No staged change drafts yet. Use the Object Forms tab, Business Indicators builder, or Scheduled Collectors to stage changes.
+            {t('No staged change drafts yet. Use the Object Forms tab, Business Indicators builder, or Scheduled Collectors to stage changes.')}
           </div>
         ) : (
           <div className="space-y-4">
@@ -196,8 +197,14 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                         <h3 className="text-base font-semibold">{d.title}</h3>
                       </div>
                       <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 font-mono">
-                        {d.id} · author: {d.author} · {d.changes.length} file(s)
-                        {d.reviewer ? ` · reviewed by ${d.reviewer}` : ''}
+                        {[
+                          d.id,
+                          t('author: {name}', { name: d.author }),
+                          t('{count} file(s)', { count: d.changes.length }),
+                          d.reviewer && t('reviewed by {name}', { name: d.reviewer }),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -210,7 +217,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
                           >
                             <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            Validate
+                            {t('Validate')}
                           </button>
                           {presentation.canSubmitForReview && !isAdmin && (
                             <button
@@ -220,7 +227,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                               className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300"
                             >
                               <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                              Submit for Review
+                              {t('Submit for Review')}
                             </button>
                           )}
                           {canApplyDraft ? (
@@ -235,7 +242,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                             </button>
                           ) : (
                             <span className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-300">
-                              Awaiting admin approval
+                              {t('Awaiting admin approval')}
                             </span>
                           )}
                         </>
@@ -245,7 +252,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                           type="button"
                           disabled={deleteMutation.isPending}
                           onClick={() => deleteMutation.mutate(d.id)}
-                          aria-label={`Delete draft ${d.title}`}
+                          aria-label={t('Delete draft {title}', { title: d.title })}
                           className="rounded-lg p-1.5 text-slate-600 dark:text-slate-400 hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-50"
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -269,8 +276,8 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                     <div className="space-y-2">
                       <ValidationResultPanel
                         result={val}
-                        validLabel="Validation passed"
-                        invalidLabel="Validation failed"
+                        validLabel={t('Validation passed')}
+                        invalidLabel={t('Validation failed')}
                         compact
                       />
                       {val.diffs.map((df) =>

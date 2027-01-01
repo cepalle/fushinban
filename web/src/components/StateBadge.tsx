@@ -6,6 +6,7 @@ import {
   classifyDowntimeStatus,
   type DowntimeDisplayStatus,
 } from '../utils/commandBuilder';
+import { t } from '../i18n/i18n';
 
 const stateStyles: Record<string, string> = {
   UP: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-400 border-emerald-500/30',
@@ -69,7 +70,7 @@ export const BusinessImpactBar: React.FC<{ value: number; base?: number }> = ({ 
   const activeColor = colors[Math.min(Math.max(value, 0), 5)] ?? 'bg-slate-500';
   const escalated = base !== undefined && value > base;
   return (
-    <div className="inline-flex items-center gap-1.5" title={escalated ? `Effective BI ${value} (escalated from ${base})` : `Business Impact ${value}/5`}>
+    <div className="inline-flex items-center gap-1.5" title={escalated ? t('Effective BI {value} (escalated from {base})', { value, base }) : t('Business Impact {value}/5', { value })}>
       <div className="flex gap-0.5">
         {[1, 2, 3, 4, 5].map((i) => (
           <span key={i} className={`h-2.5 w-1.5 rounded-sm ${i <= value ? activeColor : 'bg-slate-300 dark:bg-slate-800'}`} />

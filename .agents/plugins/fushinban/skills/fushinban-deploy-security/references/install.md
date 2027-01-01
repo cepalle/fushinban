@@ -21,6 +21,8 @@ docker compose up -d --build
 | `localhost:6557` | Livestatus |
 | `localhost:5667` | NSCA |
 
+The Web Console is in English or French. It follows the language of the browser, and the menu at the bottom left changes it. States, plugin output and API errors stay in English.
+
 The ports only listen on your machine. Before opening them to others, set your own `FUSHINBAN_ADMIN_PASSWORD`, `FUSHINBAN_JWT_SECRET`, `FUSHINBAN_RPC_TOKEN`, `FUSHINBAN_NSCA_PASSWORD` and `POSTGRES_PASSWORD`, and set `FUSHINBAN_DEV_MODE` to `false`.
 
 ## Cluster on one machine

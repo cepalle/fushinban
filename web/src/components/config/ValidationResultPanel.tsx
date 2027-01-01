@@ -3,6 +3,7 @@
 import type React from 'react';
 import { CheckCircle2, XCircle } from 'lucide-react';
 import type { ValidationIssue } from '../../api/types';
+import { t } from '../../i18n/i18n';
 
 export interface ValidationFeedback {
   readonly valid: boolean;
@@ -26,7 +27,7 @@ interface Props {
  */
 export const ValidationResultPanel: React.FC<Props> = ({
   result,
-  validLabel = 'Valid configuration',
+  validLabel = t('Valid configuration'),
   invalidLabel,
   compact = false,
   showHeader = true,
@@ -37,8 +38,8 @@ export const ValidationResultPanel: React.FC<Props> = ({
       ? `${validLabel} · SHA-256 ${result.hash}`
       : validLabel
     : invalidLabel
-      ? `${invalidLabel} · ${errorCount} error(s)`
-      : `${errorCount} error(s) found`;
+      ? `${invalidLabel} · ${t('{count} error(s)', { count: errorCount })}`
+      : t('{count} error(s) found', { count: errorCount });
 
   return (
     <div className={compact ? 'space-y-2' : 'space-y-3'}>
@@ -67,7 +68,7 @@ export const ValidationResultPanel: React.FC<Props> = ({
           className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 font-mono text-xs text-rose-800 dark:text-rose-300"
         >
           {e.object ? `[${e.object}]` : ''}
-          {e.line ? ` line ${e.line}` : ''}
+          {e.line ? ` ${t('line {line}', { line: e.line })}` : ''}
           {e.object || e.line ? ': ' : ''}
           {e.message}
         </div>

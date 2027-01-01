@@ -16,6 +16,7 @@ import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSynced
 import { useVirtualList } from '../hooks/useVirtualList';
 import { assertNever } from '../utils/assertNever';
 import { buildHistoryCsv, downloadCsvFile } from '../utils/bulkActions';
+import { t } from '../i18n/i18n';
 
 const PAGE_SIZE = 100;
 
@@ -37,11 +38,11 @@ function isAuditEntry(row: HistoryRow | undefined): row is AuditEntry {
 function historyTabLabel(tab: HistoryTab): string {
   switch (tab) {
     case 'state':
-      return 'State Alerts';
+      return t('State Alerts');
     case 'notification':
-      return 'Notifications';
+      return t('Notifications');
     case 'audit':
-      return 'Audit Log';
+      return t('Audit Log');
     default:
       return assertNever(tab, 'HistoryPage tab');
   }
@@ -158,28 +159,28 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">History &amp; Audit</h1>
+          <h1 className="text-2xl font-bold tracking-tight">{t('History & Audit')}</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            State transitions, Reactionner alert deliveries, and operator audit logs.
+            {t('State transitions, Reactionner alert deliveries, and operator audit logs.')}
           </p>
         </div>
         <div
           role="tablist"
-          aria-label="History log category"
+          aria-label={t('History log category')}
           className="flex flex-wrap rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
         >
-          {visibleTabs.map((t) => (
+          {visibleTabs.map((tab) => (
             <button
-              key={t}
+              key={tab}
               type="button"
               role="tab"
-              aria-selected={effectiveTab === t}
-              onClick={() => handleTabChange(t)}
+              aria-selected={effectiveTab === tab}
+              onClick={() => handleTabChange(tab)}
               className={`rounded-md px-3 py-1.5 font-medium capitalize ${
-                effectiveTab === t ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
+                effectiveTab === tab ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
               }`}
             >
-              {historyTabLabel(t)}
+              {historyTabLabel(tab)}
             </button>
           ))}
         </div>
@@ -187,16 +188,16 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <input
-          aria-label="Search history and audit logs"
+          aria-label={t('Search history and audit logs')}
           value={q}
           onChange={(e) => handleQueryChange(e.target.value)}
-          placeholder="Search host, actor, action, output…"
+          placeholder={t('Search host, actor, action, output…')}
           className="w-full max-w-md rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
         />
 
         <div className="flex items-center gap-2 text-xs font-mono text-slate-600 dark:text-slate-400">
           <span>
-            Page {pageIndex + 1} · {rows.length} rows
+            {t('Page {page} · {count} rows', { page: pageIndex + 1, count: rows.length })}
           </span>
           <button
             type="button"
@@ -207,25 +208,25 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             }}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-sans font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Export CSV')}
           </button>
           <button
             type="button"
             disabled={pageIndex === 0 || isFetching}
             onClick={() => goToPage(cursorStack, Math.max(0, pageIndex - 1))}
-            aria-label="Previous history page"
+            aria-label={t('Previous history page')}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-sans font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >
-            <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" /> Previous
+            <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Previous')}
           </button>
           <button
             type="button"
             disabled={!hasNext || isFetching}
             onClick={handleNextPage}
-            aria-label="Next history page"
+            aria-label={t('Next history page')}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-sans font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >
-            Next <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            {t('Next')}{' '}<ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       </div>
@@ -235,20 +236,20 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         isError={isError}
         error={error}
         hasData={data !== undefined}
-        loadingLabel="Loading logs…"
-        title="Unable to load history & audit logs"
+        loadingLabel={t('Loading logs…')}
+        title={t('Unable to load history & audit logs')}
         onRetry={() => void refetch()}
       >
         <div
           ref={scrollRef}
           data-testid="history-virtual-scroll"
           role="region"
-          aria-label="History entries"
+          aria-label={t('History entries')}
           tabIndex={0}
           className="max-h-[620px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
         >
           {rows.length === 0 ? (
-            <div className="py-12 text-center text-sm text-slate-600 dark:text-slate-400">No entries recorded yet.</div>
+            <div className="py-12 text-center text-sm text-slate-600 dark:text-slate-400">{t('No entries recorded yet.')}</div>
           ) : (() => {
             switch (effectiveTab) {
               case 'state':
@@ -262,10 +263,10 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     </colgroup>
                     <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                       <tr>
-                        <th className="px-4 py-2.5">Time</th>
-                        <th className="px-4 py-2.5">Target</th>
-                        <th className="px-4 py-2.5">State</th>
-                        <th className="px-4 py-2.5">Output</th>
+                        <th className="px-4 py-2.5">{t('Time')}</th>
+                        <th className="px-4 py-2.5">{t('Target')}</th>
+                        <th className="px-4 py-2.5">{t('State')}</th>
+                        <th className="px-4 py-2.5">{t('Output')}</th>
                       </tr>
                     </thead>
                     <tbody className="font-mono">
@@ -284,20 +285,20 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                             data-index={vItem.index}
                             className="border-b border-slate-200 dark:border-slate-800/70"
                           >
-                            <td data-label="Time" className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
+                            <td data-label={t('Time')} className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
                               <Timestamp value={e.occurred_at} stacked />
                             </td>
                             <td data-card="title" className="px-4 py-2 font-semibold text-sky-700 dark:text-sky-400 truncate">
                               {e.host_name}
                               {e.service_desc ? ` / ${e.service_desc}` : ''}
                             </td>
-                            <td data-label="State" className="px-4 py-2">
+                            <td data-label={t('State')} className="px-4 py-2">
                               <div className="flex gap-1.5">
                                 <StateBadge state={e.state} />
                                 <StateTypePill stateType={e.state_type} />
                               </div>
                             </td>
-                            <td data-label="Output" className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
+                            <td data-label={t('Output')} className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
                           </tr>
                         );
                       })}
@@ -321,11 +322,11 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     </colgroup>
                     <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                       <tr>
-                        <th className="px-4 py-2.5">Time</th>
-                        <th className="px-4 py-2.5">Type</th>
-                        <th className="px-4 py-2.5">Target</th>
-                        <th className="px-4 py-2.5">Contact</th>
-                        <th className="px-4 py-2.5">Result</th>
+                        <th className="px-4 py-2.5">{t('Time')}</th>
+                        <th className="px-4 py-2.5">{t('Type')}</th>
+                        <th className="px-4 py-2.5">{t('Target')}</th>
+                        <th className="px-4 py-2.5">{t('Contact')}</th>
+                        <th className="px-4 py-2.5">{t('Result')}</th>
                       </tr>
                     </thead>
                     <tbody className="font-mono">
@@ -344,16 +345,16 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                             data-index={vItem.index}
                             className="border-b border-slate-200 dark:border-slate-800/70"
                           >
-                            <td data-label="Time" className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
+                            <td data-label={t('Time')} className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
                               <Timestamp value={e.occurred_at} stacked />
                             </td>
-                            <td data-label="Type" className="px-4 py-2 font-semibold truncate">{e.notification_type}</td>
+                            <td data-label={t('Type')} className="px-4 py-2 font-semibold truncate">{e.notification_type}</td>
                             <td data-card="title" className="px-4 py-2 text-sky-700 dark:text-sky-400 truncate">
                               {e.host_name}
                               {e.service_desc ? ` / ${e.service_desc}` : ''}
                             </td>
-                            <td data-label="Contact" className="px-4 py-2 truncate">{e.contact_name}</td>
-                            <td data-label="Result" className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
+                            <td data-label={t('Contact')} className="px-4 py-2 truncate">{e.contact_name}</td>
+                            <td data-label={t('Result')} className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
                           </tr>
                         );
                       })}
@@ -377,11 +378,11 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     </colgroup>
                     <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                       <tr>
-                        <th className="px-4 py-2.5">Time</th>
-                        <th className="px-4 py-2.5">Actor</th>
-                        <th className="px-4 py-2.5">Action</th>
-                        <th className="px-4 py-2.5">Target</th>
-                        <th className="px-4 py-2.5">Details</th>
+                        <th className="px-4 py-2.5">{t('Time')}</th>
+                        <th className="px-4 py-2.5">{t('Actor')}</th>
+                        <th className="px-4 py-2.5">{t('Action')}</th>
+                        <th className="px-4 py-2.5">{t('Target')}</th>
+                        <th className="px-4 py-2.5">{t('Details')}</th>
                       </tr>
                     </thead>
                     <tbody className="font-mono">
@@ -401,15 +402,15 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                             data-index={vItem.index}
                             className="border-b border-slate-200 dark:border-slate-800/70"
                           >
-                            <td data-label="Time" className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
+                            <td data-label={t('Time')} className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
                               <Timestamp value={e.occurred_at} stacked />
                             </td>
-                            <td data-label="Actor" className="px-4 py-2 font-semibold text-emerald-800 dark:text-emerald-400 truncate">
+                            <td data-label={t('Actor')} className="px-4 py-2 font-semibold text-emerald-800 dark:text-emerald-400 truncate">
                               {e.actor}
                             </td>
                             <td data-card="title" className="px-4 py-2 text-sky-700 dark:text-sky-400 truncate">{e.action}</td>
-                            <td data-label="Target" className="px-4 py-2 text-slate-700 dark:text-slate-300 truncate">{e.target}</td>
-                            <td data-label="Details"
+                            <td data-label={t('Target')} className="px-4 py-2 text-slate-700 dark:text-slate-300 truncate">{e.target}</td>
+                            <td data-label={t('Details')}
                               title={detailsText !== '—' ? detailsText : undefined}
                               className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate"
                             >

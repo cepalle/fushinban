@@ -6,26 +6,27 @@ import type {
   RenderBlockResponse,
 } from '../../api/enterprise';
 import { assertNever } from '../../utils/assertNever';
+import { type DisplayText, type Message, msg, phrase } from '../../i18n/i18n';
 
 export type ObjectFormKind = 'host' | 'service' | 'template' | 'hostgroup' | 'contact';
 
 export interface ObjectTypeOption {
   readonly id: ObjectFormKind;
-  readonly label: string;
+  readonly label: Message;
   readonly defaultPath: string;
 }
 
 export const OBJECT_TYPES: readonly ObjectTypeOption[] = [
-  { id: 'host', label: 'Host', defaultPath: 'hosts.cfg' },
-  { id: 'service', label: 'Service', defaultPath: 'services.cfg' },
-  { id: 'template', label: 'Template (register 0)', defaultPath: 'templates.cfg' },
-  { id: 'hostgroup', label: 'Host Group', defaultPath: 'hostgroups.cfg' },
-  { id: 'contact', label: 'Contact', defaultPath: 'contacts.cfg' },
+  { id: 'host', label: msg('Host'), defaultPath: 'hosts.cfg' },
+  { id: 'service', label: msg('Service'), defaultPath: 'services.cfg' },
+  { id: 'template', label: msg('Template (register 0)'), defaultPath: 'templates.cfg' },
+  { id: 'hostgroup', label: msg('Host Group'), defaultPath: 'hostgroups.cfg' },
+  { id: 'contact', label: msg('Contact'), defaultPath: 'contacts.cfg' },
 ];
 
 export interface ObjectFormNotice {
   readonly kind: 'success' | 'error';
-  readonly message: string;
+  readonly message: DisplayText;
 }
 
 export interface RenderBlockRequestPayload {
@@ -86,7 +87,7 @@ export type ObjectFormMsg =
   | { readonly type: 'append_template'; readonly template: string }
   | { readonly type: 'request_preview' }
   | { readonly type: 'render_succeeded'; readonly version: number; readonly data: RenderBlockResponse }
-  | { readonly type: 'render_failed'; readonly version: number; readonly message: string }
+  | { readonly type: 'render_failed'; readonly version: number; readonly message: DisplayText }
   | { readonly type: 'request_stage_draft' }
   | {
       readonly type: 'stage_draft_succeeded';
@@ -94,16 +95,16 @@ export type ObjectFormMsg =
       readonly draftId: string;
       readonly title: string;
     }
-  | { readonly type: 'stage_draft_failed'; readonly version: number; readonly message: string }
+  | { readonly type: 'stage_draft_failed'; readonly version: number; readonly message: DisplayText }
   | { readonly type: 'set_prov_name'; readonly value: string }
   | { readonly type: 'set_prov_host'; readonly value: string }
   | { readonly type: 'provenance_loaded'; readonly provenance: ObjectProvenance }
-  | { readonly type: 'provenance_failed'; readonly message: string }
+  | { readonly type: 'provenance_failed'; readonly message: DisplayText }
   | { readonly type: 'set_bulk_targets'; readonly value: string }
   | { readonly type: 'set_bulk_key'; readonly value: string }
   | { readonly type: 'set_bulk_val'; readonly value: string }
   | { readonly type: 'bulk_draft_succeeded'; readonly title: string }
-  | { readonly type: 'bulk_draft_failed'; readonly message: string }
+  | { readonly type: 'bulk_draft_failed'; readonly message: DisplayText }
   | { readonly type: 'dismiss_notice' };
 
 export function defaultPathForObjectType(kind: ObjectFormKind): string {
@@ -406,7 +407,7 @@ export function updateObjectForm(model: ObjectFormModel, msg: ObjectFormMsg): Ob
         staging: { tag: 'idle' },
         notice: {
           kind: 'success',
-          message: `Staged draft "${msg.title}" (${msg.draftId}).`,
+          message: phrase('Staged draft "{title}" ({id}).', { title: msg.title, id: msg.draftId }),
         },
       };
     }
@@ -464,7 +465,7 @@ export function updateObjectForm(model: ObjectFormModel, msg: ObjectFormMsg): Ob
       return {
         ...model,
         bulkTargets: '',
-        notice: { kind: 'success', message: `Bulk draft "${msg.title}" created.` },
+        notice: { kind: 'success', message: phrase('Bulk draft "{title}" created.', { title: msg.title }) },
       };
 
     case 'bulk_draft_failed':

@@ -3,6 +3,7 @@
 import type React from 'react';
 import { useId, useState } from 'react';
 import { filterWhenDone, filterWhileTyping, matchFilterValue } from '../utils/filterValue';
+import { t } from '../i18n/i18n';
 
 interface Props {
   label: string;
@@ -46,7 +47,7 @@ export const FilterCombobox: React.FC<Props> = ({
         list={options.length > 0 ? listId : undefined}
         aria-label={label}
         aria-invalid={unknown || undefined}
-        title={unknown ? `"${value}" is not in the configuration` : undefined}
+        title={unknown ? t('"{value}" is not in the configuration', { value }) : undefined}
         value={text}
         placeholder={placeholder}
         autoComplete="off"

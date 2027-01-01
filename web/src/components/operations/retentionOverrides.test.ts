@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { setLocale, show, t } from '../../i18n/i18n';
 import { parseRetentionOverrides } from './retentionOverrides';
+
+afterEach(async () => {
+  await setLocale('en');
+});
 
 const EMPTY = {
   perfdataDays: '',
@@ -63,7 +68,20 @@ describe('parseRetentionOverrides', () => {
         'Notification Days',
         'Audit Log Days',
       ]);
-      expect(res.error).toContain('positive whole numbers');
+      expect(show(res.error)).toContain('positive whole numbers');
+    }
+  });
+
+  it('translates invalid field names when displayed in French', async () => {
+    const res = parseRetentionOverrides({ ...EMPTY, perfdataDays: '0', auditDays: '-1' });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      await setLocale('fr');
+      const rendered = show(res.error);
+      expect(rendered).toContain(t('Perfdata Days'));
+      expect(rendered).toContain(t('Audit Log Days'));
+      expect(rendered).not.toContain('Perfdata Days');
+      expect(rendered).not.toContain('Audit Log Days');
     }
   });
 });

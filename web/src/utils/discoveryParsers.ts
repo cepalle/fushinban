@@ -2,6 +2,7 @@
 
 import { z } from 'zod';
 import type { InventoryAsset } from '../api/enterprise';
+import { type DisplayText, type Phrase, phrase } from '../i18n/i18n';
 
 export const DEFAULT_PORTS = '80,443,5432,6379,8090';
 
@@ -35,7 +36,7 @@ export type InventoryAssetSchemaVerified = _AssertInventoryAssetAligned;
 
 export interface ParsePortsResult {
   readonly ports?: number[];
-  readonly error?: string;
+  readonly error?: Phrase;
 }
 
 export function parsePorts(raw: string): ParsePortsResult {
@@ -45,11 +46,11 @@ export function parsePorts(raw: string): ParsePortsResult {
   const parsed: number[] = [];
   for (const part of parts) {
     if (!/^\d+$/.test(part)) {
-      return { error: `Invalid port value: "${part}"` };
+      return { error: phrase('Invalid port value: "{port}"', { port: part }) };
     }
     const n = Number(part);
     if (n < 1 || n > 65535) {
-      return { error: `Port out of range (1-65535): ${n}` };
+      return { error: phrase('Port out of range (1-65535): {port}', { port: n }) };
     }
     if (!parsed.includes(n)) parsed.push(n);
   }
@@ -58,7 +59,7 @@ export function parsePorts(raw: string): ParsePortsResult {
 
 export type ParseInventoryAssetsResult =
   | { readonly ok: true; readonly assets: InventoryAsset[] }
-  | { readonly ok: false; readonly error: string };
+  | { readonly ok: false; readonly error: DisplayText };
 
 export function parseInventoryAssetsJson(raw: string): ParseInventoryAssetsResult {
   let decoded: unknown;
@@ -67,14 +68,14 @@ export function parseInventoryAssetsJson(raw: string): ParseInventoryAssetsResul
   } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? `Invalid JSON: ${err.message}` : 'Invalid JSON payload.',
+      error: err instanceof Error ? phrase('Invalid JSON: {error}', { error: err.message }) : phrase('Invalid JSON payload.'),
     };
   }
 
   if (!Array.isArray(decoded) || decoded.length === 0) {
     return {
       ok: false,
-      error: 'Provide a non-empty JSON array of assets.',
+      error: phrase('Provide a non-empty JSON array of assets.'),
     };
   }
 
@@ -89,7 +90,7 @@ export function parseInventoryAssetsJson(raw: string): ParseInventoryAssetsResul
       .join('; ');
     return {
       ok: false,
-      error: summary || 'Invalid inventory assets JSON.',
+      error: summary || phrase('Invalid inventory assets JSON.'),
     };
   }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type { RetentionPruneRequest } from '../../api/types';
+import { type Message, msg, type Phrase, phrase } from '../../i18n/i18n';
 
 export interface RetentionOverrideInputs {
   readonly perfdataDays: string;
@@ -12,7 +13,7 @@ export interface RetentionOverrideInputs {
 
 export type RetentionOverridesResult =
   | { readonly ok: true; readonly payload: RetentionPruneRequest }
-  | { readonly ok: false; readonly error: string; readonly invalidFields: readonly string[] };
+  | { readonly ok: false; readonly error: Phrase; readonly invalidFields: readonly Message[] };
 
 function parsePositiveInteger(raw: string): number | null | 'empty' {
   const trimmed = raw.trim();
@@ -31,44 +32,44 @@ export function parseRetentionOverrides(
   inputs: RetentionOverrideInputs,
 ): RetentionOverridesResult {
   const payload: RetentionPruneRequest = {};
-  const invalidFields: string[] = [];
+  const invalidFields: Message[] = [];
 
   const specs: ReadonlyArray<{
     readonly raw: string;
-    readonly label: string;
+    readonly label: Message;
     readonly assign: (n: number) => void;
   }> = [
     {
       raw: inputs.perfdataDays,
-      label: 'Perfdata Days',
+      label: msg('Perfdata Days'),
       assign: (n) => {
         payload.perfdata_days = n;
       },
     },
     {
       raw: inputs.rollupDays,
-      label: 'Hourly Rollup Days',
+      label: msg('Hourly Rollup Days'),
       assign: (n) => {
         payload.hourly_rollup_days = n;
       },
     },
     {
       raw: inputs.historyDays,
-      label: 'State History Days',
+      label: msg('State History Days'),
       assign: (n) => {
         payload.history_days = n;
       },
     },
     {
       raw: inputs.notifDays,
-      label: 'Notification Days',
+      label: msg('Notification Days'),
       assign: (n) => {
         payload.notification_days = n;
       },
     },
     {
       raw: inputs.auditDays,
-      label: 'Audit Log Days',
+      label: msg('Audit Log Days'),
       assign: (n) => {
         payload.audit_days = n;
       },
@@ -88,7 +89,9 @@ export function parseRetentionOverrides(
     return {
       ok: false,
       invalidFields,
-      error: `TTL overrides must be positive whole numbers (invalid: ${invalidFields.join(', ')}).`,
+      error: phrase('TTL overrides must be positive whole numbers (invalid: {fields}).', {
+        fields: invalidFields.map((field) => phrase(field)),
+      }),
     };
   }
 

@@ -29,9 +29,12 @@ import {
 } from '../utils/dateFormat';
 import { documentTitle } from '../utils/pageTitle';
 import { GlobalSearchModal } from './GlobalSearchModal';
+import { LanguageSelect } from './LanguageSelect';
 import { ModalDialog } from './ModalDialog';
 import { SidebarNav } from './SidebarNav';
 import { navGroupsFor, parseClosedGroups, toggleClosedGroup } from './navigation';
+import { Trans } from '../i18n/Trans';
+import { type Message, msg, show, t, useLocale } from '../i18n/i18n';
 
 const THEME_STORAGE_KEY = 'fushinban_theme';
 const CLOSED_GROUPS_STORAGE_KEY = 'fushinban_closed_nav_groups';
@@ -65,6 +68,14 @@ interface Props {
   streamStatus?: StreamStatus;
 }
 
+const STREAM_STATUS_LABELS: Readonly<Record<StreamStatus, Message>> = {
+  connecting: msg('CONNECTING'),
+  live: msg('LIVE SSE'),
+  reconnecting: msg('RECONNECTING'),
+  disconnected: msg('DISCONNECTED'),
+  unauthorized: msg('SIGNED OUT'),
+};
+
 const StreamStatusPill: React.FC<{ override?: StreamStatus }> = ({ override }) => {
   const liveStatus = useStreamStatus();
   const status = override ?? liveStatus;
@@ -83,7 +94,7 @@ const StreamStatusPill: React.FC<{ override?: StreamStatus }> = ({ override }) =
         aria-hidden="true"
         className={`h-1.5 w-1.5 rounded-full ${isLive ? 'bg-emerald-500 animate-pulse' : 'bg-amber-400'}`}
       />
-      {isLive ? 'LIVE SSE' : status.toUpperCase()}
+      {t(STREAM_STATUS_LABELS[status])}
     </span>
   );
 };
@@ -100,24 +111,27 @@ function useShellOverview() {
 
 /** Title of the browser tab, kept apart so that a new count does not render the whole shell. */
 const DocumentTitle: React.FC = () => {
+  const locale = useLocale();
   const { pathname } = useLocation();
   const { data: overview, isError } = useShellOverview();
   // An outdated count is no count.
   const unhandled = isError ? 0 : (overview?.unhandled_problems ?? 0);
   useEffect(() => {
     document.title = documentTitle(pathname, unhandled);
-  }, [pathname, unhandled]);
+  }, [pathname, unhandled, locale]);
   return null;
 };
 
 const UnhandledProblemsBadge: React.FC = () => {
+  // NAV_BADGES holds this element for good: nothing else renders it again in another language.
+  useLocale();
   const { data: overview, isError } = useShellOverview();
   const unhandled = isError ? 0 : (overview?.unhandled_problems ?? 0);
   if (unhandled === 0) return null;
   return (
     <span
       data-testid="unhandled-problems-badge"
-      title={`${unhandled} unhandled`}
+      title={t('{count} unhandled', { count: unhandled })}
       className="ml-auto rounded-full bg-rose-700 px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-white tabular-nums"
     >
       {unhandled > 999 ? '999+' : unhandled}
@@ -130,10 +144,11 @@ const NAV_BADGES: Readonly<Record<string, React.ReactNode>> = {
 };
 
 const StorageBackendLabel: React.FC = memo(() => {
+  useLocale();
   const { data: overview, isError: overviewError } = useShellOverview();
   const storageBackend = overviewError
-    ? 'API unreachable'
-    : overview?.storage_backend || 'Storage Connected';
+    ? t('API unreachable')
+    : overview?.storage_backend || t('Storage Connected');
 
   return (
     <div
@@ -240,7 +255,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
           <div>
             <div className="text-sm font-bold tracking-tight">Fushinban</div>
             <div className="text-[10px] font-mono text-slate-600 dark:text-slate-400">
-              6-Daemon Monitoring
+              {t('6-Daemon Monitoring')}
             </div>
           </div>
         </div>
@@ -248,7 +263,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
           <button
             type="button"
             onClick={onNavigate}
-            aria-label="Close navigation menu"
+            aria-label={t('Close navigation menu')}
             className="rounded-lg p-1.5 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 lg:hidden"
           >
             <X className="h-4 w-4" />
@@ -271,7 +286,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
           rel="noopener noreferrer"
           className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100 transition-colors"
         >
-          <span className="font-medium">Nagios Classic UI</span>
+          <span className="font-medium">{t('Nagios Classic UI')}</span>
           <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         </a>
         {onNavigate && (
@@ -283,11 +298,12 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
             }}
             className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800/70 sm:hidden"
           >
-            About Fushinban
+            {t('About Fushinban')}
             <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           </button>
         )}
         <StorageBackendLabel />
+        <LanguageSelect className="px-2" />
       </div>
     </>
   );
@@ -299,12 +315,12 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-lg focus:bg-sky-700 focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-white"
       >
-        Skip to content
+        {t('Skip to content')}
       </a>
 
       {/* Desktop persistent sidebar */}
       <aside
-        aria-label="Sidebar"
+        aria-label={t('Sidebar')}
         className="fushinban-app-sidebar sticky top-0 hidden lg:flex h-screen w-60 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80">
         {renderSidebarBody()}
       </aside>
@@ -317,11 +333,11 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
           className="fixed inset-0 z-40 flex lg:hidden"
           role="dialog"
           aria-modal="true"
-          aria-label="Navigation menu"
+          aria-label={t('Navigation menu')}
         >
           <button
             type="button"
-            aria-label="Close navigation backdrop"
+            aria-label={t('Close navigation backdrop')}
             onClick={closeMobileNav}
             className="fixed inset-0 bg-black/60 backdrop-blur-xs"
           />
@@ -337,7 +353,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
             <button
               type="button"
               onClick={() => setMobileNavOpen((open) => !open)}
-              aria-label="Open navigation menu"
+              aria-label={t('Open navigation menu')}
               aria-expanded={mobileNavOpen}
               aria-controls="mobile-nav-drawer"
               className="rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 lg:hidden"
@@ -351,13 +367,13 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
-              aria-label="Search… Ctrl+K (open global quick search)"
-              title="Quick search (Ctrl+K or /)"
+              aria-label={t('Search… Ctrl+K (open global quick search)')}
+              title={t('Quick search (Ctrl+K or /)')}
               className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <Search className="h-3.5 w-3.5" aria-hidden="true" />
               <span aria-hidden="true" className="hidden sm:inline">
-                Search…
+                {t('Search…')}
               </span>
               <kbd
                 aria-hidden="true"
@@ -367,8 +383,8 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
               </kbd>
             </button>
             <select
-              aria-label="Date format"
-              title="Nagios date_format"
+              aria-label={t('Date format')}
+              title={t('Nagios date_format')}
               value={dateFormat}
               onChange={(e) => {
                 if (isValidDateFormat(e.target.value)) setDateFormat(e.target.value);
@@ -381,15 +397,15 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
                   value={fmt.value}
                   className="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
                 >
-                  {fmt.label}
+                  {show(fmt.label)}
                 </option>
               ))}
             </select>
             <button
               type="button"
               onClick={() => setAboutOpen(true)}
-              aria-label="About Fushinban"
-              title="About Fushinban"
+              aria-label={t('About Fushinban')}
+              title={t('About Fushinban')}
               className="hidden rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 sm:block"
             >
               <Info className="h-4 w-4" aria-hidden="true" />
@@ -397,9 +413,9 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
             <button
               type="button"
               onClick={() => setDark((d) => !d)}
-              aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}
+              aria-label={dark ? t('Switch to light theme') : t('Switch to dark theme')}
               className="rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-              title="Toggle theme"
+              title={t('Toggle theme')}
             >
               {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
@@ -415,9 +431,9 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
               type="button"
               disabled={loggingOut}
               onClick={() => void handleLogout()}
-              aria-label="Sign out"
+              aria-label={t('Sign out')}
               className="rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-600 dark:text-slate-400 hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-50"
-              title="Sign out"
+              title={t('Sign out')}
             >
               <LogOut className="h-4 w-4" />
             </button>
@@ -439,7 +455,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
         title="Fushinban"
         subtitle={`${import.meta.env.VITE_APP_VERSION || 'dev'} · AGPL-3.0-or-later`}
         titleClassName="font-bold tracking-tight"
-        closeLabel="Close about dialog"
+        closeLabel={t('Close about dialog')}
         maxWidthClass="max-w-lg"
         panelClassName="p-6 space-y-4"
         icon={
@@ -449,21 +465,43 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
         }
       >
         <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-          Distributed 6-daemon monitoring platform written in Go with root-cause business impact
-          analysis, live SSE telemetry, pure-Go checks, and drop-in legacy compatibility.
+          {t('Distributed 6-daemon monitoring platform written in Go with root-cause business impact analysis, live SSE telemetry, pure-Go checks, and drop-in legacy compatibility.')}
         </p>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-2">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-            Nagios 3/4 &amp; Shinken 2.x Compatibility
+            {t('Nagios 3/4 & Shinken 2.x Compatibility')}
           </h3>
           <ul className="list-disc pl-4 space-y-1 text-xs text-slate-700 dark:text-slate-300">
-            <li>Direct <code className="font-mono">.cfg</code> drop-in loading with legacy auto-converter</li>
-            <li>Nested host/service/contact groups, globs, wildcards, and timeperiods</li>
-            <li>Standard &amp; on-demand macros plus Nagios range thresholds</li>
-            <li>172 <code className="font-mono">nagios.cmd</code> external commands &amp; raw command pipe</li>
-            <li>Nagios 4.6 HTML &amp; JSON CGIs under <code className="font-mono">/nagios/</code> with <code className="font-mono">cgi.cfg</code></li>
-            <li>NSCA v3 passive intake, NRPE v2–v4 probes, SNMP traps, and Livestatus LQL queries</li>
+            <li>
+              <Trans
+                message={msg('Direct {extension} drop-in loading with legacy auto-converter')}
+                values={{
+                  extension: <code className="font-mono">.cfg</code>,
+                }}
+              />
+            </li>
+            <li>{t('Nested host/service/contact groups, globs, wildcards, and timeperiods')}</li>
+            <li>{t('Standard & on-demand macros plus Nagios range thresholds')}</li>
+            <li>
+              <Trans
+                message={msg('{count} {pipe} external commands & raw command pipe')}
+                values={{
+                  count: 172,
+                  pipe: <code className="font-mono">nagios.cmd</code>,
+                }}
+              />
+            </li>
+            <li>
+              <Trans
+                message={msg('Nagios 4.6 HTML & JSON CGIs under {path} with {file}')}
+                values={{
+                  path: <code className="font-mono">/nagios/</code>,
+                  file: <code className="font-mono">cgi.cfg</code>,
+                }}
+              />
+            </li>
+            <li>{t('NSCA v3 passive intake, NRPE v2–v4 probes, SNMP traps, and Livestatus LQL queries')}</li>
           </ul>
         </div>
 
@@ -482,7 +520,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
             onClick={closeAbout}
             className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            Close
+            {t('Close')}
           </button>
         </div>
       </ModalDialog>

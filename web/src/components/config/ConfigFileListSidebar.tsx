@@ -3,6 +3,7 @@
 import type React from 'react';
 import type { ConfigFileEntry } from '../../api/types';
 import { QueryStateGuard } from '../QueryStateGuard';
+import { t } from '../../i18n/i18n';
 
 interface Props {
   canEditConfig: boolean;
@@ -31,11 +32,11 @@ export const ConfigFileListSidebar: React.FC<Props> = ({
 }) => (
   <aside className="p-4 space-y-2 bg-slate-50/50 dark:bg-slate-950/40">
     <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-      Managed Files ({files.length})
+      {t('Managed Files ({count})', { count: files.length })}
     </div>
     {!canEditConfig ? (
       <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300">
-        Administrator or delegated config editor access required to inspect or edit config files.
+        {t('Administrator or delegated config editor access required to inspect or edit config files.')}
       </div>
     ) : (
       <QueryStateGuard
@@ -44,13 +45,13 @@ export const ConfigFileListSidebar: React.FC<Props> = ({
         isError={isError}
         error={error}
         hasData={files.length > 0}
-        loadingLabel="Loading .cfg files…"
-        title="Unable to load config files"
+        loadingLabel={t('Loading .cfg files…')}
+        title={t('Unable to load config files')}
         onRetry={onRetry}
       >
         {files.length === 0 ? (
           <div className="py-6 text-center text-xs text-slate-600 dark:text-slate-400">
-            No editable .cfg files found.
+            {t('No editable .cfg files found.')}
           </div>
         ) : (
           <div className="space-y-1 max-h-[420px] overflow-y-auto pr-1">

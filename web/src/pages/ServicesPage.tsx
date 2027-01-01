@@ -45,6 +45,7 @@ import {
 } from '../utils/bulkActions';
 import { LIST_SORTS, type ListSort } from '../utils/listSort';
 import { listLinkState, objectPath } from '../utils/objectLink';
+import { phrase, t } from '../i18n/i18n';
 
 const DEFAULT_PAGE_SIZE = 100;
 const getServiceKey = (s: ServiceStatus) => `${s.host_name}/${s.description}`;
@@ -145,7 +146,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     isFetchingNextPage,
     isFetchNextPageError,
     error,
-    fallbackErrorMessage: 'Failed to load more services',
+    fallbackErrorMessage: t('Failed to load more services'),
     fetchNextPage,
   });
 
@@ -178,7 +179,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         (s) => api.forceCheck('service', s.host_name, s.description),
         (s) => `${s.host_name}/${s.description}`,
       );
-      setNotice(formatBulkNotice('Bulk recheck', 'service(s)', res));
+      setNotice(formatBulkNotice(phrase('Bulk recheck'), phrase('service(s)'), res));
       clearSelection();
       void invalidateAfterCommand(qc);
     } finally {
@@ -208,7 +209,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
           }),
         (s) => `${s.host_name}/${s.description}`,
       );
-      setNotice(formatBulkNotice('Bulk acknowledge', 'service(s)', res));
+      setNotice(formatBulkNotice(phrase('Bulk acknowledge'), phrase('service(s)'), res));
       setBulkModal(null);
       clearSelection();
       void invalidateAfterCommand(qc);
@@ -235,7 +236,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
           }),
         (s) => `${s.host_name}/${s.description}`,
       );
-      setNotice(formatBulkNotice('Bulk downtime', 'service(s)', res));
+      setNotice(formatBulkNotice(phrase('Bulk downtime'), phrase('service(s)'), res));
       setBulkModal(null);
       clearSelection();
       void invalidateAfterCommand(qc);
@@ -250,9 +251,9 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Services</h1>
+          <h1 className="text-2xl font-bold tracking-tight">{t('Services')}</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Active checks, passive checks, and composite Business Process rules.
+            {t('Active checks, passive checks, and composite Business Process rules.')}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -263,7 +264,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
             onClick={() => downloadCsvFile('fushinban-services.csv', buildServicesCsv(services))}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Export CSV')}
           </button>
         </div>
       </div>
@@ -274,20 +275,20 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         <div className="relative flex-1 min-w-[200px]">
           <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" aria-hidden="true" />
           <input
-            aria-label="Filter services"
+            aria-label={t('Filter services')}
             value={filters.q}
             onChange={(e) => setFilter('q', e.target.value)}
-            placeholder="Filter by host, service, output…"
+            placeholder={t('Filter by host, service, output…')}
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent pl-9 pr-3 py-1.5 text-sm focus:border-sky-500 focus:outline-none"
           />
         </div>
         <select
-          aria-label="Filter services by state"
+          aria-label={t('Filter services by state')}
           value={filters.state}
           onChange={(e) => setFilter('state', e.target.value)}
           className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-sm"
         >
-          <option value="">All states</option>
+          <option value="">{t('All states')}</option>
           <option value="OK">OK</option>
           <option value="WARNING">WARNING</option>
           <option value="CRITICAL">CRITICAL</option>
@@ -295,16 +296,16 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
           <option value="PENDING">PENDING</option>
         </select>
         <FilterCombobox
-          label="Filter services by realm"
-          placeholder="Realm…"
+          label={t('Filter services by realm')}
+          placeholder={t('Realm…')}
           value={filters.realm}
           options={filterValues.realms}
           onChange={(value) => setFilter('realm', value)}
           className="w-36"
         />
         <FilterCombobox
-          label="Filter services by servicegroup"
-          placeholder="Servicegroup…"
+          label={t('Filter services by servicegroup')}
+          placeholder={t('Servicegroup…')}
           value={filters.servicegroup}
           options={filterValues.serviceGroups}
           onChange={(value) => setFilter('servicegroup', value)}
@@ -315,17 +316,16 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
             type="checkbox"
             checked={filters.bpOnly}
             onChange={(e) => setFilter('bpOnly', e.target.checked)}
-          />{' '}
-          BP Rules only
+          />{' '}{t('BP Rules only')}
         </label>
       </div>
 
       {canOperate && (
         <BulkActionBar
-          ariaLabel="Bulk service actions"
+          ariaLabel={t('Bulk service actions')}
           count={selectedCount}
           problemCount={selectedProblems.length}
-          objectLabel="service(s)"
+          objectLabel={t('service(s)')}
           busy={bulkBusy}
           onRecheck={() => void handleBulkRecheck()}
           onAck={() => setBulkModal('ack')}
@@ -339,8 +339,8 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         isError={isError && !isFetchNextPageError}
         error={error}
         hasData={data !== undefined}
-        loadingLabel="Loading services…"
-        title="Unable to load services inventory"
+        loadingLabel={t('Loading services…')}
+        title={t('Unable to load services inventory')}
         onRetry={() => void refetch()}
       >
         {data && (
@@ -356,7 +356,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
               onPrev={handlePrev}
               onNext={() => void handleNext()}
               onLoadMore={handleLoadMore}
-              label="services"
+              label={t('services')}
             />
             {loadMoreError && (
               <div role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300">
@@ -390,31 +390,31 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                       <th className="px-3 py-3">
                         <input
                           type="checkbox"
-                          aria-label="Select all visible services"
+                          aria-label={t('Select all visible services')}
                           checked={allVisibleSelected}
                           onChange={toggleAll}
                         />
                       </th>
                     )}
                     <SortableHeader column="name" {...sorting}>
-                      Host / Service
+                      {t('Host / Service')}
                     </SortableHeader>
                     <SortableHeader column="state" {...sorting}>
-                      State
+                      {t('State')}
                     </SortableHeader>
                     <SortableHeader column="impact" {...sorting}>
-                      <abbr title="Business impact" className="no-underline">BI</abbr>
+                      <abbr title={t('Business impact')} className="no-underline">BI</abbr>
                     </SortableHeader>
-                    <th className="px-4 py-3">Tags</th>
-                    <th className="px-4 py-3">Output</th>
-                    <th className="px-3 py-3">Last Check</th>
+                    <th className="px-4 py-3">{t('Tags')}</th>
+                    <th className="px-4 py-3">{t('Output')}</th>
+                    <th className="px-3 py-3">{t('Last Check')}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {services.length === 0 ? (
                     <tr>
                       <td colSpan={colCount} className="px-4 py-8 text-center text-slate-600 dark:text-slate-400">
-                        No services match current filters.
+                        {t('No services match current filters.')}
                       </td>
                     </tr>
                   ) : (
@@ -439,7 +439,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                               <td data-card="select" className="px-3 py-3">
                                 <input
                                   type="checkbox"
-                                  aria-label={`Select service ${s.host_name} / ${s.description}`}
+                                  aria-label={t('Select service {host} / {service}', { host: s.host_name, service: s.description })}
                                   checked={isSelected(sKey)}
                                   onChange={() => toggleOne(s)}
                                 />
@@ -457,7 +457,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 {s.host_name}
                               </div>
                             </td>
-                            <td data-label="State" className="px-4 py-3">
+                            <td data-label={t('State')} className="px-4 py-3">
                               <div className="flex items-center gap-1.5">
                                 <StateBadge state={serviceStateName(s.state)} />
                                 <StateTypePill stateType={s.state_type} />
@@ -470,7 +470,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 base={s.business_impact}
                               />
                             </td>
-                            <td data-label="Tags" className="px-4 py-3">
+                            <td data-label={t('Tags')} className="px-4 py-3">
                               <div className="flex flex-wrap gap-1">
                                 <ImpactTag
                                   isProblem={s.is_problem}
@@ -484,10 +484,10 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 />
                               </div>
                             </td>
-                            <td data-label="Output" className="px-4 py-3 max-w-[340px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
+                            <td data-label={t('Output')} className="px-4 py-3 max-w-[340px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
                               {s.output}
                             </td>
-                            <td data-label="Last Check" className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
+                            <td data-label={t('Last Check')} className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
                               <Timestamp value={s.last_check} stacked />
                             </td>
                           </tr>
@@ -512,7 +512,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         count={bulkModal === 'ack' ? selectedProblems.length : selectedCount}
         skippedCount={bulkModal === 'ack' ? selectedCount - selectedProblems.length : 0}
         acknowledgedCount={selectedProblems.filter((s) => s.acknowledged).length}
-        objectLabel="service(s)"
+        objectLabel={t('service(s)')}
         busy={bulkBusy}
         onClose={() => setBulkModal(null)}
         onSubmitAck={(params) => void handleBulkAck(params)}

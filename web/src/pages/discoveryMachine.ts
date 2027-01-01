@@ -9,9 +9,10 @@ import {
   parseInventoryAssetsJson,
   parsePorts,
 } from '../utils/discoveryParsers';
+import { type DisplayText, phrase } from '../i18n/i18n';
 
 export type DiscoveryRunOp =
-  | { readonly kind: 'idle'; readonly error: string }
+  | { readonly kind: 'idle'; readonly error: DisplayText }
   | {
       readonly kind: 'scanning';
       readonly epoch: number;
@@ -27,7 +28,7 @@ export type DiscoveryRunOp =
 export type CopyBannerState =
   | { readonly kind: 'idle' }
   | { readonly kind: 'copied' }
-  | { readonly kind: 'error'; readonly message: string };
+  | { readonly kind: 'error'; readonly message: DisplayText };
 
 export type ValidationState =
   | { readonly kind: 'idle' }
@@ -38,7 +39,7 @@ export type ValidationState =
       readonly filename: string;
     }
   | { readonly kind: 'done'; readonly result: ValidationResult }
-  | { readonly kind: 'error'; readonly message: string };
+  | { readonly kind: 'error'; readonly message: DisplayText };
 
 export type ApplyStep =
   | { readonly step: 'idle' }
@@ -71,8 +72,8 @@ export interface ApplyState {
   readonly open: boolean;
   readonly path: string;
   readonly op: ApplyStep;
-  readonly success: string;
-  readonly error: string;
+  readonly success: DisplayText;
+  readonly error: DisplayText;
 }
 
 export interface DiscoveryModel {
@@ -201,7 +202,7 @@ export function updateDiscoveryModel(
           ...model,
           runOp: {
             kind: 'idle',
-            error: 'Enter at least one target IP, hostname, or CIDR block.',
+            error: phrase('Enter at least one target IP, hostname, or CIDR block.'),
           },
         };
       }
@@ -398,7 +399,7 @@ export function updateDiscoveryModel(
           ...model,
           apply: {
             ...model.apply,
-            error: 'Target path must end with .cfg (e.g. discovery-scan.cfg).',
+            error: phrase('Target path must end with .cfg (e.g. discovery-scan.cfg).'),
           },
         };
       }
@@ -433,7 +434,7 @@ export function updateDiscoveryModel(
           apply: {
             ...model.apply,
             op: { step: 'idle' },
-            error: 'Validation failed; generated configuration was not applied.',
+            error: phrase('Validation failed; generated configuration was not applied.'),
           },
         };
       }
@@ -480,7 +481,7 @@ export function updateDiscoveryModel(
       }
       const targetPath = model.apply.op.path;
       const savedPath = msg.response.path || targetPath;
-      const banner = `Applied ${savedPath}${
+      const details = `${
         msg.response.sha256 ? ` · SHA-256 ${msg.response.sha256.slice(0, 12)}` : ''
       }${msg.response.config_hash ? ` · config ${msg.response.config_hash}` : ''}`;
 
@@ -490,7 +491,7 @@ export function updateDiscoveryModel(
           ...model.apply,
           open: false,
           op: { step: 'idle' },
-          success: banner,
+          success: phrase('Applied {path}{details}', { path: savedPath, details }),
           error: '',
         },
       };

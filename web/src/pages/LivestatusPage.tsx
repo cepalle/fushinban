@@ -6,27 +6,28 @@ import { Play } from 'lucide-react';
 import { api, getErrorMessage } from '../api/client';
 import type { LivestatusCell, LivestatusResult } from '../api/types';
 import { useVirtualList } from '../hooks/useVirtualList';
+import { msg, t } from '../i18n/i18n';
 
 const presets = [
   {
-    label: 'Root Problem Hosts',
+    label: msg('Root Problem Hosts'),
     query:
       'GET hosts\nColumns: name state_name effective_business_impact realm output\nFilter: is_problem = 1',
   },
   {
-    label: 'Critical / Warning Services',
+    label: msg('Critical / Warning Services'),
     query:
       'GET services\nColumns: host_name description state_name effective_business_impact output\nFilter: state != 0',
   },
   {
-    label: 'BP Rule Services',
+    label: msg('BP Rule Services'),
     query: 'GET services\nColumns: host_name description state_name bp_rule output\nFilter: bp_rule != ',
   },
   {
-    label: 'Stats by Service State',
+    label: msg('Stats by Service State'),
     query: 'GET services\nStats: state = 0\nStats: state = 1\nStats: state = 2',
   },
-  { label: 'Cluster Status', query: 'GET status' },
+  { label: msg('Cluster Status'), query: 'GET status' },
 ] as const;
 
 function formatCell(cell: LivestatusCell | undefined): string {
@@ -57,7 +58,7 @@ export const LivestatusPage: React.FC = () => {
     try {
       setResult(await api.livestatus(q));
     } catch (err) {
-      setError(getErrorMessage(err, 'Query failed'));
+      setError(getErrorMessage(err, t('Query failed')));
       setResult(null);
     } finally {
       setBusy(false);
@@ -67,9 +68,9 @@ export const LivestatusPage: React.FC = () => {
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight">Livestatus Query Console</h1>
+        <h1 className="text-2xl font-bold tracking-tight">{t('Livestatus Query Console')}</h1>
         <p className="text-sm text-slate-600 dark:text-slate-400">
-          Run live Nagios/Shinken Livestatus queries against the cluster state store.
+          {t('Run live Nagios/Shinken Livestatus queries against the cluster state store.')}
         </p>
       </div>
 
@@ -84,14 +85,14 @@ export const LivestatusPage: React.FC = () => {
             }}
             className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium hover:border-sky-500"
           >
-            {p.label}
+            {t(p.label)}
           </button>
         ))}
       </div>
 
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3">
         <label htmlFor="livestatus-query" className="block text-xs font-medium text-slate-600 dark:text-slate-300">
-          Livestatus Query
+          {t('Livestatus Query')}
         </label>
         <textarea
           id="livestatus-query"
@@ -108,19 +109,19 @@ export const LivestatusPage: React.FC = () => {
             className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
           >
             <Play className="h-3.5 w-3.5" aria-hidden="true" />{' '}
-            {busy ? 'Running…' : 'Execute Query'}
+            {busy ? t('Running…') : t('Execute Query')}
           </button>
           {result && (
             <div className="flex items-center gap-3 font-mono text-xs text-slate-600 dark:text-slate-400 tabular-nums">
               <span>
-                {result.count} row(s) in {result.duration_ms.toFixed(2)}ms
+                {t('{count} row(s) in {ms}ms', { count: result.count, ms: result.duration_ms.toFixed(2) })}
               </span>
               <button
                 type="button"
                 onClick={() => setShowJSON((v) => !v)}
                 className="text-sky-700 dark:text-sky-400 hover:underline"
               >
-                {showJSON ? 'Table view' : 'JSON view'}
+                {showJSON ? t('Table view') : t('JSON view')}
               </button>
             </div>
           )}

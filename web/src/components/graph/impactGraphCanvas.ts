@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { show } from '../../i18n/i18n';
 import type { ImpactGraphEdge, ImpactGraphNode } from '../../api/types';
 import {
   computeWorldFrustum,
@@ -126,7 +127,7 @@ export function renderImpactGraphCanvas({
   ctx.fillStyle = palette.header;
   for (const col of layout.columns) {
     if (!isColumnVisible(col.x, frustum)) continue;
-    ctx.fillText(`${col.title.toUpperCase()} (${col.nodes.length})`, col.x, 28);
+    ctx.fillText(`${show(col.title).toUpperCase()} (${col.nodes.length})`, col.x, 28);
   }
 
   const relatedSet = getRelatedNodeIds(layout.adjacency, hoveredId);

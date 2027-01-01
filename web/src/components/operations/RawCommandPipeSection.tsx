@@ -8,33 +8,34 @@ import { api, getErrorMessage } from '../../api/client';
 import { invalidateAfterCommand } from '../../api/queryKeys';
 import type { AuthUser } from '../../api/types';
 import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
+import { type Message, msg, t } from '../../i18n/i18n';
 
 interface CommandPreset {
-  label: string;
+  label: Message;
   build: (nowSec: number) => string;
 }
 
 const rawCommandPresets: readonly CommandPreset[] = [
   {
-    label: 'Add Host Comment',
+    label: msg('Add Host Comment'),
     build: (ts) => `[${ts}] ADD_HOST_COMMENT;web-01;1;admin;Maintenance note`,
   },
   {
-    label: 'Force Host Check',
+    label: msg('Force Host Check'),
     build: (ts) => `[${ts}] SCHEDULE_FORCED_HOST_CHECK;web-01;${ts}`,
   },
   {
-    label: 'Passive Service Result',
+    label: msg('Passive Service Result'),
     build: (ts) =>
       `[${ts}] PROCESS_SERVICE_CHECK_RESULT;web-01;HTTP Latency;0;OK - Pipe check | http_ms=19ms;200;500;0`,
   },
   {
-    label: 'Acknowledge Host',
+    label: msg('Acknowledge Host'),
     build: (ts) =>
       `[${ts}] ACKNOWLEDGE_HOST_PROBLEM;payment-gw-01;1;1;0;admin;Investigating via pipe`,
   },
   {
-    label: 'Contact Downtime',
+    label: msg('Contact Downtime'),
     build: (ts) =>
       `[${ts}] SCHEDULE_CONTACT_DOWNTIME;oncall-sre;${ts};${ts + 3600};admin;Shift handoff`,
   },
@@ -64,7 +65,7 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
     if (!canOperate) return;
     const cmd = rawCommand.trim();
     if (!cmd) {
-      setRawError('Enter an external command line.');
+      setRawError(t('Enter an external command line.'));
       return;
     }
     setRawBusy(true);
@@ -76,7 +77,7 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
       setRawHistory((prev) => [entry, ...prev].slice(0, 6));
       void invalidateAfterCommand(qc);
     } catch (err) {
-      setRawError(getErrorMessage(err, 'External command rejected'));
+      setRawError(getErrorMessage(err, t('External command rejected')));
       setRawResult(null);
     } finally {
       setRawBusy(false);
@@ -88,7 +89,7 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Terminal className="h-4 w-4 text-sky-500" aria-hidden="true" />
-          <h2 className="text-base font-semibold">Nagios / Shinken External Command Pipe</h2>
+          <h2 className="text-base font-semibold">{t('Nagios / Shinken External Command Pipe')}</h2>
         </div>
         <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400">POST /api/v1/commands/raw</span>
       </div>
@@ -104,7 +105,7 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
             }}
             className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-sky-500"
           >
-            {preset.label}
+            {t(preset.label)}
           </button>
         ))}
       </div>
@@ -120,7 +121,7 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
             htmlFor="raw-command-input"
             className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
           >
-            External Command Line
+            {t('External Command Line')}
           </label>
           <textarea
             id="raw-command-input"
@@ -135,7 +136,7 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs text-slate-600 dark:text-slate-400">
-            Format: <code className="font-mono">[unix_timestamp] COMMAND_NAME;arg1;arg2;...</code>
+            {t('Format:')}{' '}<code className="font-mono">[unix_timestamp] COMMAND_NAME;arg1;arg2;...</code>
           </span>
           <button
             type="submit"
@@ -143,7 +144,7 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
             className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Play className="h-3.5 w-3.5" aria-hidden="true" />
-            {rawBusy ? 'Dispatching…' : 'Execute Command'}
+            {rawBusy ? t('Dispatching…') : t('Execute Command')}
           </button>
         </div>
       </form>
@@ -164,7 +165,7 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
         >
           <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300">
             <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>Command accepted</span>
+            <span>{t('Command accepted')}</span>
             <span className="rounded-md border border-emerald-500/40 bg-emerald-500/20 px-2 py-0.5 font-mono text-[11px] font-bold">
               {rawResult.parsed_kind}
             </span>
@@ -178,7 +179,7 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
       {rawHistory.length > 1 && (
         <div className="space-y-1.5 pt-1">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-            Recent Pipe Commands
+            {t('Recent Pipe Commands')}
           </div>
           <div className="space-y-1">
             {rawHistory.map((item, idx) => (

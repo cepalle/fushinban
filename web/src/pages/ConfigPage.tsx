@@ -18,16 +18,17 @@ import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { assertNever } from '../utils/assertNever';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
+import { type Message, msg, t } from '../i18n/i18n';
 
 type ConfigSection = 'editor' | 'forms' | 'drafts' | 'validator' | 'migration' | 'objects';
 
-const CONFIG_SECTIONS: ReadonlyArray<{ id: ConfigSection; label: string }> = [
-  { id: 'editor', label: 'File Editor' },
-  { id: 'forms', label: 'Object Forms' },
-  { id: 'drafts', label: 'Change Drafts' },
-  { id: 'validator', label: 'Validator Sandbox' },
-  { id: 'migration', label: 'Legacy Importer' },
-  { id: 'objects', label: 'Compiled Objects' },
+const CONFIG_SECTIONS: ReadonlyArray<{ id: ConfigSection; label: Message }> = [
+  { id: 'editor', label: msg('File Editor') },
+  { id: 'forms', label: msg('Object Forms') },
+  { id: 'drafts', label: msg('Change Drafts') },
+  { id: 'validator', label: msg('Validator Sandbox') },
+  { id: 'migration', label: msg('Legacy Importer') },
+  { id: 'objects', label: msg('Compiled Objects') },
 ];
 
 const CONFIG_URL_SCHEMA = {
@@ -60,12 +61,12 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     onSuccess: (res) => {
       setReloadNotice({
         kind: 'success',
-        message: res.message || (res.config_hash ? `Reloaded (${res.config_hash})` : 'Reloaded'),
+        message: res.message || (res.config_hash ? t('Reloaded ({hash})', { hash: res.config_hash }) : t('Reloaded')),
       });
       void invalidateAfterConfigChange(qc, { includePacks: true, includeRuntime: true });
     },
     onError: (err) => {
-      setReloadNotice({ kind: 'error', message: getErrorMessage(err, 'Reload failed') });
+      setReloadNotice({ kind: 'error', message: getErrorMessage(err, t('Reload failed')) });
     },
   });
 
@@ -75,14 +76,15 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-2xl font-bold tracking-tight">Config &amp; Validator</h1>
+          <h1 className="text-2xl font-bold tracking-tight">{t('Config & Validator')}</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Active compiled snapshot, live hot reload, and Nagios/Shinken .cfg validation sandbox.
+            {t('Active compiled snapshot, live hot reload, and Nagios/Shinken .cfg validation sandbox.')}
           </p>
           {cfg?.hash && (
             <div className="mt-1 font-mono text-[11px] text-slate-600 dark:text-slate-400 [overflow-wrap:anywhere]">
-              <span className="break-all">hash={cfg.hash}</span> · source={cfg.source || '—'}
-              {cfg.loaded_at ? ` · loaded ${formatNagiosDate(cfg.loaded_at, dateFormat)}` : ''}
+              <span className="break-all">hash={cfg.hash}</span>{' '}· source={cfg.source || '—'}
+              {cfg.loaded_at &&
+                ` · ${t('loaded {date}', { date: formatNagiosDate(cfg.loaded_at, dateFormat) })}`}
             </div>
           )}
         </div>
@@ -100,7 +102,7 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               className={`h-3.5 w-3.5 ${reloadMutation.isPending ? 'animate-spin' : ''}`}
               aria-hidden="true"
             />
-            {reloadMutation.isPending ? 'Reloading…' : 'Hot Reload Arbiter'}
+            {reloadMutation.isPending ? t('Reloading…') : t('Hot Reload Arbiter')}
           </button>
         )}
       </div>
@@ -109,7 +111,7 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       <div
         role="tablist"
-        aria-label="Configuration sections"
+        aria-label={t('Configuration sections')}
         className="flex flex-wrap gap-2 border-b border-slate-200 dark:border-slate-800 pb-3"
       >
         {CONFIG_SECTIONS.map((sec) => (
@@ -127,7 +129,7 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 : 'border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
           >
-            {sec.label}
+            {t(sec.label)}
           </button>
         ))}
       </div>
@@ -158,8 +160,8 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     isError={isError}
                     error={error}
                     hasData={Boolean(cfg)}
-                    loadingLabel="Loading active configuration snapshot…"
-                    title="Unable to load compiled configuration snapshot"
+                    loadingLabel={t('Loading active configuration snapshot…')}
+                    title={t('Unable to load compiled configuration snapshot')}
                     onRetry={() => void refetch()}
                   >
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 lg:grid-cols-6">

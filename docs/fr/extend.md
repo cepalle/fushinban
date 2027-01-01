@@ -105,7 +105,7 @@ fushinban discover --targets 10.0.0.0/24 --allowed-cidrs 10.0.0.0/8 \
 
 Les adresses privées sont refusées tant que `--allowed-cidrs` ne les cite pas.
 
-Une analyse couvre 256 adresses au plus. La page *Discovery* de la Console web fait la même chose, pour les administrateurs, sur les réseaux listés dans `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS`.
+Une analyse couvre 256 adresses au plus. La page *Découverte* de la Console web fait la même chose, pour les administrateurs, sur les réseaux listés dans `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS`.
 
 Des règles décident quel modèle va à quelle machine :
 
@@ -147,7 +147,7 @@ Les collecteurs associent les actifs par identité stable, appliquent les règle
 - Une réponse incomplète ou illisible est une erreur, jamais un inventaire vide : aucun hôte n'est alors signalé comme disparu.
 - Les adresses privées sont refusées tant qu'elles ne sont pas dans `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS`. Donnez cette variable au `broker`, ou à `all-in-one`.
 
-Utilisez l'*Analyseur d'hôte* (`POST /api/v1/discovery/host-analyze`) pour inspecter un serveur via SNMPv2c ou WinRM et proposer disques, services et packs.
+Utilisez *Analyse d'un hôte* (`POST /api/v1/discovery/host-analyze`) pour inspecter un serveur via SNMPv2c ou WinRM et proposer disques, services et packs.
 
 Une règle s'applique quand un des ports est ouvert et que le texte correspond au titre de la page ou à l'en-tête `Server`.
 

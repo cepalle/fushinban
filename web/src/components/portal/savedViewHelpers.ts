@@ -7,6 +7,7 @@ import type {
   ShareScope,
 } from '../../api/enterprise';
 import { assertNever } from '../../utils/assertNever';
+import { msg, t } from '../../i18n/i18n';
 
 export function isSavedViewKind(value: string): value is SavedViewKind {
   return value === 'portal' || value === 'weather' || value === 'events' || value === 'list';
@@ -78,22 +79,22 @@ export function isViewApplied(view: SavedView, search: string): boolean {
 }
 
 const LIST_LABELS = {
-  hosts: 'Hosts',
-  services: 'Services',
-  problems: 'Root Problems',
+  hosts: msg('Hosts'),
+  services: msg('Services'),
+  problems: msg('Root Problems'),
 } as const;
 
 /** What a view opens, in a few words. */
 export function viewKindLabel(view: SavedView): string {
   switch (view.kind) {
     case 'portal':
-      return 'Portal';
+      return t('Portal');
     case 'weather':
-      return 'Service Weather';
+      return t('Service Weather');
     case 'events':
-      return 'Event Console';
+      return t('Event Console');
     case 'list':
-      return LIST_LABELS[listOf(view)];
+      return t(LIST_LABELS[listOf(view)]);
     default:
       return assertNever(view.kind, 'SavedViewKind');
   }
@@ -119,9 +120,9 @@ export function launchPathFor(view: SavedView): string {
 function shareAccessLabel(access: ShareAccess): string {
   switch (access) {
     case 'view':
-      return 'view';
+      return t('view');
     case 'edit':
-      return 'edit';
+      return t('edit');
     default:
       return assertNever(access, 'ShareAccess');
   }
@@ -133,13 +134,13 @@ export function shareBadgeText(view: SavedView): string {
   const accessText = shareAccessLabel(access);
   switch (scope) {
     case 'private':
-      return 'Private';
+      return t('Private');
     case 'groups': {
       const groups = (view.share_groups ?? []).join(', ');
-      return `Groups: ${groups || 'team'} (${accessText})`;
+      return t('Groups: {groups} ({access})', { groups: groups || t('team'), access: accessText });
     }
     case 'all':
-      return `All teams (${accessText})`;
+      return t('All teams ({access})', { access: accessText });
     default:
       return assertNever(scope, 'ShareScope');
   }

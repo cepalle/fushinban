@@ -1,20 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Activity, AlertOctagon, ArrowRight, Compass, RefreshCw, Search, Server, X } from 'lucide-react';
 import { api, getErrorMessage } from '../api/client';
 import { queryKeys } from '../api/queryKeys';
-import { hostStateName, serviceStateName } from '../api/types';
+import {
+  hostStateName,
+  serviceStateName,
+  type HostStatus,
+  type ServiceStatus,
+} from '../api/types';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { ModalDialog } from './ModalDialog';
 import { StateBadge } from './StateBadge';
+import { type Message, t } from '../i18n/i18n';
 
 export interface SearchNavItem {
   to: string;
-  label: string;
+  label: Message;
 }
 
 interface SearchResultEntry {
@@ -30,6 +36,42 @@ interface Props {
   open: boolean;
   onClose: () => void;
   navItems: readonly SearchNavItem[];
+}
+
+function searchEntries(
+  query: string,
+  navItems: readonly SearchNavItem[],
+  hosts: readonly HostStatus[],
+  services: readonly ServiceStatus[],
+): SearchResultEntry[] {
+  const q = query.trim().toLowerCase();
+  return [
+    ...navItems
+      .map((item) => ({
+        key: `page:${item.to}`,
+        to: item.to,
+        kind: 'page' as const,
+        title: t(item.label),
+        subtitle: item.to,
+      }))
+      .filter(({ title, to }) => title.toLowerCase().includes(q) || to.toLowerCase().includes(q)),
+    ...hosts.map((h) => ({
+      key: `host:${h.name}`,
+      to: `/hosts/${encodeURIComponent(h.name)}`,
+      kind: 'host' as const,
+      title: h.name,
+      subtitle: h.address || h.realm,
+      state: hostStateName(h.state),
+    })),
+    ...services.map((s) => ({
+      key: `service:${s.host_name}/${s.description}`,
+      to: `/services/${encodeURIComponent(s.host_name)}/${encodeURIComponent(s.description)}`,
+      kind: 'service' as const,
+      title: `${s.host_name} / ${s.description}`,
+      subtitle: s.realm || s.output,
+      state: serviceStateName(s.state),
+    })),
+  ];
 }
 
 export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) => {
@@ -65,47 +107,12 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
     staleTime: 5_000,
   });
 
-  const results = useMemo<SearchResultEntry[]>(() => {
-    const q = query.trim().toLowerCase();
-    const out: SearchResultEntry[] = [];
-
-    for (const item of navItems) {
-      if (!q || item.label.toLowerCase().includes(q) || item.to.toLowerCase().includes(q)) {
-        out.push({
-          key: `page:${item.to}`,
-          to: item.to,
-          kind: 'page',
-          title: item.label,
-          subtitle: item.to,
-        });
-      }
-    }
-
-    if (debouncedQuery.length > 0) {
-      for (const h of hostsQuery.data?.items ?? []) {
-        out.push({
-          key: `host:${h.name}`,
-          to: `/hosts/${encodeURIComponent(h.name)}`,
-          kind: 'host',
-          title: h.name,
-          subtitle: h.address || h.realm,
-          state: hostStateName(h.state),
-        });
-      }
-      for (const s of servicesQuery.data?.items ?? []) {
-        out.push({
-          key: `service:${s.host_name}/${s.description}`,
-          to: `/services/${encodeURIComponent(s.host_name)}/${encodeURIComponent(s.description)}`,
-          kind: 'service',
-          title: `${s.host_name} / ${s.description}`,
-          subtitle: s.realm || s.output,
-          state: serviceStateName(s.state),
-        });
-      }
-    }
-
-    return out;
-  }, [query, navItems, debouncedQuery, hostsQuery.data?.items, servicesQuery.data?.items]);
+  const results = searchEntries(
+    query,
+    navItems,
+    debouncedQuery.length > 0 ? (hostsQuery.data?.items ?? []) : [],
+    debouncedQuery.length > 0 ? (servicesQuery.data?.items ?? []) : [],
+  );
 
   useEffect(() => {
     setActiveIndex(0);
@@ -122,9 +129,9 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
   const searchHasError =
     debouncedQuery.length > 0 && (hostsQuery.isError || servicesQuery.isError);
   const searchErrorMsg = hostsQuery.isError
-    ? getErrorMessage(hostsQuery.error, 'Host search failed')
+    ? getErrorMessage(hostsQuery.error, t('Host search failed'))
     : servicesQuery.isError
-      ? getErrorMessage(servicesQuery.error, 'Service search failed')
+      ? getErrorMessage(servicesQuery.error, t('Service search failed'))
       : '';
 
   const goTo = (entry: SearchResultEntry) => {
@@ -156,7 +163,7 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
     <ModalDialog
       open={open}
       onClose={onClose}
-      ariaLabel="Global quick search"
+      ariaLabel={t('Global quick search')}
       maxWidthClass="max-w-xl"
       align="top"
       panelClassName="overflow-hidden p-0"
@@ -174,17 +181,17 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
           aria-controls={listId}
           aria-autocomplete="list"
           aria-activedescendant={results[activeIndex] ? `${listId}-${activeIndex}` : undefined}
-          aria-label="Search pages, hosts, and services"
-          placeholder="Jump to page, host, or service…"
+          aria-label={t('Search pages, hosts, and services')}
+          placeholder={t('Jump to page, host, or service…')}
           className="flex-1 bg-transparent text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
         />
         {isSearching && (
-          <span className="font-mono text-[10px] text-sky-700 dark:text-sky-400">Searching…</span>
+          <span className="font-mono text-[10px] text-sky-700 dark:text-sky-400">{t('Searching…')}</span>
         )}
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close global search"
+          aria-label={t('Close global search')}
           className="rounded-lg p-1 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
         >
           <X className="h-4 w-4" aria-hidden="true" />
@@ -198,7 +205,7 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
         >
           <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
             <AlertOctagon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            Live object search failed: {searchErrorMsg}
+            {t('Live object search failed: {error}', { error: searchErrorMsg })}
           </span>
           <button
             type="button"
@@ -208,7 +215,7 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
             }}
             className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/40 px-2 py-0.5 text-[11px] font-semibold hover:bg-rose-500/20"
           >
-            <RefreshCw className="h-3 w-3" aria-hidden="true" /> Retry
+            <RefreshCw className="h-3 w-3" aria-hidden="true" />{' '}{t('Retry')}
           </button>
         </div>
       )}
@@ -217,14 +224,14 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
         ref={listRef}
         id={listId}
         role="listbox"
-        aria-label="Quick search results"
+        aria-label={t('Quick search results')}
         className="max-h-96 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70"
       >
         {results.length === 0 ? (
           <li className="px-4 py-8 text-center text-xs text-slate-600 dark:text-slate-400">
             {debouncedQuery.length > 0 && !isSearching
-              ? `No pages, hosts, or services matching "${debouncedQuery}".`
-              : 'Type to search pages, hosts, and services.'}
+              ? t('No pages, hosts, or services matching "{query}".', { query: debouncedQuery })
+              : t('Type to search pages, hosts, and services.')}
           </li>
         ) : (
           results.map((entry, idx) => {
@@ -282,7 +289,7 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
       </ul>
 
       <div className="flex items-center justify-between border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-4 py-2 text-[11px] text-slate-600 dark:text-slate-400">
-        <span>↑↓ navigate · Enter open · Esc close</span>
+        <span>{t('↑↓ navigate · Enter open · Esc close')}</span>
         <span className="font-mono">Ctrl+K / /</span>
       </div>
     </ModalDialog>

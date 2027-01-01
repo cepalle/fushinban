@@ -22,6 +22,8 @@ import {
   selectAllRuns,
   updateDiscoveryModel,
 } from './discoveryMachine';
+import { Trans } from '../i18n/Trans';
+import { msg, show, t } from '../i18n/i18n';
 
 export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
@@ -72,7 +74,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             dispatch({
               type: 'scan_failed',
               epoch: op.epoch,
-              message: getErrorMessage(err, 'Discovery scan failed'),
+              message: getErrorMessage(err, t('Discovery scan failed')),
             });
           });
         break;
@@ -94,7 +96,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             dispatch({
               type: 'analyze_failed',
               epoch: op.epoch,
-              message: getErrorMessage(err, 'Inventory analysis failed'),
+              message: getErrorMessage(err, t('Inventory analysis failed')),
             });
           });
         break;
@@ -123,7 +125,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         dispatch({
           type: 'validate_failed',
           epoch,
-          message: getErrorMessage(err, 'Validation request failed'),
+          message: getErrorMessage(err, t('Validation request failed')),
         });
       });
     return () => {
@@ -149,7 +151,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             dispatch({
               type: 'apply_failed',
               epoch: op.epoch,
-              message: getErrorMessage(err, 'Failed to apply configuration'),
+              message: getErrorMessage(err, t('Failed to apply configuration')),
             });
           });
         break;
@@ -178,7 +180,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             dispatch({
               type: 'apply_failed',
               epoch: op.epoch,
-              message: getErrorMessage(err, 'Failed to apply configuration'),
+              message: getErrorMessage(err, t('Failed to apply configuration')),
             });
           });
         break;
@@ -200,8 +202,8 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             if (cancelled) return;
             const message =
               err instanceof ApiError && (err.status === 409 || err.status === 412)
-                ? 'Config file changed concurrently; retry applying or open Config Editor.'
-                : getErrorMessage(err, 'Failed to apply configuration');
+                ? t('Config file changed concurrently; retry applying or open Config Editor.')
+                : getErrorMessage(err, t('Failed to apply configuration'));
             dispatch({ type: 'apply_failed', epoch: op.epoch, message });
           });
         break;
@@ -236,10 +238,9 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Network Discovery</h1>
+          <h1 className="text-2xl font-bold tracking-tight">{t('Network Discovery')}</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Probe hosts &amp; CIDRs, match discovery rules, and generate ready-to-validate
-            Nagios/Shinken configuration.
+            {t('Probe hosts & CIDRs, match discovery rules, and generate ready-to-validate Nagios/Shinken configuration.')}
           </p>
         </div>
         {isAdmin && (
@@ -248,7 +249,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             onClick={() => void qc.invalidateQueries({ queryKey: queryKeys.discoveryRuns })}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Refresh History
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Refresh History')}
           </button>
         )}
       </div>
@@ -257,25 +258,28 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3">
             <h2 className="text-base font-semibold">
-              Auto-Config Rules ({rulesQuery.data?.length ?? 0})
+              {t('Auto-Config Rules ({count})', { count: rulesQuery.data?.length ?? 0 })}
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Active discoveryrule directives automatically assign templates, host groups,
-              services, and realms.
+              {t('Active discoveryrule directives automatically assign templates, host groups, services, and realms.')}
             </p>
             <QueryStateGuard
               isLoading={rulesQuery.isLoading}
               isError={rulesQuery.isError}
               error={rulesQuery.error}
               hasData={rulesQuery.data !== undefined}
-              loadingLabel="Loading discovery rules…"
-              title="Unable to load discovery rules"
+              loadingLabel={t('Loading discovery rules…')}
+              title={t('Unable to load discovery rules')}
               onRetry={() => void rulesQuery.refetch()}
             >
               {(rulesQuery.data?.length ?? 0) === 0 ? (
                 <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-4 text-xs text-slate-600 dark:text-slate-400">
-                  No discovery rules loaded. Add <code>define discoveryrule</code> blocks in your
-                  config to automate template assignment.
+                  <Trans
+                    message={msg('No discovery rules loaded. Add {block} blocks in your config to automate template assignment.')}
+                    values={{
+                      block: <code>define discoveryrule</code>,
+                    }}
+                  />
                 </div>
               ) : (
                 <div tabIndex={0} className="max-h-48 space-y-2 overflow-y-auto text-xs">
@@ -286,9 +290,13 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     >
                       <div className="font-semibold text-sky-700 dark:text-sky-400">{r.name}</div>
                       <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                        ports: {r.matches_ports?.join(', ') || 'any'}
-                        {r.host_template ? ` · template: ${r.host_template}` : ''}
-                        {r.realm ? ` · realm: ${r.realm}` : ''}
+                        {[
+                          t('ports: {ports}', { ports: r.matches_ports?.join(', ') || t('any') }),
+                          r.host_template && t('template: {name}', { name: r.host_template }),
+                          r.realm && t('realm: {name}', { name: r.realm }),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
                       </div>
                     </div>
                   ))}
@@ -297,12 +305,12 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             </QueryStateGuard>
           </div>
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3">
-            <h2 className="text-base font-semibold">Collector / API Inventory Import</h2>
+            <h2 className="text-base font-semibold">{t('Collector / API Inventory Import')}</h2>
             <textarea
               rows={5}
               value={model.inventoryJson}
               onChange={(e) => dispatch({ type: 'set_inventory_json', value: e.target.value })}
-              aria-label="Inventory assets JSON"
+              aria-label={t('Inventory assets JSON')}
               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 p-2.5 font-mono text-[11px]"
             />
             <button
@@ -312,7 +320,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5" aria-hidden="true" />
-              {analyzing ? 'Analyzing…' : 'Analyze & Auto-Configure'}
+              {analyzing ? t('Analyzing…') : t('Analyze & Auto-Configure')}
             </button>
           </div>
         </div>
@@ -328,11 +336,11 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Radar className="h-4 w-4 text-sky-500" aria-hidden="true" />
-            <h2 className="text-base font-semibold">Launch Discovery Scan</h2>
+            <h2 className="text-base font-semibold">{t('Launch Discovery Scan')}</h2>
           </div>
           {!isAdmin && (
             <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
-              Read-only ({user.role}): Admin role required to run scans
+              {t('Read-only ({role}): Admin role required to run scans', { role: user.role })}
             </span>
           )}
         </div>
@@ -343,14 +351,14 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               htmlFor="discovery-targets"
               className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
             >
-              Targets (IP, hostname, or CIDR)
+              {t('Targets (IP, hostname, or CIDR)')}
             </label>
             <input
               id="discovery-targets"
               value={model.targets}
               disabled={!isAdmin || scanning}
               onChange={(e) => dispatch({ type: 'set_targets', value: e.target.value })}
-              placeholder="127.0.0.1 or 10.0.0.0/24"
+              placeholder={t('127.0.0.1 or 10.0.0.0/24')}
               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-sm focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
             />
           </div>
@@ -360,7 +368,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               htmlFor="discovery-ports"
               className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
             >
-              TCP Ports (comma-separated)
+              {t('TCP Ports (comma-separated)')}
             </label>
             <input
               id="discovery-ports"
@@ -378,7 +386,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-700 px-5 py-2 text-xs font-semibold text-white hover:bg-sky-800 disabled:cursor-not-allowed disabled:opacity-50 h-[38px]"
           >
             <Play className="h-3.5 w-3.5" aria-hidden="true" />
-            {scanning ? 'Scanning…' : 'Run Scan'}
+            {scanning ? t('Scanning…') : t('Run Scan')}
           </button>
         </div>
 
@@ -387,7 +395,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             role="alert"
             className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300"
           >
-            {scanError}
+            {show(scanError)}
           </div>
         )}
       </form>
@@ -397,16 +405,15 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         isError={runsError}
         error={runsErr}
         hasData={persistedRuns !== undefined || model.latestRun !== null}
-        loadingLabel="Loading previous discovery runs…"
-        title="Unable to load discovery scan history"
+        loadingLabel={t('Loading previous discovery runs…')}
+        title={t('Unable to load discovery scan history')}
         onRetry={() => void refetchRuns()}
       >
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-[1fr_320px]">
           <div className="space-y-6 min-w-0">
             {!activeRun ? (
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-12 text-center text-sm text-slate-600 dark:text-slate-400">
-                No discovery runs recorded yet. Launch a scan above to inspect open ports and
-                generate configuration.
+                {t('No discovery runs recorded yet. Launch a scan above to inspect open ports and generate configuration.')}
               </div>
             ) : (
               <>

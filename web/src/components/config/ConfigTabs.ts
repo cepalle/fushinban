@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type { ConfigTimePeriod, ConfigTimeRange } from '../../api/types';
+import { type Message, msg, t } from '../../i18n/i18n';
 
 export type BrowserTab =
   | 'hosts'
@@ -32,21 +33,21 @@ export const MODULATION_KIND_STYLES: Record<ModulationRow['kind'], string> = {
   Macro: 'border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300',
 };
 
-const weekdayLabels: Record<string, string> = {
-  '0': 'Sun',
-  '1': 'Mon',
-  '2': 'Tue',
-  '3': 'Wed',
-  '4': 'Thu',
-  '5': 'Fri',
-  '6': 'Sat',
-  sunday: 'Sun',
-  monday: 'Mon',
-  tuesday: 'Tue',
-  wednesday: 'Wed',
-  thursday: 'Thu',
-  friday: 'Fri',
-  saturday: 'Sat',
+const weekdayLabels: Record<string, Message> = {
+  '0': msg('Sun'),
+  '1': msg('Mon'),
+  '2': msg('Tue'),
+  '3': msg('Wed'),
+  '4': msg('Thu'),
+  '5': msg('Fri'),
+  '6': msg('Sat'),
+  sunday: msg('Sun'),
+  monday: msg('Mon'),
+  tuesday: msg('Tue'),
+  wednesday: msg('Wed'),
+  thursday: msg('Thu'),
+  friday: msg('Fri'),
+  saturday: msg('Sat'),
 };
 
 function formatMinute(m: number): string {
@@ -59,13 +60,16 @@ function formatRanges(ranges: ConfigTimeRange[]): string {
   return ranges.map((r) => `${formatMinute(r.start_min)}-${formatMinute(r.end_min)}`).join(', ');
 }
 
-export function summarizeTimePeriod(tp: ConfigTimePeriod): string {
+export function summarizeTimePeriod(
+  tp: ConfigTimePeriod,
+  translate: (message: Message) => string = t,
+): string {
   const parts: string[] = [];
   if (tp.weekdays) {
     for (const [day, ranges] of Object.entries(tp.weekdays)) {
       if (ranges.length > 0) {
-        const label = weekdayLabels[day.toLowerCase()] ?? day;
-        parts.push(`${label} ${formatRanges(ranges)}`);
+        const known = weekdayLabels[day.toLowerCase()];
+        parts.push(`${known ? translate(known) : day} ${formatRanges(ranges)}`);
       }
     }
   }

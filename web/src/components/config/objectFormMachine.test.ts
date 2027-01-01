@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { RenderBlockResponse } from '../../api/enterprise';
+import { phrase } from '../../i18n/i18n';
 import {
   createInitialObjectFormModel,
   getFreshPreview,
@@ -95,7 +96,7 @@ describe('objectFormMachine', () => {
     expect(isStagingDraft(m)).toBe(false);
     expect(m.notice).toEqual({
       kind: 'success',
-      message: 'Staged draft "Add host app-09" (draft-123).',
+      message: phrase('Staged draft "{title}" ({id}).', { title: 'Add host app-09', id: 'draft-123' }),
     });
   });
 

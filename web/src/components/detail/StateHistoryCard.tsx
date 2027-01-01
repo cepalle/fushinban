@@ -4,9 +4,10 @@ import type React from 'react';
 import { useMemo, useState } from 'react';
 import type { StateHistoryEntry } from '../../api/types';
 import { useNow } from '../../hooks/useNow';
-import { buildStateHistoryTimeline } from '../../utils/chartGeometry';
+import { buildStateHistoryTimeline, formatDurationMs } from '../../utils/chartGeometry';
 import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
 import { StateBadge, StateTypePill } from '../StateBadge';
+import { t } from '../../i18n/i18n';
 
 interface Props {
   title: string;
@@ -44,7 +45,7 @@ export const StateHistoryCard: React.FC<Props> = ({
             viewBox="0 0 100 10"
             preserveAspectRatio="none"
             role="img"
-            aria-label="State transition timeline"
+            aria-label={t('State transition timeline')}
             className="h-5 w-full overflow-hidden rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950"
           >
             {timeline.segments.map((seg, idx) => (
@@ -63,7 +64,7 @@ export const StateHistoryCard: React.FC<Props> = ({
                 tabIndex={0}
               >
                 <title>
-                  {`${seg.stateLabel} (${seg.stateTypeLabel}) · ${formatNagiosDate(seg.startMs, dateFormat)} · ${seg.durationLabel}${seg.output ? ` — ${seg.output}` : ''}`}
+                  {`${seg.stateLabel} (${seg.stateTypeLabel}) · ${formatNagiosDate(seg.startMs, dateFormat)} · ${formatDurationMs(seg.durationMs)}${seg.output ? ` — ${seg.output}` : ''}`}
                 </title>
               </rect>
             ))}
@@ -72,11 +73,11 @@ export const StateHistoryCard: React.FC<Props> = ({
             <span>{formatNagiosDate(timeline.startMs, dateFormat)}</span>
             {hovered ? (
               <span className="truncate text-slate-700 dark:text-slate-200">
-                {hovered.stateLabel} ({hovered.stateTypeLabel}) · {hovered.durationLabel} ·{' '}
+                {hovered.stateLabel} ({hovered.stateTypeLabel}) · {formatDurationMs(hovered.durationMs)} ·{' '}
                 {formatNagiosDate(hovered.startMs, dateFormat)}
               </span>
             ) : (
-              <span>Hover timeline for state duration</span>
+              <span>{t('Hover timeline for state duration')}</span>
             )}
             <span>{formatNagiosDate(timeline.endMs, dateFormat)}</span>
           </div>

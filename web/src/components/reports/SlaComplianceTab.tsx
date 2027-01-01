@@ -12,6 +12,8 @@ import { assertNever } from '../../utils/assertNever';
 import { buildSLAComplianceCsv, downloadCsvFile } from '../../utils/bulkActions';
 import { aggregateDailySlaTrend, computeSlaTrendChart } from '../../utils/chartGeometry';
 import { QueryStateGuard } from '../QueryStateGuard';
+import { Trans } from '../../i18n/Trans';
+import { msg, show, t } from '../../i18n/i18n';
 
 function slaStatusBadgeClass(status: SLAComplianceStatus): string {
   switch (status) {
@@ -86,11 +88,11 @@ export const SlaComplianceTab: React.FC<Props> = ({
               checked={simulateDefaultTarget}
               onChange={(e) => onToggleSimulateDefaultTarget(e.target.checked)}
             />
-            Simulate default target for unconfigured objects
+            {t('Simulate default target for unconfigured objects')}
           </label>
           {simulateDefaultTarget && (
             <label className="inline-flex items-center gap-2 font-medium text-slate-600 dark:text-slate-300">
-              Target (%)
+              {t('Target (%)')}
               <input
                 type="number"
                 step="0.1"
@@ -111,7 +113,7 @@ export const SlaComplianceTab: React.FC<Props> = ({
               checked={includeSoft}
               onChange={(e) => onToggleIncludeSoft(e.target.checked)}
             />
-            Include SOFT states
+            {t('Include SOFT states')}
           </label>
         </div>
         <button
@@ -126,7 +128,7 @@ export const SlaComplianceTab: React.FC<Props> = ({
           }}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
         >
-          <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export SLA CSV
+          <Download className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Export SLA CSV')}
         </button>
       </div>
 
@@ -135,22 +137,22 @@ export const SlaComplianceTab: React.FC<Props> = ({
         isError={compliance.isError}
         error={compliance.error}
         hasData={Boolean(compliance.data)}
-        loadingLabel="Evaluating SLA compliance…"
-        title="Unable to load SLA compliance"
+        loadingLabel={t('Evaluating SLA compliance…')}
+        title={t('Unable to load SLA compliance')}
         onRetry={() => void compliance.refetch()}
       >
         {compliance.data && (
           <div className="space-y-4">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4">
-                <div className="text-[11px] uppercase text-slate-600 dark:text-slate-400">Tracked</div>
+                <div className="text-[11px] uppercase text-slate-600 dark:text-slate-400">{t('Tracked')}</div>
                 <div className="mt-1 text-2xl font-bold font-mono">
                   {compliance.data.summary.total}
                 </div>
               </div>
               <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4">
                 <div className="text-[11px] uppercase text-emerald-800 dark:text-emerald-400">
-                  Met
+                  {t('Met')}
                 </div>
                 <div className="mt-1 text-2xl font-bold font-mono text-emerald-800 dark:text-emerald-400">
                   {compliance.data.summary.met}
@@ -158,7 +160,7 @@ export const SlaComplianceTab: React.FC<Props> = ({
               </div>
               <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4">
                 <div className="text-[11px] uppercase text-amber-800 dark:text-amber-400">
-                  At Risk
+                  {t('At Risk')}
                 </div>
                 <div className="mt-1 text-2xl font-bold font-mono text-amber-800 dark:text-amber-400">
                   {compliance.data.summary.warning}
@@ -166,7 +168,7 @@ export const SlaComplianceTab: React.FC<Props> = ({
               </div>
               <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4">
                 <div className="text-[11px] uppercase text-rose-800 dark:text-rose-400">
-                  Breached
+                  {t('Breached')}
                 </div>
                 <div className="mt-1 text-2xl font-bold font-mono text-rose-800 dark:text-rose-400">
                   {compliance.data.summary.breached}
@@ -180,18 +182,18 @@ export const SlaComplianceTab: React.FC<Props> = ({
               isError={trend.isError}
               error={trend.error}
               hasData={trend.data !== undefined}
-              loadingLabel="Loading daily SLA trend…"
-              title="Unable to load daily SLA trend"
+              loadingLabel={t('Loading daily SLA trend…')}
+              title={t('Unable to load daily SLA trend')}
               onRetry={() => void trend.refetch()}
             >
               {trendChart.bars.length > 0 && (
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-xs font-semibold">
-                      Daily SLA Trend &amp; Error Budget Burn-down
+                      {t('Daily SLA Trend & Error Budget Burn-down')} —{' '}
                       {selectedTrendTarget
-                        ? ` — ${selectedTrendTarget.host}${selectedTrendTarget.service ? ` / ${selectedTrendTarget.service}` : ''}`
-                        : ' (All tracked objects)'}
+                        ? `${selectedTrendTarget.host}${selectedTrendTarget.service ? ` / ${selectedTrendTarget.service}` : ''}`
+                        : t('All tracked objects')}
                     </div>
                     {selectedTrendTarget && (
                       <button
@@ -199,14 +201,14 @@ export const SlaComplianceTab: React.FC<Props> = ({
                         onClick={() => onSelectTrendTarget(null)}
                         className="text-[11px] text-sky-700 dark:text-sky-400 hover:underline"
                       >
-                        Show all
+                        {t('Show all')}
                       </button>
                     )}
                   </div>
                   <svg
                     viewBox={`0 0 ${trendChart.viewBoxWidth} ${trendChart.viewBoxHeight}`}
                     role="img"
-                    aria-label="Daily SLA availability trend"
+                    aria-label={t('Daily SLA availability trend')}
                     className="h-28 w-full"
                     data-testid="sla-trend-svg"
                   >
@@ -220,7 +222,7 @@ export const SlaComplianceTab: React.FC<Props> = ({
                         rx={2}
                         fill={bar.fill}
                       >
-                        <title>{bar.title}</title>
+                        <title>{show(bar.title)}</title>
                       </rect>
                     ))}
                   </svg>
@@ -231,7 +233,7 @@ export const SlaComplianceTab: React.FC<Props> = ({
             {compliance.data.alerts.length > 0 && (
               <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-xs space-y-1.5">
                 <div className="font-semibold text-rose-800 dark:text-rose-400">
-                  Active SLA Alerts ({compliance.data.alerts.length})
+                  {t('Active SLA Alerts ({count})', { count: compliance.data.alerts.length })}
                 </div>
                 {compliance.data.alerts.slice(0, 6).map((a) => (
                   <div
@@ -250,23 +252,25 @@ export const SlaComplianceTab: React.FC<Props> = ({
               <table className="card-table w-full text-left text-xs">
                 <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-600 dark:text-slate-400">
                   <tr>
-                    <th className="px-3 py-2.5">Object</th>
-                    <th className="px-3 py-2.5">Window / Period</th>
-                    <th className="px-3 py-2.5">Status</th>
-                    <th className="px-3 py-2.5">Actual</th>
-                    <th className="px-3 py-2.5">Target</th>
-                    <th className="px-3 py-2.5">Margin</th>
-                    <th className="px-3 py-2.5">Error Budget Left (s)</th>
+                    <th className="px-3 py-2.5">{t('Object')}</th>
+                    <th className="px-3 py-2.5">{t('Window / Period')}</th>
+                    <th className="px-3 py-2.5">{t('Status')}</th>
+                    <th className="px-3 py-2.5">{t('Actual')}</th>
+                    <th className="px-3 py-2.5">{t('Target')}</th>
+                    <th className="px-3 py-2.5">{t('Margin')}</th>
+                    <th className="px-3 py-2.5">{t('Error Budget Left (s)')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                   {compliance.data.items.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="py-10 text-center text-slate-600 dark:text-slate-400">
-                        No hosts or services declare an explicit{' '}
-                        <code className="font-mono">fushinban_sla_target</code>. Enable simulation
-                        above or add <code className="font-mono">fushinban_sla_target</code> in
-                        configuration.
+                        <Trans
+                          message={msg('No host or service declares {directive}. Enable the simulation above or add it to the configuration.')}
+                          values={{
+                            directive: <code className="font-mono">fushinban_sla_target</code>,
+                          }}
+                        />
                       </td>
                     </tr>
                   ) : (
@@ -289,7 +293,7 @@ export const SlaComplianceTab: React.FC<Props> = ({
                               <span className="text-slate-600 dark:text-slate-400"> / {item.service_desc}</span>
                             ) : null}
                           </td>
-                          <td data-label="Window / Period" className="px-3 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                          <td data-label={t('Window / Period')} className="px-3 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
                             {item.window || '30d'}
                             {item.period ? (
                               <span className="ml-1.5 rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-400">
@@ -297,26 +301,26 @@ export const SlaComplianceTab: React.FC<Props> = ({
                               </span>
                             ) : null}
                           </td>
-                          <td data-label="Status" className="px-3 py-2.5">
+                          <td data-label={t('Status')} className="px-3 py-2.5">
                             <span
                               className={`inline-flex rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badgeClass}`}
                             >
                               {item.status}
                             </span>
                           </td>
-                          <td data-label="Actual" className="px-3 py-2.5 font-mono tabular-nums">
+                          <td data-label={t('Actual')} className="px-3 py-2.5 font-mono tabular-nums">
                             {item.actual_pct.toFixed(2)}%
                           </td>
-                          <td data-label="Target" className="px-3 py-2.5 font-mono tabular-nums">
+                          <td data-label={t('Target')} className="px-3 py-2.5 font-mono tabular-nums">
                             {item.target_pct.toFixed(2)}%{item.configured ? ' ★' : ''}
                           </td>
-                          <td data-label="Margin"
+                          <td data-label={t('Margin')}
                             className={`px-3 py-2.5 font-mono tabular-nums ${item.margin_pct < 0 ? 'text-rose-800 dark:text-rose-400' : 'text-emerald-800 dark:text-emerald-400'}`}
                           >
                             {item.margin_pct >= 0 ? '+' : ''}
                             {item.margin_pct.toFixed(2)}%
                           </td>
-                          <td data-label="Error Budget Left (s)" className="px-3 py-2.5 font-mono tabular-nums">
+                          <td data-label={t('Error Budget Left (s)')} className="px-3 py-2.5 font-mono tabular-nums">
                             {item.downtime_budget_remaining_seconds.toFixed(0)}s
                           </td>
                         </tr>

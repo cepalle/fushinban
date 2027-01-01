@@ -11,15 +11,16 @@ import { ImpactGraph, type ImpactGraphFilterState } from '../components/ImpactGr
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
+import { type Message, msg, t } from '../i18n/i18n';
 
 const roleOrder = ['arbiter', 'scheduler', 'poller', 'reactionner', 'broker', 'receiver'] as const;
-const roleDescriptions: Record<string, string> = {
-  arbiter: 'Config compiler, realm dispatcher, failover & hot reload',
-  scheduler: 'Check queues, FSM, bp_rule & root-cause/impact engine',
-  poller: 'Concurrent active check worker pool',
-  reactionner: 'Notification & alert dispatch workers',
-  broker: 'Brok persistence (SQL storage), SSE hub & HTTP API',
-  receiver: 'Passive check & external command ingestion',
+const roleDescriptions: Record<(typeof roleOrder)[number], Message> = {
+  arbiter: msg('Config compiler, realm dispatcher, failover & hot reload'),
+  scheduler: msg('Check queues, FSM, bp_rule & root-cause/impact engine'),
+  poller: msg('Concurrent active check worker pool'),
+  reactionner: msg('Notification & alert dispatch workers'),
+  broker: msg('Brok persistence (SQL storage), SSE hub & HTTP API'),
+  receiver: msg('Passive check & external command ingestion'),
 };
 
 const TOPOLOGY_URL_SCHEMA = {
@@ -67,15 +68,14 @@ export const TopologyPage: React.FC = () => {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Topology &amp; Impact Graph</h1>
+          <h1 className="text-2xl font-bold tracking-tight">{t('Topology & Impact Graph')}</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Distributed 6-daemon Fushinban cluster health, config hash sync, and interactive causal
-            dependency DAG.
+            {t('Distributed 6-daemon Fushinban cluster health, config hash sync, and interactive causal dependency DAG.')}
           </p>
         </div>
         <div
           role="tablist"
-          aria-label="Topology views"
+          aria-label={t('Topology views')}
           className="flex flex-wrap rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
         >
           <button
@@ -87,7 +87,7 @@ export const TopologyPage: React.FC = () => {
               tab === 'daemons' ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
             }`}
           >
-            <Cpu className="h-3.5 w-3.5" aria-hidden="true" /> 6 Daemons
+            <Cpu className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('6 Daemons')}
           </button>
           <button
             type="button"
@@ -98,7 +98,7 @@ export const TopologyPage: React.FC = () => {
               tab === 'graph' ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
             }`}
           >
-            <GitMerge className="h-3.5 w-3.5" aria-hidden="true" /> Impact DAG
+            <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Impact DAG')}
           </button>
         </div>
       </div>
@@ -109,27 +109,27 @@ export const TopologyPage: React.FC = () => {
           isError={topoQuery.isError}
           error={topoQuery.error}
           hasData={Boolean(topo)}
-          loadingLabel="Loading cluster daemon topology…"
-          title="Unable to load cluster topology"
+          loadingLabel={t('Loading cluster daemon topology…')}
+          title={t('Unable to load cluster topology')}
           onRetry={() => void topoQuery.refetch()}
         >
           {topo && (
             <div className="space-y-5">
               <div className="flex flex-wrap items-center gap-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 px-4 py-3 text-xs font-mono">
                 <span>
-                  Config SHA-256:{' '}
+                  {t('Config SHA-256:')}{' '}
                   <strong className="break-all text-sky-700 dark:text-sky-400">
                     {topo.config_hash || '—'}
                   </strong>
                 </span>
                 <span>
-                  Daemons:{' '}
+                  {t('Daemons:')}{' '}
                   <strong className="text-emerald-800 dark:text-emerald-400">
-                    {topo.daemons.filter((d) => d.healthy).length}/{topo.daemons.length} healthy
+                    {t('{healthy}/{total} healthy', { healthy: topo.daemons.filter((d) => d.healthy).length, total: topo.daemons.length })}
                   </strong>
                 </span>
                 <span>
-                  Realms: <strong>{topo.realms.map((r) => r.name).join(', ') || 'All'}</strong>
+                  {t('Realms:')}{' '}<strong>{topo.realms.map((r) => r.name).join(', ') || t('All')}</strong>
                 </span>
               </div>
 
@@ -150,13 +150,13 @@ export const TopologyPage: React.FC = () => {
                             {items.length}
                           </span>
                         </div>
-                        <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">{roleDescriptions[role]}</p>
+                        <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">{t(roleDescriptions[role])}</p>
                       </div>
 
                       <div className="space-y-2">
                         {items.length === 0 ? (
                           <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-3 text-xs text-slate-600 dark:text-slate-400">
-                            No instances registered
+                            {t('No instances registered')}
                           </div>
                         ) : (
                           items.map((d) => (
@@ -196,7 +196,7 @@ export const TopologyPage: React.FC = () => {
                                     <span>checks={d.stats.checks_executed}</span>
                                   )}
                                 {d.stats.avg_exec_ms !== undefined && d.stats.avg_exec_ms > 0 && (
-                                  <span>avg={d.stats.avg_exec_ms.toFixed(1)}ms</span>
+                                  <span>{`avg=${d.stats.avg_exec_ms.toFixed(1)}ms`}</span>
                                 )}
                                 {d.stats.broks_emitted !== undefined && d.stats.broks_emitted > 0 && (
                                   <span>emitted={d.stats.broks_emitted}</span>
@@ -211,7 +211,7 @@ export const TopologyPage: React.FC = () => {
                                 {d.stats.alerts_held !== undefined && d.stats.alerts_held > 0 && (
                                   <span
                                     className="font-semibold text-amber-800 dark:text-amber-400"
-                                    title="Alerts held back because another scheduler could send them too"
+                                    title={t('Alerts held back because another scheduler could send them too')}
                                   >
                                     held={d.stats.alerts_held}
                                   </span>
@@ -220,7 +220,7 @@ export const TopologyPage: React.FC = () => {
                                   d.stats.alerts_unconfirmed > 0 && (
                                     <span
                                       className="font-semibold text-amber-800 dark:text-amber-400"
-                                      title="Alerts that may not have been sent, and were not sent again"
+                                      title={t('Alerts that may not have been sent, and were not sent again')}
                                     >
                                       unconfirmed={d.stats.alerts_unconfirmed}
                                     </span>
@@ -229,9 +229,9 @@ export const TopologyPage: React.FC = () => {
                                   d.stats.ingest_lag_seconds >= 5 && (
                                     <span
                                       className="font-semibold text-amber-800 dark:text-amber-400"
-                                      title="The data shown is late: a scheduler or the database does not answer"
+                                      title={t('The data shown is late: a scheduler or the database does not answer')}
                                     >
-                                      late={Math.round(d.stats.ingest_lag_seconds)}s
+                                      {`late=${Math.round(d.stats.ingest_lag_seconds)}s`}
                                     </span>
                                   )}
                                 {d.stats.host_count !== undefined && d.stats.host_count > 0 && (
@@ -259,27 +259,27 @@ export const TopologyPage: React.FC = () => {
           isError={graphQuery.isError}
           error={graphQuery.error}
           hasData={Boolean(graph)}
-          loadingLabel="Loading causal graph…"
-          title="Unable to load impact dependency graph"
+          loadingLabel={t('Loading causal graph…')}
+          title={t('Unable to load impact dependency graph')}
           onRetry={() => void graphQuery.refetch()}
         >
           {graph && (
             <div className="space-y-3">
               <div className="flex flex-wrap gap-4 text-xs text-slate-600 dark:text-slate-400">
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2.5 w-2.5 rounded-full bg-rose-500" /> Root Problem / Critical
+                  <span className="h-2.5 w-2.5 rounded-full bg-rose-500" />{' '}{t('Root Problem / Critical')}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2.5 w-2.5 rounded-full bg-violet-500" /> Impact / Unreachable
+                  <span className="h-2.5 w-2.5 rounded-full bg-violet-500" />{' '}{t('Impact / Unreachable')}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2.5 w-2.5 rounded-full bg-amber-500" /> Parent Edge / Warning
+                  <span className="h-2.5 w-2.5 rounded-full bg-amber-500" />{' '}{t('Parent Edge / Warning')}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2.5 w-2.5 rounded-full bg-sky-400" /> BP Rule Edge
+                  <span className="h-2.5 w-2.5 rounded-full bg-sky-400" />{' '}{t('BP Rule Edge')}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" /> Healthy
+                  <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />{' '}{t('Healthy')}
                 </span>
               </div>
               <ImpactGraph

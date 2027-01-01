@@ -12,6 +12,7 @@ import { QueryStateGuard } from '../components/QueryStateGuard';
 import { WallModeButton } from '../components/WallModeButton';
 import { Timestamp } from '../components/Timestamp';
 import { objectPath } from '../utils/objectLink';
+import { t } from '../i18n/i18n';
 
 function readStringField(data: unknown, key: string): string | undefined {
   if (typeof data !== 'object' || data === null) return undefined;
@@ -30,12 +31,12 @@ const LiveBrokStreamPanel: React.FC = () => {
     <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
       <div className="mb-3 flex items-center gap-2">
         <Radio className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-        <h2 className="text-base font-semibold">Live Brok Stream</h2>
+        <h2 className="text-base font-semibold">{t('Live Brok Stream')}</h2>
       </div>
       <div tabIndex={0} className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
         {events.length === 0 ? (
           <div className="py-10 text-center text-xs text-slate-600 dark:text-slate-400">
-            Listening for Scheduler events…
+            {t('Listening for Scheduler events…')}
           </div>
         ) : (
           events.slice(0, 14).map((ev, i) => {
@@ -92,9 +93,9 @@ export const TacticalOverviewPage: React.FC = () => {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Tactical Overview</h1>
+          <h1 className="text-2xl font-bold tracking-tight">{t('Tactical Overview')}</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Real-time health, root-cause separation, and business impact across all realms.
+            {t('Real-time health, root-cause separation, and business impact across all realms.')}
           </p>
         </div>
         <WallModeButton />
@@ -105,15 +106,15 @@ export const TacticalOverviewPage: React.FC = () => {
         isError={isError}
         error={error}
         hasData={Boolean(ov)}
-        loadingLabel="Loading tactical cluster overview…"
-        title="Unable to load cluster tactical overview"
+        loadingLabel={t('Loading tactical cluster overview…')}
+        title={t('Unable to load cluster tactical overview')}
         onRetry={() => void refetch()}
       >
         {ov && (
           <>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
               <SummaryCard
-                title="Hosts"
+                title={t('Hosts')}
                 primary={`${hostUp} / ${ov.total_hosts}`}
                 subtitle="UP"
                 icon={<CheckCircle2 className="h-5 w-5 text-emerald-400" aria-hidden="true" />}
@@ -144,7 +145,7 @@ export const TacticalOverviewPage: React.FC = () => {
                 ]}
               />
               <SummaryCard
-                title="Services"
+                title={t('Services')}
                 primary={`${svcOk} / ${ov.total_services}`}
                 subtitle={`OK · ${ov.bp_rule_services} BP`}
                 icon={<ShieldAlert className="h-5 w-5 text-sky-400" aria-hidden="true" />}
@@ -184,22 +185,22 @@ export const TacticalOverviewPage: React.FC = () => {
                 ]}
               />
               <SummaryCard
-                title="Root-Cause Isolation"
+                title={t('Root-Cause Isolation')}
                 primary={`${ov.root_problems}`}
-                subtitle={`${ov.unhandled_problems} unhandled`}
+                subtitle={t('{count} unhandled', { count: ov.unhandled_problems })}
                 icon={<AlertTriangle className="h-5 w-5 text-rose-400" aria-hidden="true" />}
                 pills={[
                   {
-                    label: `${ov.impacted_nodes} impacts suppressed`,
+                    label: t('{count} impacts suppressed', { count: ov.impacted_nodes }),
                     to: '/problems',
                     cls: 'text-violet-700 dark:text-violet-400 bg-violet-500/10',
                   },
                 ]}
               />
               <SummaryCard
-                title="Cluster Daemons"
+                title={t('Cluster Daemons')}
                 primary={`${ov.daemons_healthy} / ${ov.daemons_total}`}
-                subtitle="healthy"
+                subtitle={t('healthy')}
                 icon={<Cpu className="h-5 w-5 text-indigo-400" aria-hidden="true" />}
                 pills={['Arbiter', 'Sched', 'Poll', 'React', 'Broker', 'Recv'].map((role) => ({
                   label: role,
@@ -211,26 +212,26 @@ export const TacticalOverviewPage: React.FC = () => {
             <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
               <div className="xl:col-span-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
                 <div className="mb-4 flex items-center justify-between">
-                  <h2 className="text-base font-semibold">Top Root Problems by Business Impact</h2>
+                  <h2 className="text-base font-semibold">{t('Top Root Problems by Business Impact')}</h2>
                   <Link to="/problems" className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline">
-                    Open triage view →
+                    {t('Open triage view →')}
                   </Link>
                 </div>
 
                 {ov.top_impacts.length === 0 ? (
                   <div className="py-10 text-center text-sm text-emerald-800 dark:text-emerald-400">
-                    All systems healthy — zero active root problems.
+                    {t('All systems healthy — zero active root problems.')}
                   </div>
                 ) : (
                   <div tabIndex={0} className="overflow-x-auto">
                     <table className="card-table w-full min-w-[600px] text-left text-sm">
                       <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                         <tr>
-                          <th className="py-2 pr-3">Target</th>
-                          <th className="py-2 pr-3">State</th>
-                          <th className="py-2 pr-3">Effective BI</th>
-                          <th className="py-2 pr-3">Impacts</th>
-                          <th className="py-2">Output</th>
+                          <th className="py-2 pr-3">{t('Target')}</th>
+                          <th className="py-2 pr-3">{t('State')}</th>
+                          <th className="py-2 pr-3">{t('Effective BI')}</th>
+                          <th className="py-2 pr-3">{t('Impacts')}</th>
+                          <th className="py-2">{t('Output')}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
@@ -246,19 +247,19 @@ export const TacticalOverviewPage: React.FC = () => {
                                   {p.service_desc ? ` / ${p.service_desc}` : ''}
                                 </Link>
                               </td>
-                              <td data-label="State" className="py-2.5 pr-3">
+                              <td data-label={t('State')} className="py-2.5 pr-3">
                                 <StateBadge state={p.state} />
                               </td>
-                              <td data-label="Effective BI" className="py-2.5 pr-3">
+                              <td data-label={t('Effective BI')} className="py-2.5 pr-3">
                                 <BusinessImpactBar
                                   value={p.effective_business_impact}
                                   base={p.business_impact}
                                 />
                               </td>
-                              <td data-label="Impacts" className="py-2.5 pr-3 font-mono text-xs tabular-nums text-violet-700 dark:text-violet-400">
+                              <td data-label={t('Impacts')} className="py-2.5 pr-3 font-mono text-xs tabular-nums text-violet-700 dark:text-violet-400">
                                 {p.impacts?.length ?? 0}
                               </td>
-                              <td data-label="Output" className="py-2.5 max-w-[260px] truncate text-xs text-slate-600 dark:text-slate-400">
+                              <td data-label={t('Output')} className="py-2.5 max-w-[260px] truncate text-xs text-slate-600 dark:text-slate-400">
                                 {p.output}
                               </td>
                             </tr>

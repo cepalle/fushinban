@@ -22,6 +22,8 @@ import {
   zoomAroundClientPoint,
   type ViewportState,
 } from './impactGraphLayout';
+import { Trans } from '../i18n/Trans';
+import { msg, t, useLocale } from '../i18n/i18n';
 
 export type { ImpactGraphFilterState };
 
@@ -124,6 +126,8 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
   }, []);
 
   const layout = useMemo(() => computeImpactGraphLayout(data), [data]);
+  // The canvas holds the titles as drawn: they have to be drawn again in another language.
+  const locale = useLocale();
   const viewportHeight = computeViewportHeight(layout.worldHeight);
   useEffect(() => {
     sizeRef.current = { canvasWidth, viewportHeight };
@@ -171,7 +175,7 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
     return () => {
       window.cancelAnimationFrame(rafId);
     };
-  }, [canvasWidth, viewportHeight, dpr, data.edges, layout, hoveredId, zoom, pan, isDark]);
+  }, [canvasWidth, viewportHeight, dpr, data.edges, layout, hoveredId, zoom, pan, isDark, locale]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -355,10 +359,14 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
         >
           <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" aria-hidden="true" />
           <span>
-            Showing top <strong>{data.nodes.length}</strong> of{' '}
-            <strong>{data.total_nodes ?? data.nodes.length}</strong> cluster nodes (root problems
-            and impacts prioritized). Set a <strong>Root</strong> node filter to focus on a specific
-            subgraph.
+            <Trans
+              message={msg('Showing top {shown} of {total} cluster nodes (root problems and impacts prioritized). Set a {root} node filter to focus on a specific subgraph.')}
+              values={{
+                shown: <strong>{data.nodes.length}</strong>,
+                total: <strong>{data.total_nodes ?? data.nodes.length}</strong>,
+                root: <strong>{t('Root')}</strong>,
+              }}
+            />
           </span>
         </div>
       )}
@@ -371,7 +379,7 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
           ref={canvasRef}
           data-testid="impact-graph-canvas"
           role="img"
-          aria-label={`Causal impact dependency graph with ${data.nodes.length} nodes and ${data.edges.length} edges. Drag to pan, scroll to zoom, click a node to inspect, or open the Accessible Node List for keyboard navigation.`}
+          aria-label={t('Causal impact dependency graph with {nodes} nodes and {edges} edges. Drag to pan, scroll to zoom, click a node to inspect, or open the Accessible Node List for keyboard navigation.', { nodes: data.nodes.length, edges: data.edges.length })}
           style={{ width: '100%', height: `${viewportHeight}px` }}
           className={`block select-none ${hoveredRect ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'}`}
           onPointerDown={handlePointerDown}
@@ -390,10 +398,9 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
               {hoveredRect.node.service_desc ? ` / ${hoveredRect.node.service_desc}` : ''}
             </div>
             <div className="font-mono text-[11px] text-slate-300">
-              state={hoveredRect.node.state} · BI {hoveredRect.node.effective_business_impact} ·
-              realm={hoveredRect.node.realm}
+              {`state=${hoveredRect.node.state} · BI ${hoveredRect.node.effective_business_impact} · realm=${hoveredRect.node.realm}`}
             </div>
-            <div className="text-[10px] text-slate-400">Click node to open details</div>
+            <div className="text-[10px] text-slate-400">{t('Click node to open details')}</div>
           </div>
         )}
       </div>

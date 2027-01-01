@@ -9,6 +9,7 @@ import type {
   ValidationIssue,
 } from '../../api/types';
 import { assertNever } from '../../utils/assertNever';
+import { type DisplayText, type Phrase, phrase } from '../../i18n/i18n';
 
 export const NEW_FILE_TEMPLATE = `# Custom configuration
 define command {
@@ -52,14 +53,14 @@ export interface ConfigEditorModel {
   readonly loadedUpdatedAt: string;
   readonly commitMessage: string;
   readonly confirmDelete: boolean;
-  readonly saveSuccess: string;
-  readonly saveError: string;
+  readonly saveSuccess: DisplayText;
+  readonly saveError: DisplayText;
   readonly saveErrorCode: string;
   readonly saveIssues: readonly ValidationIssue[];
   readonly filterRevsBySelected: boolean;
   readonly expandedDiffId: number | null;
-  readonly rollbackBanner: string;
-  readonly rollbackError: string;
+  readonly rollbackBanner: DisplayText;
+  readonly rollbackError: DisplayText;
   readonly pendingIntent: PendingIntent | null;
 }
 
@@ -76,7 +77,7 @@ export type ConfigEditorMsg =
       readonly type: 'load_failed';
       readonly epoch: number;
       readonly path: string;
-      readonly message: string;
+      readonly message: DisplayText;
     }
   | { readonly type: 'start_new_file' }
   | { readonly type: 'set_new_file_path'; readonly path: string }
@@ -92,7 +93,7 @@ export type ConfigEditorMsg =
   | {
       readonly type: 'save_failed';
       readonly epoch: number;
-      readonly message: string;
+      readonly message: DisplayText;
       readonly code?: string;
       readonly issues?: readonly ValidationIssue[];
     }
@@ -103,7 +104,7 @@ export type ConfigEditorMsg =
   | {
       readonly type: 'delete_failed';
       readonly epoch: number;
-      readonly message: string;
+      readonly message: DisplayText;
       readonly code?: string;
       readonly issues?: readonly ValidationIssue[];
     }
@@ -113,7 +114,7 @@ export type ConfigEditorMsg =
       readonly epoch: number;
       readonly response: RollbackRevisionResponse;
     }
-  | { readonly type: 'rollback_failed'; readonly epoch: number; readonly message: string }
+  | { readonly type: 'rollback_failed'; readonly epoch: number; readonly message: DisplayText }
   | { readonly type: 'confirm_pending_intent'; readonly isAdmin: boolean }
   | { readonly type: 'dismiss_pending_intent' }
   | { readonly type: 'set_filter_revs_by_selected'; readonly value: boolean }
@@ -188,14 +189,14 @@ export function isConfigEditorMutating(operation: ConfigEditorOperation): boolea
   }
 }
 
-export function pendingIntentLabel(intent: PendingIntent): string {
+export function pendingIntentLabel(intent: PendingIntent): Phrase {
   switch (intent.kind) {
     case 'select_file':
-      return `switch to ${intent.path}`;
+      return phrase('switch to {path}', { path: intent.path });
     case 'new_file':
-      return 'create a new .cfg file';
+      return phrase('create a new .cfg file');
     case 'rollback':
-      return `roll back to revision #${intent.revision.id}`;
+      return phrase('roll back to revision #{id}', { id: intent.revision.id });
     default:
       return assertNever(intent, 'ConfigEditor PendingIntent');
   }
@@ -314,7 +315,7 @@ export function updateConfigEditor(
         savedContent: '',
         loadedSha: '',
         loadedUpdatedAt: '',
-        saveError: msg.message || `Failed to load ${msg.path}`,
+        saveError: msg.message || phrase('Failed to load {path}', { path: msg.path }),
       };
     }
 
@@ -344,13 +345,13 @@ export function updateConfigEditor(
       if (!targetPath) {
         return {
           ...model,
-          saveError: 'File path is required (e.g. custom.cfg).',
+          saveError: phrase('File path is required (e.g. custom.cfg).'),
         };
       }
       if (!targetPath.endsWith('.cfg')) {
         return {
           ...model,
-          saveError: 'Configuration file path must end with .cfg.',
+          saveError: phrase('Configuration file path must end with .cfg.'),
         };
       }
 
@@ -381,7 +382,7 @@ export function updateConfigEditor(
       }
       const targetPath = model.operation.request.path;
       const savedPath = msg.response.path || targetPath;
-      const banner = `Saved ${savedPath} & reloaded Arbiter · file SHA-256 ${msg.response.sha256.slice(0, 12)}${
+      const details = ` · SHA-256 ${msg.response.sha256.slice(0, 12)}${
         msg.response.config_hash ? ` · config ${msg.response.config_hash}` : ''
       }${msg.response.message ? ` · ${msg.response.message}` : ''}`;
 
@@ -395,7 +396,7 @@ export function updateConfigEditor(
         loadedSha: msg.response.sha256,
         loadedUpdatedAt: msg.savedAtIso,
         commitMessage: '',
-        saveSuccess: banner,
+        saveSuccess: phrase('Saved {path} & reloaded Arbiter{details}', { path: savedPath, details }),
       };
     }
 
@@ -458,7 +459,7 @@ export function updateConfigEditor(
         savedContent: '',
         loadedSha: '',
         loadedUpdatedAt: '',
-        saveSuccess: `Deleted ${targetPath} and reloaded configuration.`,
+        saveSuccess: phrase('Deleted {path} and reloaded configuration.', { path: targetPath }),
       };
     }
 
@@ -491,14 +492,18 @@ export function updateConfigEditor(
         return model;
       }
       const { revisionId, path: revPath } = model.operation;
-      const banner = `Rolled back ${msg.response.path} to revision #${revisionId}${
+      const details = `${
         msg.response.config_hash ? ` · config ${msg.response.config_hash}` : ''
       }${msg.response.message ? ` · ${msg.response.message}` : ''}`;
 
       const withBanner: ConfigEditorModel = {
         ...model,
         operation: { kind: 'idle' },
-        rollbackBanner: banner,
+        rollbackBanner: phrase('Rolled back {path} to revision #{revision}{details}', {
+          path: msg.response.path,
+          revision: revisionId,
+          details,
+        }),
       };
       if (!withBanner.creatingNew && withBanner.selectedPath === revPath) {
         return beginLoadingFile(withBanner, revPath);

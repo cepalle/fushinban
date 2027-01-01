@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
-import { api, getErrorMessage } from '../api/client';
+import { api, errorText } from '../api/client';
 import { invalidateObject, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import { hostHasProblem, hostStateName, serviceStateName, type AuthUser } from '../api/types';
@@ -22,6 +22,7 @@ import { PerfdataPanel, type PerfdataRange } from '../components/detail/Perfdata
 import { StateHistoryCard } from '../components/detail/StateHistoryCard';
 import { StateAge, Timestamp } from '../components/Timestamp';
 import { graphNodePath, listReturnPath } from '../utils/objectLink';
+import { phrase, t } from '../i18n/i18n';
 
 export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const { name = '' } = useParams();
@@ -67,13 +68,13 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const forceCheckMutation = useMutation({
     mutationFn: () => api.forceCheck('host', name),
     onSuccess: () => {
-      setNotice({ kind: 'success', message: `Forced check scheduled for host ${name}.` });
+      setNotice({ kind: 'success', message: phrase('Forced check scheduled for host {name}.', { name }) });
       refresh();
     },
     onError: (err) => {
       setNotice({
         kind: 'error',
-        message: getErrorMessage(err, 'Force check failed'),
+        message: errorText(err, phrase('Force check failed')),
       });
     },
   });
@@ -84,7 +85,7 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         to={listReturnPath('/hosts', location.state)}
         className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-sky-500"
       >
-        <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" /> Back to Hosts
+        <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Back to Hosts')}
       </Link>
 
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
@@ -94,8 +95,8 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         isError={isError}
         error={error}
         hasData={Boolean(data)}
-        loadingLabel="Loading host details…"
-        title={`Unable to load host ${name}`}
+        loadingLabel={t('Loading host details…')}
+        title={t('Unable to load host {name}', { name })}
         onRetry={() => void refetch()}
       >
         {data && (() => {
@@ -117,10 +118,12 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       />
                     </div>
                     <div className="font-mono text-xs text-slate-600 dark:text-slate-400">
-                      {h.alias} · {h.address} · realm={h.realm} · attempt {h.attempt}/{h.max_attempts}
+                      {h.alias} · {h.address} · realm={h.realm} ·{' '}
+                      {t('attempt {attempt}/{max}', { attempt: h.attempt, max: h.max_attempts })}
                       {h.last_check && (
                         <>
-                          {' · last check '}
+                          {' · '}
+                          {t('last check')}{' '}
                           <Timestamp value={h.last_check} />
                         </>
                       )}
@@ -131,7 +134,7 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     <LongOutputPanel longOutput={h.long_output} resetKey={h.name} />
                     {h.source_problems && h.source_problems.length > 0 && (
                       <div className="text-xs text-violet-700 dark:text-violet-400">
-                        Caused by root problem:{' '}
+                        {t('Caused by root problem:')}{' '}
                         {h.source_problems.map((node, i) => (
                           <span key={node}>
                             {i > 0 && ', '}
@@ -199,10 +202,10 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
               <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
-                  <h2 className="mb-3 text-base font-semibold">Services ({data.services.length})</h2>
+                  <h2 className="mb-3 text-base font-semibold">{t('Services ({count})', { count: data.services.length })}</h2>
                   {data.services.length === 0 && (
                     <p className="text-xs text-slate-600 dark:text-slate-400">
-                      No service is defined on this host.
+                      {t('No service is defined on this host.')}
                     </p>
                   )}
                   <div className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -226,8 +229,8 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 </div>
 
                 <StateHistoryCard
-                  title="Recent State History"
-                  emptyLabel="No transitions yet."
+                  title={t('Recent State History')}
+                  emptyLabel={t('No transitions yet.')}
                   history={data.history}
                   ownHistory={data.host_history}
                   maxHeightClass="max-h-64"
@@ -243,7 +246,7 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   currentAck={currentAckOf(h)}
                   onClose={() => setModal(null)}
                   onSuccess={() => {
-                    setNotice({ kind: 'success', message: 'Command dispatched successfully.' });
+                    setNotice({ kind: 'success', message: phrase('Command dispatched successfully.') });
                     refresh();
                   }}
                 />

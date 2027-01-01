@@ -249,8 +249,8 @@ describe('buildStateHistoryTimeline & helpers', () => {
     expect(tl.segments[1]?.stateTypeLabel).toBe('HARD');
     // The current state goes on until now, and its duration says so.
     expect(tl.endMs).toBe(nowMs);
-    expect(tl.segments[1]?.durationLabel).toBe('3h 0m');
-    expect(tl.segments[0]?.durationLabel).toBe('10m');
+    expect(tl.segments[1]?.durationMs).toBe(3 * 3_600_000);
+    expect(tl.segments[0]?.durationMs).toBe(600_000);
   });
 
   it('draws an event dated after now, from a server whose clock is ahead', () => {

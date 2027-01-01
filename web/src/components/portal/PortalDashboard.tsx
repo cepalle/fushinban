@@ -25,6 +25,7 @@ import {
   formatBatchTargetsInput,
   parsePortalWidgetType,
   parseWeatherGroupBy,
+  widgetTitle,
 } from './portalWidgets';
 import { CountersWidget } from './widgets/CountersWidget';
 import { EventsWidget } from './widgets/EventsWidget';
@@ -33,6 +34,8 @@ import { MultiPerfdataWidget } from './widgets/MultiPerfdataWidget';
 import { ProblemsWidget } from './widgets/ProblemsWidget';
 import { SLASummaryWidget } from './widgets/SLASummaryWidget';
 import { WeatherWidget } from './widgets/WeatherWidget';
+import { Trans } from '../../i18n/Trans';
+import { msg, t } from '../../i18n/i18n';
 
 function renderWidgetBody(w: PortalWidgetConfig): React.ReactNode {
   switch (w.type) {
@@ -64,7 +67,12 @@ function renderWidgetEditorControls(
       return (
         <div className="space-y-1.5 rounded-lg bg-slate-50 dark:bg-slate-950/50 p-2.5 text-xs">
           <label className="block font-medium text-slate-600 dark:text-slate-300">
-            Series targets (one per line: <code className="font-mono">host/service/metric</code>)
+            <Trans
+              message={msg('Series targets (one per line: {format})')}
+              values={{
+                format: <code className="font-mono">host/service/metric</code>,
+              }}
+            />
           </label>
           <textarea
             rows={3}
@@ -84,7 +92,7 @@ function renderWidgetEditorControls(
     case 'weather':
       return (
         <select
-          aria-label="Weather widget grouping"
+          aria-label={t('Weather widget grouping')}
           value={parseWeatherGroupBy(w.config.group_by)}
           onChange={(e) =>
             dispatch({
@@ -95,10 +103,10 @@ function renderWidgetEditorControls(
           }
           className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs"
         >
-          <option value="realm">By Realm</option>
-          <option value="hostgroup">By Host Group</option>
-          <option value="servicegroup">By Service Group</option>
-          <option value="business_impact">By Business Impact</option>
+          <option value="realm">{t('By Realm')}</option>
+          <option value="hostgroup">{t('By Host Group')}</option>
+          <option value="servicegroup">{t('By Service Group')}</option>
+          <option value="business_impact">{t('By Business Impact')}</option>
         </select>
       );
     case 'markdown_note':
@@ -113,7 +121,7 @@ function renderWidgetEditorControls(
               patch: { text: e.target.value },
             })
           }
-          aria-label="Runbook note text"
+          aria-label={t('Runbook note text')}
           className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-2 text-xs"
         />
       );
@@ -151,7 +159,7 @@ export const PortalDashboard: React.FC<{
     } catch (err) {
       dispatch({
         type: 'save_failed',
-        message: getErrorMessage(err, 'Failed to save portal layout'),
+        message: getErrorMessage(err, t('Failed to save portal layout')),
       });
     }
   };
@@ -162,8 +170,9 @@ export const PortalDashboard: React.FC<{
         <div>
           <h2 className="text-lg font-bold">{view.name}</h2>
           <p className="text-xs text-slate-600 dark:text-slate-400">
-            {view.description || 'Live multi-widget team portal'} · owner: {view.owner}
-            {view.team ? ` · team: ${view.team}` : ''}
+            {view.description || t('Live multi-widget team portal')} ·{' '}
+            {t('owner: {owner}', { owner: view.owner })}
+            {view.team && ` · ${t('team: {team}', { team: view.team })}`}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -175,7 +184,7 @@ export const PortalDashboard: React.FC<{
                 onClick={() => dispatch({ type: 'toggle_editing' })}
                 className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
               >
-                {model.editing ? 'Done Editing' : 'Edit Widgets'}
+                {model.editing ? t('Done Editing') : t('Edit Widgets')}
               </button>
               {model.editing && (
                 <button
@@ -185,7 +194,7 @@ export const PortalDashboard: React.FC<{
                   className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
                 >
                   <Save className="h-3.5 w-3.5" aria-hidden="true" />
-                  Save Layout
+                  {t('Save Layout')}
                 </button>
               )}
             </>
@@ -200,9 +209,9 @@ export const PortalDashboard: React.FC<{
 
       {model.editing && canEdit && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/35 bg-sky-500/10 p-3 text-xs">
-          <span className="font-semibold">Add widget:</span>
+          <span className="font-semibold">{t('Add widget:')}</span>
           <select
-            aria-label="New widget type"
+            aria-label={t('New widget type')}
             value={model.newWidgetType}
             onChange={(e) =>
               dispatch({
@@ -214,7 +223,7 @@ export const PortalDashboard: React.FC<{
           >
             {WIDGET_CATALOG.map((w) => (
               <option key={w.type} value={w.type}>
-                {w.label}
+                {t(w.label)}
               </option>
             ))}
           </select>
@@ -223,10 +232,10 @@ export const PortalDashboard: React.FC<{
             onClick={() => dispatch({ type: 'add_widget' })}
             className="inline-flex items-center gap-1 rounded-lg bg-sky-700 px-3 py-1.5 font-semibold text-white hover:bg-sky-800"
           >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" /> Add
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Add')}
           </button>
           <span className="text-[11px] text-slate-600 dark:text-slate-400">
-            Drag cards or use arrows to reorder widgets.
+            {t('Drag cards or use arrows to reorder widgets.')}
           </span>
         </div>
       )}
@@ -254,15 +263,15 @@ export const PortalDashboard: React.FC<{
                 {model.editing && canEdit ? (
                   <input
                     type="text"
-                    value={w.title}
+                    value={widgetTitle(w)}
                     onChange={(e) =>
                       dispatch({ type: 'update_widget_title', id: w.id, title: e.target.value })
                     }
-                    aria-label="Widget title"
+                    aria-label={t('Widget title')}
                     className="rounded border border-slate-300 dark:border-slate-700 bg-transparent px-2 py-0.5 text-xs font-semibold"
                   />
                 ) : (
-                  <h3 className="truncate text-sm font-semibold">{w.title}</h3>
+                  <h3 className="truncate text-sm font-semibold">{widgetTitle(w)}</h3>
                 )}
               </div>
               {model.editing && canEdit && (
@@ -271,7 +280,7 @@ export const PortalDashboard: React.FC<{
                     type="button"
                     onClick={() => dispatch({ type: 'toggle_widget_span', id: w.id })}
                     className="rounded border border-slate-300 dark:border-slate-700 px-1.5 py-0.5 text-[10px] font-mono"
-                    title="Toggle full width"
+                    title={t('Toggle full width')}
                   >
                     {w.span === 2 ? '2-col' : '1-col'}
                   </button>
@@ -279,7 +288,7 @@ export const PortalDashboard: React.FC<{
                     type="button"
                     onClick={() => dispatch({ type: 'move_widget', from: idx, to: idx - 1 })}
                     disabled={idx === 0}
-                    aria-label={`Move ${w.title} up`}
+                    aria-label={t('Move {title} up', { title: widgetTitle(w) })}
                     className="rounded p-1 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30"
                   >
                     <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
@@ -288,7 +297,7 @@ export const PortalDashboard: React.FC<{
                     type="button"
                     onClick={() => dispatch({ type: 'move_widget', from: idx, to: idx + 1 })}
                     disabled={idx === model.widgets.length - 1}
-                    aria-label={`Move ${w.title} down`}
+                    aria-label={t('Move {title} down', { title: widgetTitle(w) })}
                     className="rounded p-1 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30"
                   >
                     <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
@@ -296,7 +305,7 @@ export const PortalDashboard: React.FC<{
                   <button
                     type="button"
                     onClick={() => dispatch({ type: 'remove_widget', id: w.id })}
-                    aria-label={`Remove ${w.title}`}
+                    aria-label={t('Remove {title}', { title: widgetTitle(w) })}
                     className="rounded p-1 text-rose-800 dark:text-rose-400 hover:bg-rose-500/10"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />

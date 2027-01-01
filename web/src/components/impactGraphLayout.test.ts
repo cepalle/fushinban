@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { ImpactGraphData, ImpactGraphNode } from '../api/types';
+import { phrase, show } from '../i18n/i18n';
 import {
   COL_GAP,
   COL_START_X,
@@ -100,7 +101,7 @@ describe('computeImpactGraphLayout', () => {
 
     const layout = computeImpactGraphLayout(data);
     expect(layout.columns.map((c) => c.depth)).toEqual([0, 1, 2, 3]);
-    expect(layout.columns.map((c) => c.title)).toEqual([
+    expect(layout.columns.map((c) => show(c.title))).toEqual([
       'Core Hosts',
       'Tier 1 Hosts',
       'Services',
@@ -163,7 +164,7 @@ describe('computeImpactGraphLayout', () => {
     expect(layout.positions.get('host:b')).toBeDefined();
     expect(layout.positions.get('svc:c')).toBeDefined();
     expect(layout.positions.get('bp:d')).toBeDefined();
-    expect(layout.columns.map((c) => c.title)).toEqual(['Core Hosts', 'Services', 'BP Rules']);
+    expect(layout.columns.map((c) => show(c.title))).toEqual(['Core Hosts', 'Services', 'BP Rules']);
   });
 
   it('caps topological depth at MAX_TOPO_DEPTH for very deep chains', () => {
@@ -193,7 +194,7 @@ describe('computeImpactGraphLayout', () => {
 
     const layout = computeImpactGraphLayout(data);
     // Depth 1 contains both host:child and svc:orphan
-    expect(layout.columns[1]?.title).toBe('Layer 2');
+    expect(layout.columns[1]?.title).toEqual(phrase('Layer {depth}', { depth: 2 }));
   });
 });
 

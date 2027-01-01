@@ -3,10 +3,11 @@
 import type { ObjectType } from '../api/types';
 import { assertNever } from './assertNever';
 import { sanitizeCommandField } from './bulkActions';
+import { type Phrase, phrase } from '../i18n/i18n';
 
 export type CommandValidationResult<T> =
   | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: string };
+  | { readonly ok: false; readonly error: Phrase };
 
 export interface DowntimeWindow {
   readonly startTime: string;
@@ -85,7 +86,7 @@ export function validateDowntimeWindow(
     const startMs = Date.parse(input.customStart);
     const endMs = Date.parse(input.customEnd);
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
-      return { ok: false, error: 'End time must be after start time.' };
+      return { ok: false, error: phrase('End time must be after start time.') };
     }
     return {
       ok: true,
@@ -103,7 +104,7 @@ export function validateDowntimeWindow(
     !Number.isFinite(input.durationHours) ||
     input.durationHours <= 0
   ) {
-    return { ok: false, error: 'Duration must be a positive number of hours.' };
+    return { ok: false, error: phrase('Duration must be a positive number of hours.') };
   }
   const startMs = nowMs;
   const endMs = nowMs + input.durationHours * 3600 * 1000;
@@ -143,7 +144,7 @@ export function validateFutureTimestamp(
 ): CommandValidationResult<number> {
   const expireMs = Date.parse(rawDateTime);
   if (!Number.isFinite(expireMs) || !Number.isFinite(nowMs) || expireMs <= nowMs) {
-    return { ok: false, error: 'Expiration time must be in the future.' };
+    return { ok: false, error: phrase('Expiration time must be in the future.') };
   }
   return { ok: true, value: expireMs };
 }
@@ -161,7 +162,7 @@ export function buildAcknowledgeExpireCommand(
 
   const safeHost = sanitizeCommandField(params.hostName);
   if (!safeHost) {
-    return { ok: false, error: 'Host name is required.' };
+    return { ok: false, error: phrase('Host name is required.') };
   }
   const safeSvc = sanitizeCommandField(params.serviceDesc ?? '');
   const safeAuthor = sanitizeCommandField(params.author) || 'console';
@@ -188,15 +189,15 @@ export function buildCustomNotificationCommand(
   nowMs: number,
 ): CommandValidationResult<string> {
   if (!Number.isFinite(nowMs)) {
-    return { ok: false, error: 'Invalid command timestamp.' };
+    return { ok: false, error: phrase('Invalid command timestamp.') };
   }
   const safeComment = sanitizeCommandField(params.comment);
   if (!safeComment) {
-    return { ok: false, error: 'Comment is required for custom notifications.' };
+    return { ok: false, error: phrase('Comment is required for custom notifications.') };
   }
   const safeHost = sanitizeCommandField(params.hostName);
   if (!safeHost) {
-    return { ok: false, error: 'Host name is required.' };
+    return { ok: false, error: phrase('Host name is required.') };
   }
   const safeSvc = sanitizeCommandField(params.serviceDesc ?? '');
   const safeAuthor = sanitizeCommandField(params.author) || 'console';

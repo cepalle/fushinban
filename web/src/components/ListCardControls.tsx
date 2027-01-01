@@ -2,11 +2,12 @@
 
 import type React from 'react';
 import { LIST_SORTS, type ListSort } from '../utils/listSort';
+import { type Message, msg, t } from '../i18n/i18n';
 
-const SORT_LABELS: Readonly<Record<ListSort, string>> = {
-  impact: 'Business impact',
-  state: 'State',
-  name: 'Name',
+const SORT_LABELS: Readonly<Record<ListSort, Message>> = {
+  impact: msg('Business impact'),
+  state: msg('State'),
+  name: msg('Name'),
 };
 
 /**
@@ -22,7 +23,7 @@ export const ListCardControls: React.FC<{
 }> = ({ current, onSort, allSelected, onToggleAll }) => (
   <div className="flex items-center justify-between gap-3 px-1 text-xs md:hidden">
     <label className="inline-flex items-center gap-2">
-      <span className="text-slate-600 dark:text-slate-400">Sort by</span>
+      <span className="text-slate-600 dark:text-slate-400">{t('Sort by')}</span>
       <select
         value={current}
         onChange={(e) => {
@@ -33,7 +34,7 @@ export const ListCardControls: React.FC<{
       >
         {LIST_SORTS.map((sort) => (
           <option key={sort} value={sort}>
-            {SORT_LABELS[sort]}
+            {t(SORT_LABELS[sort])}
           </option>
         ))}
       </select>
@@ -41,7 +42,7 @@ export const ListCardControls: React.FC<{
     {onToggleAll && (
       <label className="inline-flex min-h-9 items-center gap-2">
         <input type="checkbox" checked={allSelected} onChange={onToggleAll} />
-        Select all
+        {t('Select all')}
       </label>
     )}
   </div>

@@ -14,6 +14,7 @@ import type { Acknowledgement, Comment, Downtime, ObjectType } from '../api/type
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 import { DowntimeStatusBadge } from './StateBadge';
 import { Timestamp } from './Timestamp';
+import { t } from '../i18n/i18n';
 
 interface ObjectAnnotationsProps {
   objectType: ObjectType;
@@ -51,7 +52,7 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
       await fn();
       onRefresh();
     } catch (err) {
-      setError(getErrorMessage(err, 'Action failed'));
+      setError(getErrorMessage(err, t('Action failed')));
     } finally {
       setBusyKey(null);
     }
@@ -74,7 +75,7 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
           <div className="flex items-center justify-between gap-2">
             <h2 className="inline-flex items-center gap-2 text-sm font-semibold">
               <CheckCircle2 className="h-4 w-4 text-sky-500" aria-hidden="true" />
-              Active Acknowledgements ({acknowledgements.length})
+              {t('Active Acknowledgements ({count})', { count: acknowledgements.length })}
             </h2>
             {canOperate && (acknowledgements.length > 0 || acknowledged) && (
               <button
@@ -87,7 +88,7 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
                 }
                 className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-800 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
               >
-                <XCircle className="h-3 w-3" aria-hidden="true" /> Remove Ack
+                <XCircle className="h-3 w-3" aria-hidden="true" />{' '}{t('Remove Ack')}
               </button>
             )}
           </div>
@@ -95,8 +96,8 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
           {acknowledgements.length === 0 ? (
             <div className="text-xs text-slate-600 dark:text-slate-400">
               {acknowledged
-                ? 'Acknowledged (no detailed entry recorded).'
-                : 'No active acknowledgements.'}
+                ? t('Acknowledged (no detailed entry recorded).')
+                : t('No active acknowledgements.')}
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -112,18 +113,18 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
                     <div className="flex items-center gap-1">
                       {ack.sticky && (
                         <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-sky-700 dark:text-sky-300">
-                          sticky
+                          {t('sticky')}
                         </span>
                       )}
                       {ack.persistent && (
                         <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-indigo-700 dark:text-indigo-300">
-                          persistent
+                          {t('persistent')}
                         </span>
                       )}
                     </div>
                   </div>
                   <p className="text-slate-700 dark:text-slate-300">
-                    {ack.comment || 'Acknowledged'}
+                    {ack.comment || t('Acknowledged')}
                   </p>
                   <div className="font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
                     <Timestamp value={ack.created_at} />
@@ -139,12 +140,12 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
           <div className="flex items-center justify-between gap-2">
             <h2 className="inline-flex items-center gap-2 text-sm font-semibold">
               <Clock className="h-4 w-4 text-amber-500" aria-hidden="true" />
-              Downtimes ({visibleDowntimes.length})
+              {t('Downtimes ({count})', { count: visibleDowntimes.length })}
             </h2>
           </div>
 
           {visibleDowntimes.length === 0 ? (
-            <div className="text-xs text-slate-600 dark:text-slate-400">No active or scheduled downtimes.</div>
+            <div className="text-xs text-slate-600 dark:text-slate-400">{t('No active or scheduled downtimes.')}</div>
           ) : (
             <div className="space-y-2.5">
               {visibleDowntimes.map((dt) => (
@@ -172,12 +173,12 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
                         }
                         className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-800 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
                       >
-                        <XCircle className="h-3 w-3" aria-hidden="true" /> Cancel Downtime
+                        <XCircle className="h-3 w-3" aria-hidden="true" />{' '}{t('Cancel Downtime')}
                       </button>
                     )}
                   </div>
                   <p className="text-slate-700 dark:text-slate-300">
-                    {dt.comment || 'Scheduled maintenance'}
+                    {dt.comment || t('Scheduled maintenance')}
                   </p>
                   <div className="font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
                     {formatNagiosDate(dt.start_time, dateFormat)} →{' '}
@@ -197,12 +198,12 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
                 className="h-4 w-4 text-slate-500 dark:text-slate-400"
                 aria-hidden="true"
               />
-              Comments ({comments.length})
+              {t('Comments ({count})', { count: comments.length })}
             </h2>
           </div>
 
           {comments.length === 0 ? (
-            <div className="text-xs text-slate-600 dark:text-slate-400">No operator comments yet.</div>
+            <div className="text-xs text-slate-600 dark:text-slate-400">{t('No operator comments yet.')}</div>
           ) : (
             <div className="space-y-2.5">
               {comments.map((c) => (
@@ -217,7 +218,7 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
                       </span>
                       {c.persistent && (
                         <span className="rounded bg-slate-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-slate-600 dark:text-slate-300">
-                          persistent
+                          {t('persistent')}
                         </span>
                       )}
                     </div>
@@ -232,7 +233,7 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
                         }
                         className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-800 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
                       >
-                        <Trash2 className="h-3 w-3" aria-hidden="true" /> Delete Comment
+                        <Trash2 className="h-3 w-3" aria-hidden="true" />{' '}{t('Delete Comment')}
                       </button>
                     )}
                   </div>

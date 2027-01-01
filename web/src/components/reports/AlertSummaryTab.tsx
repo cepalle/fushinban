@@ -4,6 +4,7 @@ import type React from 'react';
 import type { AlertSummaryReport } from '../../api/types';
 import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
 import { QueryStateGuard } from '../QueryStateGuard';
+import { t } from '../../i18n/i18n';
 
 interface Props {
   data?: AlertSummaryReport;
@@ -28,27 +29,27 @@ export const AlertSummaryTab: React.FC<Props> = ({
       isError={isError}
       error={error}
       hasData={data !== undefined}
-      loadingLabel="Aggregating alerts…"
-      title="Unable to load alert summary"
+      loadingLabel={t('Aggregating alerts…')}
+      title={t('Unable to load alert summary')}
       onRetry={onRetry}
     >
       <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
         <table className="card-table w-full text-left text-xs">
           <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
             <tr>
-              <th className="px-4 py-2.5">Target</th>
-              <th className="px-4 py-2.5">Total</th>
+              <th className="px-4 py-2.5">{t('Target')}</th>
+              <th className="px-4 py-2.5">{t('Total')}</th>
               <th className="px-4 py-2.5">HARD</th>
               <th className="px-4 py-2.5">SOFT</th>
-              <th className="px-4 py-2.5">Severity Breakdown</th>
-              <th className="px-4 py-2.5">Last Alert</th>
+              <th className="px-4 py-2.5">{t('Severity Breakdown')}</th>
+              <th className="px-4 py-2.5">{t('Last Alert')}</th>
             </tr>
           </thead>
           <tbody className="font-mono tabular-nums">
             {data?.items.length === 0 ? (
               <tr>
                 <td colSpan={6} className="py-10 text-center font-sans text-slate-600 dark:text-slate-400">
-                  No alerts recorded in this window.
+                  {t('No alerts recorded in this window.')}
                 </td>
               </tr>
             ) : (
@@ -61,14 +62,14 @@ export const AlertSummaryTab: React.FC<Props> = ({
                     {item.host_name}
                     {item.service_desc ? ` / ${item.service_desc}` : ''}
                   </td>
-                  <td data-label="Total" className="px-4 py-2.5 font-bold">{item.total_alerts}</td>
+                  <td data-label={t('Total')} className="px-4 py-2.5 font-bold">{item.total_alerts}</td>
                   <td data-label="HARD" className="px-4 py-2.5 text-rose-800 dark:text-rose-400">
                     {item.hard_alerts}
                   </td>
                   <td data-label="SOFT" className="px-4 py-2.5 text-amber-800 dark:text-amber-400">
                     {item.soft_alerts}
                   </td>
-                  <td data-label="Severity Breakdown" className="px-4 py-2.5">
+                  <td data-label={t('Severity Breakdown')} className="px-4 py-2.5">
                     <div className="flex flex-wrap gap-1">
                       {Object.entries(item.counts).map(([st, n]) => (
                         <span
@@ -80,7 +81,7 @@ export const AlertSummaryTab: React.FC<Props> = ({
                       ))}
                     </div>
                   </td>
-                  <td data-label="Last Alert" className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
+                  <td data-label={t('Last Alert')} className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
                     {item.last_alert_at ? formatNagiosDate(item.last_alert_at, dateFormat) : '—'}
                   </td>
                 </tr>

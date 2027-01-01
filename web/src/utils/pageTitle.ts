@@ -1,27 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { type Message, msg, t } from '../i18n/i18n';
+
 const APP_NAME = 'Fushinban';
 
-const PAGE_TITLES: Readonly<Record<string, string>> = {
-  '': 'Overview',
-  login: 'Sign in',
-  portals: 'Portals & Views',
-  weather: 'Service Weather',
-  events: 'Event Console',
-  problems: 'Root Problems',
-  'business-indicators': 'Business Indicators',
-  hosts: 'Hosts',
-  services: 'Services',
-  topology: 'Topology & Graph',
-  discovery: 'Discovery',
-  history: 'History & Audit',
-  reports: 'Reports & SLA',
-  downtimes: 'Downtimes & Comments',
-  config: 'Config & Validator',
-  packs: 'Monitoring Packs',
-  operations: 'Operations',
-  livestatus: 'Livestatus',
-  users: 'Users & RBAC',
+const PAGE_TITLES: Readonly<Record<string, Message>> = {
+  '': msg('Overview'),
+  login: msg('Sign in'),
+  portals: msg('Portals & Views'),
+  weather: msg('Service Weather'),
+  events: msg('Event Console'),
+  problems: msg('Root Problems'),
+  'business-indicators': msg('Business Indicators'),
+  hosts: msg('Hosts'),
+  services: msg('Services'),
+  topology: msg('Topology & Graph'),
+  discovery: msg('Discovery'),
+  history: msg('History & Audit'),
+  reports: msg('Reports & SLA'),
+  downtimes: msg('Downtimes & Comments'),
+  config: msg('Config & Validator'),
+  packs: msg('Monitoring Packs'),
+  operations: msg('Operations'),
+  livestatus: msg('Livestatus'),
+  users: msg('Users & RBAC'),
 };
 
 function decodeSegment(segment: string): string {
@@ -37,7 +39,7 @@ export function pageName(pathname: string): string {
   const [section = '', ...rest] = pathname.split('/').filter((s) => s !== '').map(decodeSegment);
   if (section === 'hosts' && rest.length === 1) return rest.join('');
   if (section === 'services' && rest.length === 2) return rest.join(' / ');
-  return (rest.length === 0 ? PAGE_TITLES[section] : undefined) ?? 'Page not found';
+  return t((rest.length === 0 ? PAGE_TITLES[section] : undefined) ?? msg('Page not found'));
 }
 
 /**

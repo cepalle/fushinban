@@ -3,19 +3,20 @@
 import type React from 'react';
 import type { ConfigContact } from '../../../api/types';
 import { VirtualConfigTable } from '../VirtualConfigTable';
+import { t } from '../../../i18n/i18n';
 
 export const ContactsTab: React.FC<{ items: ConfigContact[] }> = ({ items }) => (
   <VirtualConfigTable
     items={items}
     colWidths={['w-[18%]', 'w-[22%]', 'w-[16%]', 'w-[22%]', 'w-[22%]']}
-    emptyText="No contacts match the current filter."
+    emptyText={t('No contacts match the current filter.')}
     headers={
       <tr>
-        <th className="px-4 py-2.5">Contact</th>
-        <th className="px-4 py-2.5">Email</th>
-        <th className="px-4 py-2.5">Notification Periods</th>
-        <th className="px-4 py-2.5">Commands</th>
-        <th className="px-4 py-2.5">Groups</th>
+        <th className="px-4 py-2.5">{t('Contact')}</th>
+        <th className="px-4 py-2.5">{t('Email')}</th>
+        <th className="px-4 py-2.5">{t('Notification Periods')}</th>
+        <th className="px-4 py-2.5">{t('Commands')}</th>
+        <th className="px-4 py-2.5">{t('Groups')}</th>
       </tr>
     }
     renderRow={(c) => (
@@ -29,19 +30,19 @@ export const ContactsTab: React.FC<{ items: ConfigContact[] }> = ({ items }) => 
           </div>
           {c.alias && <div className="truncate text-[11px] text-slate-600 dark:text-slate-400">{c.alias}</div>}
         </td>
-        <td data-label="Email" className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
+        <td data-label={t('Email')} className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
           {c.email || '—'}
         </td>
-        <td data-label="Notification Periods" className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+        <td data-label={t('Notification Periods')} className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
           <div>H: {c.host_notification_period || '—'}</div>
           <div>S: {c.service_notification_period || '—'}</div>
         </td>
-        <td data-label="Commands" className="px-4 py-2.5 truncate font-mono text-[11px] text-slate-600 dark:text-slate-300">
+        <td data-label={t('Commands')} className="px-4 py-2.5 truncate font-mono text-[11px] text-slate-600 dark:text-slate-300">
           {[...(c.host_notification_commands ?? []), ...(c.service_notification_commands ?? [])]
             .filter((v, idx, arr) => arr.indexOf(v) === idx)
             .join(', ') || '—'}
         </td>
-        <td data-label="Groups" className="px-4 py-2.5">
+        <td data-label={t('Groups')} className="px-4 py-2.5">
           {(c.contact_groups && c.contact_groups.length > 0) ||
           (c.notification_ways && c.notification_ways.length > 0) ? (
             <div className="flex flex-wrap gap-1">
@@ -58,7 +59,7 @@ export const ContactsTab: React.FC<{ items: ConfigContact[] }> = ({ items }) => 
                   key={`nw-${nw}`}
                   className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
                 >
-                  way:{nw}
+                  {`way:${nw}`}
                 </span>
               ))}
             </div>

@@ -45,6 +45,7 @@ import {
 } from '../utils/bulkActions';
 import { LIST_SORTS, type ListSort } from '../utils/listSort';
 import { listLinkState, objectPath } from '../utils/objectLink';
+import { phrase, t } from '../i18n/i18n';
 
 const DEFAULT_PAGE_SIZE = 100;
 const getHostKey = (h: HostStatus) => h.name;
@@ -145,7 +146,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     isFetchingNextPage,
     isFetchNextPageError,
     error,
-    fallbackErrorMessage: 'Failed to load more hosts',
+    fallbackErrorMessage: t('Failed to load more hosts'),
     fetchNextPage,
   });
 
@@ -178,7 +179,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         (h) => api.forceCheck('host', h.name),
         (h) => h.name,
       );
-      setNotice(formatBulkNotice('Bulk recheck', 'host(s)', res));
+      setNotice(formatBulkNotice(phrase('Bulk recheck'), phrase('host(s)'), res));
       clearSelection();
       void invalidateAfterCommand(qc);
     } finally {
@@ -207,7 +208,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
           }),
         (h) => h.name,
       );
-      setNotice(formatBulkNotice('Bulk acknowledge', 'host(s)', res));
+      setNotice(formatBulkNotice(phrase('Bulk acknowledge'), phrase('host(s)'), res));
       setBulkModal(null);
       clearSelection();
       void invalidateAfterCommand(qc);
@@ -233,7 +234,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
           }),
         (h) => h.name,
       );
-      setNotice(formatBulkNotice('Bulk downtime', 'host(s)', res));
+      setNotice(formatBulkNotice(phrase('Bulk downtime'), phrase('host(s)'), res));
       setBulkModal(null);
       clearSelection();
       void invalidateAfterCommand(qc);
@@ -248,9 +249,9 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Hosts</h1>
+          <h1 className="text-2xl font-bold tracking-tight">{t('Hosts')}</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Live inventory with parent reachability, realms, and business impact.
+            {t('Live inventory with parent reachability, realms, and business impact.')}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -261,7 +262,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
             onClick={() => downloadCsvFile('fushinban-hosts.csv', buildHostsCsv(hosts))}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Export CSV')}
           </button>
         </div>
       </div>
@@ -272,36 +273,36 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         <div className="relative flex-1 min-w-[200px]">
           <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" aria-hidden="true" />
           <input
-            aria-label="Filter hosts"
+            aria-label={t('Filter hosts')}
             value={filters.q}
             onChange={(e) => setFilter('q', e.target.value)}
-            placeholder="Filter by host, alias, IP, output…"
+            placeholder={t('Filter by host, alias, IP, output…')}
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent pl-9 pr-3 py-1.5 text-sm focus:border-sky-500 focus:outline-none"
           />
         </div>
         <select
-          aria-label="Filter hosts by state"
+          aria-label={t('Filter hosts by state')}
           value={filters.state}
           onChange={(e) => setFilter('state', e.target.value)}
           className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-sm"
         >
-          <option value="">All states</option>
+          <option value="">{t('All states')}</option>
           <option value="UP">UP</option>
           <option value="DOWN">DOWN</option>
           <option value="UNREACHABLE">UNREACHABLE</option>
           <option value="PENDING">PENDING</option>
         </select>
         <FilterCombobox
-          label="Filter hosts by realm"
-          placeholder="Realm…"
+          label={t('Filter hosts by realm')}
+          placeholder={t('Realm…')}
           value={filters.realm}
           options={filterValues.realms}
           onChange={(value) => setFilter('realm', value)}
           className="w-36"
         />
         <FilterCombobox
-          label="Filter hosts by hostgroup"
-          placeholder="Hostgroup…"
+          label={t('Filter hosts by hostgroup')}
+          placeholder={t('Hostgroup…')}
           value={filters.hostgroup}
           options={filterValues.hostGroups}
           onChange={(value) => setFilter('hostgroup', value)}
@@ -312,17 +313,16 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
             type="checkbox"
             checked={filters.unhandled}
             onChange={(e) => setFilter('unhandled', e.target.checked)}
-          />{' '}
-          Unhandled only
+          />{' '}{t('Unhandled only')}
         </label>
       </div>
 
       {canOperate && (
         <BulkActionBar
-          ariaLabel="Bulk host actions"
+          ariaLabel={t('Bulk host actions')}
           count={selectedCount}
           problemCount={selectedProblems.length}
-          objectLabel="host(s)"
+          objectLabel={t('host(s)')}
           busy={bulkBusy}
           onRecheck={() => void handleBulkRecheck()}
           onAck={() => setBulkModal('ack')}
@@ -336,8 +336,8 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         isError={isError && !isFetchNextPageError}
         error={error}
         hasData={data !== undefined}
-        loadingLabel="Loading hosts…"
-        title="Unable to load hosts inventory"
+        loadingLabel={t('Loading hosts…')}
+        title={t('Unable to load hosts inventory')}
         onRetry={() => void refetch()}
       >
         {data && (
@@ -353,7 +353,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
               onPrev={handlePrev}
               onNext={() => void handleNext()}
               onLoadMore={handleLoadMore}
-              label="hosts"
+              label={t('hosts')}
             />
             {loadMoreError && (
               <div role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300">
@@ -388,32 +388,32 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                       <th className="px-3 py-3">
                         <input
                           type="checkbox"
-                          aria-label="Select all visible hosts"
+                          aria-label={t('Select all visible hosts')}
                           checked={allVisibleSelected}
                           onChange={toggleAll}
                         />
                       </th>
                     )}
                     <SortableHeader column="name" {...sorting}>
-                      Host
+                      {t('Host')}
                     </SortableHeader>
                     <SortableHeader column="state" {...sorting}>
-                      State
+                      {t('State')}
                     </SortableHeader>
-                    <th className="px-4 py-3">Realm</th>
+                    <th className="px-4 py-3">{t('Realm')}</th>
                     <SortableHeader column="impact" {...sorting}>
-                      <abbr title="Business impact" className="no-underline">BI</abbr>
+                      <abbr title={t('Business impact')} className="no-underline">BI</abbr>
                     </SortableHeader>
-                    <th className="px-4 py-3">Flags</th>
-                    <th className="px-4 py-3">Output</th>
-                    <th className="px-3 py-3">Last Check</th>
+                    <th className="px-4 py-3">{t('Flags')}</th>
+                    <th className="px-4 py-3">{t('Output')}</th>
+                    <th className="px-3 py-3">{t('Last Check')}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {hosts.length === 0 ? (
                     <tr>
                       <td colSpan={colCount} className="px-4 py-8 text-center text-slate-600 dark:text-slate-400">
-                        No hosts match current filters.
+                        {t('No hosts match current filters.')}
                       </td>
                     </tr>
                   ) : (
@@ -437,7 +437,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                               <td data-card="select" className="px-3 py-3">
                                 <input
                                   type="checkbox"
-                                  aria-label={`Select host ${h.name}`}
+                                  aria-label={t('Select host {name}', { name: h.name })}
                                   checked={isSelected(h.name)}
                                   onChange={() => toggleOne(h)}
                                 />
@@ -453,14 +453,14 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                               </Link>
                               <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono">{h.address}</div>
                             </td>
-                            <td data-label="State" className="px-4 py-3">
+                            <td data-label={t('State')} className="px-4 py-3">
                               <div className="flex items-center gap-1.5">
                                 <StateBadge state={hostStateName(h.state)} />
                                 <StateTypePill stateType={h.state_type} />
                               </div>
                               <StateAge since={h.last_state_change} className="mt-0.5 block" />
                             </td>
-                            <td data-label="Realm" className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
+                            <td data-label={t('Realm')} className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
                               {h.realm}
                             </td>
                             <td data-label="BI" className="px-4 py-3">
@@ -469,7 +469,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 base={h.business_impact}
                               />
                             </td>
-                            <td data-label="Flags" className="px-4 py-3">
+                            <td data-label={t('Flags')} className="px-4 py-3">
                               <div className="flex flex-wrap gap-1">
                                 <ImpactTag isProblem={h.is_problem} isImpact={h.is_impact} />
                                 <ObjectFlagPills
@@ -479,10 +479,10 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 />
                               </div>
                             </td>
-                            <td data-label="Output" className="px-4 py-3 max-w-[300px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
+                            <td data-label={t('Output')} className="px-4 py-3 max-w-[300px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
                               {h.output}
                             </td>
-                            <td data-label="Last Check" className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
+                            <td data-label={t('Last Check')} className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
                               <Timestamp value={h.last_check} stacked />
                             </td>
                           </tr>
@@ -507,7 +507,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         count={bulkModal === 'ack' ? selectedProblems.length : selectedCount}
         skippedCount={bulkModal === 'ack' ? selectedCount - selectedProblems.length : 0}
         acknowledgedCount={selectedProblems.filter((h) => h.acknowledged).length}
-        objectLabel="host(s)"
+        objectLabel={t('host(s)')}
         busy={bulkBusy}
         onClose={() => setBulkModal(null)}
         onSubmitAck={(params) => void handleBulkAck(params)}

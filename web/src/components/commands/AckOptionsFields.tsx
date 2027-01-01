@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
+import { t } from '../../i18n/i18n';
 
 interface AckOptionsFieldsProps {
   sticky: boolean;
@@ -39,8 +40,7 @@ export const AckOptionsFields: React.FC<AckOptionsFieldsProps> = ({
           checked={sticky}
           disabled={disabled}
           onChange={(e) => onChangeSticky(e.target.checked)}
-        />{' '}
-        Sticky
+        />{' '}{t('Sticky')}
       </label>
       <label className="flex items-center gap-1.5">
         <input
@@ -48,8 +48,7 @@ export const AckOptionsFields: React.FC<AckOptionsFieldsProps> = ({
           checked={persistent}
           disabled={disabled}
           onChange={(e) => onChangePersistent(e.target.checked)}
-        />{' '}
-        Persistent
+        />{' '}{t('Persistent')}
       </label>
       <label className="flex items-center gap-1.5">
         <input
@@ -57,14 +56,13 @@ export const AckOptionsFields: React.FC<AckOptionsFieldsProps> = ({
           checked={notify}
           disabled={disabled}
           onChange={(e) => onChangeNotify(e.target.checked)}
-        />{' '}
-        Notify contacts
+        />{' '}{t('Notify contacts')}
       </label>
     </div>
     {onChangeExpireAt !== undefined && (
       <div>
         <label htmlFor={expireInputId} className="mb-1 block text-[11px] text-slate-600 dark:text-slate-400">
-          Expire at (optional, uses ACKNOWLEDGE_*_EXPIRE)
+          {t('Expire at (optional, uses ACKNOWLEDGE_*_EXPIRE)')}
         </label>
         <input
           id={expireInputId}

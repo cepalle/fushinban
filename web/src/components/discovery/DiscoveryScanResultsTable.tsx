@@ -3,6 +3,7 @@
 import type React from 'react';
 import type { DiscoveryRun } from '../../api/types';
 import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
+import { t } from '../../i18n/i18n';
 
 export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run }) => {
   const [dateFormat] = useDateFormat();
@@ -12,15 +13,19 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
         <div>
           <h2 className="text-base font-semibold">
-            Scan Results · <span className="font-mono text-sky-700 dark:text-sky-400">{run.targets}</span>
+            {t('Scan Results')} ·{' '}<span className="font-mono text-sky-700 dark:text-sky-400">{run.targets}</span>
           </h2>
           <div className="mt-0.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
-            run={run.id} · triggered by {run.triggered_by} · ports=[{run.ports.join(', ')}] ·{' '}
-            {formatNagiosDate(run.started_at, dateFormat)}
+            {[
+              `run=${run.id}`,
+              t('triggered by {name}', { name: run.triggered_by }),
+              `ports=[${run.ports.join(', ')}]`,
+              formatNagiosDate(run.started_at, dateFormat),
+            ].join(' · ')}
           </div>
         </div>
         <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono text-xs font-semibold text-emerald-800 dark:text-emerald-400 tabular-nums">
-          {run.hosts_found} host{run.hosts_found === 1 ? '' : 's'} found
+          {t(run.hosts_found === 1 ? '{count} host found' : '{count} hosts found', { count: run.hosts_found })}
         </span>
       </div>
 
@@ -28,19 +33,19 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
         <table className="card-table w-full text-left text-xs">
           <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
             <tr>
-              <th className="px-4 py-2.5">Host</th>
+              <th className="px-4 py-2.5">{t('Host')}</th>
               <th className="px-4 py-2.5">IP</th>
-              <th className="px-4 py-2.5">Open Ports</th>
-              <th className="px-4 py-2.5">HTTP Title</th>
-              <th className="px-4 py-2.5">Matched Rules</th>
-              <th className="px-4 py-2.5">Template &amp; Services</th>
+              <th className="px-4 py-2.5">{t('Open Ports')}</th>
+              <th className="px-4 py-2.5">{t('HTTP Title')}</th>
+              <th className="px-4 py-2.5">{t('Matched Rules')}</th>
+              <th className="px-4 py-2.5">{t('Template & Services')}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
             {run.results.length === 0 ? (
               <tr>
                 <td colSpan={6} className="px-4 py-8 text-center text-slate-600 dark:text-slate-400">
-                  No responsive hosts discovered for this run.
+                  {t('No responsive hosts discovered for this run.')}
                 </td>
               </tr>
             ) : (
@@ -55,7 +60,7 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
                   <td data-label="IP" className="px-4 py-3 font-mono text-slate-600 dark:text-slate-400">
                     {host.address}
                   </td>
-                  <td data-label="Open Ports" className="px-4 py-3">
+                  <td data-label={t('Open Ports')} className="px-4 py-3">
                     <div className="flex flex-wrap gap-1">
                       {host.open_ports.map((p) => (
                         <span
@@ -67,10 +72,10 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
                       ))}
                     </div>
                   </td>
-                  <td data-label="HTTP Title" className="px-4 py-3 max-w-[200px] truncate text-slate-700 dark:text-slate-300">
+                  <td data-label={t('HTTP Title')} className="px-4 py-3 max-w-[200px] truncate text-slate-700 dark:text-slate-300">
                     {host.http_title || '—'}
                   </td>
-                  <td data-label="Matched Rules" className="px-4 py-3">
+                  <td data-label={t('Matched Rules')} className="px-4 py-3">
                     {host.matched_rules && host.matched_rules.length > 0 ? (
                       <div className="flex flex-wrap gap-1">
                         {host.matched_rules.map((rule) => (
@@ -86,11 +91,11 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
                       <span className="text-slate-600 dark:text-slate-400">—</span>
                     )}
                   </td>
-                  <td data-label="Template &amp; Services" className="px-4 py-3 space-y-1">
+                  <td data-label={t('Template & Services')} className="px-4 py-3 space-y-1">
                     {host.host_template && (
                       <div>
                         <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-700 dark:text-sky-300">
-                          tpl: {host.host_template}
+                          {t('tpl: {name}', { name: host.host_template })}
                         </span>
                       </div>
                     )}

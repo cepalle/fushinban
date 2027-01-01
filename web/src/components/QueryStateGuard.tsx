@@ -2,7 +2,8 @@
 
 import type React from 'react';
 import { AlertOctagon, RefreshCw } from 'lucide-react';
-import { ApiError } from '../api/client';
+import { ApiError, getErrorMessage } from '../api/client';
+import { type Message, msg, t } from '../i18n/i18n';
 
 interface Props {
   isLoading: boolean;
@@ -29,10 +30,10 @@ function classifyFailure(error: unknown): FailureKind {
   return error.status >= 400 && error.status < 500 && error.status !== 429 ? 'refused' : 'unavailable';
 }
 
-const FAILURE_ADVICE: Record<FailureKind, string> = {
-  not_found: 'It may have been renamed or removed from the configuration.',
-  refused: 'The API answered but refused this request: correct it, then try again.',
-  unavailable: 'Live cluster health cannot be confirmed until the Broker API recovers.',
+const FAILURE_ADVICE: Record<FailureKind, Message> = {
+  not_found: msg('It may have been renamed or removed from the configuration.'),
+  refused: msg('The API answered but refused this request: correct it, then try again.'),
+  unavailable: msg('Live cluster health cannot be confirmed until the Broker API recovers.'),
 };
 
 function describeError(error: unknown): { headline: string; detail: string; meta?: string } {
@@ -42,20 +43,20 @@ function describeError(error: unknown): { headline: string; detail: string; meta
     if (error.code) parts.push(error.code);
     if (error.requestId) parts.push(`req=${error.requestId}`);
     return {
-      headline: `API request failed (${error.status || 'error'})`,
-      detail: error.message || 'Upstream monitoring API returned an error.',
+      headline: t('API request failed ({status})', { status: error.status || t('error') }),
+      detail: getErrorMessage(error, t('Upstream monitoring API returned an error.')),
       meta: parts.length > 0 ? parts.join(' · ') : undefined,
     };
   }
   if (error instanceof Error) {
     return {
-      headline: 'Monitoring API unavailable',
+      headline: t('Monitoring API unavailable'),
       detail: error.message,
     };
   }
   return {
-    headline: 'Monitoring API unavailable',
-    detail: 'Unable to retrieve live cluster state from Broker API.',
+    headline: t('Monitoring API unavailable'),
+    detail: t('Unable to retrieve live cluster state from Broker API.'),
   };
 }
 
@@ -70,7 +71,7 @@ export const QueryStateGuard: React.FC<Props> = ({
   error,
   hasData = false,
   compact = false,
-  loadingLabel = 'Loading telemetry…',
+  loadingLabel = t('Loading telemetry…'),
   title,
   errorTestId = 'query-error-banner',
   onRetry,
@@ -100,7 +101,7 @@ export const QueryStateGuard: React.FC<Props> = ({
               onClick={onRetry}
               className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-500/40 bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
             >
-              <RefreshCw className="h-3 w-3" aria-hidden="true" /> Retry
+              <RefreshCw className="h-3 w-3" aria-hidden="true" />{' '}{t('Retry')}
             </button>
           )}
         </div>
@@ -127,7 +128,7 @@ export const QueryStateGuard: React.FC<Props> = ({
                 </p>
               )}
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                {FAILURE_ADVICE[classifyFailure(error)]}
+                {t(FAILURE_ADVICE[classifyFailure(error)])}
               </p>
             </div>
           </div>
@@ -137,7 +138,7 @@ export const QueryStateGuard: React.FC<Props> = ({
               onClick={onRetry}
               className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
             >
-              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Retry
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Retry')}
             </button>
           )}
         </div>
@@ -166,7 +167,7 @@ export const QueryStateGuard: React.FC<Props> = ({
           <div className="flex items-center gap-2 min-w-0">
             <AlertOctagon className="h-4 w-4 shrink-0 text-amber-500" aria-hidden="true" />
             <span className="truncate">
-              <strong>Degraded refresh:</strong> {describeError(error).detail} — showing last known snapshot.
+              <strong>{t('Degraded refresh:')}</strong>{' '}{t('{error} — showing last known snapshot.', { error: describeError(error).detail })}
             </span>
           </div>
           {onRetry && (
@@ -175,7 +176,7 @@ export const QueryStateGuard: React.FC<Props> = ({
               onClick={onRetry}
               className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold hover:bg-amber-500/30"
             >
-              <RefreshCw className="h-3 w-3" aria-hidden="true" /> Retry
+              <RefreshCw className="h-3 w-3" aria-hidden="true" />{' '}{t('Retry')}
             </button>
           )}
         </div>

@@ -10,6 +10,7 @@ import { useFallbackRefetchInterval } from '../api/sse';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { assertNever } from '../utils/assertNever';
+import { type Message, msg, t } from '../i18n/i18n';
 
 const WEATHER_GROUP_VALUES = [
   'realm',
@@ -28,11 +29,11 @@ const WEATHER_FILTER_SCHEMA = {
   realm: { kind: 'string' },
 } as const satisfies UrlFilterSchema;
 
-const GROUP_OPTIONS: ReadonlyArray<{ value: WeatherGroupBy; label: string }> = [
-  { value: 'realm', label: 'By Realm (Multi-Site)' },
-  { value: 'hostgroup', label: 'By Host Group' },
-  { value: 'servicegroup', label: 'By Service Group' },
-  { value: 'business_impact', label: 'By Business Impact' },
+const GROUP_OPTIONS: ReadonlyArray<{ value: WeatherGroupBy; label: Message }> = [
+  { value: 'realm', label: msg('By Realm (Multi-Site)') },
+  { value: 'hostgroup', label: msg('By Host Group') },
+  { value: 'servicegroup', label: msg('By Service Group') },
+  { value: 'business_impact', label: msg('By Business Impact') },
 ];
 
 function isWeatherGroupBy(value: string): value is WeatherGroupBy {
@@ -48,7 +49,7 @@ function weatherMeta(weather: WeatherTile['weather']) {
   switch (weather) {
     case 'storm':
       return {
-        label: 'Storm',
+        label: t('Storm'),
         icon: CloudLightning,
         border: 'border-rose-500/40 bg-rose-500/10',
         iconColor: 'text-rose-800 dark:text-rose-400',
@@ -56,7 +57,7 @@ function weatherMeta(weather: WeatherTile['weather']) {
       };
     case 'cloudy':
       return {
-        label: 'Overcast',
+        label: t('Overcast'),
         icon: Cloud,
         border: 'border-violet-500/40 bg-violet-500/10',
         iconColor: 'text-violet-700 dark:text-violet-400',
@@ -64,7 +65,7 @@ function weatherMeta(weather: WeatherTile['weather']) {
       };
     case 'partly_cloudy':
       return {
-        label: 'Partly Cloudy',
+        label: t('Partly Cloudy'),
         icon: CloudSun,
         border: 'border-amber-500/40 bg-amber-500/10',
         iconColor: 'text-amber-800 dark:text-amber-400',
@@ -72,7 +73,7 @@ function weatherMeta(weather: WeatherTile['weather']) {
       };
     case 'pending':
       return {
-        label: 'Pending',
+        label: t('Pending'),
         icon: Clock,
         border: 'border-slate-400/40 bg-slate-500/10',
         iconColor: 'text-slate-600 dark:text-slate-400',
@@ -80,7 +81,7 @@ function weatherMeta(weather: WeatherTile['weather']) {
       };
     case 'sun':
       return {
-        label: 'Clear',
+        label: t('Clear'),
         icon: Sun,
         border: 'border-emerald-500/40 bg-emerald-500/10',
         iconColor: 'text-emerald-800 dark:text-emerald-400',
@@ -129,15 +130,15 @@ export const WeatherPage: React.FC = () => {
         <div>
           <h1 className="inline-flex items-center gap-2 text-2xl font-bold tracking-tight">
             <CloudSun className="h-6 w-6 text-sky-500" aria-hidden="true" />
-            Service Weather
+            {t('Service Weather')}
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            At-a-glance health weather across realms, host groups, service groups, and business impact tiers.
+            {t('At-a-glance health weather across realms, host groups, service groups, and business impact tiers.')}
           </p>
         </div>
         <div className="flex items-center gap-2">
           <select
-            aria-label="Group weather tiles by"
+            aria-label={t('Group weather tiles by')}
             value={groupBy}
             onChange={(e) => {
               if (isWeatherGroupBy(e.target.value)) {
@@ -148,7 +149,7 @@ export const WeatherPage: React.FC = () => {
           >
             {GROUP_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>
-                {opt.label}
+                {t(opt.label)}
               </option>
             ))}
           </select>
@@ -158,7 +159,7 @@ export const WeatherPage: React.FC = () => {
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            Refresh
+            {t('Refresh')}
           </button>
         </div>
       </div>
@@ -168,13 +169,13 @@ export const WeatherPage: React.FC = () => {
         isError={query.isError}
         error={query.error}
         hasData={Boolean(query.data)}
-        loadingLabel="Loading service weather…"
-        title="Unable to load service weather"
+        loadingLabel={t('Loading service weather…')}
+        title={t('Unable to load service weather')}
         onRetry={() => void query.refetch()}
       >
         {tiles.length === 0 ? (
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-10 text-center text-sm text-slate-600 dark:text-slate-400">
-            No monitored objects found for this grouping.
+            {t('No monitored objects found for this grouping.')}
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
@@ -201,7 +202,7 @@ export const WeatherPage: React.FC = () => {
 
                   <div className="mt-4">
                     <div className="flex items-center justify-between text-xs font-mono">
-                      <span>Health</span>
+                      <span>{t('Health')}</span>
                       <span className="font-semibold tabular-nums">{tile.health_pct.toFixed(1)}%</span>
                     </div>
                     <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
@@ -217,19 +218,19 @@ export const WeatherPage: React.FC = () => {
                       <div className="font-bold text-slate-900 dark:text-slate-100">
                         {tile.hosts_up}/{tile.hosts_total}
                       </div>
-                      <div className="text-slate-600 dark:text-slate-400">Hosts UP</div>
+                      <div className="text-slate-600 dark:text-slate-400">{t('Hosts UP')}</div>
                     </div>
                     <div className="rounded-lg bg-white/60 dark:bg-slate-950/40 px-2 py-1.5">
                       <div className="font-bold text-slate-900 dark:text-slate-100">
                         {tile.services_ok}/{tile.services_total}
                       </div>
-                      <div className="text-slate-600 dark:text-slate-400">Services OK</div>
+                      <div className="text-slate-600 dark:text-slate-400">{t('Services OK')}</div>
                     </div>
                     <div className="rounded-lg bg-white/60 dark:bg-slate-950/40 px-2 py-1.5">
                       <div className="font-bold text-rose-800 dark:text-rose-400">
                         {tile.root_problems}
                       </div>
-                      <div className="text-slate-600 dark:text-slate-400">Root Causes</div>
+                      <div className="text-slate-600 dark:text-slate-400">{t('Root Causes')}</div>
                     </div>
                   </div>
 
@@ -252,7 +253,7 @@ export const WeatherPage: React.FC = () => {
                       )}
                       {handledTotal > 0 && tile.weather === 'partly_cloudy' && (
                         <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-800 dark:text-amber-400">
-                          Handled ({handledTotal})
+                          {t('Handled ({count})', { count: handledTotal })}
                         </span>
                       )}
                     </div>

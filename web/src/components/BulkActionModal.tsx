@@ -10,6 +10,7 @@ import {
   updateCommandModal,
   validateCommandModalSubmission,
 } from './commands/commandModalMachine';
+import { show, t } from '../i18n/i18n';
 
 export type BulkModalKind = 'ack' | 'downtime' | null;
 
@@ -105,14 +106,14 @@ export const BulkActionModal: React.FC<Props> = ({
       open
       busy={busy}
       onClose={onClose}
-      title={model.tag === 'ack' ? 'Bulk Acknowledge' : 'Bulk Schedule Downtime'}
-      subtitle={`${count} selected ${objectLabel}`}
+      title={model.tag === 'ack' ? t('Bulk Acknowledge') : t('Bulk Schedule Downtime')}
+      subtitle={t('{count} selected {objectLabel}', { count, objectLabel })}
     >
       <form onSubmit={handleSubmit} className="space-y-4">
         {model.tag === 'downtime' && (
           <DowntimeWindowFields
             idPrefix="bulk-dt"
-            groupAriaLabel="Bulk downtime duration"
+            groupAriaLabel={t('Bulk downtime duration')}
             durationPreset={model.durationPreset}
             customStart={model.customStart}
             customEnd={model.customEnd}
@@ -125,7 +126,7 @@ export const BulkActionModal: React.FC<Props> = ({
 
         <div>
           <label htmlFor="bulk-note" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-            Note
+            {t('Note')}
           </label>
           <textarea
             id="bulk-note"
@@ -133,7 +134,7 @@ export const BulkActionModal: React.FC<Props> = ({
             value={model.comment}
             disabled={busy}
             onChange={(e) => dispatch({ type: 'set_comment', value: e.target.value })}
-            placeholder="Reason or ticket reference..."
+            placeholder={t('Reason or ticket reference...')}
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
           />
         </div>
@@ -153,8 +154,12 @@ export const BulkActionModal: React.FC<Props> = ({
         {model.tag === 'ack' && acknowledgedCount > 0 && (
           <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
             <p>
-              {acknowledgedCount} selected {objectLabel} already acknowledged
-              {model.includeAcknowledged ? '.' : ' will be left as they are.'}
+              {t(
+                model.includeAcknowledged
+                  ? '{count} selected {objectLabel} already acknowledged.'
+                  : '{count} selected {objectLabel} already acknowledged will be left as they are.',
+                { count: acknowledgedCount, objectLabel },
+              )}
             </p>
             <label className="mt-1 flex items-center gap-1.5">
               <input
@@ -165,14 +170,18 @@ export const BulkActionModal: React.FC<Props> = ({
                   dispatch({ type: 'set_include_acknowledged', value: e.target.checked })
                 }
               />
-              Acknowledge them again{model.notify ? ' (notifies their contacts again)' : ''}
+              {t(
+                model.notify
+                  ? 'Acknowledge them again (notifies their contacts again)'
+                  : 'Acknowledge them again',
+              )}
             </label>
           </div>
         )}
 
         {skippedCount > 0 && (
           <p className="text-xs text-slate-600 dark:text-slate-400">
-            {skippedCount} selected {objectLabel} without any problem will be skipped.
+            {t('{count} selected {objectLabel} without any problem will be skipped.', { count: skippedCount, objectLabel })}
           </p>
         )}
 
@@ -181,7 +190,7 @@ export const BulkActionModal: React.FC<Props> = ({
             role="alert"
             className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-300"
           >
-            {model.validationError}
+            {show(model.validationError)}
           </div>
         )}
 
@@ -192,14 +201,14 @@ export const BulkActionModal: React.FC<Props> = ({
             onClick={onClose}
             className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
           >
-            Cancel
+            {t('Cancel')}
           </button>
           <button
             type="submit"
             disabled={busy || applyCount <= 0}
             className="rounded-lg bg-sky-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
           >
-            {busy ? 'Applying…' : `Apply to ${applyCount}`}
+            {busy ? t('Applying…') : t('Apply to {count}', { count: applyCount })}
           </button>
         </div>
       </form>

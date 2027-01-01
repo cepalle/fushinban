@@ -10,6 +10,8 @@ import { enterpriseApi, type SourceSyncOutcome } from '../../api/enterprise';
 import { queryKeys } from '../../api/queryKeys';
 import { QueryStateGuard } from '../QueryStateGuard';
 import type { ToastNotice } from '../ToastBanner';
+import { Trans } from '../../i18n/Trans';
+import { msg, t } from '../../i18n/i18n';
 
 export const ScheduledSourcesPanel: React.FC<{
   onNotice: (notice: ToastNotice | null) => void;
@@ -28,13 +30,13 @@ export const ScheduledSourcesPanel: React.FC<{
       setLastOutcome(outcome);
       onNotice({
         kind: 'success',
-        message: `Synced ${outcome.run.source_name}: +${outcome.run.added_count} added, ~${outcome.run.changed_count} changed, ${outcome.run.missing_count} missing (never auto-deleted).`,
+        message: t('Synced {name}: +{added} added, ~{changed} changed, {missing} missing (never auto-deleted).', { name: outcome.run.source_name, added: outcome.run.added_count, changed: outcome.run.changed_count, missing: outcome.run.missing_count }),
       });
       void qc.invalidateQueries({ queryKey: queryKeys.collectorSources });
       void qc.invalidateQueries({ queryKey: queryKeys.configDrafts });
     },
     onError: (err) => {
-      onNotice({ kind: 'error', message: getErrorMessage(err, 'Source run failed') });
+      onNotice({ kind: 'error', message: getErrorMessage(err, t('Source run failed')) });
     },
   });
 
@@ -46,12 +48,10 @@ export const ScheduledSourcesPanel: React.FC<{
         <div>
           <h2 className="inline-flex items-center gap-2 text-base font-semibold">
             <Database className="h-4 w-4 text-sky-500" aria-hidden="true" />
-            Scheduled Inventory Sources (<code className="font-mono text-xs">define fushinban_source</code>)
+            {t('Scheduled Inventory Sources')} (<code className="font-mono text-xs">define fushinban_source</code>)
           </h2>
           <p className="text-xs text-slate-600 dark:text-slate-400">
-            VMware vSphere, AWS/Azure/GCP/OVH/Scaleway, Kubernetes, CSV/HTTP CMDB, chunked CIDR
-            networks, and LDAP/AD inventory. Proposals stage into Change Drafts and never
-            auto-delete missing hosts.
+            {t('VMware vSphere, AWS/Azure/GCP/OVH/Scaleway, Kubernetes, CSV/HTTP CMDB, chunked CIDR networks, and LDAP/AD inventory. Proposals stage into Change Drafts and never auto-delete missing hosts.')}
           </p>
         </div>
         <button
@@ -59,7 +59,7 @@ export const ScheduledSourcesPanel: React.FC<{
           onClick={() => void sourcesQuery.refetch()}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
         >
-          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Refresh
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Refresh')}
         </button>
       </div>
 
@@ -68,44 +68,47 @@ export const ScheduledSourcesPanel: React.FC<{
         isError={sourcesQuery.isError}
         error={sourcesQuery.error}
         hasData={sourcesQuery.data !== undefined}
-        loadingLabel="Loading scheduled inventory sources…"
-        title="Unable to load scheduled inventory sources"
+        loadingLabel={t('Loading scheduled inventory sources…')}
+        title={t('Unable to load scheduled inventory sources')}
         onRetry={() => void sourcesQuery.refetch()}
       >
         {sources.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-4 text-xs text-slate-600 dark:text-slate-400">
-            No <code className="font-mono">define fushinban_source</code> blocks compiled yet. Add
-            one in your configuration (e.g. <code className="font-mono">source_type vmware</code>,{' '}
-            <code className="font-mono">aws</code>, <code className="font-mono">kubernetes</code>,{' '}
-            <code className="font-mono">csv</code>, <code className="font-mono">ldap</code>) to
-            schedule automated discovery.
+            <Trans
+              message={msg('No {block} blocks compiled yet. Add one in your configuration (e.g. {example}, {others}) to schedule automated discovery.')}
+              values={{
+                block: <code className="font-mono">define fushinban_source</code>,
+                example: <code className="font-mono">source_type vmware</code>,
+                others: <code className="font-mono">aws, kubernetes, csv, ldap</code>,
+              }}
+            />
           </div>
         ) : (
           <div tabIndex={0} className="overflow-x-auto">
             <table className="card-table w-full text-left text-xs">
               <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-600 dark:text-slate-400">
                 <tr>
-                  <th className="py-2 pr-3">Source</th>
-                  <th className="py-2 pr-3">Type</th>
-                  <th className="py-2 pr-3">Output File</th>
-                  <th className="py-2 pr-3">Last Run</th>
-                  <th className="py-2 pr-3">Delta</th>
-                  <th className="py-2 text-right">Actions</th>
+                  <th className="py-2 pr-3">{t('Source')}</th>
+                  <th className="py-2 pr-3">{t('Type')}</th>
+                  <th className="py-2 pr-3">{t('Output File')}</th>
+                  <th className="py-2 pr-3">{t('Last Run')}</th>
+                  <th className="py-2 pr-3">{t('Delta')}</th>
+                  <th className="py-2 text-right">{t('Actions')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                 {sources.map(({ source, last_run }) => (
                   <tr key={source.name}>
                     <td data-card="title" className="py-2.5 pr-3 font-mono font-semibold">{source.name}</td>
-                    <td data-label="Type" className="py-2.5 pr-3 font-mono uppercase text-[10px]">
+                    <td data-label={t('Type')} className="py-2.5 pr-3 font-mono uppercase text-[10px]">
                       <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 dark:text-sky-400">
                         {source.source_type}
                       </span>
                     </td>
-                    <td data-label="Output File" className="py-2.5 pr-3 font-mono text-slate-600 dark:text-slate-400">
+                    <td data-label={t('Output File')} className="py-2.5 pr-3 font-mono text-slate-600 dark:text-slate-400">
                       {source.output_file || `sources/${source.name}.cfg`}
                     </td>
-                    <td data-label="Last Run" className="py-2.5 pr-3 font-mono">
+                    <td data-label={t('Last Run')} className="py-2.5 pr-3 font-mono">
                       {last_run ? (
                         <span
                           className={
@@ -114,13 +117,13 @@ export const ScheduledSourcesPanel: React.FC<{
                               : 'text-rose-800 dark:text-rose-400'
                           }
                         >
-                          {last_run.status.toUpperCase()} ({last_run.assets_seen} seen)
+                          {t('{status} ({count} seen)', { status: last_run.status.toUpperCase(), count: last_run.assets_seen })}
                         </span>
                       ) : (
-                        <span className="text-slate-600 dark:text-slate-400">Never run</span>
+                        <span className="text-slate-600 dark:text-slate-400">{t('Never run')}</span>
                       )}
                     </td>
-                    <td data-label="Delta" className="py-2.5 pr-3 font-mono">
+                    <td data-label={t('Delta')} className="py-2.5 pr-3 font-mono">
                       {last_run ? (
                         <span>
                           +{last_run.added_count} / ~{last_run.changed_count} / ?
@@ -136,7 +139,7 @@ export const ScheduledSourcesPanel: React.FC<{
                           to="/config?section=drafts"
                           className="text-xs font-semibold text-sky-700 dark:text-sky-400 hover:underline"
                         >
-                          Review Draft
+                          {t('Review Draft')}
                         </Link>
                       )}
                       <button
@@ -145,7 +148,7 @@ export const ScheduledSourcesPanel: React.FC<{
                         onClick={() => runSourceMutation.mutate(source.name)}
                         className="inline-flex items-center gap-1 rounded-lg bg-sky-700 px-2.5 py-1 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
                       >
-                        <Play className="h-3 w-3" aria-hidden="true" /> Run Now
+                        <Play className="h-3 w-3" aria-hidden="true" />{' '}{t('Run Now')}
                       </button>
                     </td>
                   </tr>
@@ -159,22 +162,21 @@ export const ScheduledSourcesPanel: React.FC<{
       {lastOutcome && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs space-y-1.5">
           <div className="font-semibold">
-            Latest sync: {lastOutcome.run.source_name} — {lastOutcome.added_assets.length} added,{' '}
-            {lastOutcome.changed_assets.length} changed, {lastOutcome.missing_assets.length} missing
+            {t('Latest sync: {name} — {added} added, {changed} changed, {missing} missing', { name: lastOutcome.run.source_name, added: lastOutcome.added_assets.length, changed: lastOutcome.changed_assets.length, missing: lastOutcome.missing_assets.length })}
           </div>
           {lastOutcome.missing_assets.length > 0 && (
             <div className="font-mono text-amber-800 dark:text-amber-400">
-              Missing (flagged, NOT deleted): {lastOutcome.missing_assets.join(', ')}
+              {t('Missing (flagged, NOT deleted): {names}', { names: lastOutcome.missing_assets.join(', ') })}
             </div>
           )}
           {lastOutcome.draft && (
             <div>
-              Staged draft <code className="font-mono">{lastOutcome.draft.id}</code> —{' '}
+              {t('Staged draft')}{' '}<code className="font-mono">{lastOutcome.draft.id}</code> —{' '}
               <Link
                 to="/config?section=drafts"
                 className="font-semibold text-sky-700 dark:text-sky-400 hover:underline"
               >
-                Open Change Drafts
+                {t('Open Change Drafts')}
               </Link>
             </div>
           )}

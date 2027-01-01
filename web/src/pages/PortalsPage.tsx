@@ -5,7 +5,7 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { LayoutGrid } from 'lucide-react';
-import { getErrorMessage } from '../api/client';
+import { errorText } from '../api/client';
 import {
   enterpriseApi,
   type PortalWidgetConfig,
@@ -22,6 +22,7 @@ import {
 import { PortalDashboard } from '../components/portal/PortalDashboard';
 import { SavedViewCard } from '../components/portal/SavedViewCard';
 import { shareBadgeText } from '../components/portal/savedViewHelpers';
+import { phrase, t } from '../i18n/i18n';
 
 export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
@@ -39,14 +40,14 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       enterpriseApi.createView(vars.payload),
     onSuccess: (created, { resetForm }) => {
       resetForm();
-      setNotice({ kind: 'success', message: 'Portal / view saved.' });
+      setNotice({ kind: 'success', message: phrase('Portal / view saved.') });
       void qc.invalidateQueries({ queryKey: queryKeys.savedViews });
       if (created.kind === 'portal') {
         setSearchParams({ view: created.id }, { replace: true });
       }
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: getErrorMessage(err, 'Save failed') });
+      setNotice({ kind: 'error', message: errorText(err, phrase('Save failed')) });
     },
   });
 
@@ -54,11 +55,11 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     mutationFn: ({ id, widgets }: { id: string; widgets: PortalWidgetConfig[] }) =>
       enterpriseApi.updateView(id, { layout: { widgets } }),
     onSuccess: () => {
-      setNotice({ kind: 'success', message: 'Portal widget layout saved.' });
+      setNotice({ kind: 'success', message: phrase('Portal widget layout saved.') });
       void qc.invalidateQueries({ queryKey: queryKeys.savedViews });
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: getErrorMessage(err, 'Failed to save layout') });
+      setNotice({ kind: 'error', message: errorText(err, phrase('Failed to save layout')) });
     },
   });
 
@@ -66,11 +67,11 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     mutationFn: (id: string) => enterpriseApi.deleteView(id),
     onSuccess: (_res, id) => {
       if (activeViewId === id) setSearchParams({}, { replace: true });
-      setNotice({ kind: 'success', message: 'View removed.' });
+      setNotice({ kind: 'success', message: phrase('View removed.') });
       void qc.invalidateQueries({ queryKey: queryKeys.savedViews });
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: getErrorMessage(err, 'Delete failed') });
+      setNotice({ kind: 'error', message: errorText(err, phrase('Delete failed')) });
     },
   });
 
@@ -90,11 +91,10 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       <div>
         <h1 className="inline-flex items-center gap-2 text-2xl font-bold tracking-tight">
           <LayoutGrid className="h-6 w-6 text-sky-500" aria-hidden="true" />
-          Portals &amp; Shared Views
+          {t('Portals & Shared Views')}
         </h1>
         <p className="text-sm text-slate-600 dark:text-slate-400">
-          Build live multi-widget monitoring portals, compare metrics across objects, and share by
-          contact group with view or edit rights.
+          {t('Build live multi-widget monitoring portals, compare metrics across objects, and share by contact group with view or edit rights.')}
         </p>
       </div>
 
@@ -104,7 +104,7 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <div className="space-y-2">
           <div className="flex items-center justify-between text-xs">
             <span className="font-mono uppercase tracking-wider text-slate-600 dark:text-slate-400">
-              Active Live Portal · {shareBadgeText(activePortal)}
+              {t('Active Live Portal · {access}', { access: shareBadgeText(activePortal) })}
             </span>
             {activeViewId && (
               <button
@@ -112,7 +112,7 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 onClick={() => setSearchParams({}, { replace: true })}
                 className="text-sky-700 dark:text-sky-400 hover:underline"
               >
-                Close canvas
+                {t('Close canvas')}
               </button>
             )}
           </div>
@@ -138,13 +138,13 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         isError={query.isError}
         error={query.error}
         hasData={Boolean(query.data)}
-        loadingLabel="Loading portals and saved views…"
-        title="Unable to load saved views"
+        loadingLabel={t('Loading portals and saved views…')}
+        title={t('Unable to load saved views')}
         onRetry={() => void query.refetch()}
       >
         {views.length === 0 ? (
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-10 text-center text-sm text-slate-600 dark:text-slate-400">
-            No saved views yet. Create your first team portal above.
+            {t('No saved views yet. Create your first team portal above.')}
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
