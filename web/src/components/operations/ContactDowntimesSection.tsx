@@ -21,6 +21,7 @@ import {
   CONTACT_DOWNTIME_PRESETS,
   type DowntimePresetId,
 } from '../commands/commandModalMachine';
+import { Timestamp } from '../Timestamp';
 
 export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
@@ -274,7 +275,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
                       {formatNagiosDate(dt.start_time, dateFormat)} →{' '}
-                      {formatNagiosDate(dt.end_time, dateFormat)}
+                      <Timestamp value={dt.end_time} />
                     </td>
                     <td className="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-400">{dt.author}</td>
                     <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">

@@ -3,7 +3,7 @@
 import type React from 'react';
 import { Clock } from 'lucide-react';
 import type { DiscoveryRun } from '../../api/types';
-import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
+import { Timestamp } from '../Timestamp';
 
 interface Props {
   runs: readonly DiscoveryRun[];
@@ -18,7 +18,6 @@ export const DiscoveryRunHistorySidebar: React.FC<Props> = ({
   loading,
   onSelectRun,
 }) => {
-  const [dateFormat] = useDateFormat();
 
   return (
     <aside
@@ -61,7 +60,7 @@ export const DiscoveryRunHistorySidebar: React.FC<Props> = ({
                 <div className="mt-1 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 font-mono">
                   <span>by {run.triggered_by}</span>
                   <span className="tabular-nums">
-                    {formatNagiosDate(run.started_at, dateFormat)}
+                    <Timestamp value={run.started_at} />
                   </span>
                 </div>
               </button>

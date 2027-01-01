@@ -10,12 +10,12 @@ import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuditEntry, AuthUser, NotificationLogEntry, StateHistoryEntry } from '../api/types';
 import { StateBadge, StateTypePill } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { Timestamp } from '../components/Timestamp';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
 import { assertNever } from '../utils/assertNever';
 import { buildHistoryCsv, downloadCsvFile } from '../utils/bulkActions';
-import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 const PAGE_SIZE = 100;
 
@@ -77,7 +77,6 @@ const HISTORY_URL_SCHEMA = {
 } as const satisfies UrlFilterSchema;
 
 export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
-  const [dateFormat] = useDateFormat();
   const isAdmin = user.role === 'admin';
   const { filters, setFilter } = useUrlSyncedFilters(HISTORY_URL_SCHEMA);
   const { tab, q } = filters;
@@ -149,9 +148,9 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     goToPage(nextStack, pageIndex + 1);
   };
 
-  const { scrollRef, virtualItems, paddingTop, paddingBottom } = useVirtualList({
+  const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
     count: rows.length,
-    estimateSize: 40,
+    estimateSize: 46,
     overscan: 8,
   });
 
@@ -279,9 +278,14 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         const e = rows[vItem.index];
                         if (!isStateHistoryEntry(e)) return null;
                         return (
-                          <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                          <tr
+                            key={e.id}
+                            ref={virtualizer.measureElement}
+                            data-index={vItem.index}
+                            className="border-b border-slate-200 dark:border-slate-800/70"
+                          >
                             <td className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
-                              {formatNagiosDate(e.occurred_at, dateFormat)}
+                              <Timestamp value={e.occurred_at} stacked />
                             </td>
                             <td className="px-4 py-2 font-semibold text-sky-700 dark:text-sky-400 truncate">
                               {e.host_name}
@@ -334,9 +338,14 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         const e = rows[vItem.index];
                         if (!isNotificationLogEntry(e)) return null;
                         return (
-                          <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                          <tr
+                            key={e.id}
+                            ref={virtualizer.measureElement}
+                            data-index={vItem.index}
+                            className="border-b border-slate-200 dark:border-slate-800/70"
+                          >
                             <td className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
-                              {formatNagiosDate(e.occurred_at, dateFormat)}
+                              <Timestamp value={e.occurred_at} stacked />
                             </td>
                             <td className="px-4 py-2 font-semibold truncate">{e.notification_type}</td>
                             <td className="px-4 py-2 text-sky-700 dark:text-sky-400 truncate">
@@ -386,9 +395,14 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         if (!isAuditEntry(e)) return null;
                         const detailsText = formatAuditDetails(e.details);
                         return (
-                          <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                          <tr
+                            key={e.id}
+                            ref={virtualizer.measureElement}
+                            data-index={vItem.index}
+                            className="border-b border-slate-200 dark:border-slate-800/70"
+                          >
                             <td className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
-                              {formatNagiosDate(e.occurred_at, dateFormat)}
+                              <Timestamp value={e.occurred_at} stacked />
                             </td>
                             <td className="px-4 py-2 font-semibold text-emerald-800 dark:text-emerald-400 truncate">
                               {e.actor}

@@ -20,6 +20,7 @@ import { ObjectCommandBar } from '../components/detail/ObjectCommandBar';
 import { LongOutputPanel } from '../components/detail/LongOutputPanel';
 import { PerfdataPanel, type PerfdataRange } from '../components/detail/PerfdataPanel';
 import { StateHistoryCard } from '../components/detail/StateHistoryCard';
+import { StateAge, Timestamp } from '../components/Timestamp';
 import { graphNodePath, listReturnPath } from '../utils/objectLink';
 
 export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
@@ -108,6 +109,7 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       <h1 className="font-mono text-2xl font-bold">{s.description}</h1>
                       <StateBadge state={serviceStateName(s.state)} />
                       <StateTypePill stateType={s.state_type} />
+                      <StateAge since={s.last_state_change} />
                       <ImpactTag
                         isProblem={s.is_problem}
                         isImpact={s.is_impact}
@@ -127,6 +129,12 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         {s.host_name}
                       </Link>{' '}
                       · realm={s.realm} · attempt {s.attempt}/{s.max_attempts}
+                      {s.last_check && (
+                        <>
+                          {' · last check '}
+                          <Timestamp value={s.last_check} />
+                        </>
+                      )}
                     </div>
                     <div className="rounded-lg bg-slate-100 dark:bg-slate-950 px-3 py-2 font-mono text-xs text-slate-800 dark:text-slate-200">
                       {s.output}

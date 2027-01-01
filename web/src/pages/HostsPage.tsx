@@ -27,6 +27,8 @@ import { FilterCombobox } from '../components/FilterCombobox';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { SortableHeader } from '../components/SortableHeader';
+import { StateAge, Timestamp } from '../components/Timestamp';
 import { useBulkSelection } from '../hooks/useBulkSelection';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useFilterValues } from '../hooks/useFilterValues';
@@ -39,7 +41,7 @@ import {
   formatBulkNotice,
   runBounded,
 } from '../utils/bulkActions';
-import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
+import { LIST_SORTS, type ListSort } from '../utils/listSort';
 import { listLinkState, objectPath } from '../utils/objectLink';
 
 const DEFAULT_PAGE_SIZE = 100;
@@ -51,16 +53,17 @@ const HOSTS_FILTER_SCHEMA = {
   realm: { kind: 'string' },
   hostgroup: { kind: 'string' },
   unhandled: { kind: 'boolean' },
+  sort: { kind: 'enum', values: LIST_SORTS, defaultValue: 'impact' },
 } as const satisfies UrlFilterSchema;
 
 export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
-  const [dateFormat] = useDateFormat();
   const { search } = useLocation();
   const canOperate = Boolean(user && (user.role === 'admin' || user.role === 'operator'));
 
   const { filters, setFilter } = useUrlSyncedFilters(HOSTS_FILTER_SCHEMA);
   const filterValues = useFilterValues();
+  const sorting = { current: filters.sort, onSort: (sort: ListSort) => setFilter('sort', sort) };
   const debouncedQ = useDebouncedValue(filters.q, 250);
   const debouncedRealm = useDebouncedValue(filters.realm.trim(), 250);
   const debouncedHostgroup = useDebouncedValue(filters.hostgroup.trim(), 250);
@@ -75,6 +78,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
     debouncedRealm,
     debouncedHostgroup,
     filters.unhandled,
+    filters.sort,
   ]);
 
   const refetchInterval = useFallbackRefetchInterval(15_000);
@@ -99,7 +103,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         realm: debouncedRealm,
         hostgroup: debouncedHostgroup,
         unhandled: filters.unhandled,
-        sort: 'impact',
+        sort: filters.sort,
         limit: DEFAULT_PAGE_SIZE,
       },
     ],
@@ -111,7 +115,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         realm: debouncedRealm || undefined,
         hostgroup: debouncedHostgroup || undefined,
         unhandled: filters.unhandled || undefined,
-        sort: 'impact',
+        sort: filters.sort,
         limit: DEFAULT_PAGE_SIZE,
         cursor: pageParam || undefined,
       }),
@@ -365,8 +369,8 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                   <col className="w-[9%]" />
                   <col className="w-[9%]" />
                   <col className="w-[12%]" />
-                  <col className="w-[27%]" />
-                  <col className="w-[11%]" />
+                  <col className="w-[22%]" />
+                  <col className="w-[16%]" />
                 </colgroup>
                 <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
                   <tr>
@@ -380,13 +384,19 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                         />
                       </th>
                     )}
-                    <th className="px-4 py-3">Host</th>
-                    <th className="px-4 py-3">State</th>
+                    <SortableHeader column="name" {...sorting}>
+                      Host
+                    </SortableHeader>
+                    <SortableHeader column="state" {...sorting}>
+                      State
+                    </SortableHeader>
                     <th className="px-4 py-3">Realm</th>
-                    <th className="px-4 py-3">BI</th>
+                    <SortableHeader column="impact" {...sorting}>
+                      <abbr title="Business impact" className="no-underline">BI</abbr>
+                    </SortableHeader>
                     <th className="px-4 py-3">Flags</th>
                     <th className="px-4 py-3">Output</th>
-                    <th className="px-4 py-3">Last Check</th>
+                    <th className="px-3 py-3">Last Check</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -438,6 +448,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                                 <StateBadge state={hostStateName(h.state)} />
                                 <StateTypePill stateType={h.state_type} />
                               </div>
+                              <StateAge since={h.last_state_change} className="mt-0.5 block" />
                             </td>
                             <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
                               {h.realm}
@@ -461,8 +472,8 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                             <td className="px-4 py-3 max-w-[300px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
                               {h.output}
                             </td>
-                            <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
-                              {h.last_check ? formatNagiosDate(h.last_check, dateFormat) : '—'}
+                            <td className="px-3 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
+                              <Timestamp value={h.last_check} stacked />
                             </td>
                           </tr>
                         );

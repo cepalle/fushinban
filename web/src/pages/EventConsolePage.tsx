@@ -12,12 +12,12 @@ import type { AuthUser } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { ObjectFlagPills, StateBadge } from '../components/StateBadge';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { Timestamp } from '../components/Timestamp';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
 import { formatBulkNotice, runBounded } from '../utils/bulkActions';
-import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 const getEventKey = (ev: ConsoleEvent) => ev.id;
 
@@ -30,7 +30,6 @@ const EVENT_CONSOLE_FILTER_SCHEMA = {
 
 export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
-  const [dateFormat] = useDateFormat();
   const canOperate = user.role === 'admin' || user.role === 'operator';
   const { filters, setFilter } = useUrlSyncedFilters(EVENT_CONSOLE_FILTER_SCHEMA);
   const debouncedQ = useDebouncedValue(filters.q, 250);
@@ -309,7 +308,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                           )}
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
-                          {formatNagiosDate(ev.occurred_at, dateFormat)}
+                          <Timestamp value={ev.occurred_at} stacked />
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 font-mono uppercase text-[10px]">
                           <span className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-1.5 py-0.5">

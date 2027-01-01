@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { StateHistoryEntry } from '../../api/types';
+import { useNow } from '../../hooks/useNow';
 import { buildStateHistoryTimeline } from '../../utils/chartGeometry';
 import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
 import { StateBadge, StateTypePill } from '../StateBadge';
@@ -17,9 +18,6 @@ interface Props {
   maxHeightClass?: string;
 }
 
-/** The current state goes on: its bar and its duration follow the clock. */
-const CLOCK_REFRESH_MS = 30_000;
-
 export const StateHistoryCard: React.FC<Props> = ({
   title,
   emptyLabel,
@@ -31,17 +29,9 @@ export const StateHistoryCard: React.FC<Props> = ({
   const [dateFormat] = useDateFormat();
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), CLOCK_REFRESH_MS);
-    return () => window.clearInterval(timer);
-  }, [drawn]);
-
-  const timeline = useMemo(
-    () => buildStateHistoryTimeline(drawn, nowMs),
-    [drawn, nowMs],
-  );
+  // The current state goes on: its bar and its duration follow the clock.
+  const nowMs = useNow();
+  const timeline = useMemo(() => buildStateHistoryTimeline(drawn, nowMs), [drawn, nowMs]);
   const hovered = hoveredIdx !== null ? timeline.segments[hoveredIdx] : undefined;
 
   return (

@@ -13,6 +13,7 @@ import { api, getErrorMessage } from '../api/client';
 import type { Acknowledgement, Comment, Downtime, ObjectType } from '../api/types';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 import { DowntimeStatusBadge } from './StateBadge';
+import { Timestamp } from './Timestamp';
 
 interface ObjectAnnotationsProps {
   objectType: ObjectType;
@@ -125,7 +126,7 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
                     {ack.comment || 'Acknowledged'}
                   </p>
                   <div className="font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
-                    {formatNagiosDate(ack.created_at, dateFormat)}
+                    <Timestamp value={ack.created_at} />
                   </div>
                 </div>
               ))}
@@ -180,7 +181,7 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
                   </p>
                   <div className="font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
                     {formatNagiosDate(dt.start_time, dateFormat)} →{' '}
-                    {formatNagiosDate(dt.end_time, dateFormat)}
+                    <Timestamp value={dt.end_time} />
                   </div>
                 </div>
               ))}
@@ -237,7 +238,7 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
                   </div>
                   <p className="text-slate-700 dark:text-slate-300">{c.content}</p>
                   <div className="font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
-                    {formatNagiosDate(c.created_at, dateFormat)}
+                    <Timestamp value={c.created_at} />
                   </div>
                 </div>
               ))}
