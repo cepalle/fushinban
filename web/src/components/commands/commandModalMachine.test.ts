@@ -44,6 +44,7 @@ describe('commandModalMachine', () => {
         sticky: true,
         persistent: false,
         notify: true,
+        includeAcknowledged: false,
       },
     });
 
@@ -66,8 +67,25 @@ describe('commandModalMachine', () => {
         sticky: false,
         persistent: true,
         notify: false,
+        includeAcknowledged: false,
         expireAt: '2026-12-30T12:00:00Z',
       },
+    });
+  });
+
+  it('does not notify the contacts of a second acknowledgement unless asked', () => {
+    let m = updateCommandModal(createCommandModalModel(null, NOW_1), {
+      type: 'open',
+      kind: 'ack',
+      nowMs: NOW_1,
+      alreadyAcknowledged: true,
+    });
+    expect(m).toMatchObject({ tag: 'ack', notify: false, includeAcknowledged: false });
+    m = updateCommandModal(m, { type: 'set_notify', value: true });
+    m = updateCommandModal(m, { type: 'set_include_acknowledged', value: true });
+    expect(validateCommandModalSubmission(m, NOW_1)).toMatchObject({
+      ok: true,
+      value: { notify: true, includeAcknowledged: true },
     });
   });
 

@@ -18,6 +18,8 @@ export interface BulkAckParams {
   sticky: boolean;
   persistent: boolean;
   notify: boolean;
+  /** Also acknowledge the objects that already are. */
+  includeAcknowledged: boolean;
 }
 
 export interface BulkDowntimeParams {
@@ -31,6 +33,8 @@ interface Props {
   count: number;
   /** Selected objects left out because they have no problem to acknowledge. */
   skippedCount?: number;
+  /** Objects of `count` that are already acknowledged. */
+  acknowledgedCount?: number;
   objectLabel: string;
   busy: boolean;
   onClose: () => void;
@@ -42,6 +46,7 @@ export const BulkActionModal: React.FC<Props> = ({
   kind,
   count,
   skippedCount = 0,
+  acknowledgedCount = 0,
   objectLabel,
   busy,
   onClose,
@@ -65,6 +70,9 @@ export const BulkActionModal: React.FC<Props> = ({
 
   if (!kind || (model.tag !== 'ack' && model.tag !== 'downtime')) return null;
 
+  const leftOut = model.tag === 'ack' && !model.includeAcknowledged ? acknowledgedCount : 0;
+  const applyCount = count - leftOut;
+
   const handleSubmit = (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     const res = validateCommandModalSubmission(model, Date.now(), {
@@ -81,6 +89,7 @@ export const BulkActionModal: React.FC<Props> = ({
         sticky: res.value.sticky,
         persistent: res.value.persistent,
         notify: res.value.notify,
+        includeAcknowledged: res.value.includeAcknowledged,
       });
     } else if (res.value.kind === 'downtime') {
       onSubmitDowntime({
@@ -141,6 +150,26 @@ export const BulkActionModal: React.FC<Props> = ({
           />
         )}
 
+        {model.tag === 'ack' && acknowledgedCount > 0 && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+            <p>
+              {acknowledgedCount} selected {objectLabel} already acknowledged
+              {model.includeAcknowledged ? '.' : ' will be left as they are.'}
+            </p>
+            <label className="mt-1 flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={model.includeAcknowledged}
+                disabled={busy}
+                onChange={(e) =>
+                  dispatch({ type: 'set_include_acknowledged', value: e.target.checked })
+                }
+              />
+              Acknowledge them again{model.notify ? ' (notifies their contacts again)' : ''}
+            </label>
+          </div>
+        )}
+
         {skippedCount > 0 && (
           <p className="text-xs text-slate-600 dark:text-slate-400">
             {skippedCount} selected {objectLabel} without any problem will be skipped.
@@ -167,10 +196,10 @@ export const BulkActionModal: React.FC<Props> = ({
           </button>
           <button
             type="submit"
-            disabled={busy}
+            disabled={busy || applyCount <= 0}
             className="rounded-lg bg-sky-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
           >
-            {busy ? 'Applying…' : `Apply to ${count}`}
+            {busy ? 'Applying…' : `Apply to ${applyCount}`}
           </button>
         </div>
       </form>

@@ -178,11 +178,14 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   };
 
   const handleBulkAck = async (params: BulkAckParams) => {
-    if (selectedProblems.length === 0) return;
+    const targets = params.includeAcknowledged
+      ? selectedProblems
+      : selectedProblems.filter((h) => !h.acknowledged);
+    if (targets.length === 0) return;
     setBulkBusy(true);
     try {
       const res = await runBounded(
-        selectedProblems,
+        targets,
         5,
         (h) =>
           api.acknowledge({
@@ -477,6 +480,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
         kind={bulkModal}
         count={bulkModal === 'ack' ? selectedProblems.length : selectedCount}
         skippedCount={bulkModal === 'ack' ? selectedCount - selectedProblems.length : 0}
+        acknowledgedCount={selectedProblems.filter((h) => h.acknowledged).length}
         objectLabel="host(s)"
         busy={bulkBusy}
         onClose={() => setBulkModal(null)}

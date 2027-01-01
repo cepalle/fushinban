@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useReducer } from 'react';
+import { useEffect, useReducer, useRef } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import type { ObjectType } from '../api/types';
 import { api, getErrorMessage } from '../api/client';
@@ -19,6 +19,7 @@ import {
   validateCommandModalSubmission,
   type CommandModalKind,
   type CommandModalSubmission,
+  type CurrentAck,
 } from './commands/commandModalMachine';
 
 export type ModalKind = CommandModalKind | null;
@@ -29,6 +30,8 @@ interface Props {
   hostName: string;
   serviceDesc?: string;
   author?: string;
+  /** The acknowledgement in force, if any. */
+  currentAck?: CurrentAck;
   onClose: () => void;
   onSuccess: () => void;
 }
@@ -47,20 +50,30 @@ export const CommandModal: React.FC<Props> = ({
   hostName,
   serviceDesc,
   author = 'console',
+  currentAck,
   onClose,
   onSuccess,
 }) => {
+  const alreadyAcknowledged = currentAck !== undefined;
   const [model, dispatch] = useReducer(
     updateCommandModal,
     kind,
-    (initialKind) => createCommandModalModel(initialKind, Date.now()),
+    (initialKind) => createCommandModalModel(initialKind, Date.now(), alreadyAcknowledged),
   );
+  const alreadyAcknowledgedRef = useRef(alreadyAcknowledged);
+  alreadyAcknowledgedRef.current = alreadyAcknowledged;
 
   useEffect(() => {
     if (kind === null) {
       dispatch({ type: 'close' });
     } else {
-      dispatch({ type: 'open', kind, nowMs: Date.now() });
+      // Read once, when it opens: an acknowledgement that arrives later must not reset the form.
+      dispatch({
+        type: 'open',
+        kind,
+        nowMs: Date.now(),
+        alreadyAcknowledged: alreadyAcknowledgedRef.current,
+      });
     }
   }, [kind]);
 
@@ -180,6 +193,22 @@ export const CommandModal: React.FC<Props> = ({
       subtitle={target}
     >
       <form onSubmit={submit} className="space-y-4">
+        {model.tag === 'ack' && currentAck !== undefined && (
+          <div
+            role="note"
+            className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
+          >
+            <p className="font-semibold">
+              Already acknowledged{currentAck.author ? ` by ${currentAck.author}` : ''}.
+            </p>
+            {currentAck.comment && <p className="break-words">“{currentAck.comment}”</p>}
+            <p>
+              {model.notify
+                ? 'The contacts will be notified again.'
+                : 'The contacts will not be notified again.'}
+            </p>
+          </div>
+        )}
         {model.tag === 'downtime' && (
           <DowntimeWindowFields
             idPrefix="cmd-dt"
