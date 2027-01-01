@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { t } from '../i18n/i18n';
+import { type DisplayText, phrase, show } from '../i18n/i18n';
 
 export interface ClipboardCopyState {
   readonly copied: boolean;
@@ -10,16 +10,20 @@ export interface ClipboardCopyState {
   readonly reset: () => void;
 }
 
+const DEFAULT_FALLBACK_ERROR: DisplayText = phrase(
+  'Unable to copy to clipboard. Please copy the generated .cfg manually.',
+);
+
 /**
  * Shared clipboard copy helper with safe API availability check, user-facing fallback
  * error state, and automatic timer cleanup on unmount or reset.
  */
 export function useClipboardCopy(
   resetDelayMs = 1500,
-  fallbackError = t('Unable to copy to clipboard. Please copy the generated .cfg manually.'),
+  fallbackError: DisplayText = DEFAULT_FALLBACK_ERROR,
 ): ClipboardCopyState {
   const [copied, setCopied] = useState(false);
-  const [copyError, setCopyError] = useState('');
+  const [copyError, setCopyError] = useState<DisplayText>('');
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearTimer = useCallback(() => {
@@ -49,7 +53,13 @@ export function useClipboardCopy(
           clipboard === null ||
           typeof Reflect.get(clipboard, 'writeText') !== 'function'
         ) {
-          throw new Error(t('Clipboard API unavailable'));
+          setCopied(false);
+          setCopyError(
+            phrase('Unable to copy to clipboard: {error}', {
+              error: phrase('Clipboard API unavailable'),
+            }),
+          );
+          return false;
         }
         await navigator.clipboard.writeText(text);
         setCopied(true);
@@ -62,7 +72,7 @@ export function useClipboardCopy(
         setCopied(false);
         setCopyError(
           err instanceof Error && err.message
-            ? t('Unable to copy to clipboard: {error}', { error: err.message })
+            ? phrase('Unable to copy to clipboard: {error}', { error: err.message })
             : fallbackError,
         );
         return false;
@@ -71,5 +81,5 @@ export function useClipboardCopy(
     [clearTimer, fallbackError, resetDelayMs],
   );
 
-  return { copied, copyError, copy, reset };
+  return { copied, copyError: show(copyError), copy, reset };
 }

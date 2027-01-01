@@ -90,7 +90,7 @@ export function parseRetentionOverrides(
       ok: false,
       invalidFields,
       error: phrase('TTL overrides must be positive whole numbers (invalid: {fields}).', {
-        fields: invalidFields.join(', '),
+        fields: invalidFields.map((field) => phrase(field)),
       }),
     };
   }

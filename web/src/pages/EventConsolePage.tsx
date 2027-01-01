@@ -4,7 +4,7 @@ import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Check, Inbox, Pin, RefreshCw, Search } from 'lucide-react';
-import { api, getErrorMessage } from '../api/client';
+import { api, errorText } from '../api/client';
 import { enterpriseApi, type ConsoleEvent } from '../api/enterprise';
 import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
@@ -135,7 +135,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
       void invalidateAfterCommand(qc);
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: getErrorMessage(err, t('Bulk ack failed')) });
+      setNotice({ kind: 'error', message: errorText(err, phrase('Bulk ack failed')) });
     },
   });
 

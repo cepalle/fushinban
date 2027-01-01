@@ -4,7 +4,7 @@ import type React from 'react';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Clock, MessageSquare, RefreshCw, Trash2, XCircle } from 'lucide-react';
-import { api, getErrorMessage } from '../api/client';
+import { api, errorText } from '../api/client';
 import { queryKeys } from '../api/queryKeys';
 import type { AuthUser } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
@@ -14,7 +14,7 @@ import { Timestamp } from '../components/Timestamp';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
-import { t } from '../i18n/i18n';
+import { type DisplayText, phrase, t } from '../i18n/i18n';
 
 const DOWNTIMES_URL_SCHEMA = {
   tab: {
@@ -61,14 +61,14 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     void qc.invalidateQueries({ queryKey: queryKeys.acknowledgements });
   };
 
-  const runAction = async (key: string, label: string, fn: () => Promise<unknown>) => {
+  const runAction = async (key: string, label: DisplayText, fn: () => Promise<unknown>) => {
     setBusyId(key);
     try {
       await fn();
-      setNotice({ kind: 'success', message: t('{label} succeeded.', { label }) });
+      setNotice({ kind: 'success', message: phrase('{label} succeeded.', { label }) });
       refresh();
     } catch (err) {
-      setNotice({ kind: 'error', message: getErrorMessage(err, t('{label} failed', { label })) });
+      setNotice({ kind: 'error', message: errorText(err, phrase('{label} failed', { label })) });
     } finally {
       setBusyId(null);
     }

@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
-import { api, getErrorMessage } from '../api/client';
+import { api, errorText } from '../api/client';
 import { invalidateObject, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import { serviceHasProblem, serviceStateName, type AuthUser } from '../api/types';
@@ -22,7 +22,7 @@ import { PerfdataPanel, type PerfdataRange } from '../components/detail/Perfdata
 import { StateHistoryCard } from '../components/detail/StateHistoryCard';
 import { StateAge, Timestamp } from '../components/Timestamp';
 import { graphNodePath, listReturnPath } from '../utils/objectLink';
-import { t } from '../i18n/i18n';
+import { phrase, t } from '../i18n/i18n';
 
 export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const { host = '', service = '' } = useParams();
@@ -68,13 +68,13 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const forceCheckMutation = useMutation({
     mutationFn: () => api.forceCheck('service', host, service),
     onSuccess: () => {
-      setNotice({ kind: 'success', message: t('Forced check scheduled for {host} / {service}.', { host, service }) });
+      setNotice({ kind: 'success', message: phrase('Forced check scheduled for {host} / {service}.', { host, service }) });
       refresh();
     },
     onError: (err) => {
       setNotice({
         kind: 'error',
-        message: getErrorMessage(err, t('Force check failed')),
+        message: errorText(err, phrase('Force check failed')),
       });
     },
   });
@@ -247,7 +247,7 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   currentAck={currentAckOf(s)}
                   onClose={() => setModal(null)}
                   onSuccess={() => {
-                    setNotice({ kind: 'success', message: t('Command dispatched successfully.') });
+                    setNotice({ kind: 'success', message: phrase('Command dispatched successfully.') });
                     refresh();
                   }}
                 />

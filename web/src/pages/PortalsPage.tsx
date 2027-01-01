@@ -5,7 +5,7 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { LayoutGrid } from 'lucide-react';
-import { getErrorMessage } from '../api/client';
+import { errorText } from '../api/client';
 import {
   enterpriseApi,
   type PortalWidgetConfig,
@@ -22,7 +22,7 @@ import {
 import { PortalDashboard } from '../components/portal/PortalDashboard';
 import { SavedViewCard } from '../components/portal/SavedViewCard';
 import { shareBadgeText } from '../components/portal/savedViewHelpers';
-import { t } from '../i18n/i18n';
+import { phrase, t } from '../i18n/i18n';
 
 export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
@@ -40,14 +40,14 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       enterpriseApi.createView(vars.payload),
     onSuccess: (created, { resetForm }) => {
       resetForm();
-      setNotice({ kind: 'success', message: t('Portal / view saved.') });
+      setNotice({ kind: 'success', message: phrase('Portal / view saved.') });
       void qc.invalidateQueries({ queryKey: queryKeys.savedViews });
       if (created.kind === 'portal') {
         setSearchParams({ view: created.id }, { replace: true });
       }
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: getErrorMessage(err, t('Save failed')) });
+      setNotice({ kind: 'error', message: errorText(err, phrase('Save failed')) });
     },
   });
 
@@ -55,11 +55,11 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     mutationFn: ({ id, widgets }: { id: string; widgets: PortalWidgetConfig[] }) =>
       enterpriseApi.updateView(id, { layout: { widgets } }),
     onSuccess: () => {
-      setNotice({ kind: 'success', message: t('Portal widget layout saved.') });
+      setNotice({ kind: 'success', message: phrase('Portal widget layout saved.') });
       void qc.invalidateQueries({ queryKey: queryKeys.savedViews });
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: getErrorMessage(err, t('Failed to save layout')) });
+      setNotice({ kind: 'error', message: errorText(err, phrase('Failed to save layout')) });
     },
   });
 
@@ -67,11 +67,11 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     mutationFn: (id: string) => enterpriseApi.deleteView(id),
     onSuccess: (_res, id) => {
       if (activeViewId === id) setSearchParams({}, { replace: true });
-      setNotice({ kind: 'success', message: t('View removed.') });
+      setNotice({ kind: 'success', message: phrase('View removed.') });
       void qc.invalidateQueries({ queryKey: queryKeys.savedViews });
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: getErrorMessage(err, t('Delete failed')) });
+      setNotice({ kind: 'error', message: errorText(err, phrase('Delete failed')) });
     },
   });
 

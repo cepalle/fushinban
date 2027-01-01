@@ -60,13 +60,16 @@ function formatRanges(ranges: ConfigTimeRange[]): string {
   return ranges.map((r) => `${formatMinute(r.start_min)}-${formatMinute(r.end_min)}`).join(', ');
 }
 
-export function summarizeTimePeriod(tp: ConfigTimePeriod): string {
+export function summarizeTimePeriod(
+  tp: ConfigTimePeriod,
+  translate: (message: Message) => string = t,
+): string {
   const parts: string[] = [];
   if (tp.weekdays) {
     for (const [day, ranges] of Object.entries(tp.weekdays)) {
       if (ranges.length > 0) {
         const known = weekdayLabels[day.toLowerCase()];
-        parts.push(`${known ? t(known) : day} ${formatRanges(ranges)}`);
+        parts.push(`${known ? translate(known) : day} ${formatRanges(ranges)}`);
       }
     }
   }

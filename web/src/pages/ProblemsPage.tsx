@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Check, ChevronDown, ChevronRight, Clock, Download, RefreshCw, Search } from 'lucide-react';
-import { api, getErrorMessage } from '../api/client';
+import { api, errorText } from '../api/client';
 import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuthUser, ProblemSummary } from '../api/types';
@@ -32,7 +32,7 @@ import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSynced
 import { useVirtualList } from '../hooks/useVirtualList';
 import { buildProblemsCsv, downloadCsvFile } from '../utils/bulkActions';
 import { graphNodePath, objectPath } from '../utils/objectLink';
-import { t } from '../i18n/i18n';
+import { phrase, t } from '../i18n/i18n';
 
 const DEFAULT_PAGE_SIZE = 100;
 const getProblemKey = (p: ProblemSummary) => `${p.object_type}:${p.host_name}/${p.service_desc || ''}`;
@@ -114,13 +114,13 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     mutationFn: (p: ProblemSummary) => api.forceCheck(p.object_type, p.host_name, p.service_desc),
     onSuccess: (_res, p) => {
       const label = p.service_desc ? `${p.host_name} / ${p.service_desc}` : p.host_name;
-      setNotice({ kind: 'success', message: t('Forced check scheduled for {label}.', { label }) });
+      setNotice({ kind: 'success', message: phrase('Forced check scheduled for {label}.', { label }) });
       refresh();
     },
     onError: (err) => {
       setNotice({
         kind: 'error',
-        message: getErrorMessage(err, t('Force check failed')),
+        message: errorText(err, phrase('Force check failed')),
       });
     },
   });
@@ -390,7 +390,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           currentAck={currentAckOf(modal.target)}
           onClose={() => setModal(null)}
           onSuccess={() => {
-            setNotice({ kind: 'success', message: t('Command dispatched successfully.') });
+            setNotice({ kind: 'success', message: phrase('Command dispatched successfully.') });
             refresh();
           }}
         />

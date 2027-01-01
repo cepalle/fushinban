@@ -19,7 +19,7 @@ import { DiscoveryRulesTab } from './tabs/DiscoveryRulesTab';
 import { RealmsTab } from './tabs/RealmsTab';
 import { DepsEscalationsTab } from './tabs/DepsEscalationsTab';
 import { HostGroupsTab, ServiceGroupsTab } from './tabs/GroupsTab';
-import { t } from '../../i18n/i18n';
+import { t, useTranslate } from '../../i18n/i18n';
 
 interface Props {
   cfg: ConfigObjectsResponse | undefined;
@@ -29,6 +29,7 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
   const [activeTab, setActiveTab] = useState<BrowserTab>('hosts');
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebouncedValue(search, 200);
+  const translate = useTranslate();
 
   const hosts = useMemo(() => cfg?.hosts ?? [], [cfg?.hosts]);
   const services = useMemo(() => cfg?.services ?? [], [cfg?.services]);
@@ -161,12 +162,12 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
               tp.name,
               tp.alias,
               tp.exclude,
-              summarizeTimePeriod(tp),
+              summarizeTimePeriod(tp, translate),
               ...(tp.exceptions?.map((e) => e.raw || e.kind) ?? []),
             ]),
           )
         : [],
-    [activeTab, timePeriods, q],
+    [activeTab, timePeriods, q, translate],
   );
 
   const filteredContacts = useMemo(

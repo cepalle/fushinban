@@ -98,6 +98,19 @@ describe('Changing the language', () => {
     expect(show('CRITICAL')).toBe('CRITICAL');
   });
 
+  it('translates a list of phrases inside a phrase when shown', async () => {
+    const kept = phrase('TTL overrides must be positive whole numbers (invalid: {fields}).', {
+      fields: [phrase('Perfdata Days'), phrase('Audit Log Days')],
+    });
+    expect(show(kept)).toBe(
+      'TTL overrides must be positive whole numbers (invalid: Perfdata Days, Audit Log Days).',
+    );
+    await act(() => setLocale('fr'));
+    expect(show(kept)).toContain(t('Perfdata Days'));
+    expect(show(kept)).toContain(t('Audit Log Days'));
+    expect(show(kept)).not.toContain('Perfdata Days');
+  });
+
   it('ends on the last language asked for', async () => {
     await act(() => Promise.all([setLocale('fr'), setLocale('en')]));
     expect(getLocale()).toBe('en');

@@ -4,7 +4,7 @@ import type React from 'react';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Database, ShieldAlert, Trash2 } from 'lucide-react';
-import { api, getErrorMessage } from '../../api/client';
+import { api, errorText } from '../../api/client';
 import { queryKeys } from '../../api/queryKeys';
 import { useFallbackRefetchInterval } from '../../api/sse';
 import type { AuthUser } from '../../api/types';
@@ -12,7 +12,7 @@ import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { ToastBanner, type ToastNotice } from '../ToastBanner';
 import { parseRetentionOverrides } from './retentionOverrides';
-import { t } from '../../i18n/i18n';
+import { phrase, t } from '../../i18n/i18n';
 
 export const RetentionMaintenanceSection: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
@@ -64,10 +64,10 @@ export const RetentionMaintenanceSection: React.FC<{ user: AuthUser }> = ({ user
       qc.setQueryData(queryKeys.maintenanceStats, updated);
       setNotice({
         kind: 'success',
-        message: t('Maintenance complete · rolled up {rolledUp} hourly bucket(s), pruned {pruned} expired row(s).', { rolledUp: updated.rolled_up_last_run, pruned: updated.pruned_last_run }),
+        message: phrase('Maintenance complete · rolled up {rolledUp} hourly bucket(s), pruned {pruned} expired row(s).', { rolledUp: updated.rolled_up_last_run, pruned: updated.pruned_last_run }),
       });
     } catch (err) {
-      setNotice({ kind: 'error', message: getErrorMessage(err, t('Maintenance prune failed')) });
+      setNotice({ kind: 'error', message: errorText(err, phrase('Maintenance prune failed')) });
     } finally {
       setPruning(false);
     }

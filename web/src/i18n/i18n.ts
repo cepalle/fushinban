@@ -26,7 +26,7 @@ export type Catalog = Readonly<Record<string, string>>;
 /** The messages of the console, which are the keys of every catalog. */
 export type Message = keyof typeof fr;
 export type MessageVars = Readonly<
-  Record<string, string | number | boolean | Phrase | null | undefined>
+  Record<string, string | number | boolean | Phrase | readonly Phrase[] | null | undefined>
 >;
 
 /** A message and its values, not translated yet. */
@@ -48,6 +48,7 @@ const CATALOG_LOADERS: Readonly<Record<Locale, () => Promise<Catalog>>> = {
 
 let currentLocale: Locale = 'en';
 let currentCatalog: Catalog = {};
+let currentTranslate: typeof t = (message, vars) => formatMessage(message, vars);
 /** Last language asked for, so that a slow catalog never replaces a later choice. */
 let requestedLocale: Locale = 'en';
 const listeners = new Set<() => void>();
@@ -66,6 +67,10 @@ export function pickLocale(stored: string | null, browserLanguages: readonly str
   return 'en';
 }
 
+function isPhraseList(value: unknown): value is readonly Phrase[] {
+  return Array.isArray(value);
+}
+
 /** Replaces each `{name}` by its value: nothing for a value that is absent or a boolean. */
 export function formatMessage(message: string, vars?: MessageVars): string {
   if (!vars) return message;
@@ -73,6 +78,7 @@ export function formatMessage(message: string, vars?: MessageVars): string {
     if (!Object.hasOwn(vars, name)) return placeholder;
     const value = vars[name];
     if (value === null || value === undefined || typeof value === 'boolean') return '';
+    if (isPhraseList(value)) return value.map(show).join(', ');
     return typeof value === 'object' ? show(value) : String(value);
   });
 }
@@ -105,6 +111,7 @@ async function activate(locale: Locale): Promise<void> {
   if (requestedLocale !== locale) return;
   currentLocale = locale;
   currentCatalog = catalog;
+  currentTranslate = (message, vars) => formatMessage(catalog[message] ?? message, vars);
   document.documentElement.lang = locale;
   for (const listener of listeners) listener();
 }
@@ -145,4 +152,13 @@ function subscribe(listener: () => void): () => void {
 
 export function useLocale(): Locale {
   return useSyncExternalStore(subscribe, getLocale);
+}
+
+function getTranslate(): typeof t {
+  return currentTranslate;
+}
+
+/** Subscribes to the active language and returns a translator whose identity changes with it. */
+export function useTranslate(): typeof t {
+  return useSyncExternalStore(subscribe, getTranslate);
 }
