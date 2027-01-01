@@ -161,7 +161,7 @@ export interface ConsoleEvent {
 
 export interface EventConsoleResponse {
   total: number;
-  pinned_problems?: number;
+  open_problems_count?: number;
   next_cursor?: string;
   has_more?: boolean;
   events: ConsoleEvent[];

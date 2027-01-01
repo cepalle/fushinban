@@ -52,6 +52,7 @@ func TestLot5_SourcesRunCreatesDraftAndHostAnalyze(t *testing.T) {
 	defer mockSrv.Close()
 
 	broker := &lot2BrokerStub{
+		stubEnterpriseBroker: stubEnterpriseBroker{savedFiles: map[string]string{"shinken.cfg": "", "team-web.cfg": ""}},
 		objects: map[string]any{
 			"hash": "lot5",
 			"collector_sources": []domain.CollectorSource{{

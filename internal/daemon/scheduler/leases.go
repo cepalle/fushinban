@@ -5,9 +5,11 @@ package scheduler
 import (
 	"cmp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/perfdata"
 )
 
 func (d *Daemon) nextReqID(prefix string) string {
@@ -213,6 +215,73 @@ func (d *Daemon) imposeStateLocked(key checkKey, cfg objectConfig, state *int, o
 		Output:      output,
 		CheckTime:   fx.now,
 	}, nil, fx)
+}
+
+// SubmitReplayedResults takes results that a Poller kept while it could not reach the Scheduler. A
+// result whose lease still runs counts as any other. The lease of the others has ended, and their
+// check was given again: their state is out of date and could raise an alert for a problem that is
+// over, so only their performance data is kept, at the time of the check.
+func (d *Daemon) SubmitReplayedResults(results []domain.CheckResult) {
+	if !d.activeAtomic.Load() {
+		return
+	}
+	d.mu.Lock()
+	if !d.active {
+		d.mu.Unlock()
+		return
+	}
+	fx := &effects{now: d.clk.Now()}
+	var onTime []domain.CheckResult
+	var late int64
+	for _, res := range results {
+		if res.ObjectType != domain.ObjectHost {
+			res.ObjectType = domain.ObjectService
+		}
+		if res.Passive || d.leasedLocked(&res) {
+			onTime = append(onTime, res)
+			continue
+		}
+		late++
+		d.keepLatePerfdataLocked(&res, fx)
+	}
+	d.statStaleResults.Add(late)
+	d.concludeAndUnlock(fx)
+	if len(onTime) > 0 {
+		d.SubmitResults(onTime)
+	}
+}
+
+// leasedLocked reports whether res answers a lease that still runs. A Scheduler numbers its requests
+// from 1 each time it starts, so the same number may belong to another check.
+func (d *Daemon) leasedLocked(res *domain.CheckResult) bool {
+	lease := d.inflight[res.RequestID]
+	return lease != nil && lease.req.ObjectType == res.ObjectType && lease.req.HostName == res.HostName &&
+		lease.req.ServiceDesc == res.ServiceDesc && !res.CheckTime.Before(lease.leasedAt.Add(-leaseClockSkew))
+}
+
+// leaseClockSkew is how far the clock of a Poller may be behind the one of the Scheduler.
+const leaseClockSkew = 5 * time.Second
+
+func (d *Daemon) keepLatePerfdataLocked(res *domain.CheckResult, fx *effects) {
+	key := makeCheckKey(res.ObjectType, res.HostName, res.ServiceDesc)
+	cfg, okC := d.configLocked(key)
+	st, okS := d.statusLocked(key)
+	if !okC || !okS || res.CheckTime.IsZero() || !d.program.PerformanceData ||
+		(cfg.processPerfdata != nil && !*cfg.processPerfdata) {
+		return
+	}
+	if last := st.lastCheck; last != nil && last.Equal(res.CheckTime) {
+		return // the Scheduler had taken it, and its answer was lost
+	}
+	metrics := res.Perfdata
+	if len(metrics) == 0 && strings.TrimSpace(res.PerfdataRaw) != "" {
+		if parsed, err := perfdata.Parse(res.PerfdataRaw); err == nil {
+			metrics = parsed
+		}
+	}
+	if len(metrics) > 0 {
+		appendPerfdataPending(&fx.pending, key.hostName, key.svcDesc, metrics, res.CheckTime)
+	}
 }
 
 // SubmitResults processes check results from Pollers (or passive checks).

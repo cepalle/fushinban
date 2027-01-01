@@ -229,7 +229,11 @@ func (d *Daemon) handleSubmitResults(w http.ResponseWriter, r *http.Request) {
 	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {
 		return
 	}
-	d.SubmitResults(req.Results)
+	if req.Replayed {
+		d.SubmitReplayedResults(req.Results)
+	} else {
+		d.SubmitResults(req.Results)
+	}
 	rpc.WriteOK(w)
 }
 

@@ -140,7 +140,7 @@ describe('Lot 3 — Multi-Widget Portals, Weather & Event Console URL sync', () 
   it('syncs EventConsolePage filters from URL and renders pinned problems + load more', async () => {
     const spy = vi.spyOn(enterpriseApi, 'events').mockResolvedValue({
       total: 1,
-      pinned_problems: 1,
+      open_problems_count: 1,
       has_more: true,
       next_cursor: '2027-01-01T00:00:00Z',
       events: [

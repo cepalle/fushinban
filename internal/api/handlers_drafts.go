@@ -3,6 +3,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -712,31 +713,15 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 	}
 
 	actor := currentActor(r)
-	appliedPaths := make([]string, 0, len(d.Changes))
+	req := rpc.SaveConfigFilesRequest{Author: actor, DelegatedContact: delegated}
+	messages := make([]string, 0, len(d.Changes))
 	for _, ch := range d.Changes {
 		p := strings.TrimSpace(ch.Path)
 		if p == "" {
 			continue
 		}
-		if ch.Action == "delete" {
-			var delErr error
-			if ext, ok := cf.(DeleteConfigFileRequestBroker); ok {
-				delErr = ext.DeleteConfigFileWithRequest(r.Context(), rpc.DeleteConfigFileRequest{
-					Path: p, Author: actor, ExpectedSHA256: ch.ExpectedSHA256, DelegatedContact: delegated,
-				})
-			} else {
-				delErr = cf.DeleteConfigFile(r.Context(), p)
-			}
-			if delErr != nil {
-				s.writeConfigRPCError(w, r, p, delErr, "", false)
-				return
-			}
-			appliedPaths = append(appliedPaths, p)
-			continue
-		}
-
-		// Per-file delegation safety check before writing.
-		if delegated != "" {
+		isDelete := ch.Action == "delete"
+		if delegated != "" && !isDelete {
 			var existingContent string
 			if cur, getErr := cf.GetConfigFile(r.Context(), p); getErr == nil && cur != nil {
 				existingContent = cur.Content
@@ -745,24 +730,34 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 		}
-
-		msg := strings.TrimSpace(ch.Summary)
-		if msg == "" {
-			msg = fmt.Sprintf("Draft %s: %s", d.ID, d.Title)
+		change := rpc.ConfigFileChange{Path: p, Delete: isDelete, ExpectedSHA256: ch.ExpectedSHA256}
+		if !isDelete {
+			change.Content = ch.Content
 		}
-		_, savedPath, ok := s.commitConfigFileWrite(w, r, cf, configWriteInput{
-			Path:               p,
-			Content:            ch.Content,
-			Author:             actor,
-			Message:            msg,
-			BodyExpectedSHA256: ch.ExpectedSHA256,
-			ActionVerb:         "applying draft",
-			RevisionLabel:      "draft",
-		})
-		if !ok {
-			return
-		}
-		appliedPaths = append(appliedPaths, savedPath)
+		req.Changes = append(req.Changes, change)
+		messages = append(messages, cmp.Or(strings.TrimSpace(ch.Summary), fmt.Sprintf("Draft %s: %s", d.ID, d.Title)))
+	}
+	if len(req.Changes) == 0 {
+		writeProblemReq(w, r, http.StatusBadRequest, "empty_draft", "draft has no staged changes")
+		return
+	}
+	// All the files at once: one of them may need another one to be valid.
+	resp, err := cf.SaveConfigFiles(r.Context(), req)
+	if err != nil {
+		s.writeConfigRPCError(w, r, "draft", err, "", false)
+		return
+	}
+	appliedPaths := make([]string, 0, len(resp.Files))
+	for i, f := range resp.Files {
+		appliedPaths = append(appliedPaths, f.Path)
+		s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
+			Path:            f.Path,
+			Content:         req.Changes[i].Content,
+			PreviousContent: f.PreviousContent,
+			Author:          actor,
+			Message:         messages[i],
+			SHA256:          f.SHA256,
+		}, "draft")
 	}
 
 	now := s.nowTime().UTC()

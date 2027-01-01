@@ -135,6 +135,10 @@ type SubmitResultsRequest struct {
 	Results        []domain.CheckResult `json:"results"`
 	LeaderEpoch    int64                `json:"leader_epoch,omitempty"`
 	SchedulerEpoch int64                `json:"scheduler_epoch,omitempty"`
+	// Replayed marks results that waited on the disk of the Poller while it could not reach the
+	// Scheduler. The Scheduler has given most of these checks again since: it keeps the performance
+	// data of such a late result, and not its state.
+	Replayed bool `json:"replayed,omitempty"`
 }
 
 type LeaseActionsRequest struct {
@@ -230,6 +234,40 @@ type DeleteConfigFileRequest struct {
 	ExpectedSHA256   string `json:"expected_sha256,omitempty"`
 	LeaderEpoch      int64  `json:"leader_epoch,omitempty"`
 	DelegatedContact string `json:"delegated_contact,omitempty"`
+}
+
+// NoFileSHA256 is the expected SHA-256 of a file that must not exist yet.
+const NoFileSHA256 = "none"
+
+// ConfigFileChange writes or deletes one .cfg file.
+type ConfigFileChange struct {
+	Path           string `json:"path"`
+	Content        string `json:"content,omitempty"`
+	Delete         bool   `json:"delete,omitempty"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+}
+
+// SaveConfigFilesRequest applies several changes together: all of them, or none.
+type SaveConfigFilesRequest struct {
+	Changes          []ConfigFileChange `json:"changes"`
+	Author           string             `json:"author,omitempty"`
+	LeaderEpoch      int64              `json:"leader_epoch,omitempty"`
+	DelegatedContact string             `json:"delegated_contact,omitempty"`
+}
+
+// SavedConfigFile is a file that SaveConfigFilesRequest changed.
+type SavedConfigFile struct {
+	Path            string `json:"path"`
+	SHA256          string `json:"sha256,omitempty"`
+	PreviousContent string `json:"previous_content,omitempty"`
+	Deleted         bool   `json:"deleted,omitempty"`
+}
+
+// SaveConfigFilesResponse lists the files changed, in the order of the request.
+type SaveConfigFilesResponse struct {
+	Files      []SavedConfigFile `json:"files"`
+	ConfigHash string            `json:"config_hash,omitempty"`
+	Message    string            `json:"message,omitempty"`
 }
 
 // ValidationErrorResponse reports structured validation or conflict failures over RPC.

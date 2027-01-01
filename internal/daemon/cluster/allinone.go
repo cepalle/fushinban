@@ -80,6 +80,7 @@ type AllInOneOptions struct {
 	PollerTags                 []string
 	ReactionnerTags            []string
 	AllowExternalPlugins       bool
+	DiscoveryPolicy            netguard.Policy // of the scheduled sources, see broker.Options
 	AllowedPluginDir           string
 	CredentialsDir             string
 	AllowLoopbackProbes        bool
@@ -455,6 +456,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		ModuleConfigs:        opts.ModuleConfigs,
 		AllowExternalPlugins: opts.AllowExternalPlugins,
 		AllowedPluginDir:     opts.AllowedPluginDir,
+		DiscoveryPolicy:      opts.DiscoveryPolicy,
 		QuerySocketServed:    opts.QuerySocketServed,
 		Workers:              opts.Workers,
 		Store:                opts.Store,

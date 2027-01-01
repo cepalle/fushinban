@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,6 +74,7 @@ type Daemon struct {
 	runner    plugins.Runner
 	client    *rpc.Client
 	spool     *satellite.CheckResultSpool
+	replay    replayProgress // only for DrainSpoolOnce
 	startedAt time.Time
 
 	mu             sync.RWMutex
@@ -338,34 +340,51 @@ func (d *Daemon) runPassiveCheckinLoop(ctx context.Context) {
 }
 
 // DrainSpoolOnce replays locally spooled check results (preserving original CheckTime)
-// to active Schedulers in strict FIFO order.
+// to active Schedulers in strict FIFO order. It does not run twice at the same time.
 func (d *Daemon) DrainSpoolOnce(ctx context.Context) (int, error) {
 	if d.spool == nil || d.spool.Pending() == 0 {
 		return 0, nil
 	}
 	return d.spool.Drain(func(schedURL string, batch []domain.CheckResult) error {
-		target := schedURL
-		if targets := d.activePollTargets(); len(targets) > 0 {
-			// Fall back to a live active Scheduler if the original URL was replaced during failover.
-			found := false
-			for _, t := range targets {
-				if t == schedURL {
-					found = true
-					break
-				}
-			}
-			if !found {
-				target = targets[0]
-			}
+		targets := []string{schedURL}
+		if active := d.activePollTargets(); len(active) > 0 && !slices.Contains(active, schedURL) {
+			// The Scheduler was replaced. Any of the others may have its hosts: each keeps the results
+			// of its own ones.
+			targets = active
 		}
-		le, se := d.epochsForSchedulerURL(target)
-		return d.client.SubmitResults(ctx, target, rpc.SubmitResultsRequest{
-			PollerName:     d.opts.Name,
-			Results:        batch,
-			LeaderEpoch:    le,
-			SchedulerEpoch: se,
-		})
+		key := replayKey{batch[0].RequestID, batch[0].CheckTime}
+		if d.replay.key != key {
+			d.replay.key, d.replay.sent = key, make(map[string]bool)
+		}
+		for _, target := range targets {
+			if d.replay.sent[target] {
+				continue // the batch is tried again because another Scheduler did not answer
+			}
+			le, se := d.epochsForSchedulerURL(target)
+			if err := d.client.SubmitResults(ctx, target, rpc.SubmitResultsRequest{
+				PollerName:     d.opts.Name,
+				Results:        batch,
+				LeaderEpoch:    le,
+				SchedulerEpoch: se,
+				Replayed:       true,
+			}); err != nil {
+				return err
+			}
+			d.replay.sent[target] = true
+		}
+		return nil
 	})
+}
+
+// replayProgress remembers which Schedulers have the oldest batch of the spool.
+type replayProgress struct {
+	key  replayKey
+	sent map[string]bool
+}
+
+type replayKey struct {
+	requestID string
+	checkTime time.Time
 }
 
 func (d *Daemon) runSpoolReplayLoop(ctx context.Context) {

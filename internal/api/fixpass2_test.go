@@ -541,6 +541,10 @@ func (b *zeroByteConfigBroker) SaveConfigFile(context.Context, rpc.SaveConfigFil
 	return rpc.SaveConfigFileResponse{}, nil
 }
 
+func (b *zeroByteConfigBroker) SaveConfigFiles(ctx context.Context, req rpc.SaveConfigFilesRequest) (rpc.SaveConfigFilesResponse, error) {
+	return saveEach(ctx, b, req)
+}
+
 func (b *zeroByteConfigBroker) DeleteConfigFile(context.Context, string) error {
 	b.entry = nil
 	return nil

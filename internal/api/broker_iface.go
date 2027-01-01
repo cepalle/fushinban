@@ -36,6 +36,7 @@ type ConfigFileBroker interface {
 	ListConfigFiles(ctx context.Context) ([]domain.ConfigFileEntry, error)
 	GetConfigFile(ctx context.Context, relPath string) (*domain.ConfigFileEntry, error)
 	SaveConfigFile(ctx context.Context, req rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error)
+	SaveConfigFiles(ctx context.Context, req rpc.SaveConfigFilesRequest) (rpc.SaveConfigFilesResponse, error)
 	DeleteConfigFile(ctx context.Context, relPath string) error
 }
 

@@ -3,6 +3,7 @@
 package collectors
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -10,10 +11,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -188,69 +191,187 @@ func parseCloudInventoryPayload(provider, realm string, body []byte) ([]Collecte
 		return convertCloudItems(provider, realm, items), nil
 	}
 
+	// A list that cannot be read is an error: taken for an empty one, it would report every host of
+	// the source as missing.
 	var items []cloudRawItem
+	found := false
 	for _, key := range []string{"instances", "servers", "items", "value", "assets"} {
-		if raw, ok := generic[key]; ok {
-			var list []cloudRawItem
-			if json.Unmarshal(raw, &list) == nil {
-				items = append(items, list...)
-			}
+		raw, ok := generic[key]
+		if !ok {
+			continue
 		}
+		found = true
+		list, err := parseCloudList(raw)
+		if err != nil {
+			return nil, fmt.Errorf("decode %s cloud inventory, field %q: %w", provider, key, err)
+		}
+		items = append(items, list...)
 	}
 	// AWS EC2 DescribeInstances shape: {"Reservations": [{"Instances": [...]}]}
 	if rawRes, ok := generic["Reservations"]; ok {
+		found = true
 		var res []struct {
 			Instances []cloudRawItem `json:"Instances"`
 		}
-		if json.Unmarshal(rawRes, &res) == nil {
-			for _, r := range res {
-				items = append(items, r.Instances...)
-			}
+		if err := json.Unmarshal(rawRes, &res); err != nil {
+			return nil, fmt.Errorf("decode %s cloud inventory, field \"Reservations\": %w", provider, err)
 		}
+		for _, r := range res {
+			items = append(items, r.Instances...)
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("decode %s cloud inventory: the answer has no list of instances", provider)
 	}
 	return convertCloudItems(provider, realm, items), nil
 }
 
+// parseCloudList reads a list of instances, or the GCP aggregated list: {"zones/z": {"instances": []}}.
+func parseCloudList(raw json.RawMessage) ([]cloudRawItem, error) {
+	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+		var list []cloudRawItem
+		err := json.Unmarshal(raw, &list)
+		return list, err
+	}
+	var zones map[string]struct {
+		Instances []cloudRawItem `json:"instances"`
+	}
+	if err := json.Unmarshal(raw, &zones); err != nil {
+		return nil, err
+	}
+	var list []cloudRawItem
+	for _, zone := range slices.Sorted(maps.Keys(zones)) {
+		list = append(list, zones[zone].Instances...)
+	}
+	return list, nil
+}
+
+// cloudText reads a text that some providers give as a number, or as an object with an address.
+type cloudText string
+
+func (t *cloudText) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	switch {
+	case bytes.Equal(b, []byte("null")):
+		return nil
+	case bytes.HasPrefix(b, []byte(`"`)):
+		return json.Unmarshal(b, (*string)(t))
+	case bytes.HasPrefix(b, []byte("{")):
+		var obj struct {
+			Address string `json:"address"`
+		}
+		err := json.Unmarshal(b, &obj)
+		*t = cloudText(obj.Address)
+		return err
+	default:
+		var n json.Number
+		err := json.Unmarshal(b, &n)
+		*t = cloudText(n)
+		return err
+	}
+}
+
+// cloudTags reads the tags of every provider: a list of texts (OVH, Scaleway), a list of keys and
+// values (AWS), an object (Azure), or an object that holds the list (GCP).
+type cloudTags struct {
+	names  []string
+	values map[string]string
+}
+
+func (t *cloudTags) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if bytes.Equal(b, []byte("null")) {
+		return nil
+	}
+	if t.values == nil {
+		t.values = make(map[string]string)
+	}
+	if bytes.HasPrefix(b, []byte("{")) {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(b, &obj); err != nil {
+			return err
+		}
+		if raw, ok := obj["items"]; ok && json.Unmarshal(raw, &t.names) == nil {
+			return nil
+		}
+		for k, raw := range obj {
+			var v cloudText
+			if err := json.Unmarshal(raw, &v); err != nil {
+				return fmt.Errorf("tag %q: %w", k, err)
+			}
+			t.values[k] = string(v)
+		}
+		return nil
+	}
+	var list []json.RawMessage
+	if err := json.Unmarshal(b, &list); err != nil {
+		return err
+	}
+	for _, raw := range list {
+		if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+			var name cloudText
+			if err := json.Unmarshal(raw, &name); err != nil {
+				return err
+			}
+			t.names = append(t.names, string(name))
+			continue
+		}
+		var kv struct {
+			Key   string    `json:"key"`
+			Value cloudText `json:"value"`
+		}
+		if err := json.Unmarshal(raw, &kv); err != nil {
+			return err
+		}
+		t.values[kv.Key] = string(kv.Value)
+	}
+	return nil
+}
+
 type cloudRawItem struct {
-	ID         string            `json:"id"`
+	ID         cloudText         `json:"id"`
 	InstanceID string            `json:"InstanceId"`
 	Name       string            `json:"name"`
 	HostName   string            `json:"host_name"`
 	Address    string            `json:"address"`
-	PrivateIP  string            `json:"private_ip"`
-	PublicIP   string            `json:"public_ip"`
+	PrivateIP  cloudText         `json:"private_ip"`
+	PublicIP   cloudText         `json:"public_ip"`
 	AWSPrivIP  string            `json:"PrivateIpAddress"`
 	AWSPubIP   string            `json:"PublicIpAddress"`
 	OS         string            `json:"os"`
 	Platform   string            `json:"Platform"`
 	Zone       string            `json:"zone"`
 	Region     string            `json:"region"`
-	Tags       []string          `json:"tags"`
+	Location   string            `json:"location"` // Azure
+	Tags       cloudTags         `json:"tags"`
 	Labels     map[string]string `json:"labels"`
-	AWSTags    []struct {
-		Key   string `json:"Key"`
-		Value string `json:"Value"`
-	} `json:"Tags"`
+	Networks   []struct {
+		NetworkIP string `json:"networkIP"`
+	} `json:"networkInterfaces"` // GCP
 }
 
 func convertCloudItems(provider, realm string, items []cloudRawItem) []CollectedAsset {
 	out := make([]CollectedAsset, 0, len(items))
 	for _, it := range items {
-		labels := make(map[string]string, len(it.Labels)+len(it.AWSTags)+1)
+		labels := make(map[string]string, len(it.Labels)+len(it.Tags.values)+1)
 		labels["cloud"] = provider
 		for k, v := range it.Labels {
 			labels[k] = v
 		}
-		awsName := ""
-		for _, t := range it.AWSTags {
-			if strings.EqualFold(t.Key, "Name") {
-				awsName = t.Value
+		tagName := ""
+		for k, v := range it.Tags.values {
+			if strings.EqualFold(k, "Name") {
+				tagName = v
 			}
-			labels[t.Key] = t.Value
+			labels[k] = v
 		}
-		extID := firstNonEmpty(it.ID, it.InstanceID, it.Name)
-		name := firstNonEmpty(it.HostName, it.Name, awsName, extID)
-		addr := firstNonEmpty(it.Address, it.PrivateIP, it.AWSPrivIP, it.PublicIP, it.AWSPubIP, name)
+		networkIP := ""
+		if len(it.Networks) > 0 {
+			networkIP = it.Networks[0].NetworkIP
+		}
+		extID := firstNonEmpty(string(it.ID), it.InstanceID, it.Name)
+		name := firstNonEmpty(it.HostName, it.Name, tagName, extID)
+		addr := firstNonEmpty(it.Address, string(it.PrivateIP), it.AWSPrivIP, networkIP, string(it.PublicIP), it.AWSPubIP, name)
 		if name == "" {
 			continue
 		}
@@ -260,10 +381,10 @@ func convertCloudItems(provider, realm string, items []cloudRawItem) []Collected
 			HostName:   name,
 			Address:    addr,
 			OS:         firstNonEmpty(it.OS, it.Platform),
-			Folder:     firstNonEmpty(it.Region, it.Zone),
+			Folder:     firstNonEmpty(it.Region, it.Location, it.Zone),
 			Realm:      realm,
 			Labels:     labels,
-			Tags:       append([]string{"cloud-" + provider}, it.Tags...),
+			Tags:       append([]string{"cloud-" + provider}, it.Tags.names...),
 		})
 	}
 	return out
@@ -683,12 +804,17 @@ func (c *ldapInventoryCollector) Collect(ctx context.Context, src domain.Collect
 		return nil, fmt.Errorf("ldap connect %s: %w", hostPort, err)
 	}
 	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	deadline := time.Now().Add(30 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
 
-	if err := ldapSimpleBind(conn, creds.Username, creds.Password); err != nil {
+	in := bufio.NewReader(conn)
+	if err := ldapSimpleBind(conn, in, creds.Username, creds.Password); err != nil {
 		return nil, fmt.Errorf("ldap bind: %w", err)
 	}
-	entries, err := ldapSearchSubtree(conn, baseDN)
+	entries, err := ldapSearchSubtree(conn, in, baseDN)
 	if err != nil {
 		return nil, fmt.Errorf("ldap search: %w", err)
 	}
@@ -749,105 +875,219 @@ func berOctet(s string) []byte {
 	return berWrap(0x04, []byte(s))
 }
 
-func ldapSimpleBind(conn net.Conn, bindDN, password string) error {
+const (
+	ldapPageSize        = 500
+	ldapMaxEntries      = 100_000
+	ldapMaxMessageBytes = 16 << 20
+	ldapPagedResultsOID = "1.2.840.113556.1.4.319" // RFC 2696
+)
+
+// ldapReadMessage reads one LDAPMessage, in as many reads as the network needs. It returns the
+// operation, its value, and the controls.
+func ldapReadMessage(in *bufio.Reader) (op byte, val, controls []byte, err error) {
+	head, err := in.Peek(2)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if head[0] != 0x30 {
+		return 0, nil, nil, fmt.Errorf("unexpected answer: this is not an LDAP message")
+	}
+	hdr, size := 2, int(head[1])
+	if size&0x80 != 0 {
+		num := size & 0x7f
+		if num == 0 || num > 4 {
+			return 0, nil, nil, fmt.Errorf("unexpected length of an LDAP message")
+		}
+		if head, err = in.Peek(2 + num); err != nil {
+			return 0, nil, nil, err
+		}
+		size = 0
+		for _, b := range head[2:] {
+			size = size<<8 | int(b)
+		}
+		hdr += num
+	}
+	if size > ldapMaxMessageBytes {
+		return 0, nil, nil, fmt.Errorf("LDAP message of %d bytes, over the limit of %d", size, ldapMaxMessageBytes)
+	}
+	msg := make([]byte, hdr+size)
+	if _, err := io.ReadFull(in, msg); err != nil {
+		return 0, nil, nil, err
+	}
+	msg = msg[hdr:]
+	_, _, p, ok := berReadElem(msg, 0) // message ID
+	if !ok {
+		return 0, nil, nil, fmt.Errorf("malformed LDAP message")
+	}
+	op, val, p, ok = berReadElem(msg, p)
+	if !ok {
+		return 0, nil, nil, fmt.Errorf("malformed LDAP message")
+	}
+	if tag, c, _, ok := berReadElem(msg, p); ok && tag == 0xa0 {
+		controls = c
+	}
+	return op, val, controls, nil
+}
+
+// ldapResult turns the LDAPResult of an answer into an error, unless it is a success.
+func ldapResult(val []byte) error {
+	tag, code, p, ok := berReadElem(val, 0)
+	if !ok || tag != 0x0a || len(code) != 1 {
+		return fmt.Errorf("malformed LDAP result")
+	}
+	if code[0] == 0 {
+		return nil
+	}
+	_, _, p, _ = berReadElem(val, p) // matched DN
+	_, diag, _, _ := berReadElem(val, p)
+	name := map[byte]string{
+		3: "timeLimitExceeded", 4: "sizeLimitExceeded", 8: "strongerAuthRequired", 10: "referral", 32: "noSuchObject",
+		34: "invalidDNSyntax", 48: "inappropriateAuthentication", 49: "invalidCredentials", 50: "insufficientAccessRights",
+		51: "busy", 52: "unavailable", 53: "unwillingToPerform",
+	}[code[0]]
+	return fmt.Errorf("the server answered with code %d %s: %s", code[0], name, strings.TrimSpace(string(diag)))
+}
+
+func ldapSimpleBind(conn io.Writer, in *bufio.Reader, bindDN, password string) error {
 	bindBody := append(berInt(3), berOctet(bindDN)...)
 	bindBody = append(bindBody, berWrap(0x80, []byte(password))...)
 	msg := berWrap(0x30, append(berInt(1), berWrap(0x60, bindBody)...))
 	if _, err := conn.Write(msg); err != nil {
 		return err
 	}
-	buf := make([]byte, 512)
-	n, err := conn.Read(buf)
+	op, val, _, err := ldapReadMessage(in)
 	if err != nil {
 		return err
 	}
-	if n < 7 {
-		return fmt.Errorf("truncated bind response")
+	if op != 0x61 { // BindResponse
+		return fmt.Errorf("unexpected answer 0x%x", op)
 	}
-	return nil
+	return ldapResult(val)
 }
 
-func ldapSearchSubtree(conn net.Conn, baseDN string) ([]map[string]string, error) {
-	// SearchRequest (tag 0x63): baseObject, scope=wholeSubtree(2), deref=0, sizeLimit=500, timeLimit=10, typesOnly=false, filter=(objectClass=*), attrs=empty(all)
+// ldapSearchSubtree reads every entry below baseDN, page by page: a directory refuses to give more
+// than its limit at once, which is 1000 entries in Active Directory. A part of the entries is never
+// returned as the whole, because the hosts of the rest would be reported as missing.
+func ldapSearchSubtree(conn io.Writer, in *bufio.Reader, baseDN string) ([]map[string]string, error) {
+	// SearchRequest (tag 0x63): baseObject, scope=wholeSubtree(2), deref=0, sizeLimit=0 (none), timeLimit=10, typesOnly=false, filter=(objectClass=*), attrs=empty(all)
 	body := berOctet(baseDN)
 	body = append(body, berWrap(0x0a, []byte{2})...)             // scope: wholeSubtree
 	body = append(body, berWrap(0x0a, []byte{0})...)             // derefAliases: never
-	body = append(body, berWrap(0x02, []byte{0x01, 0xf4})...)    // sizeLimit: 500
+	body = append(body, berInt(0)...)                            // sizeLimit: none, pages instead
 	body = append(body, berInt(10)...)                           // timeLimit: 10s
 	body = append(body, berWrap(0x01, []byte{0})...)             // typesOnly: false
 	body = append(body, berWrap(0x87, []byte("objectClass"))...) // present filter (objectClass=*)
 	body = append(body, berWrap(0x30, nil)...)                   // all attributes
-	msg := berWrap(0x30, append(berInt(2), berWrap(0x63, body)...))
-	if _, err := conn.Write(msg); err != nil {
-		return nil, err
-	}
+	search := berWrap(0x63, body)
 
 	var entries []map[string]string
-	buf := make([]byte, 64*1024)
-	n, err := conn.Read(buf)
-	if err != nil && n == 0 {
-		return nil, err
-	}
-	pos := 0
-	for pos < n {
-		tag, elem, next, ok := berReadElem(buf[:n], pos)
-		if !ok || tag != 0x30 {
-			break
+	var cookie []byte
+	for page := 0; ; page++ {
+		// realSearchControlValue ::= SEQUENCE { size INTEGER, cookie OCTET STRING }
+		pageSize := berWrap(0x02, []byte{ldapPageSize >> 8, ldapPageSize & 0xff})
+		value := berWrap(0x30, append(pageSize, berWrap(0x04, cookie)...))
+		control := berWrap(0x30, append(berOctet(ldapPagedResultsOID), berWrap(0x04, value)...))
+		msg := append(berInt(2+page%100), search...)
+		msg = append(msg, berWrap(0xa0, control)...)
+		if _, err := conn.Write(berWrap(0x30, msg)); err != nil {
+			return nil, err
 		}
-		pos = next
-		// Inside LDAPMessage: msgID, protocolOp
-		_, _, p2, ok1 := berReadElem(elem, 0)
-		if !ok1 {
-			continue
-		}
-		opTag, opVal, _, ok2 := berReadElem(elem, p2)
-		if !ok2 {
-			continue
-		}
-		if opTag == 0x65 { // SearchResultDone
-			break
-		}
-		if opTag != 0x64 { // SearchResultEntry
-			continue
-		}
-		_, dnBytes, ap, okDN := berReadElem(opVal, 0)
-		if !okDN {
-			continue
-		}
-		attrs := map[string]string{"dn": string(dnBytes)}
-		_, attrList, _, okAL := berReadElem(opVal, ap)
-		if okAL {
-			for k := 0; k < len(attrList); {
-				_, pa, kn, okPA := berReadElem(attrList, k)
-				if !okPA {
-					break
+		for {
+			op, val, controls, err := ldapReadMessage(in)
+			if err != nil {
+				return nil, fmt.Errorf("after %d entries: %w", len(entries), err)
+			}
+			if op == 0x65 { // SearchResultDone
+				if err := ldapResult(val); err != nil {
+					return nil, fmt.Errorf("after %d entries: %w", len(entries), err)
 				}
-				k = kn
-				_, typeBytes, vp, okT := berReadElem(pa, 0)
-				if !okT {
-					continue
-				}
-				_, setBytes, _, okS := berReadElem(pa, vp)
-				if !okS {
-					continue
-				}
-				var vals []string
-				for sp := 0; sp < len(setBytes); {
-					_, vb, sn, okV := berReadElem(setBytes, sp)
-					if !okV {
-						break
-					}
-					sp = sn
-					vals = append(vals, string(vb))
-				}
-				if len(vals) > 0 {
-					attrs[string(typeBytes)] = strings.Join(vals, ",")
-				}
+				cookie = ldapPageCookie(controls)
+				break
+			}
+			if op != 0x64 { // SearchResultEntry; references to other servers are not followed
+				continue
+			}
+			if len(entries) >= ldapMaxEntries {
+				return nil, fmt.Errorf("more than %d entries: choose a narrower base_dn", ldapMaxEntries)
+			}
+			if e, ok := ldapEntry(val); ok {
+				entries = append(entries, e)
 			}
 		}
-		entries = append(entries, attrs)
+		if len(cookie) == 0 {
+			return entries, nil
+		}
 	}
-	return entries, nil
+}
+
+// ldapPageCookie returns what asks for the next page, empty after the last one.
+func ldapPageCookie(controls []byte) []byte {
+	for p := 0; p < len(controls); {
+		_, control, next, ok := berReadElem(controls, p)
+		if !ok {
+			return nil
+		}
+		p = next
+		_, oid, q, ok := berReadElem(control, 0)
+		if !ok || string(oid) != ldapPagedResultsOID {
+			continue
+		}
+		tag, val, q, ok := berReadElem(control, q)
+		if ok && tag == 0x01 { // criticality
+			_, val, _, ok = berReadElem(control, q)
+		}
+		if !ok {
+			return nil
+		}
+		_, seq, _, ok := berReadElem(val, 0)
+		if !ok {
+			return nil
+		}
+		_, _, q, ok = berReadElem(seq, 0) // estimated size
+		if !ok {
+			return nil
+		}
+		_, cookie, _, _ := berReadElem(seq, q)
+		return cookie
+	}
+	return nil
+}
+
+func ldapEntry(val []byte) (map[string]string, bool) {
+	_, dnBytes, ap, ok := berReadElem(val, 0)
+	if !ok {
+		return nil, false
+	}
+	attrs := map[string]string{"dn": string(dnBytes)}
+	_, attrList, _, _ := berReadElem(val, ap)
+	for k := 0; k < len(attrList); {
+		_, pa, kn, okPA := berReadElem(attrList, k)
+		if !okPA {
+			break
+		}
+		k = kn
+		_, typeBytes, vp, okT := berReadElem(pa, 0)
+		if !okT {
+			continue
+		}
+		_, setBytes, _, okS := berReadElem(pa, vp)
+		if !okS {
+			continue
+		}
+		var vals []string
+		for sp := 0; sp < len(setBytes); {
+			_, vb, sn, okV := berReadElem(setBytes, sp)
+			if !okV {
+				break
+			}
+			sp = sn
+			vals = append(vals, string(vb))
+		}
+		if len(vals) > 0 {
+			attrs[string(typeBytes)] = strings.Join(vals, ",")
+		}
+	}
+	return attrs, true
 }
 
 func berReadElem(b []byte, pos int) (byte, []byte, int, bool) {
@@ -859,7 +1099,7 @@ func berReadElem(b []byte, pos int) (byte, []byte, int, bool) {
 	hdr := 2
 	if l&0x80 != 0 {
 		num := l & 0x7f
-		if num == 0 || pos+2+num > len(b) {
+		if num == 0 || num > 4 || pos+2+num > len(b) {
 			return 0, nil, pos, false
 		}
 		l = 0

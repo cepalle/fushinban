@@ -19,6 +19,7 @@ import (
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/graph"
 	"github.com/cepalle/fushinban/internal/memlimit"
+	"github.com/cepalle/fushinban/internal/netguard"
 	"github.com/cepalle/fushinban/internal/outputcodec"
 	"github.com/cepalle/fushinban/internal/queryhandler"
 	"github.com/cepalle/fushinban/internal/rpc"
@@ -60,6 +61,9 @@ type Options struct {
 	// to its counterpart for services.
 	AllowExternalPlugins bool
 	AllowedPluginDir     string
+	// DiscoveryPolicy tells which addresses the scheduled sources may reach, as for a source run from
+	// the API. Empty, it refuses private addresses.
+	DiscoveryPolicy netguard.Policy
 	// Workers may run the checks of the Poller of the same program, nil when there is none.
 	Workers *queryhandler.Workers
 	// QuerySocketServed tells that a query handler already has its own socket.
@@ -115,6 +119,7 @@ type Daemon struct {
 	store           store.Store
 	client          *rpc.Client
 	startedAt       time.Time
+	slaNext         slaObjectConfig // where EvaluateSLAOnce goes on; it does not run twice at the same time
 
 	mu                sync.RWMutex
 	active            bool

@@ -5,6 +5,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -97,6 +98,25 @@ func (s *Server) handleListCollectorRuns(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, nonNilSlice(runs))
 }
 
+// loadWholeConfig fails when a file cannot be read: a source would propose its hosts a second time.
+func loadWholeConfig(ctx context.Context, cf ConfigFileBroker) (map[string]string, error) {
+	entries, err := cf.ListConfigFiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	files := make(map[string]string, len(entries))
+	for _, f := range entries {
+		entry, err := cf.GetConfigFile(ctx, f.Path)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", f.Path, err)
+		}
+		if entry != nil {
+			files[f.Path] = entry.Content
+		}
+	}
+	return files, nil
+}
+
 // handleRunSource triggers an immediate sync for one named `define source`,
 // persists its CollectorRun, and stages a Lot 4 ConfigDraft when additions/changes exist.
 func (s *Server) handleRunSource(w http.ResponseWriter, r *http.Request) {
@@ -131,23 +151,24 @@ func (s *Server) handleRunSource(w http.ResponseWriter, r *http.Request) {
 
 	files := make(map[string]string)
 	if cf := s.configFileClient(); cf != nil {
-		if loaded, _, lErr := s.loadAllConfigFileContents(r.Context(), cf); lErr == nil {
-			files = loaded
+		loaded, lErr := loadWholeConfig(r.Context(), cf)
+		if lErr != nil {
+			s.writeBadGatewayError(w, r, "load the current configuration failed", lErr)
+			return
 		}
+		files = loaded
 	}
 
 	actor := currentActor(r)
 	outcome, syncErr := collectors.SyncSource(r.Context(), *target, col, files, rules, actor)
+	if ds := s.configDraftStore(); ds != nil {
+		if err := collectors.SaveDraft(r.Context(), ds, target.Name, &outcome); err != nil {
+			s.logger.Warn("save collector draft failed", "source", target.Name, "err", err)
+		}
+	}
 	if cs := s.collectorRunStore(); cs != nil {
 		if saveErr := cs.SaveCollectorRun(r.Context(), outcome.Run); saveErr != nil {
 			s.logger.Warn("save collector run failed", "source", target.Name, "err", saveErr)
-		}
-	}
-	if outcome.Draft != nil {
-		if ds := s.configDraftStore(); ds != nil {
-			if savedDraft, dErr := ds.SaveConfigDraft(r.Context(), *outcome.Draft); dErr == nil {
-				outcome.Draft = savedDraft
-			}
 		}
 	}
 	s.audit(r.Context(), actor, "RUN_COLLECTOR_SOURCE", target.Name, mustJSON(map[string]any{

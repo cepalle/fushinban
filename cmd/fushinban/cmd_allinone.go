@@ -163,6 +163,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		PollerTags:                 splitCSV(*pollerTags),
 		ReactionnerTags:            splitCSV(*reactionnerTags),
 		AllowExternalPlugins:       plugCfg.AllowExternal,
+		DiscoveryPolicy:            apiCfg.discoveryPolicy(),
 		AllowedPluginDir:           plugCfg.PluginDir,
 		CredentialsDir:             plugCfg.CredentialsDir,
 		AllowLoopbackProbes:        plugCfg.AllowLoopbackProbes || rpcSec.DevMode,

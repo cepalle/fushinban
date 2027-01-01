@@ -31,6 +31,7 @@ func (d *Daemon) Handler() http.Handler {
 	mux.Handle("GET /rpc/discovery-rules", roleAuth(http.HandlerFunc(d.handleDiscoveryRules)))
 	mux.Handle("GET /rpc/files", roleAuth(http.HandlerFunc(d.handleGetFiles)))
 	mux.Handle("PUT /rpc/files", roleAuth(http.HandlerFunc(d.handlePutFile)))
+	mux.Handle("POST /rpc/files", roleAuth(http.HandlerFunc(d.handleChangeFiles)))
 	mux.Handle("DELETE /rpc/files", roleAuth(http.HandlerFunc(d.handleDeleteFile)))
 	passiveRoles := []string{string(domain.RolePoller), string(domain.RoleReactionner)}
 	mux.Handle("POST /rpc/satellite/checkin", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, passiveRoles...)(http.HandlerFunc(d.handleSatelliteCheckin)))
@@ -207,6 +208,24 @@ func (d *Daemon) handlePutFile(w http.ResponseWriter, r *http.Request) {
 	rpc.WriteJSON(w, http.StatusOK, resp)
 }
 
+func (d *Daemon) handleChangeFiles(w http.ResponseWriter, r *http.Request) {
+	var req rpc.SaveConfigFilesRequest
+	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeBodyLimit()); err != nil {
+		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	resp, err := d.SaveConfigFiles(r.Context(), req)
+	if err != nil {
+		answer := rpc.ValidationErrorResponse{Error: err.Error(), Code: configFileErrorCode(err)}
+		if valErr, ok := errors.AsType[*ValidationError](err); ok {
+			answer.Code, answer.Issues = "validation_failed", valErr.Issues
+		}
+		rpc.WriteJSON(w, configFileErrorStatus(err), answer)
+		return
+	}
+	rpc.WriteJSON(w, http.StatusOK, resp)
+}
+
 func (d *Daemon) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	var req rpc.DeleteConfigFileRequest
 	if r.Body != nil && r.ContentLength != 0 {
@@ -223,6 +242,9 @@ func (d *Daemon) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Author == "" {
 		req.Author = r.URL.Query().Get("author")
+	}
+	if req.DelegatedContact == "" {
+		req.DelegatedContact = r.URL.Query().Get("delegated_contact")
 	}
 	if req.LeaderEpoch == 0 {
 		if rawEpoch := strings.TrimSpace(r.URL.Query().Get("leader_epoch")); rawEpoch != "" {

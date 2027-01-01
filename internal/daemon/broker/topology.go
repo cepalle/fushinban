@@ -475,6 +475,18 @@ func (d *Daemon) SaveConfigFile(ctx context.Context, req rpc.SaveConfigFileReque
 	return resp, err
 }
 
+// SaveConfigFiles has the active Arbiter apply several changes of files together, or none.
+func (d *Daemon) SaveConfigFiles(ctx context.Context, req rpc.SaveConfigFilesRequest) (rpc.SaveConfigFilesResponse, error) {
+	if len(d.arbiterCandidates()) == 0 {
+		return rpc.SaveConfigFilesResponse{}, fmt.Errorf("arbiter URL not configured")
+	}
+	var resp rpc.SaveConfigFilesResponse
+	err := d.withArbiter(ctx, func(arbURL string) error {
+		return d.client.PostJSON(ctx, arbURL+"/rpc/files", req, &resp)
+	})
+	return resp, err
+}
+
 // DeleteConfigFile removes a .cfg file on the active Arbiter after staging validation.
 func (d *Daemon) DeleteConfigFile(ctx context.Context, relPath string) error {
 	return d.DeleteConfigFileWithRequest(ctx, rpc.DeleteConfigFileRequest{Path: relPath})
@@ -493,6 +505,9 @@ func (d *Daemon) DeleteConfigFileWithRequest(ctx context.Context, req rpc.Delete
 	}
 	if req.Author != "" {
 		q.Set("author", req.Author)
+	}
+	if req.DelegatedContact != "" {
+		q.Set("delegated_contact", req.DelegatedContact)
 	}
 	if req.LeaderEpoch > 0 {
 		q.Set("leader_epoch", strconv.FormatInt(req.LeaderEpoch, 10))

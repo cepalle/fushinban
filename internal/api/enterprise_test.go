@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -92,6 +93,10 @@ func (b *stubEnterpriseBroker) SaveConfigFile(_ context.Context, req rpc.SaveCon
 	prev := b.savedFiles[req.Path]
 	b.savedFiles[req.Path] = req.Content
 	return rpc.SaveConfigFileResponse{OK: true, Path: req.Path, PreviousContent: prev, SHA256: "ccc"}, nil
+}
+
+func (b *stubEnterpriseBroker) SaveConfigFiles(ctx context.Context, req rpc.SaveConfigFilesRequest) (rpc.SaveConfigFilesResponse, error) {
+	return saveEach(ctx, b, req)
 }
 
 func (b *stubEnterpriseBroker) DeleteConfigFile(context.Context, string) error {
@@ -363,6 +368,23 @@ func TestEnterpriseEndpoints(t *testing.T) {
 		if w.Code != tc.want || strings.Contains(w.Body.String(), secret) {
 			t.Errorf("%s: got %d, want %d without the secret: %s", name, w.Code, tc.want, w.Body.String())
 		}
+	}
+	// Bringing a deleted file back is a write of its content, not of the empty one of the revision.
+	if _, err := st.SaveConfigRevision(ctx, domain.ConfigRevision{
+		Path: "gone.cfg", PreviousContent: "define host {\n host_name db-01\n contacts db-team\n}\n", Author: "admin",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revs, err := st.ListConfigRevisions(ctx, "gone.cfg", 1)
+	if err != nil || len(revs) != 1 {
+		t.Fatalf("%d revisions, %v", len(revs), err)
+	}
+	rollback := fmt.Sprintf("/api/v1/config/revisions/%d/rollback", revs[0].ID)
+	if w = doReq(http.MethodPost, rollback, delegatedTok, nil); w.Code != http.StatusForbidden || broker.savedFiles["gone.cfg"] != "" {
+		t.Errorf("a delegated user brought back the file of another team: %d %s", w.Code, w.Body.String())
+	}
+	if w = doReq(http.MethodPost, rollback, adminTok, nil); w.Code != http.StatusOK || !strings.Contains(broker.savedFiles["gone.cfg"], "db-01") {
+		t.Errorf("an administrator cannot bring a deleted file back: %d %s", w.Code, w.Body.String())
 	}
 	// A draft that changes after it was submitted has to be submitted again.
 	doReq(http.MethodPost, "/api/v1/config/drafts/"+peek.ID+"/submit", delegatedTok, nil)

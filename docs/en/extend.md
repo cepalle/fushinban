@@ -139,7 +139,15 @@ define source {
 }
 ```
 
-Collectors match assets by stable identity, apply discovery rules, stage additions or updates as Change Drafts in the Web Console, and flag missing hosts without ever auto-deleting them. Use the *Host Analyzer* (`POST /api/v1/discovery/host-analyze`) to inspect a single server via SNMPv2c or WinRM and propose disks, services, and monitoring packs.
+Collectors match assets by stable identity, apply discovery rules, stage additions or updates as Change Drafts in the Web Console, and flag missing hosts without ever auto-deleting them.
+
+- A source changes its own objects only: those that carry its `_SOURCE` variable, or that are in its `output_file` without another `_SOURCE`. A host already written elsewhere stays as it is.
+- A source has one open draft at a time. A new proposal replaces the previous one, unless someone edited or submitted it. A draft whose file changed in the meantime is refused when you apply it.
+- The services of `add_services` are proposed with a new host, not for a host already known.
+- An incomplete or unreadable answer is an error, never an empty inventory: no host is then reported as missing.
+- Private addresses are refused unless they are in `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS`. Set this variable on the `broker`, or on `all-in-one`.
+
+Use the *Host Analyzer* (`POST /api/v1/discovery/host-analyze`) to inspect a single server via SNMPv2c or WinRM and propose disks, services, and monitoring packs.
 
 A rule applies when one of the ports is open and the text matches the page title or the `Server` header.
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Eye, FileDiff, Layers, Plus, Search, Sparkles } from 'lucide-react';
 import {
@@ -36,6 +36,14 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
   const [bulkVal, setBulkVal] = useState('99.9');
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
+  // A preview is only good for what it was made from, because the draft takes its content. The
+  // version tells that the form changed while the preview was on its way.
+  const formVersion = useRef(0);
+  const forgetPreview = () => {
+    formVersion.current += 1;
+    setRendered(null);
+  };
+
   const schemaQuery = useQuery({
     queryKey: ['config-object-schema'],
     queryFn: () => enterpriseApi.configObjectSchema(),
@@ -50,7 +58,8 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
         : (schemaQuery.data?.templates.host ?? []);
 
   const renderMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
+      const version = formVersion.current;
       const cfgType = objectType === 'template' ? 'host' : objectType;
       const directives: Record<string, string> = {};
       for (const [k, v] of Object.entries(fields)) {
@@ -59,7 +68,7 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
       if (objectType === 'template' && !directives.register) {
         directives.register = '0';
       }
-      return enterpriseApi.renderConfigBlock({
+      const preview = await enterpriseApi.renderConfigBlock({
         path: targetPath.trim() || 'hosts.cfg',
         action: 'upsert',
         object_type: cfgType,
@@ -68,11 +77,10 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
         service_description: directives.service_description || '',
         directives,
       });
+      if (formVersion.current === version) setRendered(preview);
+      return preview;
     },
-    onSuccess: (res) => {
-      setRendered(res);
-      setNotice(null);
-    },
+    onSuccess: () => setNotice(null),
     onError: (err) => {
       setNotice({ kind: 'error', message: err instanceof Error ? err.message : 'Render preview failed' });
     },
@@ -117,6 +125,7 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
       }),
     onSuccess: (p) => {
       setProvenance(p);
+      forgetPreview();
       setTargetPath(p.file);
       const localFields: Record<string, string> = {};
       for (const f of p.fields) {
@@ -156,8 +165,13 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
     },
   });
 
+  const editFields = (update: (prev: Record<string, string>) => Record<string, string>) => {
+    forgetPreview();
+    setFields(update);
+  };
+
   const appendTemplate = (tpl: string) => {
-    setFields((prev) => {
+    editFields((prev) => {
       const cur = (prev.use ?? '')
         .split(',')
         .map((s) => s.trim())
@@ -189,7 +203,7 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
                     setObjectType(ot.id);
                     setTargetPath(ot.defaultPath);
                     setFields(ot.id === 'template' ? { register: '0' } : {});
-                    setRendered(null);
+                    forgetPreview();
                   }}
                   className={`rounded-lg px-2.5 py-1 text-xs font-medium ${
                     objectType === ot.id
@@ -209,7 +223,10 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
               <input
                 type="text"
                 value={targetPath}
-                onChange={(e) => setTargetPath(e.target.value)}
+                onChange={(e) => {
+                  forgetPreview();
+                  setTargetPath(e.target.value);
+                }}
                 aria-label="Target config file"
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 font-mono"
               />
@@ -255,7 +272,7 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
                   <select
                     aria-label={f.label}
                     value={fields[f.key] ?? ''}
-                    onChange={(e) => setFields((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                    onChange={(e) => editFields((prev) => ({ ...prev, [f.key]: e.target.value }))}
                     className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5"
                   >
                     {f.options.map((opt) => (
@@ -270,7 +287,7 @@ export const ObjectFormEditor: React.FC<{ onDraftCreated?: (draftId: string) => 
                     aria-label={f.label}
                     value={fields[f.key] ?? ''}
                     placeholder={f.placeholder}
-                    onChange={(e) => setFields((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                    onChange={(e) => editFields((prev) => ({ ...prev, [f.key]: e.target.value }))}
                     className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 font-mono"
                   />
                 )}

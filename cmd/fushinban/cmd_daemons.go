@@ -571,6 +571,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		ModuleConfigs:        moduleConfigs,
 		AllowExternalPlugins: plugCfg.AllowExternal,
 		AllowedPluginDir:     plugCfg.PluginDir,
+		DiscoveryPolicy:      apiCfg.discoveryPolicy(),
 		QuerySocketServed:    strings.TrimSpace(*querySocket) != "",
 		RetentionPolicy:      retPolicy,
 		RetentionInterval:    retCfg.Interval,

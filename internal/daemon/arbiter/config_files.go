@@ -3,6 +3,7 @@
 package arbiter
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -412,185 +413,297 @@ func (d *Daemon) writeConfigFile(root *os.Root, cleaned string, data []byte) err
 }
 
 func (d *Daemon) saveConfigFileWithoutReconcile(ctx context.Context, absBase, cleaned string, req rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error) {
-	d.mutateMu.Lock()
-	defer d.mutateMu.Unlock()
-
-	if !d.Active() {
-		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: errNotActiveLeader.Error()}, errNotActiveLeader
-	}
-	if req.LeaderEpoch > 0 && req.LeaderEpoch < d.LeaderEpoch() {
-		err := fmt.Errorf("%w: stale leader epoch %d < %d", ErrConflict, req.LeaderEpoch, d.LeaderEpoch())
+	saved, reload, err := d.commitConfigFiles(ctx, absBase, rpc.SaveConfigFilesRequest{
+		Changes:          []rpc.ConfigFileChange{{Path: cleaned, Content: req.Content, ExpectedSHA256: req.ExpectedSHA256}},
+		Author:           req.Author,
+		LeaderEpoch:      req.LeaderEpoch,
+		DelegatedContact: req.DelegatedContact,
+	})
+	if err != nil {
 		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
 	}
-	if _, cerr := confineConfigPath(absBase, cleaned); cerr != nil {
-		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: cerr.Error()}, cerr
-	}
-
-	osRel := filepath.FromSlash(cleaned)
-	expectedSHA := strings.TrimSpace(req.ExpectedSHA256)
-
-	var (
-		existed         bool
-		previousContent string
-		prevSHA         string
-		virtualFiles    map[string]string
-	)
-
-	// Read current file state and snapshot the virtual config bundle under fileMu.RLock
-	// so concurrent GET /rpc/files readers are never blocked by compilation or DB RPCs.
-	d.fileMu.RLock()
-	readErr := func() error {
-		root, err := os.OpenRoot(absBase)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = root.Close() }()
-
-		if b, rErr := root.ReadFile(osRel); rErr == nil {
-			existed = true
-			previousContent = textenc.DecodeBytes(b)
-			prevSHA = sha256Hex(b)
-		} else if !errors.Is(rErr, os.ErrNotExist) {
-			return rErr
-		}
-
-		if expectedSHA != "" && expectedSHA != "*" {
-			if !existed || !strings.EqualFold(prevSHA, expectedSHA) {
-				return fmt.Errorf("%w: expected sha256 %s, current %s", ErrConflict, expectedSHA, prevSHA)
-			}
-		}
-
-		var collectErr error
-		virtualFiles, collectErr = collectVirtualConfigFiles(absBase, fileOverlay{
-			path:    cleaned,
-			content: req.Content,
-		})
-		return collectErr
-	}()
-	d.fileMu.RUnlock()
-
-	if readErr != nil {
-		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: readErr.Error()}, readErr
-	}
-
-	// Validate and compile in memory via config.ParseFiles OUTSIDE fileMu and d.mu.
-	compiled, val, compileErr := d.opts.load().virtual(absBase, virtualFiles)
-	if compileErr != nil || !val.Valid {
-		vErr := newValidationError(compileErr, val)
-		return rpc.SaveConfigFileResponse{
-			OK:      false,
-			Path:    cleaned,
-			Message: vErr.Message,
-		}, vErr
-	}
-	if contact := strings.TrimSpace(req.DelegatedContact); contact != "" {
-		d.mu.RLock()
-		before := d.cfg
-		d.mu.RUnlock()
-		if delErr := config.CheckDelegatedChange(before, compiled, req.Content, previousContent, contact); delErr != nil {
-			return rpc.SaveConfigFileResponse{
-				OK:      false,
-				Path:    cleaned,
-				Message: delErr.Error(),
-			}, fmt.Errorf("%w: %w", ErrForbidden, delErr)
-		}
-	}
-
-	newBytes := []byte(req.Content)
-	newSHA := sha256Hex(newBytes)
-
-	// Persist to canonical storage OUTSIDE fileMu so slow DB RPCs never block file readers.
-	wroteCanonical := false
-	if d.canonicalStore != nil {
-		author := strings.TrimSpace(req.Author)
-		if author == "" {
-			author = d.opts.Name
-		}
-		cf := store.CanonicalConfigFile{
-			Path:      cleaned,
-			Content:   req.Content,
-			SHA256:    newSHA,
-			UpdatedBy: author,
-			UpdatedAt: d.clk.Now().UTC(),
-		}
-		storeExpected := expectedSHA
-		if storeExpected == "*" {
-			storeExpected = ""
-		}
-		if _, putErr := d.putCanonical(ctx, cf, storeExpected); putErr != nil {
-			if errors.Is(putErr, store.ErrLeaseNotHeld) {
-				d.handleLostLeaseOnConfigWrite()
-				err := fmt.Errorf("%w: %w", ErrConflict, putErr)
-				return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
-			}
-			if errors.Is(putErr, store.ErrConflict) {
-				err := fmt.Errorf("%w: %w", ErrConflict, putErr)
-				return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
-			}
-			err := fmt.Errorf("%w: %w", ErrStoreUnavailable, putErr)
-			return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
-		}
-		wroteCanonical = true
-	}
-
-	rollbackCanonical := func() {
-		if !wroteCanonical || d.canonicalStore == nil {
-			return
-		}
-		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer rbCancel()
-		if existed {
-			if _, rbErr := d.putCanonical(rbCtx, store.CanonicalConfigFile{
-				Path:      cleaned,
-				Content:   previousContent,
-				SHA256:    prevSHA,
-				UpdatedBy: d.opts.Name,
-				UpdatedAt: d.clk.Now().UTC(),
-			}, ""); rbErr != nil {
-				d.logger.Error("failed to rollback canonical config file", "path", cleaned, "err", rbErr)
-			}
-		} else {
-			if rbErr := d.deleteCanonical(rbCtx, cleaned, ""); rbErr != nil && !errors.Is(rbErr, store.ErrNotFound) {
-				d.logger.Error("failed to delete rolled-back canonical config file", "path", cleaned, "err", rbErr)
-			}
-		}
-	}
-
-	// Atomically write to disk under brief fileMu.Lock().
-	d.fileMu.Lock()
-	writeErr := func() error {
-		root, err := os.OpenRoot(absBase)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = root.Close() }()
-		if err := d.writeConfigFile(root, cleaned, newBytes); err != nil {
-			return err
-		}
-		if wroteCanonical {
-			d.files.agree(cleaned, req.Content)
-			d.files.save()
-		}
-		return nil
-	}()
-	d.fileMu.Unlock()
-
-	if writeErr != nil {
-		rollbackCanonical()
-		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: writeErr.Error()}, writeErr
-	}
-
-	// Promote the already-compiled *CompiledConfig directly (no second compile).
-	reloadResp := d.applyCompiledConfig(compiled, val)
-
 	return rpc.SaveConfigFileResponse{
 		OK:              true,
 		Path:            cleaned,
-		SHA256:          newSHA,
-		PreviousContent: previousContent,
-		ConfigHash:      reloadResp.ConfigHash,
-		Message:         reloadResp.Message,
+		SHA256:          saved[0].SHA256,
+		PreviousContent: saved[0].PreviousContent,
+		ConfigHash:      reload.ConfigHash,
+		Message:         reload.Message,
 	}, nil
+}
+
+// SaveConfigFiles applies several changes of files together: the configuration that results from all
+// of them is validated once, and either all of them are written or none.
+func (d *Daemon) SaveConfigFiles(ctx context.Context, req rpc.SaveConfigFilesRequest) (rpc.SaveConfigFilesResponse, error) {
+	if d.opts.ReadOnlyConfig {
+		return rpc.SaveConfigFilesResponse{}, ErrReadOnly
+	}
+	if len(req.Changes) == 0 {
+		return rpc.SaveConfigFilesResponse{}, fmt.Errorf("%w: no file to change", errInvalidConfigPath)
+	}
+	absBase, err := filepath.Abs(d.opts.ConfigDir)
+	if err != nil {
+		return rpc.SaveConfigFilesResponse{}, err
+	}
+	changes := slices.Clone(req.Changes)
+	for i := range changes {
+		cleaned, err := confineConfigPath(absBase, changes[i].Path)
+		if err != nil {
+			return rpc.SaveConfigFilesResponse{}, err
+		}
+		if d.isExcludedCanonicalPath(cleaned) {
+			return rpc.SaveConfigFilesResponse{}, fmt.Errorf("%w: %s is excluded from canonical config management", errInvalidConfigPath, cleaned)
+		}
+		if changes[i].Delete && strings.EqualFold(cleaned, "shinken.cfg") {
+			return rpc.SaveConfigFilesResponse{}, fmt.Errorf("%w: cannot delete shinken.cfg", errInvalidConfigPath)
+		}
+		for _, other := range changes[:i] {
+			if (fileOverlay{path: cleaned}).matches(other.Path) {
+				return rpc.SaveConfigFilesResponse{}, fmt.Errorf("%w: %s is changed twice", errInvalidConfigPath, cleaned)
+			}
+		}
+		changes[i].Path = cleaned
+	}
+	req.Changes = changes
+
+	saved, reload, err := d.commitConfigFiles(ctx, absBase, req)
+	if err != nil {
+		return rpc.SaveConfigFilesResponse{}, err
+	}
+	recCtx, cancel := d.detachReconcileContext(ctx)
+	defer cancel()
+	d.Reconcile(recCtx)
+	return rpc.SaveConfigFilesResponse{Files: saved, ConfigHash: reload.ConfigHash, Message: reload.Message}, nil
+}
+
+// fileBefore is a file as it was before a change.
+type fileBefore struct {
+	existed bool
+	data    []byte
+	sha     string
+}
+
+// commitConfigFiles validates then writes changes whose paths are already confined.
+func (d *Daemon) commitConfigFiles(ctx context.Context, absBase string, req rpc.SaveConfigFilesRequest) ([]rpc.SavedConfigFile, rpc.ReloadResponse, error) {
+	d.mutateMu.Lock()
+	defer d.mutateMu.Unlock()
+
+	fail := func(err error) ([]rpc.SavedConfigFile, rpc.ReloadResponse, error) {
+		return nil, rpc.ReloadResponse{OK: false, Message: err.Error()}, err
+	}
+	if !d.Active() {
+		return fail(errNotActiveLeader)
+	}
+	if req.LeaderEpoch > 0 && req.LeaderEpoch < d.LeaderEpoch() {
+		return fail(fmt.Errorf("%w: stale leader epoch %d < %d", ErrConflict, req.LeaderEpoch, d.LeaderEpoch()))
+	}
+	for _, ch := range req.Changes {
+		if _, err := confineConfigPath(absBase, ch.Path); err != nil {
+			return fail(err)
+		}
+	}
+
+	// Concurrent readers are never blocked by the compilation or the database.
+	d.fileMu.RLock()
+	before, virtualFiles, err := readBeforeChanges(absBase, req.Changes)
+	d.fileMu.RUnlock()
+	if err != nil {
+		return fail(err)
+	}
+
+	compiled, val, compileErr := d.opts.load().virtual(absBase, virtualFiles)
+	if compileErr != nil || !val.Valid {
+		return fail(newValidationError(compileErr, val))
+	}
+	if contact := strings.TrimSpace(req.DelegatedContact); contact != "" {
+		d.mu.RLock()
+		current := d.cfg
+		d.mu.RUnlock()
+		for i, ch := range req.Changes {
+			content, previous := ch.Content, textenc.DecodeBytes(before[i].data)
+			if ch.Delete {
+				content, previous = "", ""
+			}
+			if err := config.CheckDelegatedChange(current, compiled, content, previous, contact); err != nil {
+				return fail(fmt.Errorf("%w: %w", ErrForbidden, err))
+			}
+		}
+	}
+
+	// The database comes first, outside fileMu: other Arbiters read the files from it.
+	for i, ch := range req.Changes {
+		if err := d.writeCanonicalChange(ctx, ch, req.Author); err != nil {
+			d.restoreCanonical(ctx, req.Changes[:i], before)
+			return fail(err)
+		}
+	}
+	d.fileMu.Lock()
+	err = d.writeChangesToDisk(absBase, req.Changes, before)
+	d.fileMu.Unlock()
+	if err != nil {
+		d.restoreCanonical(ctx, req.Changes, before)
+		return fail(err)
+	}
+
+	saved := make([]rpc.SavedConfigFile, len(req.Changes))
+	for i, ch := range req.Changes {
+		saved[i] = rpc.SavedConfigFile{Path: ch.Path, Deleted: ch.Delete, PreviousContent: textenc.DecodeBytes(before[i].data)}
+		if !ch.Delete {
+			saved[i].SHA256 = sha256Hex([]byte(ch.Content))
+		}
+	}
+	// What was compiled to validate is used as is.
+	return saved, d.applyCompiledConfig(compiled, val), nil
+}
+
+// readBeforeChanges returns the files to change as they are, and the whole configuration as it will be.
+func readBeforeChanges(absBase string, changes []rpc.ConfigFileChange) ([]fileBefore, map[string]string, error) {
+	root, err := os.OpenRoot(absBase)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	before := make([]fileBefore, len(changes))
+	overlays := make([]fileOverlay, len(changes))
+	deletes := false
+	for i, ch := range changes {
+		switch data, err := root.ReadFile(filepath.FromSlash(ch.Path)); {
+		case err == nil:
+			before[i] = fileBefore{existed: true, data: data, sha: sha256Hex(data)}
+		case !errors.Is(err, os.ErrNotExist):
+			return nil, nil, err
+		case ch.Delete:
+			return nil, nil, fmt.Errorf("%w: %s", errConfigFileNotFound, ch.Path)
+		}
+		switch expected := strings.TrimSpace(ch.ExpectedSHA256); {
+		case expected == "" || expected == "*":
+		case expected == rpc.NoFileSHA256:
+			if before[i].existed {
+				return nil, nil, fmt.Errorf("%w: %s was created in the meantime", ErrConflict, ch.Path)
+			}
+		case !before[i].existed || !strings.EqualFold(before[i].sha, expected):
+			return nil, nil, fmt.Errorf("%w: %s: expected sha256 %s, current %s", ErrConflict, ch.Path, expected, before[i].sha)
+		}
+		overlays[i] = fileOverlay{path: ch.Path, content: ch.Content, delete: ch.Delete}
+		deletes = deletes || ch.Delete
+	}
+	files, err := collectVirtualConfigFiles(absBase, overlays...)
+	if err != nil {
+		// To delete a file that cfg_file or resource_file names is a mistake in the request.
+		var valErr *ValidationError
+		if deletes && !errors.As(err, &valErr) && !errors.Is(err, errInvalidConfigPath) {
+			err = &ValidationError{Message: err.Error()}
+		}
+		return nil, nil, err
+	}
+	return before, files, nil
+}
+
+// writeCanonicalChange writes a change to the database that Arbiters share, if there is one.
+func (d *Daemon) writeCanonicalChange(ctx context.Context, ch rpc.ConfigFileChange, author string) error {
+	if d.canonicalStore == nil {
+		return nil
+	}
+	expected := strings.TrimSpace(ch.ExpectedSHA256)
+	if expected == "*" || expected == rpc.NoFileSHA256 {
+		expected = ""
+	}
+	var err error
+	if ch.Delete {
+		if err = d.deleteCanonical(ctx, ch.Path, expected); errors.Is(err, store.ErrNotFound) {
+			err = nil
+		}
+	} else {
+		_, err = d.putCanonical(ctx, store.CanonicalConfigFile{
+			Path:      ch.Path,
+			Content:   ch.Content,
+			SHA256:    sha256Hex([]byte(ch.Content)),
+			UpdatedBy: cmp.Or(strings.TrimSpace(author), d.opts.Name),
+			UpdatedAt: d.clk.Now().UTC(),
+		}, expected)
+	}
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, store.ErrLeaseNotHeld):
+		d.handleLostLeaseOnConfigWrite()
+		return fmt.Errorf("%w: %w", ErrConflict, err)
+	case errors.Is(err, store.ErrConflict):
+		return fmt.Errorf("%w: %w", ErrConflict, err)
+	default:
+		return fmt.Errorf("%w: %w", ErrStoreUnavailable, err)
+	}
+}
+
+// restoreCanonical puts files back in the database as they were before changes that failed.
+func (d *Daemon) restoreCanonical(ctx context.Context, changes []rpc.ConfigFileChange, before []fileBefore) {
+	if d.canonicalStore == nil || len(changes) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	for i, ch := range slices.Backward(changes) {
+		var err error
+		if before[i].existed {
+			_, err = d.putCanonical(ctx, store.CanonicalConfigFile{
+				Path:      ch.Path,
+				Content:   textenc.DecodeBytes(before[i].data),
+				SHA256:    before[i].sha,
+				UpdatedBy: d.opts.Name,
+				UpdatedAt: d.clk.Now().UTC(),
+			}, "")
+		} else if err = d.deleteCanonical(ctx, ch.Path, ""); errors.Is(err, store.ErrNotFound) {
+			err = nil
+		}
+		if err != nil {
+			d.logger.Error("cannot restore a configuration file in the database", "path", ch.Path, "err", err)
+		}
+	}
+}
+
+// writeChangesToDisk writes changes in the configuration directory. When one fails, it puts back those
+// already written.
+func (d *Daemon) writeChangesToDisk(absBase string, changes []rpc.ConfigFileChange, before []fileBefore) error {
+	root, err := os.OpenRoot(absBase)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	for i, ch := range changes {
+		if ch.Delete {
+			err = root.Remove(filepath.FromSlash(ch.Path))
+		} else {
+			err = d.writeConfigFile(root, ch.Path, []byte(ch.Content))
+		}
+		if err == nil {
+			continue
+		}
+		for j, done := range slices.Backward(changes[:i]) {
+			var undo error
+			if before[j].existed {
+				undo = writeFileAtomicInRoot(root, done.Path, before[j].data)
+			} else {
+				undo = root.Remove(filepath.FromSlash(done.Path))
+			}
+			if undo != nil {
+				d.logger.Error("cannot restore a configuration file", "path", done.Path, "err", undo)
+			}
+		}
+		return err
+	}
+	if d.canonicalStore != nil {
+		for _, ch := range changes {
+			if ch.Delete {
+				d.files.forget(ch.Path)
+			} else {
+				d.files.agree(ch.Path, ch.Content)
+			}
+		}
+		d.files.save()
+	}
+	return nil
 }
 
 // DeleteConfigFile validates removing a .cfg file in memory via config.ParseFiles
@@ -630,7 +743,12 @@ func (d *Daemon) DeleteConfigFileWithRequest(ctx context.Context, req rpc.Delete
 		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
 	}
 
-	reloadResp, err := d.deleteConfigFileWithoutReconcile(ctx, absBase, cleaned, strings.TrimSpace(req.ExpectedSHA256), req.LeaderEpoch, strings.TrimSpace(req.DelegatedContact))
+	_, reloadResp, err := d.commitConfigFiles(ctx, absBase, rpc.SaveConfigFilesRequest{
+		Changes:          []rpc.ConfigFileChange{{Path: cleaned, Delete: true, ExpectedSHA256: req.ExpectedSHA256}},
+		Author:           req.Author,
+		LeaderEpoch:      req.LeaderEpoch,
+		DelegatedContact: req.DelegatedContact,
+	})
 	if err != nil {
 		return reloadResp, err
 	}
@@ -639,149 +757,6 @@ func (d *Daemon) DeleteConfigFileWithRequest(ctx context.Context, req rpc.Delete
 	defer cancel()
 	d.Reconcile(recCtx)
 	return reloadResp, nil
-}
-
-func (d *Daemon) deleteConfigFileWithoutReconcile(ctx context.Context, absBase, cleaned, expectedSHA string, reqLeaderEpoch int64, delegatedContact string) (rpc.ReloadResponse, error) {
-	d.mutateMu.Lock()
-	defer d.mutateMu.Unlock()
-
-	if !d.Active() {
-		return rpc.ReloadResponse{OK: false, Message: errNotActiveLeader.Error()}, errNotActiveLeader
-	}
-	if reqLeaderEpoch > 0 && reqLeaderEpoch < d.LeaderEpoch() {
-		err := fmt.Errorf("%w: stale leader epoch %d < %d", ErrConflict, reqLeaderEpoch, d.LeaderEpoch())
-		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
-	}
-	if _, cerr := confineConfigPath(absBase, cleaned); cerr != nil {
-		return rpc.ReloadResponse{OK: false, Message: cerr.Error()}, cerr
-	}
-
-	osRel := filepath.FromSlash(cleaned)
-	var (
-		prevBytes    []byte
-		prevSHA      string
-		virtualFiles map[string]string
-	)
-
-	d.fileMu.RLock()
-	readErr := func() error {
-		root, err := os.OpenRoot(absBase)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = root.Close() }()
-
-		var rErr error
-		prevBytes, rErr = root.ReadFile(osRel)
-		if rErr != nil {
-			if errors.Is(rErr, os.ErrNotExist) {
-				return fmt.Errorf("%w: %s", errConfigFileNotFound, cleaned)
-			}
-			return rErr
-		}
-		prevSHA = sha256Hex(prevBytes)
-		if expectedSHA != "" && expectedSHA != "*" && !strings.EqualFold(prevSHA, expectedSHA) {
-			return fmt.Errorf("%w: expected sha256 %s, current %s", ErrConflict, expectedSHA, prevSHA)
-		}
-
-		var collectErr error
-		virtualFiles, collectErr = collectVirtualConfigFiles(absBase, fileOverlay{
-			path:   cleaned,
-			delete: true,
-		})
-		if collectErr != nil {
-			// Deleting a file explicitly required by cfg_file/resource_file is a validation failure.
-			var valErr *ValidationError
-			if errors.As(collectErr, &valErr) || errors.Is(collectErr, errInvalidConfigPath) {
-				return collectErr
-			}
-			return &ValidationError{Message: collectErr.Error()}
-		}
-		return nil
-	}()
-	d.fileMu.RUnlock()
-
-	if readErr != nil {
-		return rpc.ReloadResponse{OK: false, Message: readErr.Error()}, readErr
-	}
-
-	compiled, val, compileErr := d.opts.load().virtual(absBase, virtualFiles)
-	if compileErr != nil || !val.Valid {
-		vErr := newValidationError(compileErr, val)
-		return rpc.ReloadResponse{OK: false, Message: vErr.Message}, vErr
-	}
-	if delegatedContact != "" {
-		d.mu.RLock()
-		before := d.cfg
-		d.mu.RUnlock()
-		if delErr := config.CheckDelegatedChange(before, compiled, "", "", delegatedContact); delErr != nil {
-			return rpc.ReloadResponse{OK: false, Message: delErr.Error()}, fmt.Errorf("%w: %w", ErrForbidden, delErr)
-		}
-	}
-
-	deletedCanonical := false
-	if d.canonicalStore != nil {
-		storeExpected := expectedSHA
-		if storeExpected == "*" {
-			storeExpected = ""
-		}
-		if delErr := d.deleteCanonical(ctx, cleaned, storeExpected); delErr != nil && !errors.Is(delErr, store.ErrNotFound) {
-			if errors.Is(delErr, store.ErrLeaseNotHeld) {
-				d.handleLostLeaseOnConfigWrite()
-				conflictErr := fmt.Errorf("%w: %w", ErrConflict, delErr)
-				return rpc.ReloadResponse{OK: false, Message: conflictErr.Error()}, conflictErr
-			}
-			if errors.Is(delErr, store.ErrConflict) {
-				conflictErr := fmt.Errorf("%w: %w", ErrConflict, delErr)
-				return rpc.ReloadResponse{OK: false, Message: conflictErr.Error()}, conflictErr
-			}
-			storeErr := fmt.Errorf("%w: %w", ErrStoreUnavailable, delErr)
-			return rpc.ReloadResponse{OK: false, Message: storeErr.Error()}, storeErr
-		}
-		deletedCanonical = true
-	}
-
-	rollbackCanonical := func() {
-		if !deletedCanonical || d.canonicalStore == nil {
-			return
-		}
-		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer rbCancel()
-		if _, rbErr := d.putCanonical(rbCtx, store.CanonicalConfigFile{
-			Path:      cleaned,
-			Content:   textenc.DecodeBytes(prevBytes),
-			SHA256:    prevSHA,
-			UpdatedBy: d.opts.Name,
-			UpdatedAt: d.clk.Now().UTC(),
-		}, ""); rbErr != nil {
-			d.logger.Error("failed to restore canonical config file after delete failure", "path", cleaned, "err", rbErr)
-		}
-	}
-
-	d.fileMu.Lock()
-	rmErr := func() error {
-		root, err := os.OpenRoot(absBase)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = root.Close() }()
-		if err := root.Remove(osRel); err != nil {
-			return err
-		}
-		if deletedCanonical {
-			d.files.forget(cleaned)
-			d.files.save()
-		}
-		return nil
-	}()
-	d.fileMu.Unlock()
-
-	if rmErr != nil {
-		rollbackCanonical()
-		return rpc.ReloadResponse{OK: false, Message: rmErr.Error()}, rmErr
-	}
-
-	return d.applyCompiledConfig(compiled, val), nil
 }
 
 func isWithinBase(base, target string) bool {
@@ -965,6 +940,15 @@ func (o fileOverlay) matches(rel string) bool {
 	return o.path == rel
 }
 
+func findOverlay(overlays []fileOverlay, rel string) *fileOverlay {
+	for i := range overlays {
+		if overlays[i].matches(rel) {
+			return &overlays[i]
+		}
+	}
+	return nil
+}
+
 type virtualInclude struct {
 	kind   string // "cfg_file", "cfg_dir", "resource_file"
 	target string
@@ -1102,7 +1086,7 @@ func confineVirtualIncludeTarget(absBase, baseRelDir, kind, rawTarget string) (s
 
 // collectVirtualConfigFiles collects the exact set of config files (with overlay applied)
 // confined within absBase for in-memory parsing via config.ParseFiles — avoiding any /tmp copy.
-func collectVirtualConfigFiles(absBase string, overlay fileOverlay) (map[string]string, error) {
+func collectVirtualConfigFiles(absBase string, overlays ...fileOverlay) (map[string]string, error) {
 	absBase, err := filepath.Abs(absBase)
 	if err != nil {
 		return nil, err
@@ -1153,7 +1137,7 @@ func collectVirtualConfigFiles(absBase string, overlay fileOverlay) (map[string]
 	}
 
 	fileExistsVirtual := func(relPath string) (bool, error) {
-		if overlay.matches(relPath) {
+		if overlay := findOverlay(overlays, relPath); overlay != nil {
 			return !overlay.delete, nil
 		}
 		info, _, sErr := statDisk(relPath)
@@ -1181,7 +1165,7 @@ func collectVirtualConfigFiles(absBase string, overlay fileOverlay) (map[string]
 		visitedFiles[norm] = true
 
 		var content string
-		if overlay.matches(norm) {
+		if overlay := findOverlay(overlays, norm); overlay != nil {
 			if overlay.delete {
 				return fmt.Errorf("read %s: %w", norm, os.ErrNotExist)
 			}
@@ -1245,14 +1229,22 @@ func collectVirtualConfigFiles(absBase string, overlay fileOverlay) (map[string]
 		visitedDirs[normDir] = true
 
 		info, openRel, sErr := statDisk(normDir)
-		overlayInside := !overlay.delete && overlay.path != "" && isPathUnderDir(overlay.path, normDir)
-		if sErr != nil {
-			if errors.Is(sErr, os.ErrNotExist) && overlayInside {
-				// Directory will be created atomically when writing the new overlay file.
-				if strings.HasSuffix(strings.ToLower(overlay.path), ".cfg") {
-					return visitFile(overlay.path)
+		inside := slices.DeleteFunc(slices.Clone(overlays), func(o fileOverlay) bool {
+			return o.delete || o.path == "" || !isPathUnderDir(o.path, normDir)
+		})
+		visitInside := func() error {
+			for _, o := range inside {
+				if strings.HasSuffix(strings.ToLower(o.path), ".cfg") {
+					if err := visitFile(o.path); err != nil {
+						return err
+					}
 				}
-				return nil //nolint:nilerr // missing cfg_dir is created atomically when writing overlay file
+			}
+			return nil
+		}
+		if sErr != nil {
+			if errors.Is(sErr, os.ErrNotExist) && len(inside) > 0 {
+				return visitInside() // to write the files creates the directory
 			}
 			return sErr
 		}
@@ -1292,7 +1284,7 @@ func collectVirtualConfigFiles(absBase string, overlay fileOverlay) (map[string]
 			if !strings.EqualFold(filepath.Ext(e.Name()), ".cfg") {
 				continue
 			}
-			if overlay.delete && overlay.matches(childRel) {
+			if overlay := findOverlay(overlays, childRel); overlay != nil && overlay.delete {
 				continue
 			}
 			if err := visitFile(childRel); err != nil {
@@ -1300,12 +1292,7 @@ func collectVirtualConfigFiles(absBase string, overlay fileOverlay) (map[string]
 			}
 		}
 
-		if overlayInside && strings.HasSuffix(strings.ToLower(overlay.path), ".cfg") {
-			if err := visitFile(overlay.path); err != nil {
-				return err
-			}
-		}
-		return nil
+		return visitInside()
 	}
 
 	// Follow shinken.cfg (or nagios.cfg) if present, otherwise walk ConfigDir recursively.
