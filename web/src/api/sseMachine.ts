@@ -11,7 +11,13 @@ export type StreamStatus =
   | 'disconnected'
   | 'unauthorized';
 
-export type SseTimerKind = 'batch' | 'debounce' | 'max_wait' | 'resync' | 'reconnect';
+export type SseTimerKind =
+  | 'batch'
+  | 'debounce'
+  | 'max_wait'
+  | 'resync'
+  | 'reconnect'
+  | 'silence';
 
 export const MAX_RECENT_EVENTS = 40;
 export const MAX_PENDING_UPDATES = 500;
@@ -20,6 +26,11 @@ export const COALESCE_DEBOUNCE_MS = 500;
 export const COALESCE_MAX_WAIT_MS = 2000;
 export const RESYNC_JITTER_MIN_MS = 100;
 export const RESYNC_JITTER_MAX_MS = 500;
+/**
+ * The Broker sends a heartbeat every 15 seconds. After three missed ones the connection is dead,
+ * even if the browser reports no error: a proxy, or a network that dropped, can keep it open.
+ */
+export const SILENCE_TIMEOUT_MS = 45_000;
 export const BASE_BACKOFF_MS = 1000;
 export const MAX_BACKOFF_MS = 30_000;
 
@@ -106,6 +117,7 @@ export interface SseModel {
   readonly maxWaitTimerActive: boolean;
   readonly resyncTimerActive: boolean;
   readonly reconnectTimerActive: boolean;
+  readonly silenceTimerActive: boolean;
 }
 
 export type SseMsg =
@@ -117,6 +129,7 @@ export type SseMsg =
   | { readonly type: 'ticket_fallback_cookie'; readonly epoch: number }
   | { readonly type: 'ticket_failed'; readonly epoch: number }
   | { readonly type: 'source_connected'; readonly epoch: number }
+  | { readonly type: 'source_heartbeat'; readonly epoch: number }
   | {
       readonly type: 'source_update';
       readonly epoch: number;
@@ -133,6 +146,7 @@ export type SseMsg =
   | { readonly type: 'debounce_timer_fired' }
   | { readonly type: 'max_wait_timer_fired' }
   | { readonly type: 'resync_timer_fired' }
+  | { readonly type: 'silence_timer_fired' }
   | { readonly type: 'reconnect_timer_fired'; readonly eventSourceSupported?: boolean }
   | { readonly type: 'reconnect_requested' }
   | { readonly type: 'invalidation_keys_queued'; readonly keys: readonly (readonly string[])[] };
@@ -157,6 +171,12 @@ export type SseEffect =
   | { readonly type: 'handle_unauthorized' }
   | { readonly type: 'notify_status' }
   | { readonly type: 'notify_events' };
+
+const ARM_SILENCE_TIMER: SseEffect = {
+  type: 'schedule_timer',
+  timer: 'silence',
+  delayMs: SILENCE_TIMEOUT_MS,
+};
 
 export interface SseTransition {
   readonly model: SseModel;
@@ -332,6 +352,7 @@ export function createInitialSseModel(): SseModel {
     maxWaitTimerActive: false,
     resyncTimerActive: false,
     reconnectTimerActive: false,
+    silenceTimerActive: false,
   };
 }
 
@@ -385,6 +406,7 @@ function applyUnauthorized(model: SseModel): SseTransition {
       maxWaitTimerActive: false,
       resyncTimerActive: false,
       reconnectTimerActive: false,
+      silenceTimerActive: false,
     },
     effects,
   };
@@ -401,6 +423,9 @@ function applyScheduleReconnect(
   if (model.reconnectTimerActive) {
     effects.push({ type: 'cancel_timer', timer: 'reconnect' });
   }
+  if (model.silenceTimerActive) {
+    effects.push({ type: 'cancel_timer', timer: 'silence' });
+  }
   const { minMs, maxMs } = computeBackoffRange(model.attempt);
   effects.push({ type: 'schedule_jittered_timer', timer: 'reconnect', minMs, maxMs });
   if (model.status !== 'reconnecting') {
@@ -413,9 +438,22 @@ function applyScheduleReconnect(
       status: 'reconnecting',
       attempt: model.attempt + 1,
       reconnectTimerActive: true,
+      silenceTimerActive: false,
     },
     effects,
   };
+}
+
+function applySourceLost(model: SseModel): SseTransition {
+  if (!model.usingCookieFallback) {
+    return applyScheduleReconnect(model, [{ type: 'close_source' }]);
+  }
+  const effects: SseEffect[] = [{ type: 'close_source' }];
+  if (model.silenceTimerActive) {
+    effects.push({ type: 'cancel_timer', timer: 'silence' });
+  }
+  effects.push({ type: 'check_session', epoch: model.connectEpoch });
+  return { model: { ...model, silenceTimerActive: false }, effects };
 }
 
 function flushCoalescedInvalidations(
@@ -538,6 +576,7 @@ export function updateSseModel(model: SseModel, msg: SseMsg): SseTransition {
           maxWaitTimerActive: false,
           resyncTimerActive: false,
           reconnectTimerActive: false,
+          silenceTimerActive: false,
         },
         effects,
       };
@@ -566,10 +605,12 @@ export function updateSseModel(model: SseModel, msg: SseMsg): SseTransition {
         model: {
           ...model,
           usingCookieFallback: false,
+          silenceTimerActive: true,
         },
         effects: [
           { type: 'close_source' },
           { type: 'open_source', epoch: msg.epoch, url },
+          ARM_SILENCE_TIMER,
         ],
       };
     }
@@ -583,10 +624,12 @@ export function updateSseModel(model: SseModel, msg: SseMsg): SseTransition {
         model: {
           ...model,
           usingCookieFallback: true,
+          silenceTimerActive: true,
         },
         effects: [
           { type: 'close_source' },
           { type: 'open_source', epoch: msg.epoch, url },
+          ARM_SILENCE_TIMER,
         ],
       };
     }
@@ -605,16 +648,21 @@ export function updateSseModel(model: SseModel, msg: SseMsg): SseTransition {
       return applyScheduleReconnect(model);
     }
 
+    case 'source_heartbeat':
     case 'source_connected': {
       if (model.closed || msg.epoch !== model.connectEpoch) {
         return { model, effects: [] };
       }
-      const effects: SseEffect[] = model.status !== 'live' ? [{ type: 'notify_status' }] : [];
+      const effects: SseEffect[] = [ARM_SILENCE_TIMER];
+      if (model.status !== 'live') {
+        effects.push({ type: 'notify_status' });
+      }
       return {
         model: {
           ...model,
           attempt: 0,
           status: 'live',
+          silenceTimerActive: true,
         },
         effects,
       };
@@ -812,13 +860,14 @@ export function updateSseModel(model: SseModel, msg: SseMsg): SseTransition {
       if (model.closed || msg.epoch !== model.connectEpoch) {
         return { model, effects: [] };
       }
-      if (model.usingCookieFallback) {
-        return {
-          model,
-          effects: [{ type: 'close_source' }, { type: 'check_session', epoch: msg.epoch }],
-        };
+      return applySourceLost(model);
+    }
+
+    case 'silence_timer_fired': {
+      if (model.closed || !model.silenceTimerActive) {
+        return { model, effects: [] };
       }
-      return applyScheduleReconnect(model, [{ type: 'close_source' }]);
+      return applySourceLost({ ...model, silenceTimerActive: false });
     }
 
     case 'session_check_authenticated':

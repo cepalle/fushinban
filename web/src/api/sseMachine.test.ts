@@ -12,6 +12,7 @@ import {
   RESYNC_JITTER_MAX_MS,
   RESYNC_JITTER_MIN_MS,
   RESYNC_QUERY_KEYS,
+  SILENCE_TIMEOUT_MS,
   UPDATE_BATCH_MS,
   buildStreamUrlPath,
   classifySessionError,
@@ -344,6 +345,7 @@ describe('updateSseModel transitions', () => {
     expect(sOk.effects).toEqual([
       { type: 'close_source' },
       { type: 'open_source', epoch: 1, url: '/api/v1/stream?ticket=one-shot' },
+      { type: 'schedule_timer', timer: 'silence', delayMs: SILENCE_TIMEOUT_MS },
     ]);
 
     // Ticket 401 unauthorized
@@ -371,6 +373,7 @@ describe('updateSseModel transitions', () => {
     expect(sCookie.effects).toEqual([
       { type: 'close_source' },
       { type: 'open_source', epoch: 1, url: '/api/v1/stream' },
+      { type: 'schedule_timer', timer: 'silence', delayMs: SILENCE_TIMEOUT_MS },
     ]);
 
     // Ticket network/5xx failure schedules deterministic jittered reconnect range
@@ -779,6 +782,7 @@ describe('updateSseModel transitions', () => {
     expect(err1.model.reconnectTimerActive).toBe(true);
     expect(err1.effects).toEqual([
       { type: 'close_source' },
+      { type: 'cancel_timer', timer: 'silence' },
       { type: 'schedule_jittered_timer', timer: 'reconnect', minMs: 1000, maxMs: 1250 },
       { type: 'notify_status' },
     ]);
@@ -807,6 +811,7 @@ describe('updateSseModel transitions', () => {
     const cookieErr = updateSseModel(sFallback.model, { type: 'source_error', epoch: 1 });
     expect(cookieErr.effects).toEqual([
       { type: 'close_source' },
+      { type: 'cancel_timer', timer: 'silence' },
       { type: 'check_session', epoch: 1 },
     ]);
 

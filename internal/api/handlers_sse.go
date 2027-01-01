@@ -487,7 +487,9 @@ func (sess *sseStreamSession) handleHeartbeat(ctx context.Context) bool {
 			sess.consecutiveVerifyFailures = 0
 		}
 	}
-	return sess.writeFrame(": ping\n\n")
+	// A named event, because a page cannot see a comment: without it, a proxy that keeps the
+	// connection open after this Broker died leaves the page LIVE on old states.
+	return sess.writeFrame(": ping\nevent: heartbeat\ndata: {}\n\n")
 }
 
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
