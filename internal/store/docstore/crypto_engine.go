@@ -4,10 +4,12 @@ package docstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/cryptobox"
+	"github.com/cepalle/shinken-go/internal/store"
 )
 
 const metaEncrypted = "encrypted"
@@ -139,11 +141,51 @@ func (tx *encryptedTx) Put(ctx context.Context, t Table, docs []Doc) error {
 	return tx.base.Put(ctx, t, sealed)
 }
 
+// quietTime is how long a service must have been silent to be seen as stopped.
+const quietTime = time.Minute
+
+// checkUnused fails when a service uses the database.
+func (s *Store) checkUnused(ctx context.Context) error {
+	var now time.Time
+	if err := s.eng.Update(ctx, func(tx Tx) (err error) {
+		now, err = tx.Now(ctx)
+		return err
+	}); err != nil {
+		return err
+	}
+	leases, err := readAll[store.Lease](ctx, s.eng, leaseTable, Range{})
+	if err != nil {
+		return err
+	}
+	for _, l := range leases {
+		if l.ExpiresAt.After(now) {
+			return fmt.Errorf("%w: %s holds %s", errInUse, l.Holder, l.Key)
+		}
+	}
+	daemons, err := s.readDaemons(ctx)
+	if err != nil {
+		return err
+	}
+	for _, d := range daemons {
+		if d.LastHeartbeat.After(now.Add(-quietTime)) {
+			return fmt.Errorf("%w: %s was there less than a minute ago", errInUse, d.Name)
+		}
+	}
+	return nil
+}
+
+var errInUse = errors.New("stop all the services first: a service that writes at the same time could lose what it writes")
+
 // ReencryptAll re-writes every non-meta document across all docstore tables
 // using the active primary encryption key (used by `shinken db-encrypt`).
+// It refuses to run while a service uses the database: an alert marked as sent in the meantime
+// could be marked as unsent again.
 func (s *Store) ReencryptAll(ctx context.Context) (int64, error) {
 	if !s.EncryptionEnabled() {
 		return 0, fmt.Errorf("%s is not configured", cryptobox.EnvEncryptionKey)
+	}
+	if err := s.checkUnused(ctx); err != nil {
+		return 0, err
 	}
 	var count int64
 	for _, t := range Tables() {
@@ -152,24 +194,39 @@ func (s *Store) ReencryptAll(ctx context.Context) (int64, error) {
 		}
 		var after string
 		for {
-			docs, err := s.eng.Scan(ctx, t, Range{From: after, After: after != "", Limit: 200})
+			docs, err := s.eng.Scan(ctx, t, Range{From: after, After: after != "", Limit: reencryptBatch})
 			if err != nil {
 				return count, fmt.Errorf("scan %s: %w", t.Name, err)
 			}
-			if len(docs) == 0 {
+			for rest := docs; len(rest) > 0; {
+				part := firstWithin(rest, s.eng.MaxWrite())
+				if err := s.eng.Update(ctx, func(tx Tx) error { return tx.Put(ctx, t, part) }); err != nil {
+					return count, fmt.Errorf("reencrypt %s: %w", t.Name, err)
+				}
+				count += int64(len(part))
+				rest = rest[len(part):]
+			}
+			if len(docs) < reencryptBatch {
 				break
 			}
-			if err := s.eng.Update(ctx, func(tx Tx) error {
-				return tx.Put(ctx, t, docs)
-			}); err != nil {
-				return count, fmt.Errorf("reencrypt %s: %w", t.Name, err)
-			}
-			count += int64(len(docs))
 			after = docs[len(docs)-1].Key
-			if len(docs) < 200 {
-				break
-			}
 		}
 	}
 	return count, nil
+}
+
+const reencryptBatch = 200
+
+// firstWithin returns as many of the first documents as limit bytes hold, and one at least. 0 is no
+// limit.
+func firstWithin(docs []Doc, limit int) []Doc {
+	const overhead = 64 // what encryption adds to a body
+	size := 0
+	for i, d := range docs {
+		size += len(d.Key) + len(d.Group) + len(d.Body) + overhead
+		if limit > 0 && size > limit && i > 0 {
+			return docs[:i]
+		}
+	}
+	return docs
 }

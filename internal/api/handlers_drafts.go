@@ -11,6 +11,7 @@ import (
 	"strings"
 	"uuid"
 
+	"github.com/cepalle/shinken-go/internal/catalog"
 	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -168,6 +169,11 @@ func (s *Server) handleConfigProvenance(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	scope := scopeOf(r)
+	delegated := delegatedContact(r) != ""
+	if delegated && objType != "host" && (objType != "service" || hostName == "" || svcDesc == "") {
+		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "delegated users may only look at their own hosts and services")
+		return
+	}
 	if objType == "host" && !scope.AllowsHost(name) {
 		writeProblemReq(w, r, http.StatusForbidden, "forbidden", errOutOfScope.Error())
 		return
@@ -194,7 +200,25 @@ func (s *Server) handleConfigProvenance(w http.ResponseWriter, r *http.Request) 
 		writeProblemReq(w, r, http.StatusNotFound, "not_found", err.Error())
 		return
 	}
+	if delegated {
+		redactProvenance(prov, canDelegatedReadFile(prov.File, files[prov.File], scope))
+	}
 	writeJSON(w, http.StatusOK, prov)
+}
+
+// redactProvenance hides the secrets that come from files that a delegated user cannot read: those of
+// templates, and that of the object itself unless ownFile.
+func redactProvenance(prov *config.ObjectProvenance, ownFile bool) {
+	for i := range prov.Fields {
+		f := &prov.Fields[i]
+		switch {
+		case ownFile && f.SourceType == "local":
+		case strings.HasPrefix(f.Key, "_") && isSecretKey(f.Key):
+			f.Value = "[REDACTED]"
+		default:
+			f.Value = redactSecretString(f.Value)
+		}
+	}
 }
 
 func (s *Server) handleRenderConfigBlock(w http.ResponseWriter, r *http.Request) {
@@ -225,6 +249,10 @@ func (s *Server) handleRenderConfigBlock(w http.ResponseWriter, r *http.Request)
 	}
 	var prevContent, sha string
 	if entry, err := cf.GetConfigFile(r.Context(), req.Path); err == nil && entry != nil {
+		if delegatedContact(r) != "" && !canDelegatedReadFile(req.Path, entry.Content, scopeOf(r)) {
+			writeProblemReq(w, r, http.StatusForbidden, "delegation_forbidden_file", errDelegatedFile)
+			return
+		}
 		prevContent = entry.Content
 		sha = entry.SHA256
 	}
@@ -399,6 +427,9 @@ func (s *Server) handleUpdateConfigDraft(w http.ResponseWriter, r *http.Request)
 	}
 	if req.Changes != nil {
 		next.Changes = normalizeDraftChanges(*req.Changes)
+		if next.Status == "pending_review" {
+			next.Status = "draft" // what was submitted is no longer what would be applied
+		}
 	}
 	if req.ReviewNote != nil {
 		next.ReviewNote = strings.TrimSpace(*req.ReviewNote)
@@ -447,7 +478,7 @@ func (s *Server) handleDeleteConfigDraft(w http.ResponseWriter, r *http.Request)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) validateDraftBundle(ctx context.Context, cf ConfigFileBroker, d *store.ConfigDraft, delegated string) (config.ValidationResult, []map[string]string, error) {
+func (s *Server) validateDraftBundle(ctx context.Context, cf ConfigFileBroker, d *store.ConfigDraft, delegated string, scope *catalog.Scope) (config.ValidationResult, []map[string]string, error) {
 	baseFiles, _, err := s.loadAllConfigFileContents(ctx, cf)
 	if err != nil {
 		return config.ValidationResult{}, nil, err
@@ -464,6 +495,9 @@ func (s *Server) validateDraftBundle(ctx context.Context, cf ConfigFileBroker, d
 			continue
 		}
 		prev := baseFiles[p]
+		if delegated != "" && prev != "" && !canDelegatedReadFile(p, prev, scope) {
+			return delegationIssue(p + ": " + errDelegatedFile), []map[string]string{}, nil
+		}
 		if ch.Action == "delete" {
 			delete(nextFiles, p)
 			diffs = append(diffs, map[string]string{
@@ -497,23 +531,9 @@ func (s *Server) validateDraftBundle(ctx context.Context, cf ConfigFileBroker, d
 
 	// Enforce semantic delegation across the full before/after compiled configs if delegated.
 	if val.Valid && delegated != "" {
-		rawBefore, bErr := config.ParseFiles(baseFiles)
-		if bErr == nil {
-			if beforeCfg, _, cErr := config.Compile(rawBefore); cErr == nil && beforeCfg != nil {
-				var combinedRaw strings.Builder
-				for _, ch := range d.Changes {
-					if ch.Action != "delete" {
-						combinedRaw.WriteString(ch.Content)
-						combinedRaw.WriteByte('\n')
-					}
-				}
-				if dErr := config.CheckDelegatedChange(beforeCfg, afterCfg, combinedRaw.String(), delegated, nil); dErr != nil {
-					val.Valid = false
-					val.Errors = append(val.Errors, domain.ValidationIssue{
-						Severity: "error", Object: "delegation", Message: dErr.Error(),
-					})
-				}
-			}
+		if dErr := checkDelegatedDraft(baseFiles, afterCfg, d.Changes, delegated); dErr != nil {
+			val.Valid = false
+			val.Errors = append(val.Errors, delegationIssue(dErr.Error()).Errors...)
 		}
 	}
 
@@ -523,6 +543,42 @@ func (s *Server) validateDraftBundle(ctx context.Context, cf ConfigFileBroker, d
 		val.Counts = map[string]int{}
 	}
 	return val, diffs, nil
+}
+
+// errDelegatedFile tells why a delegated user may not see or replace a file.
+const errDelegatedFile = "delegated users can only use configuration files whose objects are all within their contact scope"
+
+func delegationIssue(message string) config.ValidationResult {
+	return config.ValidationResult{
+		Errors:   []domain.ValidationIssue{{Severity: "error", Object: "delegation", Message: message}},
+		Warnings: []domain.ValidationIssue{},
+		Counts:   map[string]int{},
+	}
+}
+
+// checkDelegatedDraft applies the rules of delegation to all the changes of a draft at once.
+func checkDelegatedDraft(baseFiles map[string]string, after *config.CompiledConfig, changes []store.ConfigDraftChange, contact string) error {
+	rawBefore, err := config.ParseFiles(baseFiles)
+	if err != nil {
+		return fmt.Errorf("the configuration in place cannot be read: %w", err)
+	}
+	before, _, err := config.Compile(rawBefore)
+	if err != nil {
+		return fmt.Errorf("the configuration in place cannot be read: %w", err)
+	}
+	if err := config.CheckDelegatedChange(before, after, "", "", contact); err != nil {
+		return err
+	}
+	for _, ch := range changes {
+		p := strings.TrimSpace(ch.Path)
+		if p == "" || ch.Action == "delete" {
+			continue
+		}
+		if err := config.CheckDelegatedChange(before, after, ch.Content, baseFiles[p], contact); err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+	}
+	return nil
 }
 
 func (s *Server) handleValidateConfigDraft(w http.ResponseWriter, r *http.Request) {
@@ -548,7 +604,7 @@ func (s *Server) handleValidateConfigDraft(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	delegated := delegatedContact(r)
-	val, diffs, err := s.validateDraftBundle(r.Context(), cf, d, delegated)
+	val, diffs, err := s.validateDraftBundle(r.Context(), cf, d, delegated, scopeOf(r))
 	if err != nil {
 		s.writeBadGatewayError(w, r, "validate draft failed", err)
 		return
@@ -640,7 +696,7 @@ func (s *Server) handleApplyConfigDraft(w http.ResponseWriter, r *http.Request) 
 	}
 
 	delegated := delegatedContact(r)
-	val, _, vErr := s.validateDraftBundle(r.Context(), cf, d, delegated)
+	val, _, vErr := s.validateDraftBundle(r.Context(), cf, d, delegated, scopeOf(r))
 	if vErr != nil {
 		s.writeBadGatewayError(w, r, "draft pre-apply validation failed", vErr)
 		return
@@ -790,6 +846,10 @@ func (s *Server) handleBulkConfigDraft(w http.ResponseWriter, r *http.Request) {
 		cur, ok := modified[path]
 		if !ok {
 			cur = files[path]
+			if delegatedContact(r) != "" && cur != "" && !canDelegatedReadFile(path, cur, scopeOf(r)) {
+				writeProblemReq(w, r, http.StatusForbidden, "delegation_forbidden_file", errDelegatedFile)
+				return
+			}
 		}
 		next, _, upErr := config.UpsertBlock(cur, key, req.SetDirectives, req.RemoveKeys)
 		if upErr != nil {

@@ -87,6 +87,16 @@ func TestLot1c_DocstoreEncryptionRotationAndStartupGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open rotated: %v", err)
 	}
+	// A service at work could lose what it writes: an alert that was sent would be sent again.
+	if _, held, err := stRot.AcquireOrRenewLease(ctx, "scheduler", "s1", time.Minute); err != nil || !held {
+		t.Fatalf("acquire lease: held=%v err=%v", held, err)
+	}
+	if _, err := stRot.ReencryptAll(ctx); err == nil || !strings.Contains(err.Error(), "stop all the services") {
+		t.Fatalf("expected a refusal while a service is there, got %v", err)
+	}
+	if err := stRot.ReleaseLease(ctx, "scheduler", "s1"); err != nil {
+		t.Fatal(err)
+	}
 	n, err := stRot.ReencryptAll(ctx)
 	if err != nil || n == 0 {
 		t.Fatalf("ReencryptAll: n=%d err=%v", n, err)

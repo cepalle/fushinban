@@ -15,6 +15,7 @@ Commandes, API et variables d'environnement. `shinken <command> --help` donne to
 | `shinken discover` | [Analyser un réseau](./extend.md#découverte) |
 | `shinken migrate` | Créer ou mettre à jour les tables de la base |
 | `shinken db-copy` | [Copier les données](./storage.md#sauvegarder) d'une base prise en charge vers une autre |
+| `shinken db-encrypt` | [Chiffrer la base](./security.md#chiffrer-la-base), ou changer de clé |
 | `shinken objects-cache` | Écrire un fichier `objects.cache` |
 | `shinken nagios`, `shinken nagiostats` | [Prendre la place](./compatibility.md#programmes-de-nagios) des programmes de Nagios |
 | `shinken status-dat` | Expliquer comment écrire un fichier `status.dat` |

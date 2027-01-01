@@ -369,3 +369,19 @@ func (b *Box) DecryptJSONWithAAD(raw json.RawMessage, aad string) (json.RawMessa
 	}
 	return json.RawMessage(plain), nil
 }
+
+// IsCurrent reports whether value is encrypted with the primary key, and bound to aad: encrypting it
+// again would change nothing.
+func (b *Box) IsCurrent(value, aad string) bool {
+	if !b.Enabled() || !strings.HasPrefix(value, prefixV2) {
+		return false
+	}
+	_, err := (&Box{primary: b.primary, readers: b.readers[:1]}).DecryptWithAAD(value, aad)
+	return err == nil
+}
+
+// IsCurrentJSON is IsCurrent for the payloads that EncryptJSONWithAAD returns.
+func (b *Box) IsCurrentJSON(raw json.RawMessage, aad string) bool {
+	var env encryptedJSONEnvelope
+	return json.Unmarshal(raw, &env) == nil && b.IsCurrent(env.Enc, aad)
+}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -329,6 +330,45 @@ func TestEnterpriseEndpoints(t *testing.T) {
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200 writing in-scope host, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	// The content of files of others must not come back from any endpoint of the editor.
+	const secret = "s3cr3t-of-db"
+	broker.savedFiles["shinken.cfg"] = "define host {\n host_name db-01\n contacts db-team\n _PASSWORD " + secret + "\n}\n" +
+		"define command {\n command_name c\n command_line x " + secret + "\n}\n" +
+		"define host {\n name tpl\n register 0\n _PASSWORD " + secret + "\n}\n"
+	broker.savedFiles["team-web.cfg"] = "define host {\n use tpl\n host_name web-01\n contacts web-lead\n}\n"
+	w = doReq(http.MethodPost, "/api/v1/config/drafts", delegatedTok, map[string]any{
+		"title": "peek", "changes": []map[string]any{{"path": "shinken.cfg", "action": "delete"}},
+	})
+	var peek store.ConfigDraft
+	if err := json.Unmarshal(w.Body.Bytes(), &peek); err != nil || peek.ID == "" {
+		t.Fatalf("create draft: %d %s", w.Code, w.Body.String())
+	}
+	for name, tc := range map[string]struct {
+		method, path string
+		body         any
+		want         int
+	}{
+		"render":     {http.MethodPost, "/api/v1/config/render-block", map[string]any{"path": "shinken.cfg", "object_type": "host", "name": "x", "directives": map[string]string{"host_name": "x"}}, http.StatusForbidden},
+		"bulk":       {http.MethodPost, "/api/v1/config/drafts/bulk", map[string]any{"object_type": "host", "targets": []map[string]any{{"name": "db-01"}}, "set_directives": map[string]string{"alias": "x"}}, http.StatusForbidden},
+		"validate":   {http.MethodPost, "/api/v1/config/drafts/" + peek.ID + "/validate", nil, http.StatusOK},
+		"apply":      {http.MethodPost, "/api/v1/config/drafts/" + peek.ID + "/apply", nil, http.StatusUnprocessableEntity},
+		"command":    {http.MethodGet, "/api/v1/config/provenance?type=command&name=c", nil, http.StatusForbidden},
+		"template":   {http.MethodGet, "/api/v1/config/provenance?type=service&name=tpl", nil, http.StatusForbidden},
+		"other host": {http.MethodGet, "/api/v1/config/provenance?type=host&name=db-01", nil, http.StatusForbidden},
+		"own host":   {http.MethodGet, "/api/v1/config/provenance?type=host&name=web-01", nil, http.StatusOK},
+	} {
+		w = doReq(tc.method, tc.path, delegatedTok, tc.body)
+		if w.Code != tc.want || strings.Contains(w.Body.String(), secret) {
+			t.Errorf("%s: got %d, want %d without the secret: %s", name, w.Code, tc.want, w.Body.String())
+		}
+	}
+	// A draft that changes after it was submitted has to be submitted again.
+	doReq(http.MethodPost, "/api/v1/config/drafts/"+peek.ID+"/submit", delegatedTok, nil)
+	w = doReq(http.MethodPut, "/api/v1/config/drafts/"+peek.ID, delegatedTok, map[string]any{"changes": []map[string]any{}})
+	if err := json.Unmarshal(w.Body.Bytes(), &peek); err != nil || peek.Status != "draft" {
+		t.Errorf("a submitted draft that changes must go back to draft, got %q (%d)", peek.Status, w.Code)
 	}
 
 	// Clean up saved view as admin.

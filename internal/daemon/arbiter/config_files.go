@@ -486,7 +486,7 @@ func (d *Daemon) saveConfigFileWithoutReconcile(ctx context.Context, absBase, cl
 		d.mu.RLock()
 		before := d.cfg
 		d.mu.RUnlock()
-		if delErr := config.CheckDelegatedChange(before, compiled, req.Content, contact, nil); delErr != nil {
+		if delErr := config.CheckDelegatedChange(before, compiled, req.Content, previousContent, contact); delErr != nil {
 			return rpc.SaveConfigFileResponse{
 				OK:      false,
 				Path:    cleaned,
@@ -713,7 +713,7 @@ func (d *Daemon) deleteConfigFileWithoutReconcile(ctx context.Context, absBase, 
 		d.mu.RLock()
 		before := d.cfg
 		d.mu.RUnlock()
-		if delErr := config.CheckDelegatedChange(before, compiled, "", delegatedContact, nil); delErr != nil {
+		if delErr := config.CheckDelegatedChange(before, compiled, "", "", delegatedContact); delErr != nil {
 			return rpc.ReloadResponse{OK: false, Message: delErr.Error()}, fmt.Errorf("%w: %w", ErrForbidden, delErr)
 		}
 	}

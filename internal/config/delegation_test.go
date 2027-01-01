@@ -91,7 +91,7 @@ define host {
 }
 `
 	afterHijack := compileBaseForDelegation(t, map[string]string{"team-db.cfg": hijack})
-	if err := CheckDelegatedChange(before, afterHijack, hijack, "web-lead", nil); !errors.Is(err, ErrDelegationViolation) {
+	if err := CheckDelegatedChange(before, afterHijack, hijack, "", "web-lead"); !errors.Is(err, ErrDelegationViolation) {
 		t.Fatalf("D2 hijack db-01 must fail, got %v", err)
 	}
 
@@ -104,7 +104,7 @@ define host {
     check_command check_ping
 }
 `
-	if err := CheckDelegatedRawContent(tplOverride, "web-lead", nil); !errors.Is(err, ErrDelegationViolation) {
+	if err := CheckDelegatedRawContent(tplOverride, "", "web-lead", nil); !errors.Is(err, ErrDelegationViolation) {
 		t.Fatalf("D2 template override must fail, got %v", err)
 	}
 
@@ -119,13 +119,13 @@ define host {
 }
 `
 	afterEH := compileBaseForDelegation(t, map[string]string{"team-web.cfg": withEH})
-	if err := CheckDelegatedChange(before, afterEH, withEH, "web-lead", nil); !errors.Is(err, ErrDelegationViolation) {
+	if err := CheckDelegatedChange(before, afterEH, withEH, "", "web-lead"); !errors.Is(err, ErrDelegationViolation) {
 		t.Fatalf("D2 event_handler must fail, got %v", err)
 	}
 
 	// 4. D2 bypass: wipe another team's file -> MUST BE REJECTED!
 	afterWipe := compileBaseForDelegation(t, map[string]string{"team-db.cfg": "# wiped\n"})
-	if err := CheckDelegatedChange(before, afterWipe, "# wiped\n", "web-lead", nil); !errors.Is(err, ErrDelegationViolation) {
+	if err := CheckDelegatedChange(before, afterWipe, "# wiped\n", "", "web-lead"); !errors.Is(err, ErrDelegationViolation) {
 		t.Fatalf("D2 wiping team-db.cfg must fail, got %v", err)
 	}
 
@@ -139,7 +139,7 @@ define host {
 }
 `
 	afterDrop := compileBaseForDelegation(t, map[string]string{"team-web.cfg": dropSelf})
-	if err := CheckDelegatedChange(before, afterDrop, dropSelf, "web-lead", nil); !errors.Is(err, ErrDelegationViolation) {
+	if err := CheckDelegatedChange(before, afterDrop, dropSelf, "", "web-lead"); !errors.Is(err, ErrDelegationViolation) {
 		t.Fatalf("D2 dropping own contact must fail, got %v", err)
 	}
 
@@ -159,7 +159,7 @@ define host {
 }
 `
 	afterValid := compileBaseForDelegation(t, map[string]string{"team-web.cfg": validEdit})
-	if err := CheckDelegatedChange(before, afterValid, validEdit, "web-lead", nil); err != nil {
+	if err := CheckDelegatedChange(before, afterValid, validEdit, "", "web-lead"); err != nil {
 		t.Fatalf("valid delegated edit should succeed, got %v", err)
 	}
 
@@ -182,5 +182,64 @@ define host {
 		if got := CanDelegatedReadFile(tc.path, tc.content, "web-lead", allowsHost, allowsSvc, nil); got != tc.want {
 			t.Errorf("D3 CanDelegatedReadFile(%s): got %v, want %v", name, got, tc.want)
 		}
+	}
+}
+
+// Each of these contents once let a delegated user reach past their own hosts.
+func TestDelegatedContentLimits(t *testing.T) {
+	before := compileBaseForDelegation(t, nil)
+	host := func(extra string) string {
+		return "define host {\n use generic-host\n host_name web-01\n address 10.0.1.1\n contacts web-lead\n" + extra + "}\n"
+	}
+	for name, tc := range map[string]struct {
+		extra, previous string
+		ok              bool
+	}{
+		"check in use":                 {" check_command check_ping!1\n", "", true},
+		"command that checks nothing":  {" check_command restart_all\n", "", false},
+		"password macro in argument":   {" check_command check_ping!$USER5$\n", "", false},
+		"password macro in variable":   {" _NOTE $user5$\n", "", false},
+		"variable of another host":     {" check_command check_ping!$_HOSTPASSWORD:db-01$\n", "", false},
+		"macro of the host itself":     {" check_command check_ping!$HOSTADDRESS$\n", "", true},
+		"template under a host":        {" name generic-host\n", "", false},
+		"command in service_overrides": {" service_overrides HTTP, event_handler, restart_all\n", "", false},
+		"snapshot command":             {" snapshot_command restart_all\n", "", false},
+		"maintenance command":          {" maintenance_check_command restart_all\n", "", false},
+		"poller tag":                   {" poller_tag dmz\n", "", false},
+		"tag set by an administrator":  {" poller_tag dmz\n", " poller_tag dmz\n", true},
+		"tag changed":                  {" poller_tag lan\n", " poller_tag dmz\n", false},
+		"tag removed":                  {"", " poller_tag dmz\n", false},
+	} {
+		err := CheckDelegatedRawContent(host(tc.extra), host(tc.previous), "web-lead", delegatedCommands(before))
+		if (err == nil) != tc.ok || (err != nil && !errors.Is(err, ErrDelegationViolation)) {
+			t.Errorf("%s: got %v, want allowed=%v", name, err, tc.ok)
+		}
+	}
+}
+
+func TestDelegatedChangeKeepsRelationsOfOthers(t *testing.T) {
+	const both = `
+define hostdependency {
+    host_name db-01
+    dependent_host_name web-01
+    notification_failure_criteria d
+}
+define hostescalation {
+    host_name db-01
+    first_notification 2
+    last_notification 0
+    notification_interval 10
+    contacts db-lead
+}
+`
+	webHost := "define host {\n use generic-host\n host_name web-01\n address 10.0.1.1\n contacts web-lead\n}\n"
+	with := compileBaseForDelegation(t, map[string]string{"team-web.cfg": webHost + both})
+	without := compileBaseForDelegation(t, nil)
+	if err := CheckDelegatedChange(with, without, "", "", "web-lead"); !errors.Is(err, ErrDelegationViolation) {
+		t.Fatalf("removing the escalation of another team must fail, got %v", err)
+	}
+	own := webHost + "define hostescalation {\n host_name web-01\n first_notification 2\n last_notification 0\n notification_interval 10\n contacts web-lead\n}\n"
+	if err := CheckDelegatedChange(compileBaseForDelegation(t, map[string]string{"team-web.cfg": own}), without, "", "", "web-lead"); err != nil {
+		t.Fatalf("relations of one's own hosts may change with them, got %v", err)
 	}
 }

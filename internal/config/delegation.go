@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -79,10 +80,39 @@ func scopeForContact(cfg *CompiledConfig, contact string) *contactScope {
 	return sc
 }
 
+// adminOnlyDirectives are the directives of hosts and services that only administrators may set.
+// They choose a command other than the check, where commands run, or reach past the object itself:
+// name makes a template that others may inherit from, and service_overrides sets any directive.
+var adminOnlyDirectives = words(`name service_overrides event_handler triggers
+	poller_tag reactionner_tag maintenance_check_command snapshot_command
+	check_modulations checkmodulations result_modulations resultmodulations
+	macro_modulations macromodulations business_impact_modulations criticity_modulations`)
+
+var (
+	// userMacroRe finds $USERn$, which hold passwords: a check could print them.
+	userMacroRe = regexp.MustCompile(`(?i)\$USER`)
+	// onDemandMacroRe finds macros like $_HOSTPASSWORD:other-host$, which read other objects.
+	onDemandMacroRe = regexp.MustCompile(`\$[A-Za-z0-9_]+:[^$]*\$`)
+)
+
+// rawBlockID tells which object a definition is about, to find it in another version of the file.
+func rawBlockID(b *RawBlock) string {
+	id := strings.ToLower(strings.TrimSpace(b.Type))
+	for _, key := range []string{"name", "host_name", "service_description"} {
+		id += "\x00" + strings.TrimSpace(b.Directives[key].Value)
+	}
+	return id
+}
+
 // CheckDelegatedRawContent verifies that raw .cfg text written by a delegated user
-// contains ONLY concrete host/service definitions (no register 0 templates, no
-// commands/contacts/realms/groups/global settings/user macros, and no event_handler).
-func CheckDelegatedRawContent(content, contactName string, allowedCommands map[string]bool) error {
+// contains ONLY concrete host/service definitions: no templates, commands, contacts,
+// realms, groups, global settings or user macros, and no directive kept for administrators.
+// Directives that an administrator had set are accepted as long as they stay as they are in
+// previous, the content that the file has so far.
+//
+// allowedCommands are the commands that the user may choose as check_command. nil skips that
+// check, for callers that do not know the compiled configuration.
+func CheckDelegatedRawContent(content, previous, contactName string, allowedCommands map[string]bool) error {
 	contactName = strings.TrimSpace(contactName)
 	if contactName == "" {
 		return fmt.Errorf("%w: delegated user must be linked to a contact", ErrDelegationViolation)
@@ -97,6 +127,12 @@ func CheckDelegatedRawContent(content, contactName string, allowedCommands map[s
 	if len(rc.GlobalSettings) > 0 || len(rc.UserMacros) > 0 {
 		return fmt.Errorf("%w: global settings and $USERn$ macros may only be edited by administrators", ErrDelegationViolation)
 	}
+	known := make(map[string]*RawBlock)
+	if prev, prevErr := ParseText("delegated.cfg", previous); prevErr == nil && prev != nil {
+		for _, blk := range prev.Blocks {
+			known[rawBlockID(blk)] = blk
+		}
+	}
 	for _, blk := range rc.Blocks {
 		objType := strings.ToLower(strings.TrimSpace(blk.Type))
 		if objType != "host" && objType != "service" {
@@ -105,19 +141,66 @@ func CheckDelegatedRawContent(content, contactName string, allowedCommands map[s
 		if reg, ok := blk.Directives["register"]; ok && strings.TrimSpace(reg.Value) == "0" {
 			return fmt.Errorf("%w: templates (register 0) may only be edited by administrators", ErrDelegationViolation)
 		}
-		if eh, ok := blk.Directives["event_handler"]; ok && strings.TrimSpace(eh.Value) != "" {
-			return fmt.Errorf("%w: event_handler directives are forbidden for delegated users", ErrDelegationViolation)
-		}
-		if len(allowedCommands) > 0 {
-			if cc, ok := blk.Directives["check_command"]; ok && strings.TrimSpace(cc.Value) != "" {
-				cmdName := commandNameOf(cc.Value)
-				if !allowedCommands[cmdName] {
-					return fmt.Errorf("%w: check_command %q is not in the delegated allowlist", ErrDelegationViolation, cmdName)
+		old := known[rawBlockID(blk)]
+		if old != nil {
+			for key, was := range old.Directives {
+				name := strings.ToLower(strings.TrimPrefix(key, "+"))
+				if adminOnlyDirectives[name] && strings.TrimSpace(was.Value) != "" && strings.TrimSpace(blk.Directives[key].Value) == "" {
+					return fmt.Errorf("%w: %s may only be removed by administrators", ErrDelegationViolation, name)
 				}
+			}
+		}
+		for key, d := range blk.Directives {
+			value := strings.TrimSpace(d.Value)
+			if value == "" {
+				continue
+			}
+			if old != nil {
+				if was, ok := old.Directives[key]; ok && strings.TrimSpace(was.Value) == value {
+					continue
+				}
+			}
+			name := strings.ToLower(strings.TrimPrefix(key, "+"))
+			switch {
+			case adminOnlyDirectives[name]:
+				return fmt.Errorf("%w: %s may only be set by administrators", ErrDelegationViolation, name)
+			case userMacroRe.MatchString(value):
+				return fmt.Errorf("%w: %s must not use $USERn$ macros", ErrDelegationViolation, name)
+			case onDemandMacroRe.MatchString(value):
+				return fmt.Errorf("%w: %s must not read the macros of other objects", ErrDelegationViolation, name)
+			case name == "check_command" && allowedCommands != nil && !allowedCommands[commandNameOf(value)]:
+				return fmt.Errorf("%w: check_command %q is not used by any check yet: ask an administrator to use it first", ErrDelegationViolation, commandNameOf(value))
 			}
 		}
 	}
 	return nil
+}
+
+// delegatedCommands are the commands that a delegated user may choose: those that already check
+// something. It leaves out what administrators wrote to notify, to repair, or for later.
+func delegatedCommands(cfg *CompiledConfig) map[string]bool {
+	out := make(map[string]bool)
+	for _, h := range cfg.Hosts {
+		out[commandNameOf(h.CheckCommand)] = true
+	}
+	for _, s := range cfg.Services {
+		out[commandNameOf(s.CheckCommand)] = true
+	}
+	return out
+}
+
+// sameExcept reports whether two lists are equal once the items that skip accepts are left out.
+func sameExcept[T any](a, b []T, skip func(T) bool) bool {
+	keep := func(list []T) []T {
+		out := make([]T, 0, len(list))
+		for _, item := range list {
+			if !skip(item) {
+				out = append(out, item)
+			}
+		}
+		return out
+	}
+	return reflect.DeepEqual(keep(a), keep(b))
 }
 
 // CheckDelegatedChange compares the compiled configuration BEFORE and AFTER a
@@ -130,18 +213,22 @@ func CheckDelegatedRawContent(content, contactName string, allowedCommands map[s
 //   - Every modified host/service belongs to contactName in BOTH before and after
 //     (preventing hijacking another team's host or removing one's own contact),
 //     and does not add or modify event_handler.
-func CheckDelegatedChange(before, after *CompiledConfig, rawContent, contactName string, allowedCommands map[string]bool) error {
+//   - No host moves to a realm where contactName has none.
+//
+// rawContent is the new content of the file, or "" when it is deleted, and previous the one it
+// replaces: see CheckDelegatedRawContent.
+func CheckDelegatedChange(before, after *CompiledConfig, rawContent, previous, contactName string) error {
 	contactName = strings.TrimSpace(contactName)
 	if contactName == "" {
 		return fmt.Errorf("%w: delegated user must be linked to a contact", ErrDelegationViolation)
 	}
-	if rawContent != "" {
-		if err := CheckDelegatedRawContent(rawContent, contactName, allowedCommands); err != nil {
-			return err
-		}
-	}
 	if before == nil || after == nil {
 		return fmt.Errorf("%w: compiled configuration unavailable for semantic delegation check", ErrDelegationViolation)
+	}
+	if rawContent != "" {
+		if err := CheckDelegatedRawContent(rawContent, previous, contactName, delegatedCommands(before)); err != nil {
+			return err
+		}
 	}
 
 	// Non-host/service tables must remain byte-for-byte semantically identical.
@@ -160,12 +247,44 @@ func CheckDelegatedChange(before, after *CompiledConfig, rawContent, contactName
 		!reflect.DeepEqual(before.BIMods, after.BIMods) ||
 		!reflect.DeepEqual(before.MacroMods, after.MacroMods) ||
 		!reflect.DeepEqual(before.UserMacros, after.UserMacros) ||
+		!reflect.DeepEqual(before.NotificationWays, after.NotificationWays) ||
+		!reflect.DeepEqual(before.SNMPTraps, after.SNMPTraps) ||
+		!reflect.DeepEqual(before.CollectorSources, after.CollectorSources) ||
+		before.DefaultRealm != after.DefaultRealm ||
+		before.IntervalLength != after.IntervalLength ||
 		!reflect.DeepEqual(before.GlobalSettings, after.GlobalSettings) {
 		return fmt.Errorf("%w: global configuration objects may only be changed by administrators", ErrDelegationViolation)
 	}
 
 	beforeScope := scopeForContact(before, contactName)
 	afterScope := scopeForContact(after, contactName)
+
+	// Dependencies and escalations may follow the objects of the contact, but not change for others.
+	ownHost := func(name string) bool { return beforeScope.hosts[name] || afterScope.hosts[name] }
+	ownService := func(host, desc string) bool {
+		key := domain.ServiceKey{HostName: host, Description: desc}
+		return beforeScope.services[key] || afterScope.services[key]
+	}
+	if !sameExcept(before.HostDeps, after.HostDeps, func(d domain.HostDependency) bool { return ownHost(d.DependentHostName) }) ||
+		!sameExcept(before.ServiceDeps, after.ServiceDeps, func(d domain.ServiceDependency) bool {
+			return ownService(d.DependentHostName, d.DependentServiceDescription)
+		}) ||
+		!sameExcept(before.HostEscs, after.HostEscs, func(e domain.HostEscalation) bool { return ownHost(e.HostName) }) ||
+		!sameExcept(before.ServiceEscs, after.ServiceEscs, func(e domain.ServiceEscalation) bool {
+			return ownService(e.HostName, e.ServiceDescription)
+		}) {
+		return fmt.Errorf("%w: dependencies and escalations of other teams may only be changed by administrators", ErrDelegationViolation)
+	}
+
+	realms := map[string]bool{before.DefaultRealm: true}
+	for name := range beforeScope.hosts {
+		realms[before.Hosts[name].Realm] = true
+	}
+	for name, h := range after.Hosts {
+		if old, existed := before.Hosts[name]; (!existed || old.Realm != h.Realm) && afterScope.hosts[name] && !realms[h.Realm] {
+			return fmt.Errorf("%w: cannot put host %q in realm %q, where you have no host yet", ErrDelegationViolation, name, h.Realm)
+		}
+	}
 
 	// Check every host in before ∪ after.
 	for name, oldH := range before.Hosts {
@@ -186,9 +305,6 @@ func CheckDelegatedChange(before, after *CompiledConfig, rawContent, contactName
 			if newH.EventHandler != oldH.EventHandler {
 				return fmt.Errorf("%w: cannot set or change event_handler on host %q", ErrDelegationViolation, name)
 			}
-			if len(allowedCommands) > 0 && newH.CheckCommand != "" && !allowedCommands[commandNameOf(newH.CheckCommand)] {
-				return fmt.Errorf("%w: check_command %q on host %q is not allowed", ErrDelegationViolation, commandNameOf(newH.CheckCommand), name)
-			}
 		}
 	}
 	for name, newH := range after.Hosts {
@@ -200,9 +316,6 @@ func CheckDelegatedChange(before, after *CompiledConfig, rawContent, contactName
 		}
 		if newH.EventHandler != "" {
 			return fmt.Errorf("%w: event_handler is forbidden on new host %q", ErrDelegationViolation, name)
-		}
-		if len(allowedCommands) > 0 && newH.CheckCommand != "" && !allowedCommands[commandNameOf(newH.CheckCommand)] {
-			return fmt.Errorf("%w: check_command %q on host %q is not allowed", ErrDelegationViolation, commandNameOf(newH.CheckCommand), name)
 		}
 	}
 
@@ -225,9 +338,6 @@ func CheckDelegatedChange(before, after *CompiledConfig, rawContent, contactName
 			if newS.EventHandler != oldS.EventHandler {
 				return fmt.Errorf("%w: cannot set or change event_handler on service %q", ErrDelegationViolation, key.String())
 			}
-			if len(allowedCommands) > 0 && newS.CheckCommand != "" && !allowedCommands[commandNameOf(newS.CheckCommand)] {
-				return fmt.Errorf("%w: check_command %q on service %q is not allowed", ErrDelegationViolation, commandNameOf(newS.CheckCommand), key.String())
-			}
 		}
 	}
 	for key, newS := range after.Services {
@@ -239,9 +349,6 @@ func CheckDelegatedChange(before, after *CompiledConfig, rawContent, contactName
 		}
 		if newS.EventHandler != "" {
 			return fmt.Errorf("%w: event_handler is forbidden on new service %q", ErrDelegationViolation, key.String())
-		}
-		if len(allowedCommands) > 0 && newS.CheckCommand != "" && !allowedCommands[commandNameOf(newS.CheckCommand)] {
-			return fmt.Errorf("%w: check_command %q on service %q is not allowed", ErrDelegationViolation, commandNameOf(newS.CheckCommand), key.String())
 		}
 	}
 

@@ -80,7 +80,7 @@ func (s *Server) checkDelegatedWrite(w http.ResponseWriter, r *http.Request, rel
 		writeProblemReq(w, r, http.StatusForbidden, "delegation_scope_violation", "cannot overwrite a file containing objects outside your contact scope")
 		return false
 	}
-	if err := config.CheckDelegatedRawContent(newContent, contact, nil); err != nil {
+	if err := config.CheckDelegatedRawContent(newContent, existingContent, contact, nil); err != nil {
 		writeProblemReq(w, r, http.StatusForbidden, "delegation_scope_violation", err.Error())
 		return false
 	}

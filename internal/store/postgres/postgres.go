@@ -55,7 +55,7 @@ type OpenOptions struct {
 	// EncryptionBox optionally supplies an AES-256-GCM box for encrypting sensitive columns at rest.
 	// When nil, cryptobox.FromEnv() is consulted (SHINKEN_DB_ENCRYPTION_KEY).
 	EncryptionBox *cryptobox.Box
-	// EncryptOutputs optionally encrypts check output messages in state_history and notifications.
+	// EncryptOutputs optionally encrypts check output messages in state_history.
 	// Defaults to false (SHINKEN_DB_ENCRYPT_OUTPUTS) so substring search remains fast.
 	EncryptOutputs bool
 }
