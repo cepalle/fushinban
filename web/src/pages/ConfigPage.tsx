@@ -74,13 +74,13 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
+        <div className="min-w-0">
           <h1 className="text-2xl font-bold tracking-tight">Config &amp; Validator</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
             Active compiled snapshot, live hot reload, and Nagios/Shinken .cfg validation sandbox.
           </p>
           {cfg?.hash && (
-            <div className="mt-1 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+            <div className="mt-1 font-mono text-[11px] text-slate-600 dark:text-slate-400 [overflow-wrap:anywhere]">
               <span className="break-all">hash={cfg.hash}</span> · source={cfg.source || '—'}
               {cfg.loaded_at ? ` · loaded ${formatNagiosDate(cfg.loaded_at, dateFormat)}` : ''}
             </div>

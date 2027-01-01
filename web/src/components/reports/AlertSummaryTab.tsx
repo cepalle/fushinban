@@ -33,7 +33,7 @@ export const AlertSummaryTab: React.FC<Props> = ({
       onRetry={onRetry}
     >
       <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-        <table className="w-full text-left text-xs">
+        <table className="card-table w-full text-left text-xs">
           <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
             <tr>
               <th className="px-4 py-2.5">Target</th>
@@ -57,18 +57,18 @@ export const AlertSummaryTab: React.FC<Props> = ({
                   key={`${item.object_type}:${item.host_name}/${item.service_desc ?? ''}`}
                   className="border-b border-slate-200 dark:border-slate-800/70"
                 >
-                  <td className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
+                  <td data-card="title" className="px-4 py-2.5 font-semibold text-sky-700 dark:text-sky-400">
                     {item.host_name}
                     {item.service_desc ? ` / ${item.service_desc}` : ''}
                   </td>
-                  <td className="px-4 py-2.5 font-bold">{item.total_alerts}</td>
-                  <td className="px-4 py-2.5 text-rose-800 dark:text-rose-400">
+                  <td data-label="Total" className="px-4 py-2.5 font-bold">{item.total_alerts}</td>
+                  <td data-label="HARD" className="px-4 py-2.5 text-rose-800 dark:text-rose-400">
                     {item.hard_alerts}
                   </td>
-                  <td className="px-4 py-2.5 text-amber-800 dark:text-amber-400">
+                  <td data-label="SOFT" className="px-4 py-2.5 text-amber-800 dark:text-amber-400">
                     {item.soft_alerts}
                   </td>
-                  <td className="px-4 py-2.5">
+                  <td data-label="Severity Breakdown" className="px-4 py-2.5">
                     <div className="flex flex-wrap gap-1">
                       {Object.entries(item.counts).map(([st, n]) => (
                         <span
@@ -80,7 +80,7 @@ export const AlertSummaryTab: React.FC<Props> = ({
                       ))}
                     </div>
                   </td>
-                  <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
+                  <td data-label="Last Alert" className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
                     {item.last_alert_at ? formatNagiosDate(item.last_alert_at, dateFormat) : '—'}
                   </td>
                 </tr>

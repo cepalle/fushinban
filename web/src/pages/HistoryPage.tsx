@@ -253,7 +253,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             switch (effectiveTab) {
               case 'state':
                 return (
-                  <table className="w-full min-w-[860px] table-fixed text-left text-xs">
+                  <table className="card-table w-full min-w-[860px] table-fixed text-left text-xs">
                     <colgroup>
                       <col className="w-[18%]" />
                       <col className="w-[24%]" />
@@ -284,20 +284,20 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                             data-index={vItem.index}
                             className="border-b border-slate-200 dark:border-slate-800/70"
                           >
-                            <td className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
+                            <td data-label="Time" className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
                               <Timestamp value={e.occurred_at} stacked />
                             </td>
-                            <td className="px-4 py-2 font-semibold text-sky-700 dark:text-sky-400 truncate">
+                            <td data-card="title" className="px-4 py-2 font-semibold text-sky-700 dark:text-sky-400 truncate">
                               {e.host_name}
                               {e.service_desc ? ` / ${e.service_desc}` : ''}
                             </td>
-                            <td className="px-4 py-2">
+                            <td data-label="State" className="px-4 py-2">
                               <div className="flex gap-1.5">
                                 <StateBadge state={e.state} />
                                 <StateTypePill stateType={e.state_type} />
                               </div>
                             </td>
-                            <td className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
+                            <td data-label="Output" className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
                           </tr>
                         );
                       })}
@@ -311,7 +311,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 );
               case 'notification':
                 return (
-                  <table className="w-full min-w-[860px] table-fixed text-left text-xs">
+                  <table className="card-table w-full min-w-[860px] table-fixed text-left text-xs">
                     <colgroup>
                       <col className="w-[18%]" />
                       <col className="w-[14%]" />
@@ -344,16 +344,16 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                             data-index={vItem.index}
                             className="border-b border-slate-200 dark:border-slate-800/70"
                           >
-                            <td className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
+                            <td data-label="Time" className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
                               <Timestamp value={e.occurred_at} stacked />
                             </td>
-                            <td className="px-4 py-2 font-semibold truncate">{e.notification_type}</td>
-                            <td className="px-4 py-2 text-sky-700 dark:text-sky-400 truncate">
+                            <td data-label="Type" className="px-4 py-2 font-semibold truncate">{e.notification_type}</td>
+                            <td data-card="title" className="px-4 py-2 text-sky-700 dark:text-sky-400 truncate">
                               {e.host_name}
                               {e.service_desc ? ` / ${e.service_desc}` : ''}
                             </td>
-                            <td className="px-4 py-2 truncate">{e.contact_name}</td>
-                            <td className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
+                            <td data-label="Contact" className="px-4 py-2 truncate">{e.contact_name}</td>
+                            <td data-label="Result" className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
                           </tr>
                         );
                       })}
@@ -367,7 +367,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 );
               case 'audit':
                 return (
-                  <table className="w-full min-w-[860px] table-fixed text-left text-xs">
+                  <table className="card-table w-full min-w-[860px] table-fixed text-left text-xs">
                     <colgroup>
                       <col className="w-[17%]" />
                       <col className="w-[13%]" />
@@ -401,15 +401,15 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                             data-index={vItem.index}
                             className="border-b border-slate-200 dark:border-slate-800/70"
                           >
-                            <td className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
+                            <td data-label="Time" className="px-4 py-2 text-slate-600 dark:text-slate-400 tabular-nums truncate">
                               <Timestamp value={e.occurred_at} stacked />
                             </td>
-                            <td className="px-4 py-2 font-semibold text-emerald-800 dark:text-emerald-400 truncate">
+                            <td data-label="Actor" className="px-4 py-2 font-semibold text-emerald-800 dark:text-emerald-400 truncate">
                               {e.actor}
                             </td>
-                            <td className="px-4 py-2 text-sky-700 dark:text-sky-400 truncate">{e.action}</td>
-                            <td className="px-4 py-2 text-slate-700 dark:text-slate-300 truncate">{e.target}</td>
-                            <td
+                            <td data-card="title" className="px-4 py-2 text-sky-700 dark:text-sky-400 truncate">{e.action}</td>
+                            <td data-label="Target" className="px-4 py-2 text-slate-700 dark:text-slate-300 truncate">{e.target}</td>
+                            <td data-label="Details"
                               title={detailsText !== '—' ? detailsText : undefined}
                               className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate"
                             >

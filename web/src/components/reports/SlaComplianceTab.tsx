@@ -247,7 +247,7 @@ export const SlaComplianceTab: React.FC<Props> = ({
             )}
 
             <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-              <table className="w-full text-left text-xs">
+              <table className="card-table w-full text-left text-xs">
                 <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-600 dark:text-slate-400">
                   <tr>
                     <th className="px-3 py-2.5">Object</th>
@@ -283,13 +283,13 @@ export const SlaComplianceTab: React.FC<Props> = ({
                           }
                           className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
                         >
-                          <td className="px-3 py-2.5 font-mono">
+                          <td data-card="title" className="px-3 py-2.5 font-mono">
                             <span className="font-semibold">{item.host_name}</span>
                             {item.service_desc ? (
                               <span className="text-slate-600 dark:text-slate-400"> / {item.service_desc}</span>
                             ) : null}
                           </td>
-                          <td className="px-3 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                          <td data-label="Window / Period" className="px-3 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
                             {item.window || '30d'}
                             {item.period ? (
                               <span className="ml-1.5 rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-400">
@@ -297,26 +297,26 @@ export const SlaComplianceTab: React.FC<Props> = ({
                               </span>
                             ) : null}
                           </td>
-                          <td className="px-3 py-2.5">
+                          <td data-label="Status" className="px-3 py-2.5">
                             <span
                               className={`inline-flex rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badgeClass}`}
                             >
                               {item.status}
                             </span>
                           </td>
-                          <td className="px-3 py-2.5 font-mono tabular-nums">
+                          <td data-label="Actual" className="px-3 py-2.5 font-mono tabular-nums">
                             {item.actual_pct.toFixed(2)}%
                           </td>
-                          <td className="px-3 py-2.5 font-mono tabular-nums">
+                          <td data-label="Target" className="px-3 py-2.5 font-mono tabular-nums">
                             {item.target_pct.toFixed(2)}%{item.configured ? ' ★' : ''}
                           </td>
-                          <td
+                          <td data-label="Margin"
                             className={`px-3 py-2.5 font-mono tabular-nums ${item.margin_pct < 0 ? 'text-rose-800 dark:text-rose-400' : 'text-emerald-800 dark:text-emerald-400'}`}
                           >
                             {item.margin_pct >= 0 ? '+' : ''}
                             {item.margin_pct.toFixed(2)}%
                           </td>
-                          <td className="px-3 py-2.5 font-mono tabular-nums">
+                          <td data-label="Error Budget Left (s)" className="px-3 py-2.5 font-mono tabular-nums">
                             {item.downtime_budget_remaining_seconds.toFixed(0)}s
                           </td>
                         </tr>

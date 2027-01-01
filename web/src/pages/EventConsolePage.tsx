@@ -258,7 +258,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
           tabIndex={0}
           className="max-h-[640px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
         >
-          <table className="w-full min-w-[760px] text-left text-xs">
+          <table className="card-table w-full min-w-[760px] text-left text-xs">
             <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wide text-slate-600 dark:text-slate-400">
               <tr>
                 <th className="px-3 py-2.5 w-8">
@@ -297,7 +297,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                           ev.kind === 'problem' ? 'bg-rose-500/[0.03]' : ''
                         }`}
                       >
-                        <td className="px-3 py-2.5">
+                        <td data-card="select" className="px-3 py-2.5">
                           {canOperate && ev.kind === 'problem' && !ev.acknowledged && (
                             <input
                               type="checkbox"
@@ -307,10 +307,10 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                             />
                           )}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+                        <td data-label="Time" className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
                           <Timestamp value={ev.occurred_at} stacked />
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2.5 font-mono uppercase text-[10px]">
+                        <td data-label="Kind" className="whitespace-nowrap px-3 py-2.5 font-mono uppercase text-[10px]">
                           <span className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-1.5 py-0.5">
                             {ev.kind === 'problem' && (
                               <Pin className="h-2.5 w-2.5 text-rose-500" aria-hidden="true" />
@@ -318,10 +318,10 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                             {ev.kind.replace('_', ' ')}
                           </span>
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2.5">
+                        <td data-label="State" className="whitespace-nowrap px-3 py-2.5">
                           <StateBadge state={ev.state} />
                         </td>
-                        <td className="px-3 py-2.5 font-mono">
+                        <td data-card="title" className="px-3 py-2.5 font-mono">
                           <div className="inline-flex flex-wrap items-center gap-1.5">
                             <span className="font-semibold">{ev.host_name}</span>
                             {ev.service_desc ? (
@@ -333,7 +333,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                             />
                           </div>
                         </td>
-                        <td className="max-w-md truncate px-3 py-2.5 text-slate-600 dark:text-slate-300">
+                        <td data-label="Message" className="max-w-md truncate px-3 py-2.5 text-slate-600 dark:text-slate-300">
                           {ev.message || '—'}
                         </td>
                       </tr>

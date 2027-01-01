@@ -475,3 +475,35 @@ test.describe('Nagios Classic Web UI & JSON CGIs', () => {
     expect(pageErrors).toEqual([]);
   });
 });
+
+test.describe('Narrow screens', () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  test('shows the lists as cards that fit the screen and can still be sorted', async ({ page }) => {
+    await loginAs(page, 'admin', 'fushinban-admin');
+    for (const path of ['/hosts', '/services', '/history', '/downtimes']) {
+      await page.goto(path);
+      await expect(page.locator('table.card-table tbody tr').first()).toBeVisible();
+      await expect(page.locator('table.card-table thead')).toBeHidden();
+      const overflow = await page
+        .locator('table.card-table')
+        .evaluate((table) => table.scrollWidth - (table.parentElement?.clientWidth ?? 0));
+      expect(overflow, path).toBeLessThanOrEqual(0);
+    }
+
+    await page.goto('/hosts');
+    await page.getByLabel('Sort by').selectOption('name');
+    await expect(page).toHaveURL(/\?sort=name$/);
+    await expect(page.locator('table.card-table tbody a').first()).toHaveText('business-services');
+
+    // The last card can be reached: the virtual list measures cards, not one-line rows.
+    await page.getByTestId('hosts-virtual-scroll').evaluate(async (el) => {
+      el.scrollIntoView({ block: 'end' });
+      for (let i = 0; i < 20; i++) {
+        el.scrollTop = el.scrollHeight;
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+    });
+    await expect(page.getByRole('link', { name: 'web-02' })).toBeInViewport();
+  });
+});

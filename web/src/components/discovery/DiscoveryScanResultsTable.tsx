@@ -25,7 +25,7 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
       </div>
 
       <div tabIndex={0} className="overflow-x-auto">
-        <table className="w-full text-left text-xs">
+        <table className="card-table w-full text-left text-xs">
           <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-400">
             <tr>
               <th className="px-4 py-2.5">Host</th>
@@ -49,13 +49,13 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
                   key={`${host.address}-${host.hostname}`}
                   className="hover:bg-slate-50 dark:hover:bg-slate-800/40"
                 >
-                  <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-slate-100">
+                  <td data-card="title" className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-slate-100">
                     {host.hostname || host.address}
                   </td>
-                  <td className="px-4 py-3 font-mono text-slate-600 dark:text-slate-400">
+                  <td data-label="IP" className="px-4 py-3 font-mono text-slate-600 dark:text-slate-400">
                     {host.address}
                   </td>
-                  <td className="px-4 py-3">
+                  <td data-label="Open Ports" className="px-4 py-3">
                     <div className="flex flex-wrap gap-1">
                       {host.open_ports.map((p) => (
                         <span
@@ -67,10 +67,10 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
                       ))}
                     </div>
                   </td>
-                  <td className="px-4 py-3 max-w-[200px] truncate text-slate-700 dark:text-slate-300">
+                  <td data-label="HTTP Title" className="px-4 py-3 max-w-[200px] truncate text-slate-700 dark:text-slate-300">
                     {host.http_title || '—'}
                   </td>
-                  <td className="px-4 py-3">
+                  <td data-label="Matched Rules" className="px-4 py-3">
                     {host.matched_rules && host.matched_rules.length > 0 ? (
                       <div className="flex flex-wrap gap-1">
                         {host.matched_rules.map((rule) => (
@@ -86,7 +86,7 @@ export const DiscoveryScanResultsTable: React.FC<{ run: DiscoveryRun }> = ({ run
                       <span className="text-slate-600 dark:text-slate-400">—</span>
                     )}
                   </td>
-                  <td className="px-4 py-3 space-y-1">
+                  <td data-label="Template &amp; Services" className="px-4 py-3 space-y-1">
                     {host.host_template && (
                       <div>
                         <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-700 dark:text-sky-300">

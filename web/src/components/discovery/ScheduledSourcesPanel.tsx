@@ -82,7 +82,7 @@ export const ScheduledSourcesPanel: React.FC<{
           </div>
         ) : (
           <div tabIndex={0} className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+            <table className="card-table w-full text-left text-xs">
               <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-600 dark:text-slate-400">
                 <tr>
                   <th className="py-2 pr-3">Source</th>
@@ -96,16 +96,16 @@ export const ScheduledSourcesPanel: React.FC<{
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                 {sources.map(({ source, last_run }) => (
                   <tr key={source.name}>
-                    <td className="py-2.5 pr-3 font-mono font-semibold">{source.name}</td>
-                    <td className="py-2.5 pr-3 font-mono uppercase text-[10px]">
+                    <td data-card="title" className="py-2.5 pr-3 font-mono font-semibold">{source.name}</td>
+                    <td data-label="Type" className="py-2.5 pr-3 font-mono uppercase text-[10px]">
                       <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 dark:text-sky-400">
                         {source.source_type}
                       </span>
                     </td>
-                    <td className="py-2.5 pr-3 font-mono text-slate-600 dark:text-slate-400">
+                    <td data-label="Output File" className="py-2.5 pr-3 font-mono text-slate-600 dark:text-slate-400">
                       {source.output_file || `sources/${source.name}.cfg`}
                     </td>
-                    <td className="py-2.5 pr-3 font-mono">
+                    <td data-label="Last Run" className="py-2.5 pr-3 font-mono">
                       {last_run ? (
                         <span
                           className={
@@ -120,7 +120,7 @@ export const ScheduledSourcesPanel: React.FC<{
                         <span className="text-slate-600 dark:text-slate-400">Never run</span>
                       )}
                     </td>
-                    <td className="py-2.5 pr-3 font-mono">
+                    <td data-label="Delta" className="py-2.5 pr-3 font-mono">
                       {last_run ? (
                         <span>
                           +{last_run.added_count} / ~{last_run.changed_count} / ?
@@ -130,7 +130,7 @@ export const ScheduledSourcesPanel: React.FC<{
                         '—'
                       )}
                     </td>
-                    <td className="py-2.5 text-right space-x-2">
+                    <td data-card="actions" className="py-2.5 text-right space-x-2">
                       {last_run?.draft_id && (
                         <Link
                           to="/config?section=drafts"

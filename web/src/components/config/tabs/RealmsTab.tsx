@@ -22,10 +22,10 @@ export const RealmsTab: React.FC<{ items: ConfigRealm[] }> = ({ items }) => (
         key={r.name}
         className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
       >
-        <td className="px-4 py-2.5 truncate font-mono font-semibold text-sky-700 dark:text-sky-400">
+        <td data-card="title" className="px-4 py-2.5 truncate font-mono font-semibold text-sky-700 dark:text-sky-400">
           {r.name}
         </td>
-        <td className="px-4 py-2.5">
+        <td data-label="Default" className="px-4 py-2.5">
           {r.default ? (
             <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
               DEFAULT
@@ -34,7 +34,7 @@ export const RealmsTab: React.FC<{ items: ConfigRealm[] }> = ({ items }) => (
             <span className="text-slate-600 dark:text-slate-400">—</span>
           )}
         </td>
-        <td className="px-4 py-2.5">
+        <td data-label="Sub-Realms / Members" className="px-4 py-2.5">
           {r.realm_members && r.realm_members.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {r.realm_members.map((m) => (

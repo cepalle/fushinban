@@ -24,10 +24,10 @@ export const DiscoveryRulesTab: React.FC<{ items: DiscoveryRule[] }> = ({ items 
         key={r.name}
         className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
       >
-        <td className="px-4 py-2.5 truncate font-mono font-semibold text-violet-700 dark:text-violet-300">
+        <td data-card="title" className="px-4 py-2.5 truncate font-mono font-semibold text-violet-700 dark:text-violet-300">
           {r.name}
         </td>
-        <td className="px-4 py-2.5">
+        <td data-label="Matches Ports" className="px-4 py-2.5">
           <div className="flex flex-wrap gap-1">
             {r.matches_ports && r.matches_ports.length > 0
               ? r.matches_ports.map((p) => (
@@ -41,13 +41,13 @@ export const DiscoveryRulesTab: React.FC<{ items: DiscoveryRule[] }> = ({ items 
               : '—'}
           </div>
         </td>
-        <td className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
+        <td data-label="Matches Banner" className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-300">
           {r.matches_banner || '—'}
         </td>
-        <td className="px-4 py-2.5 truncate font-mono text-sky-700 dark:text-sky-400">
+        <td data-label="Host Template" className="px-4 py-2.5 truncate font-mono text-sky-700 dark:text-sky-400">
           {r.host_template || '—'}
         </td>
-        <td className="px-4 py-2.5">
+        <td data-label="Adds Groups / Services" className="px-4 py-2.5">
           <div className="flex flex-wrap gap-1">
             {r.add_host_groups?.map((g) => (
               <span
@@ -67,7 +67,7 @@ export const DiscoveryRulesTab: React.FC<{ items: DiscoveryRule[] }> = ({ items 
             ))}
           </div>
         </td>
-        <td className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{r.realm || '—'}</td>
+        <td data-label="Realm" className="px-4 py-2.5 truncate font-mono text-slate-600 dark:text-slate-400">{r.realm || '—'}</td>
       </tr>
     )}
   />

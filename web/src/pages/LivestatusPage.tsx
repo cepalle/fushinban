@@ -148,7 +148,10 @@ export const LivestatusPage: React.FC = () => {
             tabIndex={0}
             className="max-h-[560px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
           >
-            <table className="w-full table-fixed text-left text-xs font-mono">
+            <table
+              className="w-full table-fixed text-left text-xs font-mono"
+              style={{ minWidth: `${result.columns.length * 110}px` }}
+            >
               <colgroup>
                 {result.columns.map((c) => (
                   <col

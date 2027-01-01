@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
+import { cloneElement } from 'react';
 import { useVirtualList } from '../../hooks/useVirtualList';
 
 export interface VirtualConfigTableProps<T> {
@@ -10,7 +11,8 @@ export interface VirtualConfigTableProps<T> {
   headers: React.ReactNode;
   estimateSize?: number;
   maxHeightClass?: string;
-  renderRow: (item: T, index: number) => React.ReactNode;
+  /** The `<tr>` of an item, of any height: this table measures it. */
+  renderRow: (item: T, index: number) => React.ReactElement<React.ComponentProps<'tr'>>;
 }
 
 export function VirtualConfigTable<T>({
@@ -23,7 +25,7 @@ export function VirtualConfigTable<T>({
   renderRow,
 }: VirtualConfigTableProps<T>) {
   const colCount = colWidths.length;
-  const { scrollRef, virtualItems, paddingTop, paddingBottom } = useVirtualList({
+  const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
     count: items.length,
     estimateSize,
     overscan: 8,
@@ -31,7 +33,7 @@ export function VirtualConfigTable<T>({
 
   return (
     <div ref={scrollRef} className={`${maxHeightClass} overflow-auto`}>
-      <table className="w-full table-fixed text-left text-xs">
+      <table className="card-table w-full table-fixed text-left text-xs">
         <colgroup>
           {colWidths.map((w, idx) => (
             <col key={idx} className={w} />
@@ -57,7 +59,10 @@ export function VirtualConfigTable<T>({
               {virtualItems.map((vItem) => {
                 const item = items[vItem.index];
                 if (item === undefined) return null;
-                return renderRow(item, vItem.index);
+                return cloneElement(renderRow(item, vItem.index), {
+                  ref: virtualizer.measureElement,
+                  'data-index': vItem.index,
+                } as React.ComponentProps<'tr'>);
               })}
               {paddingBottom > 0 && (
                 <tr aria-hidden="true">
