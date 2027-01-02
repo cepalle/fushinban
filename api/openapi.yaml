@@ -6070,6 +6070,7 @@ components:
           enum:
             - acknowledge
             - downtime
+            - force_check
         realm:
           type: string
         hostgroup:

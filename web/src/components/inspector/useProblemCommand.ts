@@ -8,7 +8,11 @@ import { msg, phrase } from '../../i18n/i18n';
 import { formatBulkNotice } from '../../utils/bulkActions';
 import type { ToastNotice } from '../ToastBanner';
 
-const TITLES = { acknowledge: msg('Bulk acknowledge'), downtime: msg('Bulk downtime') } as const;
+const TITLES = {
+  acknowledge: msg('Bulk acknowledge'),
+  downtime: msg('Bulk downtime'),
+  force_check: msg('Bulk recheck'),
+} as const;
 
 /** Sends one command about every problem of a search: one cause, one answer. */
 export function useProblemCommand(search: ProblemSearch, onDone: (notice: ToastNotice) => void) {

@@ -3,15 +3,26 @@
 import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Check, Inbox, Pin, RefreshCw, Search } from 'lucide-react';
+import { Inbox, Pin, RefreshCw, Search } from 'lucide-react';
 import { api, errorText } from '../api/client';
 import { enterpriseApi, type ConsoleEvent } from '../api/enterprise';
 import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuthUser } from '../api/types';
+import { BulkActionBar } from '../components/BulkActionBar';
+import {
+  BulkActionModal,
+  type BulkAckParams,
+  type BulkDowntimeParams,
+  type BulkModalKind,
+} from '../components/BulkActionModal';
+import { CommandModal, type ModalKind } from '../components/CommandModals';
+import { DataTable } from '../components/DataTable';
 import { InspectLink } from '../components/inspector/InspectLink';
 import { inspectObject } from '../components/inspector/inspectTarget';
+import { useInspector } from '../components/inspector/useInspector';
 import { ScopePicker } from '../components/portal/ScopePicker';
+import { useTriageKeyboard } from '../components/problems/useTriageKeyboard';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { SavedFiltersMenu } from '../components/SavedFiltersMenu';
 import { ObjectFlagPills, StateBadge } from '../components/StateBadge';
@@ -19,14 +30,17 @@ import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { Timestamp } from '../components/Timestamp';
 import { WallModeButton } from '../components/WallModeButton';
 import { cleanSelection, selectionParams } from '../explore/selection';
+import { useBulkSelection } from '../hooks/useBulkSelection';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
+import { msg, phrase, t, type Message } from '../i18n/i18n';
 import { assertNever } from '../utils/assertNever';
 import { formatBulkNotice, runBounded } from '../utils/bulkActions';
-import { DataTable } from '../components/DataTable';
-import { phrase, t } from '../i18n/i18n';
+import { dedupeObjectTargets } from '../utils/triageShortcuts';
+
+const CONCURRENT_COMMANDS = 5;
 
 function eventKindLabel(kind: ConsoleEvent['kind']): string {
   switch (kind) {
@@ -42,6 +56,8 @@ function eventKindLabel(kind: ConsoleEvent['kind']): string {
 }
 
 const getEventKey = (ev: ConsoleEvent) => ev.id;
+const eventTargetLabel = (ev: ConsoleEvent) =>
+  ev.service_desc ? `${ev.host_name} / ${ev.service_desc}` : ev.host_name;
 
 const EVENT_CONSOLE_FILTER_SCHEMA = {
   kind: { kind: 'string' },
@@ -58,6 +74,7 @@ const EVENT_CONSOLE_FILTER_SCHEMA = {
 
 export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
+  const { inspect } = useInspector();
   const canOperate = user.role === 'admin' || user.role === 'operator';
   const { filters, setFilter, setFilters } = useUrlSyncedFilters(EVENT_CONSOLE_FILTER_SCHEMA);
   const { realm, hostgroup, servicegroup, business_impact, check, host } = filters;
@@ -66,8 +83,11 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
     [realm, hostgroup, servicegroup, business_impact, check, host],
   );
   const debouncedQ = useDebouncedValue(filters.q, 250);
-  const [selected, setSelected] = useState<Record<string, boolean>>({});
-  const [ackComment, setAckComment] = useState('Acknowledged from Event Console');
+  const [bulkModal, setBulkModal] = useState<BulkModalKind>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [singleModal, setSingleModal] = useState<{ kind: ModalKind; target: ConsoleEvent } | null>(
+    null,
+  );
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
   const filterResetKey = JSON.stringify([
@@ -77,9 +97,6 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
     filters.unhandled,
     selection,
   ]);
-  useEffect(() => {
-    setSelected({});
-  }, [filterResetKey]);
 
   const refetchInterval = useFallbackRefetchInterval(10_000);
   const query = useInfiniteQuery({
@@ -136,7 +153,20 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
   });
 
   const pinnedProblems = rawPages[0]?.open_problems_count ?? 0;
-  const selectedProblems = events.filter((ev) => ev.kind === 'problem' && selected[ev.id]);
+
+  const bulkSelection = useBulkSelection(events, getEventKey, filterResetKey);
+  const { selectedItems } = bulkSelection;
+  const selectedProblems = useMemo(
+    () => selectedItems.filter((ev) => ev.kind === 'problem'),
+    [selectedItems],
+  );
+  const dedupedTargets = useMemo(() => dedupeObjectTargets(selectedItems), [selectedItems]);
+  const dedupedProblems = useMemo(() => dedupeObjectTargets(selectedProblems), [selectedProblems]);
+  const unacknowledgedProblems = useMemo(
+    () => dedupedProblems.filter((ev) => !ev.acknowledged),
+    [dedupedProblems],
+  );
+  const acknowledgedCount = dedupedProblems.length - unacknowledgedProblems.length;
 
   const { scrollRef, ...virtualRows } = useVirtualList({
     count: events.length,
@@ -144,37 +174,109 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
     overscan: 8,
   });
 
-  const bulkAckMutation = useMutation({
-    mutationFn: async (items: ConsoleEvent[]) => {
-      const comment = ackComment.trim() || 'Acknowledged from Event Console';
-      return runBounded(
-        items,
-        5,
-        (ev) =>
-          api.acknowledge({
-            object_type: ev.object_type,
-            host_name: ev.host_name,
-            service_desc: ev.service_desc || '',
-            comment,
-            sticky: true,
-            notify: true,
-            persistent: false,
-          }),
-        (ev) => (ev.service_desc ? `${ev.host_name} / ${ev.service_desc}` : ev.host_name),
-      );
-    },
-    onSuccess: (res) => {
-      setSelected({});
-      setNotice(formatBulkNotice(phrase('Bulk acknowledge'), phrase('event(s)'), res));
+  const forceCheckMutation = useMutation({
+    mutationFn: (ev: ConsoleEvent) =>
+      api.forceCheck(ev.object_type, ev.host_name, ev.service_desc),
+    onSuccess: (_res, ev) => {
+      setNotice({
+        kind: 'success',
+        message: phrase('Forced check scheduled for {label}.', { label: eventTargetLabel(ev) }),
+      });
       void invalidateAfterCommand(qc);
     },
     onError: (err) => {
-      setNotice({ kind: 'error', message: errorText(err, phrase('Bulk ack failed')) });
+      setNotice({
+        kind: 'error',
+        message: errorText(err, phrase('Force check failed')),
+      });
     },
   });
 
-  const toggle = (id: string) =>
-    setSelected((prev) => ({ ...prev, [id]: !prev[id] }));
+  const eventKeys = useMemo(() => events.map(getEventKey), [events]);
+
+  const { activeIndex } = useTriageKeyboard({
+    itemCount: events.length,
+    itemKeys: eventKeys,
+    resetKey: filterResetKey,
+    canOperate,
+    onMove: (idx) => {
+      virtualRows.virtualizer.scrollToIndex(idx, { align: 'auto' });
+    },
+    onInspect: (idx) => {
+      const ev = events[idx];
+      if (ev) inspect(inspectObject(ev.host_name, ev.service_desc));
+    },
+    onAck: (idx) => {
+      const ev = events[idx];
+      if (ev) setSingleModal({ kind: 'ack', target: ev });
+    },
+    onDowntime: (idx) => {
+      const ev = events[idx];
+      if (ev) setSingleModal({ kind: 'downtime', target: ev });
+    },
+    onRecheck: (idx) => {
+      const ev = events[idx];
+      if (ev) forceCheckMutation.mutate(ev);
+    },
+  });
+
+  useEffect(() => {
+    if (activeIndex < 0) return;
+    const el = scrollRef.current?.querySelector<HTMLElement>(`tr[data-index="${activeIndex}"]`);
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeIndex, scrollRef]);
+
+  const activeEventId = activeIndex >= 0 ? events[activeIndex]?.id : undefined;
+
+  const runBulk = async (
+    title: Message,
+    targets: readonly ConsoleEvent[],
+    command: (ev: ConsoleEvent) => Promise<unknown>,
+  ) => {
+    if (targets.length === 0) return;
+    setBulkBusy(true);
+    try {
+      const res = await runBounded(targets, CONCURRENT_COMMANDS, command, eventTargetLabel);
+      setNotice(formatBulkNotice(phrase(title), phrase('event(s)'), res));
+      setBulkModal(null);
+      bulkSelection.clear();
+      void invalidateAfterCommand(qc);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkRecheck = () =>
+    void runBulk(msg('Bulk recheck'), dedupedTargets, (ev) =>
+      api.forceCheck(ev.object_type, ev.host_name, ev.service_desc),
+    );
+
+  const handleBulkAck = ({ includeAcknowledged, ...options }: BulkAckParams) =>
+    void runBulk(
+      msg('Bulk acknowledge'),
+      includeAcknowledged ? dedupedProblems : unacknowledgedProblems,
+      (ev) =>
+        api.acknowledge({
+          object_type: ev.object_type,
+          host_name: ev.host_name,
+          service_desc: ev.service_desc || '',
+          ...options,
+        }),
+    );
+
+  const handleBulkDowntime = ({ comment, startTime, endTime }: BulkDowntimeParams) =>
+    void runBulk(msg('Bulk downtime'), dedupedTargets, (ev) =>
+      api.scheduleDowntime({
+        object_type: ev.object_type,
+        host_name: ev.host_name,
+        service_desc: ev.service_desc || '',
+        comment,
+        start_time: startTime,
+        end_time: endTime,
+      }),
+    );
 
   return (
     <div className="space-y-5">
@@ -194,7 +296,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <button
             type="button"
             onClick={() => void query.refetch()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
           >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
             {t('Refresh')}
@@ -204,8 +306,8 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
 
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-3">
-        <div className="relative flex-1 min-w-[180px]">
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900/70">
+        <div className="relative min-w-[180px] flex-1">
           <Search
             className="pointer-events-none absolute left-2.5 top-2 h-4 w-4 text-slate-400"
             aria-hidden="true"
@@ -215,14 +317,14 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
             value={filters.q}
             onChange={(e) => setFilter('q', e.target.value)}
             placeholder={t('Filter host, service, message…')}
-            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent py-1.5 pl-8 pr-3 text-xs"
+            className="w-full rounded-lg border border-slate-300 bg-transparent py-1.5 pl-8 pr-3 text-xs dark:border-slate-700"
           />
         </div>
         <select
           aria-label={t('Event kind')}
           value={filters.kind}
           onChange={(e) => setFilter('kind', e.target.value)}
-          className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
+          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
         >
           <option value="">{t('All kinds')}</option>
           <option value="problem">{t('Root problems')}</option>
@@ -233,7 +335,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
           aria-label={t('Event state')}
           value={filters.state}
           onChange={(e) => setFilter('state', e.target.value)}
-          className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
+          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
         >
           <option value="">{t('All states')}</option>
           <option value="CRITICAL">CRITICAL</option>
@@ -270,30 +372,24 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
       {pinnedProblems > 0 && (
         <div className="inline-flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-800 dark:text-rose-400">
           <Pin className="h-3.5 w-3.5" aria-hidden="true" />
-          {t('{count} open root problem(s) pinned at top — never hidden behind recent log noise', { count: pinnedProblems })}
+          {t('{count} open root problem(s) pinned at top — never hidden behind recent log noise', {
+            count: pinnedProblems,
+          })}
         </div>
       )}
 
-      {canOperate && selectedProblems.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 text-xs">
-          <span className="font-semibold">{t('{count} selected problem(s)', { count: selectedProblems.length })}</span>
-          <input
-            type="text"
-            value={ackComment}
-            onChange={(e) => setAckComment(e.target.value)}
-            aria-label={t('Acknowledgement comment')}
-            className="flex-1 min-w-[220px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1"
-          />
-          <button
-            type="button"
-            disabled={bulkAckMutation.isPending}
-            onClick={() => bulkAckMutation.mutate(selectedProblems)}
-            className="inline-flex items-center gap-1 rounded-lg bg-sky-700 px-3 py-1.5 font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
-          >
-            <Check className="h-3.5 w-3.5" aria-hidden="true" />
-            {t('Acknowledge Selected')}
-          </button>
-        </div>
+      {canOperate && (
+        <BulkActionBar
+          ariaLabel={t('Bulk event actions')}
+          count={bulkSelection.selectedCount}
+          problemCount={dedupedProblems.length}
+          objectLabel={t('event(s)')}
+          busy={bulkBusy}
+          onRecheck={handleBulkRecheck}
+          onAck={() => setBulkModal('ack')}
+          onDowntime={() => setBulkModal('downtime')}
+          onClear={bulkSelection.clear}
+        />
       )}
 
       <QueryStateGuard
@@ -305,6 +401,23 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
         title={t('Unable to load event console')}
         onRetry={() => void query.refetch()}
       >
+        {canOperate && events.length > 0 && (
+          <div className="flex items-center justify-between px-1 text-xs text-slate-600 dark:text-slate-400">
+            <label className="inline-flex items-center gap-2 font-medium lg:hidden">
+              <input
+                type="checkbox"
+                checked={bulkSelection.allVisibleSelected}
+                onChange={bulkSelection.toggleAll}
+                aria-label={t('Select all')}
+              />
+              {t('Select all')}
+            </label>
+            <span className="hidden font-mono text-[11px] text-slate-500 sm:inline">
+              {t('j/k navigate · Enter inspect · a ack · d downtime · r recheck')}
+            </span>
+          </div>
+        )}
+
         <div
           ref={scrollRef}
           data-testid="event-console-virtual-scroll"
@@ -318,34 +431,45 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
             cellPadding="px-3 py-2.5"
             className="min-w-[760px] text-xs"
             rows={virtualRows}
-            rowClassName={(ev) => (ev.kind === 'problem' ? 'bg-rose-500/[0.03]' : '')}
+            rowClassName={(ev) => {
+              const base = ev.kind === 'problem' ? 'bg-rose-500/[0.03]' : '';
+              return ev.id === activeEventId
+                ? `${base} ring-2 ring-inset ring-sky-500 bg-sky-500/10`
+                : base;
+            }}
             columns={[
-              {
+              canOperate && {
                 label: t('Select'),
-                header: <span className="sr-only">{t('Select')}</span>,
+                header: (
+                  <input
+                    type="checkbox"
+                    aria-label={t('Select all visible events')}
+                    checked={bulkSelection.allVisibleSelected}
+                    onChange={bulkSelection.toggleAll}
+                  />
+                ),
                 card: 'select',
                 width: 'w-8',
                 cell: (ev) => (
-                  canOperate && ev.kind === 'problem' && !ev.acknowledged && (
-                    <input
-                      type="checkbox"
-                      checked={Boolean(selected[ev.id])}
-                      onChange={() => toggle(ev.id)}
-                      aria-label={t('Select {name}', { name: ev.host_name })}
-                    />
-                  )
+                  <input
+                    type="checkbox"
+                    checked={bulkSelection.isSelected(ev.id)}
+                    onChange={() => bulkSelection.toggleOne(ev)}
+                    aria-label={t('Select {name}', { name: eventTargetLabel(ev) })}
+                  />
                 ),
               },
               {
                 label: t('Time'),
-                className: 'whitespace-nowrap font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums',
+                className:
+                  'whitespace-nowrap font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums',
                 cell: (ev) => <Timestamp value={ev.occurred_at} stacked />,
               },
               {
                 label: t('Kind'),
                 className: 'whitespace-nowrap font-mono uppercase text-[10px]',
                 cell: (ev) => (
-                  <span className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-1.5 py-0.5">
+                  <span className="inline-flex items-center gap-1 rounded border border-slate-300 px-1.5 py-0.5 dark:border-slate-700">
                     {ev.kind === 'problem' && (
                       <Pin className="h-2.5 w-2.5 text-rose-500" aria-hidden="true" />
                     )}
@@ -371,10 +495,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       <span className="font-semibold">{ev.host_name}</span>
                       {ev.service_desc ? <span>/ {ev.service_desc}</span> : null}
                     </InspectLink>
-                    <ObjectFlagPills
-                      acknowledged={ev.acknowledged}
-                      inDowntime={ev.in_downtime}
-                    />
+                    <ObjectFlagPills acknowledged={ev.acknowledged} inDowntime={ev.in_downtime} />
                   </div>
                 ),
               },
@@ -398,7 +519,8 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
               onClick={handleLoadMore}
               className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
             >
-              <RefreshCw className="h-3 w-3" aria-hidden="true" />{' '}{t('Retry')}
+              <RefreshCw className="h-3 w-3" aria-hidden="true" />{' '}
+              {t('Retry')}
             </button>
           </div>
         )}
@@ -409,13 +531,43 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
               type="button"
               disabled={query.isFetchingNextPage}
               onClick={handleLoadMore}
-              className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-800"
             >
               {query.isFetchingNextPage ? t('Loading older events…') : t('Load older events')}
             </button>
           </div>
         )}
       </QueryStateGuard>
+
+      <BulkActionModal
+        kind={bulkModal}
+        count={bulkModal === 'ack' ? dedupedProblems.length : dedupedTargets.length}
+        skippedCount={
+          bulkModal === 'ack' ? bulkSelection.selectedCount - selectedProblems.length : 0
+        }
+        acknowledgedCount={acknowledgedCount}
+        objectLabel={t('event(s)')}
+        busy={bulkBusy}
+        onClose={() => setBulkModal(null)}
+        onSubmitAck={handleBulkAck}
+        onSubmitDowntime={handleBulkDowntime}
+      />
+
+      {singleModal && (
+        <CommandModal
+          kind={singleModal.kind}
+          objectType={singleModal.target.object_type}
+          hostName={singleModal.target.host_name}
+          serviceDesc={singleModal.target.service_desc}
+          author={user.username}
+          currentAck={singleModal.target.acknowledged ? {} : undefined}
+          onClose={() => setSingleModal(null)}
+          onSuccess={() => {
+            setNotice({ kind: 'success', message: phrase('Command dispatched successfully.') });
+            void invalidateAfterCommand(qc);
+          }}
+        />
+      )}
     </div>
   );
 };

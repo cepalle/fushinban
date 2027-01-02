@@ -192,7 +192,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       {filters.group === 'none' ? (
         <ProblemList search={search} user={user} onClear={clear} />
       ) : (
-        <ProblemGroupList by={filters.group} search={search} onClear={clear} />
+        <ProblemGroupList by={filters.group} search={search} user={user} onClear={clear} />
       )}
     </div>
   );

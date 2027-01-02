@@ -606,6 +606,7 @@ export const api = {
     sticky: boolean;
     persistent: boolean;
     notify: boolean;
+    expire_time?: string;
   }): Promise<CommandOkResponse> =>
     requestValidated('/api/v1/commands/acknowledge', CommandOkResponseSchema, {
       method: 'POST',
