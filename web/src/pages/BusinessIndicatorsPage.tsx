@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Check,
   Copy,
@@ -43,6 +43,10 @@ interface PreviewRequest {
 
 export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
+  const [searchParams] = useSearchParams();
+  const paramHost = searchParams.get('host')?.trim() ?? '';
+  const paramService = searchParams.get('service')?.trim() ?? '';
+  const loadedParamKeyRef = useRef('');
   const canEditConfig =
     user === undefined ? true : user.role === 'admin' || user.can_manage_config === true;
 
@@ -212,6 +216,41 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
   const bpServices = bpServicesQuery.data?.items ?? [];
   const refServices = refServicesQuery.data?.items ?? [];
   const refHosts = refHostsQuery.data?.items ?? [];
+
+  // Pre-load a BP service into the simulator when opened via `/business-indicators?host=...&service=...`.
+  useEffect(() => {
+    if (!paramHost || !paramService) return;
+    if (!bpServicesQuery.data) return;
+    const targetKey = `${paramHost}\0${paramService}`;
+    if (loadedParamKeyRef.current === targetKey) return;
+    loadedParamKeyRef.current = targetKey;
+
+    const match = bpServicesQuery.data.items.find(
+      (svc) => svc.host_name === paramHost && svc.description === paramService,
+    );
+    if (match) {
+      const rule = match.bp_rule ?? '';
+      setHostName(match.host_name);
+      setServiceDesc(match.description);
+      setExpression(rule);
+      setImpact(match.business_impact);
+      setWhatIfOverrides({});
+      setDraftMsg('');
+      setDraftErrorMsg('');
+      if (rule.trim()) {
+        previewMutation.mutate({
+          host_name: match.host_name,
+          service_description: match.description,
+          expression: rule,
+          business_impact: match.business_impact,
+          check_interval: checkInterval,
+        });
+      }
+      return;
+    }
+    setHostName(paramHost);
+    setServiceDesc(paramService);
+  }, [paramHost, paramService, bpServicesQuery.data, checkInterval, previewMutation]);
 
   return (
     <div className="space-y-6">

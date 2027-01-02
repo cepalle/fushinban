@@ -78,6 +78,24 @@ export interface PerfdataTimeWindow {
   readonly to: string;
 }
 
+export interface PerfdataStateMarker {
+  readonly at: string;
+  readonly state: string;
+  readonly stateType?: string;
+  readonly output?: string;
+}
+
+export interface PositionedStateMarker {
+  readonly id: string;
+  readonly at: string;
+  readonly ts: number;
+  readonly x: number;
+  readonly state: string;
+  readonly stateType?: string;
+  readonly output?: string;
+  readonly color: string;
+}
+
 export interface TooltipPosition {
   readonly leftPct: number;
   readonly topPct: number;
@@ -934,6 +952,53 @@ export function stateTimelineColor(state: string): string {
     default:
       return '#64748b';
   }
+}
+
+/**
+ * Maps state transition markers onto SVG X coordinates inside `[padLeft, padLeft + plotW]`,
+ * omitting entries with unparseable timestamps or timestamps outside `[minTs, maxTs]`.
+ */
+export function computeChartStateMarkers(
+  markers: readonly PerfdataStateMarker[],
+  minTs: number,
+  maxTs: number,
+  padLeft: number,
+  plotW: number,
+): readonly PositionedStateMarker[] {
+  if (
+    markers.length === 0 ||
+    !Number.isFinite(minTs) ||
+    !Number.isFinite(maxTs) ||
+    plotW <= 0 ||
+    maxTs <= minTs
+  ) {
+    return [];
+  }
+  const span = maxTs - minTs;
+  const visible: Array<{ readonly marker: PerfdataStateMarker; readonly ts: number; readonly order: number }> = [];
+  for (let i = 0; i < markers.length; i += 1) {
+    const marker = markers[i];
+    if (!marker) continue;
+    const ts = Date.parse(marker.at);
+    if (!Number.isFinite(ts) || ts < minTs || ts > maxTs) continue;
+    visible.push({ marker, ts, order: i });
+  }
+  visible.sort((a, b) => a.ts - b.ts || a.order - b.order);
+
+  return visible.map(({ marker, ts, order }) => {
+    const state = marker.state.trim().toUpperCase() || 'PENDING';
+    const x = padLeft + ((ts - minTs) / span) * plotW;
+    return {
+      id: `${ts}-${state}-${order}`,
+      at: marker.at,
+      ts,
+      x,
+      state,
+      ...(marker.stateType ? { stateType: marker.stateType } : {}),
+      ...(marker.output ? { output: marker.output } : {}),
+      color: stateTimelineColor(state),
+    };
+  });
 }
 
 /**

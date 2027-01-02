@@ -67,6 +67,14 @@ export const queryKeys = {
   reportHistogram: ['reports', 'histogram'] as const,
   globalSearchHosts: ['global-search-hosts'] as const,
   globalSearchServices: ['global-search-services'] as const,
+  bpRulePreview: (host?: string, service?: string, expression?: string) =>
+    host === undefined
+      ? (['bp-rule-preview'] as const)
+      : service !== undefined && expression !== undefined
+        ? (['bp-rule-preview', host, service, expression] as const)
+        : service !== undefined
+          ? (['bp-rule-preview', host, service] as const)
+          : (['bp-rule-preview', host] as const),
 };
 
 /**
@@ -168,6 +176,7 @@ export function invalidateObject(
     return Promise.all([
       qc.invalidateQueries({ queryKey: queryKeys.service(hostName, serviceDesc) }),
       qc.invalidateQueries({ queryKey: queryKeys.perfdata(hostName, serviceDesc) }),
+      qc.invalidateQueries({ queryKey: queryKeys.bpRulePreview(hostName, serviceDesc) }),
       qc.invalidateQueries({ queryKey: queryKeys.diagnosis }),
     ]);
   }

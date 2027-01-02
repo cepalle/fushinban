@@ -2809,4 +2809,31 @@ export const fr = {
   'Blocked by Network Guard Policy': 'Bloqué par la politique réseau (netguard)',
   'This target was blocked by the server SSRF network guard policy rather than failing a live probe. To allow private or loopback targets in this tester, configure FUSHINBAN_DISCOVERY_ALLOWED_CIDRS.':
     'Cette cible a été bloquée par la politique réseau SSRF (netguard) du serveur plutôt que par un échec réel de la sonde. Pour autoriser des cibles privées ou loopback dans ce testeur, configurez FUSHINBAN_DISCOVERY_ALLOWED_CIDRS.',
+
+  // Cycle 6B Track 1: Detail Pages Workbench Overhaul
+  '{count} state transition(s)': '{count} changement(s) d’état',
+  'Filter host services by state': 'Filtrer les services de l’hôte par état',
+  'Filter host services': 'Filtrer les services de l’hôte',
+  'Filter services by name or output…': 'Filtrer les services par nom ou sortie…',
+  'Clear service search': 'Effacer la recherche de service',
+  'Recheck {service}': 'Recontrôler {service}',
+  'Acknowledge {service}': 'Acquitter {service}',
+  'Open in inspector': 'Ouvrir dans l’inspecteur',
+  'Open in BP Simulator': 'Ouvrir dans le simulateur métier',
+  'Evaluating live logic tree…': 'Évaluation de l’arbre logique en direct…',
+  'Unable to load live BP dependencies: {error}':
+    'Impossible de charger les dépendances métier en direct : {error}',
+  'Unable to copy extended output to clipboard.':
+    'Impossible de copier la sortie complète dans le presse-papiers.',
+  'Filter output lines': 'Filtrer les lignes de sortie',
+  'Filter lines…': 'Filtrer les lignes…',
+  'Clear line filter': 'Effacer le filtre de lignes',
+  '{matched} / {total} lines': '{matched} / {total} lignes',
+  'Toggle line wrapping': 'Basculer le retour à la ligne',
+  Wrap: 'Retour à la ligne',
+  'No wrap': 'Sans retour',
+  'No lines match "{query}".': 'Aucune ligne ne correspond à « {query} ».',
+  'Full history': 'Historique complet',
+  'Acknowledgement removed.': 'Acquittement retiré.',
+  'Failed to remove acknowledgement': 'Échec du retrait de l’acquittement',
 } as const satisfies Catalog;

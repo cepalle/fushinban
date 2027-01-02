@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { getErrorMessage } from '../api/client';
+import type { PerfdataBatchSeries } from '../api/enterprise';
 import {
   hostStateName,
   serviceStateName,
@@ -97,6 +98,51 @@ export function buildPerfdataCsv(metric: string, points: readonly PerfdataPoint[
     ].join(','),
   );
   return [header, ...lines].join('\r\n');
+}
+
+/**
+ * Builds a formula-safe RFC 4180 CSV document merging timestamps chronologically across
+ * multiple overlaid perfdata series (`time,<series1>,<series2>,...`).
+ */
+export function buildMultiMetricPerfdataCsv(series: readonly PerfdataBatchSeries[]): string {
+  if (series.length === 0) return 'time';
+  const headers = ['time', ...series.map((s) => s.label || s.metric)];
+  const timedRows = new Map<number, { time: string; values: Array<number | string> }>();
+  const rawRows = new Map<string, { time: string; values: Array<number | string> }>();
+
+  const emptyValues = () => Array<number | string>(series.length).fill('');
+
+  for (let idx = 0; idx < series.length; idx += 1) {
+    const one = series[idx];
+    if (!one) continue;
+    for (const pt of one.points) {
+      const ms = Date.parse(pt.time);
+      if (Number.isFinite(ms)) {
+        let row = timedRows.get(ms);
+        if (!row) {
+          row = { time: pt.time, values: emptyValues() };
+          timedRows.set(ms, row);
+        }
+        row.values[idx] = pt.value;
+      } else {
+        let row = rawRows.get(pt.time);
+        if (!row) {
+          row = { time: pt.time, values: emptyValues() };
+          rawRows.set(pt.time, row);
+        }
+        row.values[idx] = pt.value;
+      }
+    }
+  }
+
+  const orderedRows = [
+    ...Array.from(timedRows.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([, row]) => [row.time, ...row.values]),
+    ...Array.from(rawRows.values()).map((row) => [row.time, ...row.values]),
+  ];
+
+  return buildCsv(headers, orderedRows);
 }
 
 function buildCsv(headers: readonly string[], rows: readonly (readonly (string | number | boolean | null | undefined)[])[]): string {
@@ -456,7 +502,11 @@ export function downloadBlobFile(filename: string, blob: Blob): void {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  window.setTimeout(() => {
+    if (typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url);
+    }
+  }, 1000);
 }
 
 /**
