@@ -97,6 +97,7 @@ type compiledSnapshot struct {
 	collectorSources []domain.CollectorSource
 	notificationWays []domain.NotificationWay
 	triggers         []domain.Trigger
+	userMacros       map[string]string
 }
 
 func sortedMapValues[K comparable, V any](m map[K]V, cmpFn func(a, b V) int) []V {
@@ -177,6 +178,7 @@ func buildCompiledSnapshot(compiled *config.CompiledConfig, val config.Validatio
 	collectorSources := sortedSliceCopy(compiled.CollectorSources, func(a, b domain.CollectorSource) int { return cmp.Compare(a.Name, b.Name) })
 	notificationWays := sortedMapValues(compiled.NotificationWays, func(a, b domain.NotificationWay) int { return cmp.Compare(a.Name, b.Name) })
 	triggers := sortedMapValues(compiled.Triggers, func(a, b domain.Trigger) int { return cmp.Compare(a.Name, b.Name) })
+	userMacros := maps.Clone(compiled.UserMacros)
 
 	return &compiledSnapshot{
 		cfg:      compiled,
@@ -216,6 +218,7 @@ func buildCompiledSnapshot(compiled *config.CompiledConfig, val config.Validatio
 		collectorSources: collectorSources,
 		notificationWays: notificationWays,
 		triggers:         triggers,
+		userMacros:       userMacros,
 	}
 }
 
@@ -781,6 +784,8 @@ func (d *Daemon) ConfigObjects() map[string]any {
 	snap := d.snapshot.Load()
 	counts := make(map[string]int, len(snap.counts))
 	maps.Copy(counts, snap.counts)
+	userMacros := make(map[string]string, len(snap.userMacros))
+	maps.Copy(userMacros, snap.userMacros)
 	return map[string]any{
 		"hash":                        snap.cfg.Hash,
 		"source":                      snap.cfg.Source,
@@ -809,6 +814,7 @@ func (d *Daemon) ConfigObjects() map[string]any {
 		"collector_sources":           snap.collectorSources,
 		"notification_ways":           snap.notificationWays,
 		"triggers":                    snap.triggers,
+		"user_macros":                 userMacros,
 	}
 }
 

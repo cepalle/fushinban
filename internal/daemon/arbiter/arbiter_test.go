@@ -818,3 +818,53 @@ define host {
 		t.Fatalf("expected 1 host after delete+reload, got %d", arb.Topology().Counts["hosts"])
 	}
 }
+
+func TestArbiter_ConfigObjectsIncludesUserMacrosCopy(t *testing.T) {
+	tmp := t.TempDir()
+	mustWrite := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(tmp, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("resource.cfg", "$USER1$=builtin://\n$USER2$=ArbiterSecretUserMacro99\n")
+	mustWrite("shinken.cfg", "resource_file=resource.cfg\ncfg_file=objects.cfg\n")
+	mustWrite("objects.cfg", `
+define timeperiod {
+	timeperiod_name 24x7
+	sunday 00:00-24:00
+}
+define command {
+	command_name check_tcp_app
+	command_line $USER1$check_tcp -H $HOSTADDRESS$ -p $ARG1$
+}
+define host {
+	host_name app-01
+	address 10.0.0.10
+	check_command check_tcp_app!443
+	check_period 24x7
+}
+`)
+
+	arb, err := New(Options{Name: "arb-um", ConfigDir: tmp})
+	if err != nil {
+		t.Fatalf("arbiter.New: %v", err)
+	}
+
+	objs := arb.ConfigObjects()
+	um, ok := objs["user_macros"].(map[string]string)
+	if !ok {
+		t.Fatalf("ConfigObjects missing map[string]string user_macros: %#v", objs["user_macros"])
+	}
+	if um["$USER1$"] != "builtin://" || um["$USER2$"] != "ArbiterSecretUserMacro99" {
+		t.Fatalf("unexpected user_macros: %+v", um)
+	}
+
+	// Mutating the returned map must not mutate the arbiter's immutable snapshot.
+	um["$USER2$"] = "mutated"
+	objs2 := arb.ConfigObjects()
+	um2 := objs2["user_macros"].(map[string]string)
+	if um2["$USER2$"] != "ArbiterSecretUserMacro99" {
+		t.Fatalf("ConfigObjects returned shared user_macros map: %+v", um2)
+	}
+}

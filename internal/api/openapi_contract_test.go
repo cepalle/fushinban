@@ -443,6 +443,12 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 	assertSchemaMatchesStruct("NotificationTestRequest", NotificationTestRequest{})
 	assertSchemaMatchesStruct("NotificationTestResponse", NotificationTestResponse{})
 	assertSchemaMatchesStruct("ResyncDaemonResponse", rpc.ResyncDaemonResponse{})
+	assertSchemaMatchesStruct("CheckInspectRequest", CheckInspectRequest{})
+	assertSchemaMatchesStruct("CheckMacroResolution", CheckMacroResolution{})
+	assertSchemaMatchesStruct("CheckInspectResponse", CheckInspectResponse{})
+	assertSchemaMatchesStruct("CheckTestRequest", CheckTestRequest{})
+	assertSchemaMatchesStruct("CheckPerfdataMetric", CheckPerfdataMetric{})
+	assertSchemaMatchesStruct("CheckTestResponse", CheckTestResponse{})
 
 	// Verify PaginatedResponse, SaveConfigFileRequest, User requests & enterprise envelope contract fields.
 	for schemaName, wantFields := range map[string][]string{
@@ -462,6 +468,12 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 		"ApplyConfigDraftResponse": {"ok", "draft", "applied_paths"},
 		"BulkCommandRequest":       {"action", "targets", "comment", "sticky", "notify", "persistent", "expire_time", "start_time", "end_time", "duration_sec", "duration", "fixed"},
 		"BulkCommandResponse":      {"action", "requested", "succeeded", "failed", "denied", "results"},
+		"CheckInspectRequest":      {"host_name", "service_desc", "command_override"},
+		"CheckMacroResolution":     {"token", "source", "value", "redacted"},
+		"CheckInspectResponse":     {"host_name", "command_name", "command_line_redacted", "resolved_argv_redacted", "macros", "is_builtin", "can_test_builtin"},
+		"CheckTestRequest":         {"host_name", "service_desc", "command_override", "timeout_sec"},
+		"CheckPerfdataMetric":      {"label", "value", "status"},
+		"CheckTestResponse":        {"ok", "exit_code", "state", "blocked_by_policy", "duration_ms", "output", "long_output", "resolved_argv", "command_name", "builtin_plugin", "perfdata"},
 	} {
 		schemaObj, _ := schemas[schemaName].(map[string]any)
 		props, _ := schemaObj["properties"].(map[string]any)
@@ -544,6 +556,11 @@ func TestOpenAPI_LivePayloadsNonNullableAndSecurityContracts(t *testing.T) {
 	// Viewer audit access denied with 403.
 	if rec := doAPIReq(h, http.MethodGet, "/api/v1/history?type=audit", viewerTok, nil); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for viewer audit log, got %d", rec.Code)
+	}
+
+	// Viewer denied on admin-only check test endpoint with 403.
+	if rec := doAPIReq(h, http.MethodPost, "/api/v1/admin/checks/test", viewerTok, map[string]string{"host_name": "web-01"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer on /api/v1/admin/checks/test, got %d", rec.Code)
 	}
 }
 

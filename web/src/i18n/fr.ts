@@ -2733,4 +2733,80 @@ export const fr = {
     '{scheduled} maintenance(s) planifiée(s) pour {target} ({failed} en échec).',
   'Scheduled {scheduled} downtime(s) for {target} ({failed} failed, {denied} denied).':
     '{scheduled} maintenance(s) planifiée(s) pour {target} ({failed} en échec, {denied} refusée(s)).',
+
+  // Cycle 6B Track 4: Live Check & Plugin Diagnostics Workbench
+  'Live Check & Plugin Diagnostics Workbench':
+    'Atelier de diagnostic des contrôles et plugins',
+  'Inspect effective check commands, macro provenance, and safely run one-shot built-in probes without mutating live state.':
+    'Inspectez la commande effective, la provenance des macros et exécutez une sonde intégrée ponctuelle sans modifier l’état en direct.',
+  'Check target type': 'Type de cible du contrôle',
+  'Check Host': 'Hôte du contrôle',
+  'Check Service': 'Service du contrôle',
+  'Command Override (optional)': 'Surcharge de commande (optionnel)',
+  'Inspecting…': 'Inspection…',
+  'Inspect Check': 'Inspecter le contrôle',
+  'Check inspection failed': 'Échec de l’inspection du contrôle',
+  'Live check test failed': 'Échec du test de contrôle en direct',
+  'Effective Command': 'Commande effective',
+  'No check command configured': 'Aucune commande de contrôle configurée',
+  'Built-in: {plugin}': 'Intégré : {plugin}',
+  'Built-in Plugin': 'Plugin intégré',
+  'External Plugin': 'Plugin externe',
+  'Resolved Command (Redacted)': 'Commande résolue (masquée)',
+  'Command Template:': 'Modèle de commande :',
+  'Retry Interval': 'Intervalle de réessai',
+  'Max Attempts': 'Tentatives max',
+  'Poller Tag': 'Étiquette poller',
+  'Active Checks': 'Contrôles actifs',
+  'Passive Checks': 'Contrôles passifs',
+  'Macro Provenance ({count})': 'Provenance des macros ({count})',
+  'No macros referenced in this command.': 'Aucune macro référencée dans cette commande.',
+  'Macro Token': 'Jeton de macro',
+  'Resolved Value': 'Valeur résolue',
+  Redacted: 'Masqué',
+  'Host Custom Var': 'Variable perso hôte',
+  'Service Custom Var': 'Variable perso service',
+  'Contact Custom Var': 'Variable perso contact',
+  'Macro Modulation': 'Modulation de macro',
+  'Command Arg': 'Argument de commande',
+  'User Macro': 'Macro utilisateur',
+  Global: 'Global',
+  'Service Group': 'Groupe de services',
+  'Contact Group': 'Groupe de contacts',
+  'On-Demand': 'À la demande',
+  Unresolved: 'Non résolu',
+  'Macro ({source})': 'Macro ({source})',
+  'Timeout must be a number between 1 and 15 seconds.':
+    'Le délai doit être un nombre compris entre 1 et 15 secondes.',
+  'Live One-Shot Built-in Check Tester': 'Testeur ponctuel de contrôle intégré en direct',
+  'Execute a non-mutating built-in probe (builtin://check_*) with secret redaction and Nagios perfdata threshold evaluation.':
+    'Exécutez une sonde intégrée non mutante (builtin://check_*) avec masquage des secrets et évaluation des seuils perfdata Nagios.',
+  'Read-only ({role}): Admin role required to run live check tests. Check inspection and macro provenance remain available above.':
+    'Lecture seule ({role}) : le rôle administrateur est requis pour lancer un test de contrôle en direct. L’inspection et la provenance des macros restent disponibles ci-dessus.',
+  'Timeout (1–15s)': 'Délai (1–15 s)',
+  'Runs a one-shot built-in probe without modifying live state, history, perfdata, or notifications.':
+    'Exécute une sonde intégrée ponctuelle sans modifier l’état en direct, l’historique, les perfdata ni les notifications.',
+  'Running Probe…': 'Exécution de la sonde…',
+  'Run Live Test Check': 'Lancer le test en direct',
+  'Target has no check command configured.':
+    'Aucune commande de contrôle n’est configurée sur cette cible.',
+  'External OS binaries cannot be executed via the web tester. Only built-in builtin://check_* plugins are supported.':
+    'Les binaires système externes ne peuvent pas être exécutés depuis le testeur web. Seuls les plugins intégrés builtin://check_* sont pris en charge.',
+  'Exit {code}': 'Code {code}',
+  'Duration: {value}': 'Durée : {value}',
+  'Long Output ({lines} lines)': 'Sortie détaillée ({lines} lignes)',
+  'Perfdata & Threshold Evaluation ({count})': 'Perfdata et évaluation des seuils ({count})',
+  'No performance data returned by this check.':
+    'Aucune donnée de performance retournée par ce contrôle.',
+  Metric: 'Métrique',
+  Value: 'Valeur',
+  Warn: 'Seuil Warn',
+  Crit: 'Seuil Crit',
+  'Min / Max': 'Min / Max',
+  'BP Rule Engine': 'Moteur de règles BP',
+  'Evaluated by the Business Process (BP) rule engine rather than a check plugin. Use the BP Rule section on the object detail page to preview evaluation.':
+    'Évalué par le moteur de règles métier (BP) plutôt que par un plugin de contrôle. Utilisez la section Règle BP sur la fiche de l’objet pour prévisualiser l’évaluation.',
+  'Blocked by Network Guard Policy': 'Bloqué par la politique réseau (netguard)',
+  'This target was blocked by the server SSRF network guard policy rather than failing a live probe. To allow private or loopback targets in this tester, configure FUSHINBAN_DISCOVERY_ALLOWED_CIDRS.':
+    'Cette cible a été bloquée par la politique réseau SSRF (netguard) du serveur plutôt que par un échec réel de la sonde. Pour autoriser des cibles privées ou loopback dans ce testeur, configurez FUSHINBAN_DISCOVERY_ALLOWED_CIDRS.',
 } as const satisfies Catalog;

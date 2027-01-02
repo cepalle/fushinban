@@ -35,52 +35,55 @@ import (
 )
 
 const (
-	defaultMaxSSEPerUser      = 16
-	defaultMaxSSEGlobal       = 2048
-	defaultMaxConcurrentScans = 2
-	maxAPIRequestBodyBytes    = 4 << 20
-	requestWriteTimeout       = 60 * time.Second
-	singleflightQueryTimeout  = 10 * time.Second
-	metricsQueryTimeout       = 3 * time.Second
-	corsAllowHeaders          = "Authorization, Content-Type, If-Match, X-Request-ID, Last-Event-ID, X-Metrics-Token, traceparent"
-	corsExposeHeaders         = "X-Request-ID, X-Total-Count, X-Next-Cursor, X-Export-Truncated, Content-Disposition, ETag, Retry-After"
+	defaultMaxSSEPerUser           = 16
+	defaultMaxSSEGlobal            = 2048
+	defaultMaxConcurrentScans      = 2
+	defaultMaxConcurrentCheckTests = 4
+	maxAPIRequestBodyBytes         = 4 << 20
+	requestWriteTimeout            = 60 * time.Second
+	singleflightQueryTimeout       = 10 * time.Second
+	metricsQueryTimeout            = 3 * time.Second
+	corsAllowHeaders               = "Authorization, Content-Type, If-Match, X-Request-ID, Last-Event-ID, X-Metrics-Token, traceparent"
+	corsExposeHeaders              = "X-Request-ID, X-Total-Count, X-Next-Cursor, X-Export-Truncated, Content-Disposition, ETag, Retry-After"
 )
 
 // Options configures the public HTTP API Server.
 type Options struct {
-	Broker                BrokerBackend
-	ConfigFiles           ConfigFileBroker
-	BulkConfigFiles       BulkConfigFileBroker
-	DeleteConfigFileReq   DeleteConfigFileRequestBroker
-	SHAConfigFiles        SHAProtectedConfigFileBroker
-	DiscoveryRules        DiscoveryRuleProvider
-	ResyncDaemon          DaemonResyncBroker
-	TestNotifier          plugins.Notifier
-	Readiness             BrokerReadiness
-	DropMetrics           BrokerDropMetrics
-	RecurringMaterializer RecurringDowntimeMaterializer
-	Store                 store.Store
-	AuthStore             store.AuthStore
-	Packs                 *packs.Registry
-	RetentionPolicy       store.RetentionPolicy
-	JWTSecret             string
-	PreviousJWTSecret     string
-	CORSOrigins           []string
-	TrustedProxies        []netip.Prefix
-	MetricsToken          string
-	ProtectMetrics        bool
-	AllowInsecureCookies  bool
-	MaxSSEPerUser         int
-	MaxSSEGlobal          int
-	MaxConcurrentScans    int
-	DiscoveryPolicy       *netguard.Policy
-	NotifierPolicy        *netguard.Policy
-	DiscoveryScanner      *discovery.Scanner
-	Logger                *slog.Logger
-	LoginRateLimit        *RateLimiter
-	OIDC                  *OIDCConfig
-	HTPasswdFile          string
-	HTPasswdDefaultRole   string
+	Broker                  BrokerBackend
+	ConfigFiles             ConfigFileBroker
+	BulkConfigFiles         BulkConfigFileBroker
+	DeleteConfigFileReq     DeleteConfigFileRequestBroker
+	SHAConfigFiles          SHAProtectedConfigFileBroker
+	DiscoveryRules          DiscoveryRuleProvider
+	ResyncDaemon            DaemonResyncBroker
+	TestNotifier            plugins.Notifier
+	Readiness               BrokerReadiness
+	DropMetrics             BrokerDropMetrics
+	RecurringMaterializer   RecurringDowntimeMaterializer
+	Store                   store.Store
+	AuthStore               store.AuthStore
+	Packs                   *packs.Registry
+	RetentionPolicy         store.RetentionPolicy
+	JWTSecret               string
+	PreviousJWTSecret       string
+	CORSOrigins             []string
+	TrustedProxies          []netip.Prefix
+	MetricsToken            string
+	ProtectMetrics          bool
+	AllowInsecureCookies    bool
+	MaxSSEPerUser           int
+	MaxSSEGlobal            int
+	MaxConcurrentScans      int
+	MaxConcurrentCheckTests int
+	DiscoveryPolicy         *netguard.Policy
+	NotifierPolicy          *netguard.Policy
+	CheckTestPolicy         *netguard.Policy
+	DiscoveryScanner        *discovery.Scanner
+	Logger                  *slog.Logger
+	LoginRateLimit          *RateLimiter
+	OIDC                    *OIDCConfig
+	HTPasswdFile            string
+	HTPasswdDefaultRole     string
 	// CGIConfigFile is the cgi.cfg that the pages of Nagios follow, "" without one.
 	CGIConfigFile string
 }
@@ -151,6 +154,9 @@ type Server struct {
 	discoverySem         chan struct{}
 	discoveryScanner     *discovery.Scanner
 	discoveryPolicy      netguard.Policy
+	checkTestSem         chan struct{}
+	checkTestPolicy      netguard.Policy
+	checkRunner          *plugins.HybridRunner
 	collectorRegMu       sync.Mutex
 	collectorReg         *collectors.Registry
 	cors                 []string
@@ -327,10 +333,22 @@ func NewServer(opts Options) *Server {
 	if maxScans <= 0 {
 		maxScans = defaultMaxConcurrentScans
 	}
+	maxCheckTests := opts.MaxConcurrentCheckTests
+	if maxCheckTests <= 0 {
+		maxCheckTests = defaultMaxConcurrentCheckTests
+	}
 	discPolicy := netguard.DefaultStrictPolicy()
 	if opts.DiscoveryPolicy != nil {
 		discPolicy = *opts.DiscoveryPolicy
 	}
+	checkTestPolicy := discPolicy
+	if opts.CheckTestPolicy != nil {
+		checkTestPolicy = *opts.CheckTestPolicy
+	}
+	checkRunner := plugins.NewHybridRunner(
+		plugins.WithAllowExternal(false),
+		plugins.WithNetPolicy(checkTestPolicy),
+	)
 	collectorReg := collectors.NewDefaultRegistry(discPolicy)
 	collectorReg.HTTPClient = netguard.NewHTTPClient(discPolicy, 30*time.Second, false)
 	discScanner := opts.DiscoveryScanner
@@ -434,6 +452,9 @@ func NewServer(opts Options) *Server {
 		discoverySem:         make(chan struct{}, maxScans),
 		discoveryScanner:     discScanner,
 		discoveryPolicy:      discPolicy,
+		checkTestSem:         make(chan struct{}, maxCheckTests),
+		checkTestPolicy:      checkTestPolicy,
+		checkRunner:          checkRunner,
 		collectorReg:         collectorReg,
 		cors:                 append([]string(nil), opts.CORSOrigins...),
 		trustedProxies:       trusted,
@@ -582,6 +603,9 @@ func (s *Server) Close() {
 			closer.Close()
 		}
 	}
+	if s.checkRunner != nil {
+		s.checkRunner.Close()
+	}
 }
 
 func (s *Server) routes() {
@@ -647,6 +671,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/weather", s.scoped(s.handleWeather))
 	m.HandleFunc("GET /api/v1/events", s.scoped(s.handleEventConsole))
 	m.HandleFunc("POST /api/v1/bp-rules/preview", s.configReadLimiter.Middleware(s.scoped(s.handleBPRulePreview)))
+	m.HandleFunc("POST /api/v1/checks/inspect", s.configReadLimiter.Middleware(s.scoped(s.handleCheckInspect)))
 	m.HandleFunc("POST /api/v1/notifications/simulate", s.configReadLimiter.Middleware(s.scoped(s.handleSimulateNotification)))
 
 	// Nagios Core 4 compatible JSON CGIs (authenticated, contact-scoped, role-redacted).
@@ -702,6 +727,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/v1/admin/maintenance/prune", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleMaintenancePrune)))
 	m.HandleFunc("DELETE /api/v1/admin/output-dictionaries/{id}", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleDeleteOutputDictionary)))
 	m.HandleFunc("POST /api/v1/admin/notifications/test", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleTestNotification)))
+	m.HandleFunc("POST /api/v1/admin/checks/test", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleCheckTest)))
 
 	// Operator commands (operator+, rate limited).
 	opRoles := []string{"operator", "admin"}

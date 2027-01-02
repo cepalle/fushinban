@@ -3,6 +3,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -292,10 +293,12 @@ func (s *Server) expandRootedSubgraphFromEdges(
 }
 
 // configSnapshot caches a compiled Arbiter config snapshot keyed by config hash, as JSON. The
-// redacted body is computed lazily.
+// redacted body is computed lazily. Raw $USERn$ resource macros are extracted into an internal
+// field and stripped from adminBody so GET /api/v1/config never exposes them for any role.
 type configSnapshot struct {
-	hash    string
-	catalog *catalog.Catalog
+	hash       string
+	catalog    *catalog.Catalog
+	userMacros map[string]string
 
 	adminBody []byte
 
@@ -328,10 +331,51 @@ func (c *configSnapshot) objectSettings() (nagfmt.Settings, error) {
 	return c.settings, c.settingsErr
 }
 
+// stripConfigUserMacros extracts top-level "user_macros" into an internal map
+// and removes the key from the JSON payload without decoding large host/service
+// arrays, ensuring GET /api/v1/config never leaks raw $USERn$ credentials.
+func stripConfigUserMacros(body []byte) (sanitized []byte, userMacros map[string]string, err error) {
+	if !bytes.Contains(body, []byte(`"user_macros"`)) {
+		return body, nil, nil
+	}
+	trimmedBody := bytes.TrimSpace(body)
+	if len(trimmedBody) == 0 || trimmedBody[0] != '{' {
+		return body, nil, nil
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmedBody, &top); err != nil {
+		return nil, nil, fmt.Errorf("decode config snapshot: %w", err)
+	}
+	rawUM, ok := top["user_macros"]
+	if !ok {
+		return body, nil, nil
+	}
+	trimmed := bytes.TrimSpace(rawUM)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		var parsed map[string]string
+		if umErr := json.Unmarshal(trimmed, &parsed); umErr == nil && len(parsed) > 0 {
+			userMacros = parsed
+		}
+	}
+	delete(top, "user_macros")
+	sanitized, err = json.Marshal(top)
+	if err != nil {
+		return nil, nil, fmt.Errorf("strip user_macros from config snapshot: %w", err)
+	}
+	return sanitized, userMacros, nil
+}
+
 func newConfigSnapshot(hash string, body []byte) (*configSnapshot, error) {
-	snap := &configSnapshot{hash: hash, adminBody: body}
-	var err error
-	if snap.catalog, err = catalog.Parse(body); err != nil {
+	sanitized, userMacros, err := stripConfigUserMacros(body)
+	if err != nil {
+		return nil, err
+	}
+	snap := &configSnapshot{
+		hash:       hash,
+		userMacros: userMacros,
+		adminBody:  sanitized,
+	}
+	if snap.catalog, err = catalog.Parse(sanitized); err != nil {
 		return nil, err
 	}
 	if snap.contactsBody, err = json.Marshal(contactNames(snap.catalog)); err != nil {

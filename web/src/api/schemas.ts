@@ -42,6 +42,12 @@ import type {
   AvailabilityReport,
   BulkCommandResponse,
   BulkCommandResult,
+  CheckInspectRequest,
+  CheckInspectResponse,
+  CheckMacroResolution,
+  CheckPerfdataMetric,
+  CheckTestRequest,
+  CheckTestResponse,
   CommandOkResponse,
   Comment,
   ConfigFileEntry,
@@ -809,6 +815,98 @@ export const NotificationTestResponseSchema = z.looseObject({
   latency_ms: z.number(),
   output: z.string(),
   error: z.string().optional(),
+});
+
+export const CheckInspectRequestSchema = z.looseObject({
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  command_override: z.string().optional(),
+});
+
+export const CheckMacroResolutionSchema = z.looseObject({
+  token: z.string(),
+  source: z.string(),
+  value: z.string(),
+  redacted: z.boolean(),
+});
+
+export const CheckInspectResponseSchema = z.looseObject({
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  object_type: ObjectTypeSchema,
+  command_name: z.string(),
+  command_line_redacted: z.string(),
+  resolved_argv_redacted: z
+    .array(z.string())
+    .nullish()
+    .transform((v) => v ?? []),
+  macros: z
+    .array(CheckMacroResolutionSchema)
+    .nullish()
+    .transform((v) => v ?? []),
+  is_builtin: z.boolean(),
+  builtin_plugin: z.string().optional(),
+  can_test_builtin: z.boolean(),
+  check_interval: z.string(),
+  retry_interval: z.string(),
+  max_check_attempts: z.number(),
+  check_period: z.string(),
+  active_checks_enabled: z.boolean(),
+  passive_checks_enabled: z.boolean(),
+  poller_tag: z.string().optional(),
+  realm: z.string(),
+});
+
+export const CheckTestRequestSchema = z.looseObject({
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  command_override: z.string().optional(),
+  timeout_sec: z.number().int().min(0).max(15).optional(),
+});
+
+export const CheckPerfdataStatusSchema = z.enum(['ok', 'warning', 'critical']);
+
+export const CheckPerfdataMetricSchema = z.looseObject({
+  label: z.string(),
+  value: z.number(),
+  uom: z.string().optional(),
+  warn: z
+    .number()
+    .nullish()
+    .transform((v) => v ?? undefined),
+  crit: z
+    .number()
+    .nullish()
+    .transform((v) => v ?? undefined),
+  min: z
+    .number()
+    .nullish()
+    .transform((v) => v ?? undefined),
+  max: z
+    .number()
+    .nullish()
+    .transform((v) => v ?? undefined),
+  status: CheckPerfdataStatusSchema,
+});
+
+export const CheckTestResponseSchema = z.looseObject({
+  ok: z.boolean(),
+  exit_code: z.number(),
+  state: z.string(),
+  blocked_by_policy: z.boolean().optional(),
+  duration_ms: z.number(),
+  output: z.string(),
+  long_output: z.string(),
+  resolved_argv: z
+    .array(z.string())
+    .nullish()
+    .transform((v) => v ?? []),
+  command_name: z.string(),
+  builtin_plugin: z.string(),
+  perfdata: z
+    .array(CheckPerfdataMetricSchema)
+    .nullish()
+    .transform((v) => v ?? []),
 });
 
 export const TopologySnapshotSchema = z.looseObject({
@@ -2049,6 +2147,16 @@ type _SchemaTypeAlignment = [
   _AssertAssignable<
     z.output<typeof NotificationTestResponseSchema>,
     _OpenAPISchemas['NotificationTestResponse']
+  >,
+  _AssertAssignable<z.output<typeof CheckInspectRequestSchema>, CheckInspectRequest>,
+  _AssertAssignable<z.output<typeof CheckMacroResolutionSchema>, CheckMacroResolution>,
+  _AssertAssignable<z.output<typeof CheckInspectResponseSchema>, CheckInspectResponse>,
+  _AssertAssignable<z.output<typeof CheckTestRequestSchema>, CheckTestRequest>,
+  _AssertAssignable<z.output<typeof CheckPerfdataMetricSchema>, CheckPerfdataMetric>,
+  _AssertAssignable<z.output<typeof CheckTestResponseSchema>, CheckTestResponse>,
+  _AssertAssignable<
+    z.output<typeof CheckTestResponseSchema>,
+    _OpenAPISchemas['CheckTestResponse']
   >,
   _AssertAssignable<z.output<typeof TopologySnapshotSchema>, TopologySnapshot>,
   _AssertAssignable<z.output<typeof ImpactGraphNodeSchema>, ImpactGraphNode>,

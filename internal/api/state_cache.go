@@ -198,7 +198,7 @@ func memoized[T any](m *resultMemo, key memoKey, compute func() T) T {
 
 // parsedConfigObjects caches lazily-unmarshaled typed sub-collections from an
 // immutable configSnapshot so handlers (SLA, BP rule preview, collector sources,
-// object schema) never re-unmarshal snap.adminBody on every HTTP request.
+// object schema, check diagnostics) never re-unmarshal snap.adminBody on every HTTP request.
 type parsedConfigObjects struct {
 	Settings         domain.GlobalSettings      `json:"settings"`
 	Hosts            []domain.Host              `json:"hosts"`
@@ -215,20 +215,110 @@ type parsedConfigObjects struct {
 	ServiceEscs      []domain.ServiceEscalation `json:"service_escalations"`
 	TimePeriods      []domain.TimePeriod        `json:"time_periods"`
 	Realms           []domain.Realm             `json:"realms"`
+	CheckModulations []domain.CheckModulation   `json:"check_modulations"`
+	MacroModulations []domain.MacroModulation   `json:"macro_modulations"`
+	UserMacros       map[string]string          `json:"user_macros"`
 	CollectorSources []domain.CollectorSource   `json:"collector_sources"`
 	DiscoveryRules   []domain.DiscoveryRule     `json:"discovery_rules"`
 
 	tpEval *timeperiod.Evaluator
 
-	// Lazily built immutable lookup indexes populated once inside configSnapshot.parsedObjects().
-	hostsByName    map[string]*domain.Host
-	servicesByKey  map[domain.ServiceKey]*domain.Service
-	commandsByName map[string]domain.Command
-	contactsByName map[string]domain.Contact
-	cgsByName      map[string]*domain.ContactGroup
-	waysByName     map[string]domain.NotificationWay
-	hostEscsByHost map[string][]domain.HostEscalation
-	svcEscsByKey   map[domain.ServiceKey][]domain.ServiceEscalation
+	// Lazily built immutable lookup indexes populated once inside ensureLookupIndex().
+	lookupOnce        sync.Once
+	hostsByName       map[string]*domain.Host
+	servicesByKey     map[domain.ServiceKey]*domain.Service
+	commandsByName    map[string]domain.Command
+	commandPtrsByName map[string]*domain.Command
+	hostGroupsByName  map[string]*domain.HostGroup
+	svcGroupsByName   map[string]*domain.ServiceGroup
+	contactsByName    map[string]domain.Contact
+	cgsByName         map[string]*domain.ContactGroup
+	waysByName        map[string]domain.NotificationWay
+	checkModsByName   map[string]*domain.CheckModulation
+	macroModsByName   map[string]*domain.MacroModulation
+	hostEscsByHost    map[string][]domain.HostEscalation
+	svcEscsByKey      map[domain.ServiceKey][]domain.ServiceEscalation
+}
+
+func (p *parsedConfigObjects) ensureLookupIndex() {
+	if p == nil {
+		return
+	}
+	p.lookupOnce.Do(func() {
+		p.hostsByName = make(map[string]*domain.Host, len(p.Hosts))
+		for i := range p.Hosts {
+			p.hostsByName[p.Hosts[i].Name] = &p.Hosts[i]
+		}
+		p.servicesByKey = make(map[domain.ServiceKey]*domain.Service, len(p.Services))
+		for i := range p.Services {
+			svc := &p.Services[i]
+			p.servicesByKey[domain.ServiceKey{HostName: svc.HostName, Description: svc.Description}] = svc
+		}
+		p.commandsByName = make(map[string]domain.Command, len(p.Commands))
+		p.commandPtrsByName = make(map[string]*domain.Command, len(p.Commands))
+		for i := range p.Commands {
+			p.commandsByName[p.Commands[i].Name] = p.Commands[i]
+			p.commandPtrsByName[p.Commands[i].Name] = &p.Commands[i]
+		}
+		p.hostGroupsByName = make(map[string]*domain.HostGroup, len(p.HostGroups))
+		for i := range p.HostGroups {
+			p.hostGroupsByName[p.HostGroups[i].Name] = &p.HostGroups[i]
+		}
+		p.svcGroupsByName = make(map[string]*domain.ServiceGroup, len(p.ServiceGroups))
+		for i := range p.ServiceGroups {
+			p.svcGroupsByName[p.ServiceGroups[i].Name] = &p.ServiceGroups[i]
+		}
+		p.contactsByName = make(map[string]domain.Contact, len(p.Contacts))
+		for _, contact := range p.Contacts {
+			p.contactsByName[contact.Name] = contact
+		}
+		p.cgsByName = make(map[string]*domain.ContactGroup, len(p.ContactGroups))
+		for i := range p.ContactGroups {
+			cg := &p.ContactGroups[i]
+			p.cgsByName[cg.Name] = cg
+		}
+		p.waysByName = make(map[string]domain.NotificationWay, len(p.NotificationWays))
+		for _, way := range p.NotificationWays {
+			p.waysByName[way.Name] = way
+		}
+		p.checkModsByName = make(map[string]*domain.CheckModulation, len(p.CheckModulations))
+		for i := range p.CheckModulations {
+			p.checkModsByName[p.CheckModulations[i].Name] = &p.CheckModulations[i]
+		}
+		p.macroModsByName = make(map[string]*domain.MacroModulation, len(p.MacroModulations))
+		for i := range p.MacroModulations {
+			p.macroModsByName[p.MacroModulations[i].Name] = &p.MacroModulations[i]
+		}
+		if len(p.HostEscs) > 0 {
+			p.hostEscsByHost = make(map[string][]domain.HostEscalation)
+			for _, esc := range p.HostEscs {
+				p.hostEscsByHost[esc.HostName] = append(p.hostEscsByHost[esc.HostName], esc)
+			}
+		}
+		if len(p.ServiceEscs) > 0 {
+			p.svcEscsByKey = make(map[domain.ServiceKey][]domain.ServiceEscalation)
+			for _, esc := range p.ServiceEscs {
+				k := domain.ServiceKey{HostName: esc.HostName, Description: esc.ServiceDescription}
+				p.svcEscsByKey[k] = append(p.svcEscsByKey[k], esc)
+			}
+		}
+	})
+}
+
+func (p *parsedConfigObjects) hostByName(name string) *domain.Host {
+	if p == nil {
+		return nil
+	}
+	p.ensureLookupIndex()
+	return p.hostsByName[name]
+}
+
+func (p *parsedConfigObjects) serviceByKey(key domain.ServiceKey) *domain.Service {
+	if p == nil {
+		return nil
+	}
+	p.ensureLookupIndex()
+	return p.servicesByKey[key]
 }
 
 func (c *configSnapshot) parsedObjects() (*parsedConfigObjects, error) {
@@ -241,46 +331,11 @@ func (c *configSnapshot) parsedObjects() (*parsedConfigObjects, error) {
 			c.objectsErr = err
 			return
 		}
+		if len(c.userMacros) > 0 {
+			parsed.UserMacros = c.userMacros
+		}
 		parsed.tpEval = timeperiod.NewEvaluator(parsed.TimePeriods)
-		parsed.hostsByName = make(map[string]*domain.Host, len(parsed.Hosts))
-		for i := range parsed.Hosts {
-			parsed.hostsByName[parsed.Hosts[i].Name] = &parsed.Hosts[i]
-		}
-		parsed.servicesByKey = make(map[domain.ServiceKey]*domain.Service, len(parsed.Services))
-		for i := range parsed.Services {
-			svc := &parsed.Services[i]
-			parsed.servicesByKey[domain.ServiceKey{HostName: svc.HostName, Description: svc.Description}] = svc
-		}
-		parsed.commandsByName = make(map[string]domain.Command, len(parsed.Commands))
-		for _, cmd := range parsed.Commands {
-			parsed.commandsByName[cmd.Name] = cmd
-		}
-		parsed.contactsByName = make(map[string]domain.Contact, len(parsed.Contacts))
-		for _, contact := range parsed.Contacts {
-			parsed.contactsByName[contact.Name] = contact
-		}
-		parsed.cgsByName = make(map[string]*domain.ContactGroup, len(parsed.ContactGroups))
-		for i := range parsed.ContactGroups {
-			cg := &parsed.ContactGroups[i]
-			parsed.cgsByName[cg.Name] = cg
-		}
-		parsed.waysByName = make(map[string]domain.NotificationWay, len(parsed.NotificationWays))
-		for _, way := range parsed.NotificationWays {
-			parsed.waysByName[way.Name] = way
-		}
-		if len(parsed.HostEscs) > 0 {
-			parsed.hostEscsByHost = make(map[string][]domain.HostEscalation)
-			for _, esc := range parsed.HostEscs {
-				parsed.hostEscsByHost[esc.HostName] = append(parsed.hostEscsByHost[esc.HostName], esc)
-			}
-		}
-		if len(parsed.ServiceEscs) > 0 {
-			parsed.svcEscsByKey = make(map[domain.ServiceKey][]domain.ServiceEscalation)
-			for _, esc := range parsed.ServiceEscs {
-				k := domain.ServiceKey{HostName: esc.HostName, Description: esc.ServiceDescription}
-				parsed.svcEscsByKey[k] = append(parsed.svcEscsByKey[k], esc)
-			}
-		}
+		parsed.ensureLookupIndex()
 		c.objects = &parsed
 	})
 	return c.objects, c.objectsErr

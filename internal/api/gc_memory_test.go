@@ -199,13 +199,23 @@ func TestConfigSnapshot_RedactsLazily(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Admin projection preserves raw secrets.
+	// Admin projection preserves raw custom_vars while stripping user_macros from GET /api/v1/config.
 	adminBody, err := snap.visibleTo("admin", catalog.Everything())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(adminBody), "super-secret-macro") || !strings.Contains(string(adminBody), "secret-api-key") {
-		t.Fatalf("expected adminBody to retain raw secrets, got: %s", string(adminBody))
+	if !strings.Contains(string(adminBody), "secret-api-key") {
+		t.Fatalf("expected adminBody to retain raw custom_vars secrets, got: %s", string(adminBody))
+	}
+	if strings.Contains(string(adminBody), "super-secret-macro") || strings.Contains(string(adminBody), `"user_macros"`) {
+		t.Fatalf("expected adminBody to strip raw user_macros from /api/v1/config, got: %s", string(adminBody))
+	}
+	parsed, err := snap.parsedObjects()
+	if err != nil {
+		t.Fatalf("parsedObjects: %v", err)
+	}
+	if parsed.UserMacros["$USER2$"] != "super-secret-macro" {
+		t.Fatalf("expected internal parsedObjects to retain UserMacros for check diagnostics, got: %+v", parsed.UserMacros)
 	}
 
 	if string(snap.contactsBody) != `["alice","bob"]` {

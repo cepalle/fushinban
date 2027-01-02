@@ -2324,8 +2324,9 @@ paths:
       summary: Inspect compiled configuration objects
       description: >-
         Returns compiled Shinken objects grouped by type. Secret flags,
-        passwords, tokens, webhook URLs, and `user_macros` are automatically
-        redacted for non-admin users.
+        passwords, tokens, and webhook URLs are automatically redacted for
+        non-admin users. Raw `user_macros` (`$USERn$` credentials) are always
+        omitted from responses for all roles.
       operationId: getConfig
       responses:
         "200":
@@ -3339,6 +3340,53 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /api/v1/admin/checks/test:
+    post:
+      tags:
+        - Admin
+      summary: Run a non-mutating one-shot built-in check probe (admin)
+      description: >-
+        Executes a single non-mutating one-shot built-in (`builtin://check_*`)
+        check probe for a configured host or service (with optional unsaved
+        `command_override`). External OS binaries and shells are strictly
+        disabled (`AllowExternal: false`), network dials obey the server's
+        `netguard` SSRF policy, probe timeouts are clamped to `<= 15s`,
+        concurrency is bounded, all outputs/arguments are redacted, and zero
+        writes are performed against live state, state history, perfdata, or
+        notifications. Records a secret-free `TEST_CHECK` audit log event.
+      operationId: testAdminCheck
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CheckTestRequest"
+      responses:
+        "200":
+          description: Redacted one-shot built-in check execution outcome and parsed perfdata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckTestResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
   /api/v1/commands/force-check:
     post:
       tags:
@@ -4122,6 +4170,52 @@ paths:
           $ref: "#/components/responses/NotFound"
         "429":
           $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/checks/inspect:
+    post:
+      tags:
+        - Monitoring
+      summary: Inspect effective check command, macro provenance, and redacted argv
+      description: >-
+        Resolves the effective check command, tokenized & redacted argv, macro
+        provenance table, scheduling/retry parameters, and built-in testability
+        for an in-scope host or service without mutating any state. Enforces
+        contact scope before existence checks (403 on out-of-scope targets).
+        Only admins or delegated config editors on in-scope objects may supply
+        `command_override`. Secret custom variables, `$USERn$` macros, and
+        sensitive arguments are strictly redacted.
+      operationId: inspectCheck
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CheckInspectRequest"
+      responses:
+        "200":
+          description: Effective check execution summary and macro provenance table
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckInspectResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
         "502":
           $ref: "#/components/responses/BadGateway"
         "503":
@@ -9778,3 +9872,194 @@ components:
           type: string
         error:
           type: string
+
+    CheckInspectRequest:
+      type: object
+      required:
+        - host_name
+      properties:
+        host_name:
+          type: string
+          description: Monitored host name to inspect
+        service_desc:
+          type: string
+          description: Optional service description on host_name
+        command_override:
+          type: string
+          description: >-
+            Optional unsaved Nagios check_command spec (e.g. check_http!-p 443 -S)
+            or inline builtin:// command line (admin or delegated editor only)
+
+    CheckMacroResolution:
+      type: object
+      required:
+        - token
+        - source
+        - value
+        - redacted
+      properties:
+        token:
+          type: string
+          description: Macro token as referenced in the command line or argument
+        source:
+          type: string
+          description: >-
+            Provenance source (host, service, host_custom_var, service_custom_var,
+            contact_custom_var, macro_modulation, arg, user_macro, global,
+            hostgroup, servicegroup, contact, contactgroup, on_demand, unresolved)
+        value:
+          type: string
+          description: Resolved value or [REDACTED] when sensitive
+        redacted:
+          type: boolean
+          description: Whether the value was redacted for secret protection
+
+    CheckInspectResponse:
+      type: object
+      required:
+        - host_name
+        - object_type
+        - command_name
+        - command_line_redacted
+        - resolved_argv_redacted
+        - macros
+        - is_builtin
+        - can_test_builtin
+        - check_interval
+        - retry_interval
+        - max_check_attempts
+        - check_period
+        - active_checks_enabled
+        - passive_checks_enabled
+        - realm
+      properties:
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        object_type:
+          type: string
+          enum:
+            - host
+            - service
+        command_name:
+          type: string
+        command_line_redacted:
+          type: string
+        resolved_argv_redacted:
+          type: array
+          items:
+            type: string
+        macros:
+          type: array
+          items:
+            $ref: "#/components/schemas/CheckMacroResolution"
+        is_builtin:
+          type: boolean
+        builtin_plugin:
+          type: string
+        can_test_builtin:
+          type: boolean
+        check_interval:
+          type: string
+        retry_interval:
+          type: string
+        max_check_attempts:
+          type: integer
+        check_period:
+          type: string
+        active_checks_enabled:
+          type: boolean
+        passive_checks_enabled:
+          type: boolean
+        poller_tag:
+          type: string
+        realm:
+          type: string
+
+    CheckTestRequest:
+      type: object
+      required:
+        - host_name
+      properties:
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        command_override:
+          type: string
+        timeout_sec:
+          type: integer
+          minimum: 0
+          maximum: 15
+          description: Optional probe timeout in seconds (clamped to <= 15s)
+
+    CheckPerfdataMetric:
+      type: object
+      required:
+        - label
+        - value
+        - status
+      properties:
+        label:
+          type: string
+        value:
+          type: number
+        uom:
+          type: string
+        warn:
+          type: number
+        crit:
+          type: number
+        min:
+          type: number
+        max:
+          type: number
+        status:
+          type: string
+          enum:
+            - ok
+            - warning
+            - critical
+
+    CheckTestResponse:
+      type: object
+      required:
+        - ok
+        - exit_code
+        - state
+        - duration_ms
+        - output
+        - long_output
+        - resolved_argv
+        - command_name
+        - builtin_plugin
+        - perfdata
+      properties:
+        ok:
+          type: boolean
+        exit_code:
+          type: integer
+        state:
+          type: string
+        blocked_by_policy:
+          type: boolean
+          description: Whether the probe target was blocked by the server's netguard SSRF network policy
+        duration_ms:
+          type: number
+        output:
+          type: string
+        long_output:
+          type: string
+        resolved_argv:
+          type: array
+          items:
+            type: string
+        command_name:
+          type: string
+        builtin_plugin:
+          type: string
+        perfdata:
+          type: array
+          items:
+            $ref: "#/components/schemas/CheckPerfdataMetric"
