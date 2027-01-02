@@ -74,7 +74,7 @@ define host {
 }
 ```
 
-Une installation qui casserait la configuration est annulée. Les packs s'installent aussi depuis la Console web.
+Une installation qui casserait la configuration est annulée. Les packs s'installent aussi depuis la page *Packs de supervision* de la Console web, qui affiche les badges de composition `.cfg`, filtre par *Installé* / *Disponible*, montre les différences par rapport à `packs/pack-<name>.cfg` avant toute réinstallation et propose des liens directs vers *Configuration* ou *Découverte*.
 
 ### Écrire votre propre pack
 
@@ -105,7 +105,7 @@ fushinban discover --targets 10.0.0.0/24 --allowed-cidrs 10.0.0.0/8 \
 
 Les adresses privées sont refusées tant que `--allowed-cidrs` ne les cite pas.
 
-Une analyse couvre 256 adresses au plus. La page *Découverte* de la Console web fait la même chose, pour les administrateurs, sur les réseaux listés dans `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS`.
+Une analyse couvre 256 adresses au plus. La page *Découverte* de la Console web organise le flux en quatre onglets synchronisés dans l'URL (*Analyse réseau*, *Sources planifiées*, *Analyseur d’hôte* et *Règles et import JSON*) pour les administrateurs sur les réseaux listés dans `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS`, avec *Profils de ports :* TCP, cases de sélection par hôte, *Voir les différences* et *Préparer en brouillon*.
 
 Des règles décident quel modèle va à quelle machine :
 

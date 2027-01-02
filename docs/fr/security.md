@@ -27,7 +27,7 @@ Les échecs de connexion répétés depuis une même adresse sont ralentis.
 
 ### Déléguer une partie de la configuration
 
-Dans *Utilisateurs et droits*, un administrateur peut autoriser un compte lié à un contact à modifier la configuration de ses propres hôtes et services. Ce compte :
+Dans *Utilisateurs et droits*, un administrateur peut autoriser un compte lié à un contact à modifier la configuration de ses propres hôtes et services. La colonne *Édition config* affiche directement les droits *Complet (Admin)* et *Éditeur config*, tandis que la fenêtre utilisateur vérifie *Contact associé (facultatif)* par rapport aux contacts compilés, désactive *Édition déléguée de la configuration* lorsqu'aucun contact n'est associé et présente un aperçu en direct du *Périmètre effectif*. Ce compte :
 
 - ne lit et ne modifie que les fichiers dont tous les objets sont à son contact ;
 - ne peut pas toucher aux objets partagés : modèles, commandes, contacts, groupes, périodes, dépendances et escalades des autres ;

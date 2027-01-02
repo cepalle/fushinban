@@ -74,7 +74,7 @@ define host {
 }
 ```
 
-An installation that would break the configuration is cancelled. The packs can also be installed from the Web Console.
+An installation that would break the configuration is cancelled. Packs can also be installed from the Web Console's *Monitoring Packs* page, which shows per-pack `.cfg` object breakdown badges, filters by *Installed* / *Available*, previews a line diff against `packs/pack-<name>.cfg` before reinstalling, and links straight to *Config & Validator* or *Discovery*.
 
 ### Write your own pack
 
@@ -105,7 +105,7 @@ fushinban discover --targets 10.0.0.0/24 --allowed-cidrs 10.0.0.0/8 \
 
 Private addresses are refused until `--allowed-cidrs` names them.
 
-One scan covers 256 addresses at most. The *Discovery* page of the Web Console does the same, for administrators, on the networks listed in `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS`.
+One scan covers 256 addresses at most. The *Discovery* page of the Web Console organizes the workflow into four URL-synced tabs (*Network Scan*, *Scheduled Sources*, *Host Analyzer*, and *Rules & JSON Import*) for administrators on the networks listed in `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS`, with TCP *Port profiles:*, per-host selection checkboxes, *Preview Diff*, and *Stage to Change Draft*.
 
 Rules decide which template goes to which machine:
 

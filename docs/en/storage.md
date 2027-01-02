@@ -54,8 +54,9 @@ With PostgreSQL behind PgBouncer in transaction mode, set `FUSHINBAN_DB_PGBOUNCE
 | Alerts sent | `FUSHINBAN_RETENTION_NOTIFICATION_DAYS` | As changes of state |
 | Expired comments | `FUSHINBAN_RETENTION_COMMENTS_DAYS` | 90 days |
 | Audit log | `FUSHINBAN_RETENTION_AUDIT_DAYS` | 365 days |
+| Output dictionaries (`output_dictionary`) | `FUSHINBAN_RETENTION_OUTPUT_DICT_DAYS` | 30 days |
 
-Charts of more than a day use the hourly measurements. The clean-up runs every hour (`FUSHINBAN_RETENTION_INTERVAL`). An administrator can see the sizes with `GET /api/v1/admin/maintenance/stats`, and start a clean-up with `POST /api/v1/admin/maintenance/prune`.
+Charts of more than a day use the hourly measurements. The clean-up runs every hour (`FUSHINBAN_RETENTION_INTERVAL`). An administrator can inspect table counts (including `output_dictionary`), the proportional *Storage Row Distribution* bar, and the server's active `effective_policy` with `GET /api/v1/admin/maintenance/stats` (or on *Operations*), and trigger a confirmed clean-up with `POST /api/v1/admin/maintenance/prune`.
 
 [Scale](./scaling.md#disk) helps you estimate the space needed.
 

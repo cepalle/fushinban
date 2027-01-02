@@ -96,6 +96,16 @@ The Schedulers keep the results until the database is back, in a quarter of the 
 
 With several Schedulers, each on its own machine, the duration is multiplied by their number. Beyond it, only the oldest measurements are lost. When the database is back, the Web Console catches up from the oldest result to the newest. To change this share, set `FUSHINBAN_LATE_EVENTS_MEMORY`, in MiB. These results are lost if the Scheduler itself stops.
 
+## 250k-scale query and scoping fast paths
+
+Five read, streaming, and background evaluation fast paths keep the API, Web Console, Livestatus, and SLA engine bounded when a cluster holds up to 250,000 services:
+
+- **PostgreSQL `LastStateChanges` pushdown**: pushes object identity (`HostName`, `ServiceDesc`, `HostsOnly`) and contact-scope visibility predicates into both the `host_states` and `service_states` arms *before* `CROSS JOIN LATERAL` so targeted or contact-scoped availability and SLA queries probe only matching objects via the `(host_name, service_desc, occurred_at)` index instead of scanning the whole fleet.
+- **Broker SLA batched evaluation & config-hash caching**: caches extracted `fushinban_sla_*` targets and compiled `timeperiod` evaluators keyed by `config_hash` (avoiding re-parsing 250,000 objects every 60 seconds while config is unchanged). Each lease-protected run rotates deterministically through targets in bounded 200-object chunks with coalesced history segments and scoped downtime queries, skipping any target whose segment load fails so transient store errors never emit false SLA breaches.
+- **Zero-unmarshal SSE contact scoping**: extracts object and contact routing metadata (`sseEventTarget`) once when an event enters the SSE ring buffer, allowing per-client fan-out and replay to enforce contact scope in O(1) without running `json.Unmarshal` for every connected browser (failing closed on unknown or malformed events).
+- **Livestatus `StatesOnly` and snapshot fast paths**: summary-safe queries on `hosts`, `services`, `*bygroup`, `hostgroups`, `servicegroups`, and `status` reuse the cached fleet `StateSummary` snapshot or lightweight `StatesOnly` reads (skipping long-output hydration) and evaluate `Filter:` and `Stats:` predicates directly against typed structs without per-row map allocations. Queries using `WaitCondition` bypass the snapshot cache so post-wait states are always fresh.
+- **DB-level contact-scope pushdown on downtimes, comments, and acknowledgements**: `ListDowntimesFiltered`, `ListCommentsFiltered`, and `ListAcknowledgementsFiltered` push `AllowedHosts` and `AllowedServices` predicates into the store *before* `LIMIT` clamping, ensuring busy clusters never drop a scoped contact's annotations behind fleet-wide row caps.
+
 ## Known limits
 
 The figures are for a daemon that may use 1 GiB. Those marked with a star grow in proportion: with 8 GiB, they are eight times higher.

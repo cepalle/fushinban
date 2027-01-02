@@ -94,6 +94,16 @@ Les Schedulers gardent les résultats jusqu'au retour de la base, dans un quart 
 
 Avec plusieurs Schedulers, chacun sur sa machine, la durée est multipliée par leur nombre. Au-delà, seules les mesures les plus anciennes se perdent. Au retour de la base, la Console web rattrape son retard du plus ancien résultat au plus récent. Pour changer cette part, réglez `FUSHINBAN_LATE_EVENTS_MEMORY`, en Mio. Ces résultats se perdent si le Scheduler lui-même s'arrête.
 
+## Chemins rapides de requête et de périmètre à 250 000 services
+
+Cinq chemins rapides de lecture, de diffusion et d'évaluation en arrière-plan maintiennent l'API, la Console web, Livestatus et le moteur SLA bornés lorsqu'un cluster atteint 250 000 services :
+
+- **Descente de filtres PostgreSQL `LastStateChanges`** : pousse l'identité d'objet (`HostName`, `ServiceDesc`, `HostsOnly`) et les prédicats de périmètre contact dans les deux branches `host_states` et `service_states` *avant* le `CROSS JOIN LATERAL`, afin que les requêtes ciblées ou restreintes par contact ne sondent que les objets correspondants via l'index `(host_name, service_desc, occurred_at)` au lieu de parcourir tout le parc.
+- **Évaluation SLA par lots et cache par hash de configuration sur le Broker** : met en cache les cibles `fushinban_sla_*` extraites et les évaluateurs `timeperiod` compilés indexés par `config_hash` (évitant de redésérialiser 250 000 objets toutes les 60 secondes tant que la configuration n'a pas changé). Chaque exécution sous bail tourne de manière déterministe sur des lots bornés de 200 cibles avec fusion des segments d'historique et chargement ciblé des maintenances, en ignorant toute cible dont un segment échoue afin qu'une erreur passagère ne provoque jamais de faux dépassement SLA.
+- **Filtrage SSE par contact sans désérialisation** : extrait une seule fois les métadonnées de routage objet ou contact (`sseEventTarget`) lors de l'enregistrement d'un événement dans le tampon SSE, permettant à la diffusion et au rejeu par client de filtrer le périmètre en O(1) sans rappeler `json.Unmarshal` pour chaque navigateur connecté (avec refus par défaut sur tout événement inconnu ou malformé).
+- **Chemins rapides Livestatus `StatesOnly` et instantané** : les requêtes limitées aux colonnes de synthèse sur `hosts`, `services`, `*bygroup`, `hostgroups`, `servicegroups` et `status` réutilisent l'instantané `StateSummary` en cache ou des lectures allégées `StatesOnly` (sans charger les sorties longues) et évaluent `Filter:` et `Stats:` directement sur les structures typées sans allouer de table par ligne. Les requêtes utilisant `WaitCondition` contournent le cache d'instantané afin de toujours renvoyer l'état à jour après attente.
+- **Descente en base du périmètre contact sur les maintenances, commentaires et acquittements** : `ListDowntimesFiltered`, `ListCommentsFiltered` et `ListAcknowledgementsFiltered` poussent les prédicats `AllowedHosts` et `AllowedServices` dans le stockage *avant* le plafond `LIMIT`, empêchant un cluster chargé de masquer les annotations d'un contact derrière une limite globale de lignes.
+
 ## Limites connues
 
 Les chiffres valent pour un démon qui peut utiliser 1 Gio. Ceux marqués d'une étoile grandissent en proportion : avec 8 Gio, ils sont huit fois plus hauts.

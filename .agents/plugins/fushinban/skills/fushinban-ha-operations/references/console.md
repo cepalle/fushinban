@@ -16,7 +16,8 @@ The top bar and sidebar footer stay available across all 19 pages:
   - `g:` — *Groups & Realms* (jump directly into *Explorer* for a realm, host group, or service group).
   - `d:` — *Dashboards* (jump straight to any visible dashboard).
   - Press `Enter` to open the full target page, or `Shift+Enter` to open a matched object or group directly in the docked *Details* inspector without leaving your current view.
-- **Saved Filters** (*Saved filters*): bookmark the current search, scope, and sort settings on *Explorer*, *Root Problems*, *Hosts*, or *Services* for yourself, or share them with everyone (admins).
+- **Saved Filters** (*Saved filters*): bookmark the current search, scope, and sort settings on *Explorer*, *Root Problems*, *Hosts*, or *Services* for yourself, or share them with everyone (admins). The menu displays the active saved view name whenever one is applied.
+- **Searchable filter comboboxes**: realm, host group, service group, host/service target, and contact fields use a theme-aware ARIA combobox with keyboard navigation (`ArrowUp` / `ArrowDown` / `Enter` / `Esc`), substring match highlighting, one-click clear, and *No matches* feedback.
 - **Wall Mode** (*Wall Mode*): hides the sidebar and top chrome for NOC displays and wall monitors.
 - **Date Format, Theme and Language**: switch Nagios timestamp formatting (*Date format*), toggle dark/light theme, change between English and French, or open the classic *Nagios Classic UI* (`/nagios/cgi-bin/tac.cgi`) from the sidebar footer.
 
@@ -34,19 +35,19 @@ The sidebar organizes the Web Console by task, from live incident response at th
 | *Root Problems* | Actionable root causes sorted by effective business impact, grouped by symptom/check/host/group/realm or listed *One by one*, with keyboard triage, 1-click *Snooze*, bulk actions, and CSV export |
 | *Explorer* | Hierarchical drill-down across realms, host groups, service groups, business impacts, checks, hosts, and services in *Squares*, *Cards*, or *Lines* |
 | *Event Console* | Unified operator tray pinning open root problems permanently at the top above paginated state transitions and notifications, with keyboard triage and deduplicated *Bulk Recheck*, *Bulk Ack*, and *Bulk Downtime* |
-| *Hosts* | Paginated host inventory with reachability, realm, host group filters, and multi-select *Bulk Recheck*, *Bulk Ack*, and *Bulk Downtime* |
-| *Services* | Paginated active, passive, and `bp_rule` service inventory with *BP Rules only* toggle and bulk actions |
-| *Downtimes & Comments* | Global table of active/scheduled maintenance windows, operator comments, and active acknowledgements with one-click cancellation or removal |
+| *Hosts* | Paginated host inventory with keyboard triage (`j`/`k`/`Space`/`Enter`/`a`/`d`/`r`), quick-filter facets (*Problems only*, *Unhandled only*), searchable comboboxes, *Compact*/*Comfortable* density, urgency stripes, hover actions, bulk commands, and multi-page CSV export (up to 5,000 rows) |
+| *Services* | Paginated active, passive, and `bp_rule` service inventory with keyboard triage, quick-filter facets (*Problems only*, *Unhandled only*, *BP Rules only*), *Compact*/*Comfortable* density, hover actions, bulk commands, and multi-page CSV export |
+| *Downtimes & Comments* | Global table of maintenance windows, operator comments, and acknowledgements with a `24h`/`7d` *Maintenance Timeline* Gantt bar, *Schedule Downtime* and *Add Comment* modals, ack expiry badges, and confirmed bulk cancel/remove |
 
 ### Analyze
 
 | Page | Purpose |
 | --- | --- |
 | *Dashboards* | Free-form 12-column dashboards with 4 starter templates, 6 widget types, Undo/Redo, fullscreen focus, refresh cadence/pause, Wall-Mode TV playlists, JSON editor, URL overrides, and contact-group sharing. See [Dashboards](./dashboards.md) |
-| *Service Weather* | At-a-glance weather tiles (*Storm*, *Overcast*, *Partly Cloudy*, healthy) grouped by realm, host group, service group, or business impact |
-| *Business Indicators* | Live *Cluster Rule Builder* to write, normalize, preview (`POST /api/v1/bp-rules/preview`), and stage `bp_rule` services into a Change Draft, plus a table of active indicators |
+| *Service Weather* | NOC-scale weather tiles with clickable condition summary strip (*Storm*, *Overcast*, *Partly Cloudy*, *Clear*), search, *Problems only*, sort, quick-inspect corner button, and *Compact*/*Comfortable* density |
+| *Business Indicators* | Live *Cluster Rule Builder* with *Visual Logic Tree & What-If Simulator* (`LIVE → CRITICAL → WARNING → OK`), live host/service reference picker, `POST /api/v1/bp-rules/preview`, *Edit / Simulate*, and *Stage to Draft* |
 | *Topology & Graph* | Two tabs: *6 Daemons* (live Arbiter/Scheduler/Poller/Reactionner/Receiver/Broker health, `config_hash` sync with amber `DRIFT` badges, held/unconfirmed alert indicators) and *Impact DAG* (interactive pan/zoom causal graph with `realm` & `problems_only` filters, node finder, *Fit view*, overview minimap, and *Accessible Node List*) |
-| *History & Audit* | Paginated *State Alerts*, *Notifications*, and (for admins) *Audit Log* with search across hosts, actors, actions, and outputs |
+| *History & Audit* | Paginated *State Alerts*, *Notifications*, and (for admins) *Audit Log* with `1h`–`30d` time presets, state & `HARD`/`SOFT` filters, delivery status (*Delivered*/*Failed*) & *Command*, and expandable output/JSON details |
 | *Reports & SLA* | Four URL-synced tabs: *Availability / SLA* (Nagios 4 breakdown, optional *Include SOFT states*), *Alert Summary*, *Histogram* (hourly/daily state transitions), and *SLA Compliance* (actual-vs-target daily bars, error budget burn-down, *Outages* → *History* drill-downs, CSV export, and default-target simulation) |
 
 ### Configure
@@ -54,16 +55,16 @@ The sidebar organizes the Web Console by task, from live incident response at th
 | Page | Purpose |
 | --- | --- |
 | *Config & Validator* | Live configuration workbench with *Hot Reload Arbiter* and six tabs: *File Editor* (*Write* / *Diff Preview*, dry-run *Validate*, `Ctrl+S`, snippet inserter, click-to-line errors, confirmed *Rollback* with *Diff vs current*), *Object Forms* (schema forms, inheritance provenance, bulk attribute edit), *Change Drafts* (colorized diffs, validate, submit, approve & apply), *Validator Sandbox*, *Legacy Importer*, and *Compiled Objects* (provenance *Open source file* jump) |
-| *Monitoring Packs* | Browse all 15 built-in packs (plus custom `--packs-dir` packs), preview every `.cfg` file before installing, and install or reinstall in one click (admins) |
-| *Discovery* | Three panels for administrators: *Launch Discovery Scan* (CIDR/port scan + rule matching + `.cfg` preview & apply), *Scheduled Inventory Sources* (`define fushinban_source` status, delta counts, *Run Now*, and draft review), and *Host Analyzer* (single-host SNMPv2c / WinRM inspection) |
+| *Monitoring Packs* | Browse all 15 built-in packs (plus custom `--packs-dir` packs) with object breakdown badges, *Installed*/*Available* filter, `.cfg` preview, Diff-Before-Reinstall confirmation, and post-install links (admins) |
+| *Discovery* | Four URL-synced tabs for administrators: *Network Scan* (TCP port profiles, per-host checkboxes, *Preview Diff*, *Stage to Change Draft*, and apply), *Scheduled Sources* (`define fushinban_source`), *Host Analyzer* (SNMPv2c / WinRM), and *Rules & JSON Import* |
 
 ### Administer
 
 | Page | Purpose |
 | --- | --- |
-| *Operations* | *Contact Downtimes* (silence alerts for one person on leave), *Nagios / Shinken External Command Pipe* (run raw external commands with quick templates), and *SQL Storage Retention & Hourly Rollup* (live row counts, TTL overrides, and on-demand rollup/prune for admins) |
-| *Livestatus* | Interactive *Livestatus Query Console* with preset LQL queries (*Root Problem Hosts*, *Critical / Warning Services*, *BP Rule Services*, *Stats by Service State*, *Cluster Status*) and switchable *Table view* / *JSON view* |
-| *Users & RBAC* | Admin-only account management: create/edit/delete users, assign `viewer`/`operator`/`admin` roles, bind `contact_name` visibility scopes, and grant delegated config editing |
+| *Operations* | *Contact Downtimes* (presets, contact combobox, *Active only*), *Nagios / Shinken External Command Pipe* (searchable 19-command *Command Catalog*, `Ctrl+Enter`, recent history), and *SQL Storage Retention & Hourly Rollup* (`output_dictionary` card, *Storage Row Distribution* bar, and *Confirm Rollup & Prune* safety modal) |
+| *Livestatus* | Interactive *Livestatus Query Console* with `Ctrl+Enter`, preset queries, *LQL Schema Assist*, persistent *Query History*, CSV/JSON export, client filter/sort, clickable object inspection links, and *Table view* / *JSON view* |
+| *Users & RBAC* | Admin-only account management with clickable role KPI filters, *Config Editing* column, search, contact-scope combobox, *Delegated config editing* guard, and live *Effective Scope* preview |
 
 ## From the whole to the detail (Explorer)
 
@@ -125,6 +126,82 @@ Host and service detail pages, the docked Object Inspector, and *Reports & SLA* 
 - **Group actions**: *Acknowledge them all* and *Put them all in downtime* dispatch `POST /api/v1/commands/problems` for the entire filtered group. Acknowledgements support `sticky`, `persistent`, `notify`, and `include_acknowledged` options; downtimes default to 2 hours or a custom window. Every affected object still receives its own audited command and alerts normally. Each bulk call handles up to **5,000** problems (narrow your filters if a group exceeds that cap).
 - **CSV export & dashboard pinning**: *Export CSV* downloads up to 5,000 matching root problems, and *Add to a dashboard* saves the active grouping and scope directly into any dashboard you can edit.
 
+### Hosts and Services inventory triage
+
+*Hosts* and *Services* share the same high-speed triage ergonomics across large cursor-paginated inventories:
+
+- **Full keyboard triage**: press `j` and `k` to move the active row highlight (tracking objects by key across live refetches), `Space` to toggle bulk selection checkboxes, `Enter` to open the row in the docked *Details* inspector, `a` to acknowledge problem rows, `d` to schedule downtime, and `r` to force a recheck (operator/admin roles).
+- **Quick-filter facets & searchable comboboxes**: toggle *Problems only*, *Unhandled only*, and (on *Services*) *BP Rules only* in one click alongside *Clear filters*, state selection, and theme-aware searchable ARIA comboboxes for realm and host/service groups.
+- **Density, urgency stripes, and hover actions**: switch between *Compact* and *Comfortable* row density (persisted in `localStorage`). Non-OK rows carry a 3px left severity urgency stripe (muted once handled), full-output hover tooltips, and inline hover quick-action buttons (*Force check*, *Acknowledge*, *Schedule downtime*, and open in *Details*).
+- **Cancellable formula-safe multi-page CSV export**: *Export CSV* walks cursor-paginated results up to **5,000** matching rows (neutralizing spreadsheet formula prefixes even after leading whitespace) and can be cancelled mid-flight or automatically on navigation.
+
+## Business Indicators and Downtimes & Comments
+
+### Business Indicators: Visual Logic Tree and What-If Simulator
+
+The *Business Indicators* page turns `bp_rule` authoring into an interactive modeling workflow:
+
+- **Visual Logic Tree & What-If Simulator**: after clicking *Evaluate Live Preview* (`POST /api/v1/bp-rules/preview`), *Visual Logic Tree & What-If Simulator* renders nested `AND`, `OR`, `NOT`, and threshold gates (`N of:`) with live `OK` quorum counts and clickable leaf links opening the *Details* panel.
+- **Local What-If failover simulation**: click any leaf toggle (`LIVE` / *Simulated*) to cycle its local state through `LIVE → CRITICAL → WARNING → OK` and verify redundancy thresholds without touching live monitoring states. Active overrides highlight affected branches with *Simulated* badges and clear in one click with *Reset simulation*.
+- **Live reference picker & staging**: click *Insert host / service ref* to search live hosts and services and insert references at the cursor, click *Edit / Simulate* on any row under *Active Business Indicators* to load it into the *Cluster Rule Builder*, and click *Stage to Draft* to stage the generated `.cfg` block directly into *Change Drafts* (`POST /api/v1/config/drafts`).
+
+### Downtimes & Comments: Maintenance Gantt and bulk management
+
+*Downtimes & Comments* pairs fleet-wide annotation tables with a visual maintenance schedule:
+
+- **24h / 7d Maintenance Gantt Timeline**: *Maintenance Timeline* renders overlapping maintenance windows across a switchable `24h` or `7d` horizon with a vertical *Now* marker, color-coded *Active*, *Scheduled*, and *Ended* bars, hover/focus tooltips, and click-to-inspect targets. Filter pills with live counts narrow rows by *All*, *Active*, *Scheduled*, *Ended*, or *Cancelled*.
+- **Direct creation modals**: operators can click *Schedule Downtime* or *Add Comment* directly from the page header using live searchable host and service comboboxes.
+- **Acknowledgement expiry & confirmed bulk actions**: active acknowledgements surface *Sticky* and *Persistent* pills alongside countdown expiry badges (*Expires in …* / *Expired*). Multi-select rows to run confirmed *Bulk Cancel* (active/scheduled downtimes only) or *Bulk Remove* (comments and acknowledgements) with bounded concurrency.
+
+## Forensics, Service Weather, and Livestatus Console
+
+### History & Audit forensics
+
+*History & Audit* provides keyset-paginated forensic search across *State Alerts*, *Notifications*, and (for admins) *Audit Log*:
+
+- **Time presets & state filters**: narrow any tab with URL-synced presets (`1h`, `6h`, `24h`, `7d`, `30d`, *All*), filter *State Alerts* and *Notifications* by state (`CRITICAL`, `WARNING`, `DOWN`, `UNREACHABLE`, `UNKNOWN`, `OK`, `UP`), and isolate `HARD` vs `SOFT` transitions on *State Alerts*. Click any state output row to expand the full message and attempt number.
+- **Notification delivery tracking**: *Notifications* highlights each delivery with a *Delivered* or *Failed* status badge alongside the state badge, contact, and *Command* executed by the Reactionner.
+- **Expandable Audit JSON details**: on *Audit Log*, filter the current page by *Actor* or *Action* and click any details cell to inspect structured key/value fields and formatted JSON payloads.
+
+### Service Weather at NOC scale
+
+*Service Weather* groups fleet health by realm, host group, service group, or business impact tier (`BI 5`–`BI 0`) for high-density NOC visibility:
+
+- **Clickable condition summary strip**: filter tiles in one click by *Storm*, *Overcast*, *Partly Cloudy*, or *Clear* (plus *Pending* when present), showing live counts per condition.
+- **Search, sort, quick-inspect, and density**: combine URL-synced name search, the *Problems only* toggle, and sorting (*Worst first*, *Root causes*, *Health %*, *Name*). Every tile exposes a corner inspector button opening the Group Inspector without leaving the grid, and *Compact* / *Comfortable* density persists in `localStorage`.
+
+### Livestatus Query Console workbench
+
+The *Livestatus* page turns LQL queries into a full interactive workbench under your role and contact scope:
+
+- **Fast execution & LQL Schema Assist**: press `Ctrl+Enter` (`Cmd+Enter` on macOS) to run the query, or open *LQL Schema Assist* to browse 8 tables (`hosts`, `services`, `hostgroups`, `servicegroups`, `contacts`, `downtimes`, `comments`, `status`) and click to insert columns and `Filter:` / `Stats:` / `Limit:` snippets.
+- **Persistent Query History**: *Query History* records the last 15 queries in `localStorage` with row count, latency, and timestamp — click any run to reload it, or clear with *Clear history*.
+- **Export, filter, sort, and inspect**: download results via formula-safe *Export CSV* or structured *Export JSON*, filter returned rows instantly client-side, sort any column (`aria-sort`), switch between *Table view* and *JSON view*, and click auto-detected host or service cells to open the docked *Details* panel.
+
+## Packs, Discovery, Operations, and Users & RBAC
+
+### Monitoring Packs
+
+- **Object breakdown & status filters**: every pack card summarizes the `.cfg` objects it ships (commands, templates defined with `register 0`, services, hosts, discovery rules, and triggers) alongside an *All* / *Installed* / *Available* filter, category chips, and search.
+- **Diff-Before-Reinstall & post-install links**: clicking *Reinstall Pack* opens *Reinstall Monitoring Pack*, loading the existing `packs/pack-<name>.cfg` file and rendering a colorized line diff with added/removed counts before overwriting and reloading the Arbiter. After installation, the status banner provides direct *Open in Config Editor* and *Go to Discovery* links.
+
+### Network Discovery
+
+- **Four URL-synced workflow tabs**: switch cleanly between *Network Scan*, *Scheduled Sources* (showing *Enabled*/*Disabled* badges, sync interval, and per-source running indicators), *Host Analyzer*, and *Rules & JSON Import* with tab selection stored in the URL.
+- **Port presets & selective host staging**: choose one-click TCP *Port profiles:* (*Web*, *Linux / Infra*, *Databases*, *Windows*), then use per-host checkboxes in *Scan Results* to include only the hosts you want in the generated `.cfg` preview.
+- **Diff preview & Change Drafts**: click *Preview Diff* to compare the generated `.cfg` against an existing target file, run *Validate in Sandbox*, stage safely with *Stage to Change Draft*, or write directly with *Apply to Config*.
+
+### Operations & Maintenance
+
+- **Contact Downtimes**: pick contacts from a searchable combobox fed by compiled config contacts, apply duration presets (`30m`, `2h`, `8h`, `24h`, or *Custom*), and filter the table with *Active only*.
+- **External Command Pipe & Command Catalog**: open the searchable 19-command *Command Catalog* (covering host, service, contact, and notification commands), dispatch via `POST /api/v1/commands/raw` with `Ctrl+Enter`, use quick presets populated with real cluster hosts/services, or click any item under *Recent Pipe Commands* to reload it.
+- **Storage distribution & safe Retention Prune**: *SQL Storage Retention & Hourly Rollup* displays live row counts across all six telemetry tables — including `output_dictionary` (*Output Dictionary*) — plus a proportional *Storage Row Distribution* bar (`perfdata_points`, `perfdata_hourly`, `state_history`, `notifications`, `audit_log`, `output_dictionary`). Clicking *Run Rollup & Prune Now* opens the *Confirm Rollup & Prune* modal showing the server's real `effective_policy` TTLs alongside any *TTL Overrides* and warning before deletion whenever an override is shorter than the server policy.
+
+### Users & RBAC
+
+- **Clickable role KPI filters & search**: click the `admin`, `operator`, or `viewer` KPI cards to filter the user table by role, and combine with search across username, display name, and contact.
+- **Config Editing visibility & Effective Scope preview**: the *Config Editing* column displays *Full (Admin)* or *Config Editor* badges at a glance. Inside the create/edit modal, *Contact scope (optional)* uses a searchable combobox of compiled config contacts (warning if a contact is not compiled), automatically disables *Delegated config editing* for `admin` or unrestricted accounts with an explanation, and previews the account's live *Effective Scope*.
+
 ## Interactive Impact Graph and cluster drift
 
 *Topology & Graph* pairs real-time cluster health with an interactive causal dependency explorer backed by `GET /api/v1/impact-graph`:
@@ -146,4 +223,4 @@ Read the dedicated [Dashboards guide](./dashboards.md) for editor workflows, Wal
 
 ## With a large installation
 
-Cluster-wide counts and groupings are precomputed by the Broker and refreshed at most every 5 seconds (or less frequently when queries take longer). Dashboards and Explorer views open on dozens of NOC screens share that same cached computation. After dispatching a command, its effect appears within a few seconds.
+Cluster-wide counts and groupings are precomputed by the Broker and refreshed at most every 5 seconds (or less frequently when queries take longer). Dashboards and Explorer views open on dozens of NOC screens share that same cached computation. At 250,000-service scale, PostgreSQL `LastStateChanges` pushdown, batched SLA evaluation with `config_hash` caching, zero-unmarshal SSE contact scoping, Livestatus `StatesOnly` + snapshot fast paths, and DB-level contact-scope pushdown on downtimes, comments, and acknowledgements keep interactive pages responsive. See [250k-scale query and scoping fast paths](./scaling.md#250k-scale-query-and-scoping-fast-paths) for architectural details. After dispatching a command, its effect appears within a few seconds.
