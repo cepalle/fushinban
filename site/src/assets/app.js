@@ -1,5 +1,6 @@
 // Fushinban site (no dependencies). Every page can be read without this file:
-// it adds the theme button, the tabs, the copy buttons, the outage board and the search.
+// it adds the theme button, tabs, copy buttons, outage board, site-wide Ctrl+K search,
+// heading copy-links, scrollspy TOC, EN/FR hash preservation, and reference variable filtering.
 
 const TEXT = JSON.parse(document.getElementById('texts').textContent);
 const t = (key) => TEXT[`js_${key}`];
@@ -17,6 +18,22 @@ const OUTAGES = {
     'web-console': 'waiting',
   },
 };
+
+function isTypingTarget(el) {
+  if (!el || !(el instanceof HTMLElement)) return false;
+  if (el.isContentEditable) return true;
+  return /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName);
+}
+
+function safeDecodeHash(hash) {
+  if (!hash) return '';
+  const raw = hash.startsWith('#') ? hash.slice(1) : hash;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
 
 function initTheme() {
   const button = document.getElementById('theme-toggle');
@@ -119,6 +136,29 @@ function initCopy() {
   }
 }
 
+function initHeadingAnchors() {
+  for (const anchor of document.querySelectorAll('.heading-anchor')) {
+    let timer;
+    anchor.addEventListener('click', async (e) => {
+      const hash = anchor.getAttribute('href');
+      if (!hash) return;
+      const url = new URL(hash, location.href).href;
+      try {
+        await navigator.clipboard.writeText(url);
+        anchor.classList.add('copied');
+        anchor.dataset.tip = t('link_copied');
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          anchor.classList.remove('copied');
+          delete anchor.dataset.tip;
+        }, 1600);
+      } catch {
+        // Fallback: default anchor navigation still updates location.hash.
+      }
+    });
+  }
+}
+
 /** Blocks wider than the screen can be scrolled with the keyboard. */
 function initScrollable() {
   const blocks = document.querySelectorAll('.code-wrap pre, .docs-table-wrap');
@@ -155,11 +195,321 @@ const simplify = (text) =>
     .replace(/\p{M}/gu, '')
     .toLowerCase();
 
-function excerpt(text, word) {
-  const at = simplify(text).indexOf(word);
-  if (at < 0) return text.slice(0, 110);
+const tokenize = (text) => simplify(text).split(/[^a-z0-9_/-]+/).filter(Boolean);
+
+const searchCache = new Map();
+function loadSearchIndex(indexUrl) {
+  if (!searchCache.has(indexUrl)) {
+    const promise = fetch(indexUrl)
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      })
+      .then((sections) =>
+        sections.map((s) => ({
+          ...s,
+          inPage: simplify(s.page),
+          inTitle: simplify(s.title),
+          pageTokens: tokenize(s.page),
+          titleTokens: tokenize(s.title),
+          inText: simplify(s.text),
+          textTokens: tokenize(s.text),
+        }))
+      )
+      .catch((err) => {
+        searchCache.delete(indexUrl);
+        throw err;
+      });
+    searchCache.set(indexUrl, promise);
+  }
+  return searchCache.get(indexUrl);
+}
+
+function scoreSection(s, words, fullQuery) {
+  let score = 0;
+  for (const w of words) {
+    const inTitle = s.inTitle.includes(w);
+    const inPage = s.inPage.includes(w);
+    const inText = s.inText.includes(w);
+    if (!inTitle && !inPage && !inText) return 0;
+
+    if (s.titleTokens.includes(w)) score += 64;
+    else if (s.titleTokens.some((tok) => tok.startsWith(w))) score += 44;
+    else if (inTitle) score += 24;
+
+    if (s.pageTokens.includes(w)) score += 32;
+    else if (s.pageTokens.some((tok) => tok.startsWith(w))) score += 20;
+    else if (inPage) score += 12;
+
+    if (inText) {
+      let hits = 0;
+      let pos = 0;
+      while (hits < 5 && (pos = s.inText.indexOf(w, pos)) !== -1) {
+        hits++;
+        pos += w.length;
+      }
+      const exactBody = s.textTokens.includes(w);
+      const prefixBody = !exactBody && s.textTokens.some((tok) => tok.startsWith(w));
+      score += (exactBody ? 14 : prefixBody ? 9 : 4) + hits * 2;
+    }
+  }
+  if (fullQuery.length >= 2) {
+    if (s.inTitle.includes(fullQuery)) score += 36;
+    if (s.inPage.includes(fullQuery)) score += 20;
+    if (s.inText.includes(fullQuery)) score += 12;
+  }
+  if (!s.url.includes('#') && words.some((w) => s.pageTokens.some((tok) => tok.startsWith(w)))) {
+    score += 10;
+  }
+  return score;
+}
+
+function rankSections(sections, rawQuery) {
+  const fullQuery = simplify(rawQuery.trim());
+  const words = fullQuery.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return { words, results: [] };
+  const scored = [];
+  for (const s of sections) {
+    const score = scoreSection(s, words, fullQuery);
+    if (score > 0) scored.push({ ...s, score });
+  }
+  scored.sort((a, b) => b.score - a.score || a.title.length - b.title.length);
+  return { words, results: scored };
+}
+
+function excerpt(text, words) {
+  const norm = simplify(text);
+  let at = -1;
+  for (const w of words) {
+    const idx = norm.indexOf(w);
+    if (idx >= 0 && (at < 0 || idx < at)) at = idx;
+  }
+  if (at < 0) return text.slice(0, 128);
   const start = at < 40 ? 0 : text.lastIndexOf(' ', at - 30) + 1;
-  return `${start ? '… ' : ''}${text.slice(start, start + 110)}`;
+  return `${start ? '… ' : ''}${text.slice(start, start + 128)}${start + 128 < text.length ? '…' : ''}`;
+}
+
+/** Accent-insensitive safe DOM highlight using <mark> without innerHTML. */
+function appendHighlighted(el, text, words) {
+  if (!words.length || !text) {
+    el.append(document.createTextNode(text));
+    return;
+  }
+  // Map each normalized character back to its original string index.
+  const chars = [...text];
+  let norm = '';
+  const origIdx = [];
+  for (let i = 0; i < chars.length; i++) {
+    const n = simplify(chars[i]);
+    for (let k = 0; k < n.length; k++) {
+      norm += n[k];
+      origIdx.push(i);
+    }
+  }
+  const ranges = [];
+  for (const w of words) {
+    let pos = 0;
+    while (w.length > 0 && (pos = norm.indexOf(w, pos)) !== -1) {
+      const start = origIdx[pos];
+      const end = origIdx[Math.min(pos + w.length - 1, origIdx.length - 1)] + 1;
+      ranges.push([start, end]);
+      pos += w.length;
+    }
+  }
+  if (!ranges.length) {
+    el.append(document.createTextNode(text));
+    return;
+  }
+  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const merged = [];
+  for (const [s, e] of ranges) {
+    if (merged.length && s <= merged.at(-1)[1]) merged.at(-1)[1] = Math.max(merged.at(-1)[1], e);
+    else merged.push([s, e]);
+  }
+  let cursor = 0;
+  for (const [s, e] of merged) {
+    if (s > cursor) el.append(document.createTextNode(chars.slice(cursor, s).join('')));
+    const mark = document.createElement('mark');
+    mark.textContent = chars.slice(s, e).join('');
+    el.append(mark);
+    cursor = e;
+  }
+  if (cursor < chars.length) el.append(document.createTextNode(chars.slice(cursor).join('')));
+}
+
+function searchCountLabel(n) {
+  if (n === 0) return t('search_none');
+  if (n === 1) return t('search_one');
+  return t('search_many').replace('{n}', n);
+}
+
+function initGlobalSearch() {
+  const openBtn = document.getElementById('site-search-open');
+  const modal = document.getElementById('site-search-modal');
+  const input = document.getElementById('site-search-input');
+  const closeBtn = document.getElementById('site-search-close');
+  const count = document.getElementById('site-search-count');
+  const list = document.getElementById('site-search-list');
+  if (!openBtn || !modal || !input || !list) return;
+
+  const indexUrl = openBtn.dataset.index;
+  const docsBase = openBtn.dataset.docs;
+  let activeIndex = -1;
+  let opener = null;
+
+  const setActive = (idx) => {
+    const items = [...list.querySelectorAll('[role="option"]')];
+    if (!items.length) {
+      activeIndex = -1;
+      input.removeAttribute('aria-activedescendant');
+      return;
+    }
+    activeIndex = (idx + items.length) % items.length;
+    items.forEach((item, i) => {
+      const selected = i === activeIndex;
+      item.setAttribute('aria-selected', String(selected));
+      if (selected) {
+        input.setAttribute('aria-activedescendant', item.id);
+        item.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  };
+
+  const renderResults = async () => {
+    const typed = input.value;
+    if (!typed.trim()) {
+      count.textContent = t('search_prompt');
+      list.replaceChildren();
+      input.setAttribute('aria-expanded', 'false');
+      setActive(-1);
+      return;
+    }
+    let sections;
+    try {
+      sections = await loadSearchIndex(indexUrl);
+    } catch {
+      count.textContent = t('search_failed');
+      list.replaceChildren();
+      input.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    if (typed !== input.value) return;
+    const { words, results } = rankSections(sections, typed);
+    count.textContent = searchCountLabel(results.length);
+    const top = results.slice(0, 20);
+    input.setAttribute('aria-expanded', String(top.length > 0));
+    list.replaceChildren(
+      ...top.map((s, idx) => {
+        const item = document.createElement('li');
+        item.id = `site-search-opt-${idx}`;
+        item.setAttribute('role', 'option');
+        item.setAttribute('aria-selected', String(idx === 0));
+        const link = document.createElement('a');
+        link.href = docsBase + s.url;
+        link.tabIndex = -1;
+        const titleEl = document.createElement('span');
+        titleEl.className = 'search-result-title';
+        const label = s.title === s.page ? s.page : `${s.page} › ${s.title}`;
+        appendHighlighted(titleEl, label, words);
+        const textEl = document.createElement('p');
+        appendHighlighted(textEl, excerpt(s.text, words), words);
+        link.append(titleEl, textEl);
+        item.addEventListener('mousemove', () => setActive(idx));
+        item.append(link);
+        return item;
+      })
+    );
+    setActive(top.length ? 0 : -1);
+  };
+
+  const openModal = () => {
+    if (!modal.hidden) return;
+    opener = document.activeElement instanceof HTMLElement ? document.activeElement : openBtn;
+    modal.hidden = false;
+    document.body.classList.add('modal-open');
+    loadSearchIndex(indexUrl).catch(() => {});
+    input.focus();
+    input.select();
+    renderResults();
+  };
+
+  const closeModal = () => {
+    if (modal.hidden) return;
+    modal.hidden = true;
+    document.body.classList.remove('modal-open');
+    if (opener?.isConnected) opener.focus();
+  };
+
+  openBtn.addEventListener('click', openModal);
+  closeBtn.addEventListener('click', closeModal);
+  modal.querySelector('[data-close-search]')?.addEventListener('click', closeModal);
+  input.addEventListener('input', renderResults);
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActive(activeIndex + 1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActive(activeIndex - 1);
+    } else if (e.key === 'Enter') {
+      const selected = list.querySelector('[role="option"][aria-selected="true"] a');
+      if (selected) {
+        e.preventDefault();
+        selected.click();
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeModal();
+    }
+  });
+
+  list.addEventListener('click', (e) => {
+    if (e.target.closest('a')) closeModal();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (modal.hidden) openModal();
+      else closeModal();
+      return;
+    }
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && modal.hidden && !isTypingTarget(e.target)) {
+      e.preventDefault();
+      openModal();
+      return;
+    }
+    if (modal.hidden) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeModal();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const focusables = [
+        ...modal.querySelectorAll(
+          'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        ),
+      ].filter((el) => el instanceof HTMLElement && el.offsetParent !== null);
+      if (!focusables.length) {
+        e.preventDefault();
+        input.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !modal.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !modal.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  });
 }
 
 function initSearch() {
@@ -169,67 +519,75 @@ function initSearch() {
   const count = document.getElementById('docs-results-count');
   const list = document.getElementById('docs-results-list');
   const nav = document.getElementById('docs-nav');
-  let index;
+  let activeIndex = -1;
 
-  const load = () => {
-    index ??= fetch(input.dataset.index)
-      .then((response) => {
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return response.json();
-      })
-      .then((sections) =>
-        sections.map((s) => ({ ...s, inTitle: simplify(`${s.title} ${s.page}`), inText: simplify(s.text) }))
-      )
-      .catch((err) => {
-        index = undefined;
-        throw err;
-      });
-    return index;
+  const setActive = (idx) => {
+    const items = [...list.querySelectorAll('li')];
+    if (!items.length) {
+      activeIndex = -1;
+      return;
+    }
+    activeIndex = (idx + items.length) % items.length;
+    items.forEach((item, i) => item.classList.toggle('active', i === activeIndex));
+    items[activeIndex]?.scrollIntoView({ block: 'nearest' });
   };
 
   const search = async () => {
-    const words = simplify(input.value).split(/\s+/).filter(Boolean);
-    results.hidden = words.length === 0;
-    nav.hidden = words.length > 0;
-    if (words.length === 0) return;
     const typed = input.value;
+    const hasQuery = typed.trim().length > 0;
+    results.hidden = !hasQuery;
+    nav.hidden = hasQuery;
+    if (!hasQuery) {
+      activeIndex = -1;
+      return;
+    }
     let sections;
     try {
-      sections = await load();
+      sections = await loadSearchIndex(input.dataset.index);
     } catch {
       count.textContent = t('search_failed');
       return;
     }
     if (typed !== input.value) return;
-    const found = sections
-      .filter((s) => words.every((w) => s.inTitle.includes(w) || s.inText.includes(w)))
-      .map((s) => ({ ...s, score: words.filter((w) => s.inTitle.includes(w)).length }))
-      .sort((a, b) => b.score - a.score);
-    count.textContent =
-      found.length === 0
-        ? t('search_none')
-        : found.length === 1
-          ? t('search_one')
-          : t('search_many').replace('{n}', found.length);
+    const { words, results: found } = rankSections(sections, typed);
+    count.textContent = searchCountLabel(found.length);
+    const top = found.slice(0, 20);
     list.replaceChildren(
-      ...found.slice(0, 20).map((s) => {
+      ...top.map((s, idx) => {
         const item = document.createElement('li');
+        if (idx === 0) item.className = 'active';
         const link = document.createElement('a');
         const text = document.createElement('p');
         link.href = input.dataset.docs + s.url;
-        link.textContent = s.title === s.page ? s.page : `${s.page} › ${s.title}`;
-        text.textContent = excerpt(s.text, words[0]);
+        appendHighlighted(link, s.title === s.page ? s.page : `${s.page} › ${s.title}`, words);
+        appendHighlighted(text, excerpt(s.text, words), words);
+        item.addEventListener('mousemove', () => setActive(idx));
         item.append(link, text);
         return item;
       })
     );
+    activeIndex = top.length ? 0 : -1;
   };
 
-  input.addEventListener('focus', () => load().catch(() => {}), { once: true });
+  input.addEventListener('focus', () => loadSearchIndex(input.dataset.index).catch(() => {}), { once: true });
   input.addEventListener('input', search);
+  input.addEventListener('keydown', (e) => {
+    if (results.hidden) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActive(activeIndex + 1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActive(activeIndex - 1);
+    } else if (e.key === 'Escape') {
+      input.value = '';
+      search();
+    }
+  });
   document.getElementById('docs-search-form').addEventListener('submit', (e) => {
     e.preventDefault();
-    list.querySelector('a')?.click();
+    const target = list.querySelector('li.active a') || list.querySelector('a');
+    target?.click();
   });
   // A result on the same page only changes the anchor: give the menu back.
   list.addEventListener('click', (e) => {
@@ -239,11 +597,190 @@ function initSearch() {
   });
 }
 
+function initScrollspy() {
+  const article = document.querySelector('.docs-content');
+  const toc = document.getElementById('docs-toc');
+  if (!article || !toc) return;
+  const headings = [...article.querySelectorAll('h2[id], h3[id]')];
+  if (!headings.length) {
+    toc.hidden = true;
+    return;
+  }
+  const tocLinks = new Map([...toc.querySelectorAll('a[href^="#"]')].map((a) => [a.getAttribute('href').slice(1), a]));
+  const sideLinks = new Map(
+    [...document.querySelectorAll('#docs-nav .sidebar-sub[href^="#"]')].map((a) => [a.getAttribute('href').slice(1), a])
+  );
+  let activeId = headings[0].id;
+
+  const setActive = (id) => {
+    if (!id) return;
+    activeId = id;
+    for (const [key, link] of tocLinks) {
+      link.classList.toggle('active', key === id);
+      if (key === id) link.setAttribute('aria-current', 'location');
+      else link.removeAttribute('aria-current');
+    }
+    // Highlight nearest parent h2 in left sidebar if current heading is h3.
+    let h2Id = id;
+    if (!sideLinks.has(id)) {
+      const idx = headings.findIndex((h) => h.id === id);
+      for (let i = idx; i >= 0; i--) {
+        if (headings[i].tagName === 'H2') {
+          h2Id = headings[i].id;
+          break;
+        }
+      }
+    }
+    for (const [key, link] of sideLinks) {
+      link.classList.toggle('active', key === h2Id);
+    }
+  };
+
+  if ('IntersectionObserver' in window) {
+    const visible = new Set();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) visible.add(entry.target.id);
+          else visible.delete(entry.target.id);
+        }
+        if (visible.size > 0) {
+          const first = headings.find((h) => visible.has(h.id));
+          if (first) setActive(first.id);
+        } else {
+          // Pick the last heading scrolled above the viewport top threshold.
+          let current = headings[0].id;
+          for (const h of headings) {
+            if (h.getBoundingClientRect().top <= 120) current = h.id;
+            else break;
+          }
+          setActive(current);
+        }
+      },
+      { rootMargin: '-88px 0px -65% 0px', threshold: 0 }
+    );
+    headings.forEach((h) => observer.observe(h));
+  }
+  setActive(location.hash ? safeDecodeHash(location.hash) : activeId);
+  window.addEventListener('hashchange', () => {
+    const h = safeDecodeHash(location.hash);
+    if (tocLinks.has(h)) setActive(h);
+  });
+}
+
+function initLangHashPreserve() {
+  const link = document.getElementById('lang-switch');
+  const mapEl = document.getElementById('anchor-map');
+  if (!link || !mapEl) return;
+  let map = {};
+  try {
+    map = JSON.parse(mapEl.textContent || '{}');
+  } catch {
+    map = {};
+  }
+  const baseHref = link.getAttribute('href').split('#')[0];
+  const sync = () => {
+    const raw = safeDecodeHash(location.hash);
+    if (!raw) {
+      link.setAttribute('href', baseHref);
+      return;
+    }
+    const target = map[raw] ?? raw;
+    link.setAttribute('href', `${baseHref}#${encodeURIComponent(target)}`);
+  };
+  sync();
+  window.addEventListener('hashchange', sync);
+  link.addEventListener('click', sync);
+}
+
+function initReferenceFilter() {
+  const article = document.querySelector('[data-doc-page="reference"]');
+  if (!article) return;
+  const varsHeading = article.querySelector('#variables');
+  if (!varsHeading) return;
+
+  // Gather all variable subsections (h3 + optional note paragraph + table wrapper) under #variables.
+  const groups = [];
+  let cursor = varsHeading.nextElementSibling;
+  let current = null;
+  while (cursor && cursor.tagName !== 'H2' && !cursor.classList.contains('docs-edit')) {
+    if (cursor.tagName === 'H3') {
+      current = { heading: cursor, extras: [], wrap: null, rows: [] };
+      groups.push(current);
+    } else if (current) {
+      if (cursor.classList.contains('docs-table-wrap')) {
+        current.wrap = cursor;
+        current.rows = [...cursor.querySelectorAll('tbody tr')].map((tr) => ({
+          tr,
+          text: simplify(tr.textContent || ''),
+        }));
+      } else {
+        current.extras.push(cursor);
+      }
+    }
+    cursor = cursor.nextElementSibling;
+  }
+  const totalRows = groups.reduce((sum, g) => sum + g.rows.length, 0);
+  if (!totalRows) return;
+
+  const bar = document.createElement('div');
+  bar.className = 'ref-filter-bar needs-js';
+  const label = document.createElement('label');
+  label.htmlFor = 'ref-var-filter';
+  label.className = 'sr-only';
+  label.textContent = t('ref_filter_label');
+  const input = document.createElement('input');
+  input.type = 'search';
+  input.id = 'ref-var-filter';
+  input.className = 'search-input ref-filter-input';
+  input.placeholder = t('ref_filter_placeholder');
+  input.autocomplete = 'off';
+  const status = document.createElement('p');
+  status.className = 'ref-filter-count';
+  status.setAttribute('role', 'status');
+  status.textContent = t('ref_filter_all').replace('{n}', totalRows);
+  bar.append(label, input, status);
+
+  // Place right before the first h3 under #variables.
+  groups[0].heading.before(bar);
+
+  input.addEventListener('input', () => {
+    const words = simplify(input.value).split(/\s+/).filter(Boolean);
+    let shown = 0;
+    for (const g of groups) {
+      let groupShown = 0;
+      const headMatch = words.length > 0 && words.every((w) => simplify(g.heading.textContent || '').includes(w));
+      for (const row of g.rows) {
+        const match = words.length === 0 || headMatch || words.every((w) => row.text.includes(w));
+        row.tr.hidden = !match;
+        if (match) {
+          groupShown++;
+          shown++;
+        }
+      }
+      const hideGroup = words.length > 0 && groupShown === 0;
+      g.heading.hidden = hideGroup;
+      if (g.wrap) g.wrap.hidden = hideGroup;
+      g.extras.forEach((el) => {
+        el.hidden = hideGroup;
+      });
+    }
+    if (words.length === 0) status.textContent = t('ref_filter_all').replace('{n}', totalRows);
+    else if (shown === 0) status.textContent = t('ref_filter_none');
+    else status.textContent = t('ref_filter_count').replace('{shown}', shown).replace('{total}', totalRows);
+  });
+}
+
 initTheme();
 initDisclosure(document.getElementById('mobile-menu-btn'), document.getElementById('nav-links'), 'open');
 initDisclosure(document.getElementById('docs-toc-toggle'), document.getElementById('docs-nav'), 'open');
 initTabs();
 initCopy();
+initHeadingAnchors();
 initScrollable();
 initOutageBoard();
+initGlobalSearch();
 initSearch();
+initScrollspy();
+initLangHashPreserve();
+initReferenceFilter();

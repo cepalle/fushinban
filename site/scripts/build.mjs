@@ -5,8 +5,8 @@
 //   ../docs/<lang>/*.md           the documentation
 //   ../.agents/plugins/fushinban the skills
 //
-// The build fails when a text, a page, a link or an anchor is missing, or when the two languages
-// do not have the same headings, code blocks and inline codes.
+// The build fails when a text, a page, a link, an image, a diagram or an anchor is missing, or when the
+// two languages do not have the same headings, code blocks, inline codes, media, callouts or links.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,6 +19,7 @@ import {
   verifyTarGzBuffer,
   verifyZipBuffer,
 } from './archives.mjs';
+import { renderDiagram } from './diagrams.mjs';
 import { escapeHtml, renderInline, renderMarkdown, slugify } from './markdown.mjs';
 import { checkReferences } from './references.mjs';
 
@@ -31,6 +32,7 @@ const REPO_ROOT = path.resolve(SITE_DIR, '..');
 const DOCS_DIR = path.join(REPO_ROOT, 'docs');
 const PLUGIN_ROOT = path.join(REPO_ROOT, '.agents', 'plugins', 'fushinban');
 const OPENAPI_PATH = path.join(REPO_ROOT, 'api', 'openapi.yaml');
+const CHART_PATH = path.join(REPO_ROOT, 'deploy', 'helm', 'fushinban', 'Chart.yaml');
 const REPO_URL = 'https://github.com/cepalle/fushinban';
 const PAGES_URL = 'https://cepalle.github.io/fushinban/';
 
@@ -41,7 +43,7 @@ const HOME = { en: '', fr: 'fr/' };
 const DOCS_MENU = [
   ['', ['index']],
   ['docs_group_start', ['install', 'migration', 'compatibility']],
-  ['docs_group_use', ['console', 'configuration', 'checks', 'extend', 'integrations']],
+  ['docs_group_use', ['console', 'dashboards', 'playbooks', 'configuration', 'checks', 'extend', 'integrations']],
   ['docs_group_run', ['high-availability', 'scaling', 'storage', 'security']],
   ['docs_group_reference', ['reference']],
 ];
@@ -85,6 +87,12 @@ function walkFilesSorted(rootDir, baseDir = rootDir) {
   }
   results.sort((a, b) => a.rel.localeCompare(b.rel));
   return results;
+}
+
+function readReleaseVersion() {
+  if (!fs.existsSync(CHART_PATH)) return 'v1.0.0-beta.x';
+  const match = fs.readFileSync(CHART_PATH, 'utf8').match(/^appVersion:\s*["']?([^"'\r\n]+)["']?/m);
+  return match ? `v${match[1].replace(/^v/, '')}` : 'v1.0.0-beta.x';
 }
 
 /**
@@ -259,13 +267,49 @@ function codeBlock(html, language) {
   return `<div class="code-wrap"><pre><code>${text}</code></pre></div>`;
 }
 
-function loadDocs() {
+/** Render a dark/light-themed screenshot (`console:<name>` or `themed:<path>`), checking both files exist. */
+function renderThemedImage(root) {
+  return ({ alt, src, caption }) => {
+    let baseRel;
+    if (src.startsWith('console:')) {
+      const name = src.slice('console:'.length);
+      if (!/^[a-z0-9-]+$/.test(name)) throw new Error(`invalid console image name: ${src}`);
+      baseRel = `assets/console/${name}`;
+    } else if (src.startsWith('themed:')) {
+      baseRel = src.slice('themed:'.length).replace(/^\/+/, '');
+      if (!/^[a-zA-Z0-9/_-]+$/.test(baseRel) || baseRel.includes('..')) {
+        throw new Error(`invalid themed image path: ${src}`);
+      }
+    } else {
+      throw new Error(`unsupported image source "${src}": use console:<name> or themed:<asset-base>`);
+    }
+    const darkRel = `${baseRel}-dark.webp`;
+    const lightRel = `${baseRel}-light.webp`;
+    for (const rel of [darkRel, lightRel]) {
+      const abs = path.join(SRC_DIR, rel);
+      if (!fs.existsSync(abs)) {
+        throw new Error(`missing themed screenshot asset: site/src/${rel}`);
+      }
+    }
+    return (
+      `<figure class="doc-shot">` +
+      `<picture class="only-dark"><img src="${root}${darkRel}" width="1600" height="900" loading="lazy" alt="${escapeHtml(alt)}" /></picture>` +
+      `<picture class="only-light"><img src="${root}${lightRel}" width="1600" height="900" loading="lazy" alt="${escapeHtml(alt)}" /></picture>` +
+      `<figcaption>${escapeHtml(caption)}</figcaption>` +
+      `</figure>`
+    );
+  };
+}
+
+function loadDocs(texts, usedKeys) {
   const docs = {};
   for (const lang of LANGS) {
     const dir = path.join(DOCS_DIR, lang);
     const found = fs.readdirSync(dir).map((file) => file.replace(/\.md$/, ''));
     const wrong = found.filter((page) => !DOCS_ORDER.includes(page)).concat(DOCS_ORDER.filter((page) => !found.includes(page)));
     if (wrong.length) throw new Error(`docs/${lang} and DOCS_MENU differ: ${wrong.join(', ')}`);
+    const t = texts[lang];
+    ['callout_note', 'callout_tip', 'callout_warning', 'callout_caution', 'docs_copy_heading'].forEach((k) => usedKeys.add(k));
     docs[lang] = {};
     for (const page of DOCS_ORDER) {
       try {
@@ -273,6 +317,10 @@ function loadDocs() {
         docs[lang][page] = renderMarkdown(fs.readFileSync(path.join(dir, `${page}.md`), 'utf8'), {
           link: linkFrom(lang, root),
           code: codeBlock,
+          image: renderThemedImage(root),
+          diagram: (name) => renderDiagram(name, lang),
+          calloutTitle: (type) => t[`callout_${type}`],
+          headingAnchorLabel: (text) => t.docs_copy_heading.replace('{title}', text),
         });
       } catch (err) {
         throw new Error(`docs/${lang}/${page}.md: ${err.message}`, { cause: err });
@@ -282,13 +330,15 @@ function loadDocs() {
   return docs;
 }
 
-/** The facts of a page are in its codes, its tables and its structure: they must be the same in both languages. */
+/** The facts of a page are in its codes, media, callouts, tables and structure: they must match in both languages. */
 function checkTranslations(docs) {
   const errors = [];
   const facts = {
     'heading levels': (page) => page.headings.map((h) => h.level),
     'code blocks': (page) => page.blocks.map((b) => b.text.replace(/(^|\s)#( .*)?$/gm, '').trim()),
     'inline codes': (page) => [...page.codes].sort(),
+    media: (page) => page.media,
+    callouts: (page) => page.callouts,
     links: (page) => page.links.map((url) => url.replace(/#.*/, '').replace('/fr/', '/')).sort(),
   };
   for (const name of DOCS_ORDER) {
@@ -304,6 +354,35 @@ function checkTranslations(docs) {
     }
   }
   if (errors.length) throw new Error(`docs/en and docs/fr differ:\n${errors.join('\n')}`);
+}
+
+/** Enforce unified EN/FR glossary and exact Web Console UI labels across docs/. */
+function checkGlossary() {
+  const errors = [];
+  const readDoc = (lang, name) => fs.readFileSync(path.join(DOCS_DIR, lang, `${name}.md`), 'utf8');
+  for (const name of DOCS_ORDER) {
+    const frText = readDoc('fr', name);
+    if (/\broyaumes?\b/i.test(frText)) {
+      errors.push(`docs/fr/${name}.md: use "realm" instead of "royaume" (matches web/src/i18n/fr.ts vocabulary)`);
+    }
+    if (frText.includes('*Ce qu\'il faut montrer*') || frText.includes('*Ce qu’il faut montrer*')) {
+      errors.push(`docs/fr/${name}.md: refer to visible filter pills (*Tout* / *En problème* / *À traiter*) instead of aria-label`);
+    }
+    const enText = readDoc('en', name);
+    if (enText.includes('*What to show*')) {
+      errors.push(`docs/en/${name}.md: refer to visible filter pills (*Everything* / *With problems* / *To handle*) instead of aria-label`);
+    }
+  }
+  if (readDoc('en', 'security').includes('**Users**')) {
+    errors.push('docs/en/security.md: use *Users & RBAC* instead of **Users**');
+  }
+  if (readDoc('fr', 'security').includes('**Utilisateurs**')) {
+    errors.push('docs/fr/security.md: use *Utilisateurs et droits* instead of **Utilisateurs**');
+  }
+  if (readDoc('en', 'high-availability').includes('*Topology*')) {
+    errors.push('docs/en/high-availability.md: use *Topology & Graph* instead of *Topology*');
+  }
+  if (errors.length) throw new Error(`glossary / UI label drift:\n${errors.join('\n')}`);
 }
 
 /** Every relative link of a skill leads to a file of this skill, and to a heading that exists. */
@@ -327,17 +406,19 @@ function main() {
   copyDirRecursive(path.join(SRC_DIR, 'assets'), path.join(DIST_DIR, 'assets'));
   writeFileEnsure(path.join(DIST_DIR, '.nojekyll'), '');
 
+  const usedKeys = new Set();
   const texts = loadTexts();
-  const docs = loadDocs();
+  const docs = loadDocs(texts, usedKeys);
   checkTranslations(docs);
+  checkGlossary();
   checkReferences();
   checkSkillLinks();
   const manifest = buildSkills();
+  const releaseVersion = readReleaseVersion();
 
   const templates = Object.fromEntries(
     ['layout', 'home', 'docs', 'skills', '404'].map((name) => [name, fs.readFileSync(path.join(SRC_DIR, `${name}.html`), 'utf8')])
   );
-  const usedKeys = new Set();
   const fill = (template, lang, values) => {
     const text = (key, language) => {
       if (!(key in texts[language])) throw new Error(`missing text "${key}"`);
@@ -356,7 +437,7 @@ function main() {
   };
 
   /** Write one page. `address` is its path without the language, such as "docs/install/". */
-  const writePage = (template, lang, address, { title, description, menu, file, root, ...values }) => {
+  const writePage = (template, lang, address, { title, description, menu, file, root, anchorMap = {}, ...values }) => {
     const other = LANGS.find((l) => l !== lang);
     const full = `${HOME[lang]}${address}`;
     const up = root ?? ('../'.repeat(full.split('/').length - 1) || './');
@@ -388,6 +469,9 @@ function main() {
       current_home: current('home'),
       current_docs: current('docs'),
       current_skills: current('skills'),
+      search_index: `${common.home}docs/search.json`,
+      search_docs: `${common.home}docs/`,
+      anchor_map: JSON.stringify(anchorMap).replaceAll('<', '\\u003c'),
       texts: JSON.stringify(script).replaceAll('<', '\\u003c'),
       body: body.trimEnd(),
     });
@@ -395,6 +479,7 @@ function main() {
   };
 
   for (const lang of LANGS) {
+    const otherLang = LANGS.find((l) => l !== lang);
     const t = texts[lang];
     ['home_title', 'home_description', 'skills_title', 'skills_description'].forEach((key) => usedKeys.add(key));
     writePage('home', lang, '', { title: t.home_title, description: t.home_description, menu: 'home' });
@@ -403,9 +488,15 @@ function main() {
     const search = [];
     DOCS_ORDER.forEach((name, position) => {
       const page = docs[lang][name];
+      const otherPage = docs[otherLang][name];
       const address = name === 'index' ? 'docs/' : `docs/${name}/`;
       const up = name === 'index' ? './' : '../';
       const href = (other) => (other === 'index' ? up : `${up}${other}/`);
+      const anchorMap = Object.fromEntries(
+        page.headings
+          .map((h, idx) => [h.id, otherPage.headings[idx]?.id])
+          .filter(([from, to]) => from && to && from !== to)
+      );
       const nav = DOCS_MENU.map(([group, pages]) => {
         if (group) usedKeys.add(group);
         const items = pages.map((other) => {
@@ -421,6 +512,10 @@ function main() {
         const id = `menu-${group || 'top'}`;
         return `${group ? `<p class="sidebar-group" id="${id}">${escapeHtml(t[group])}</p>` : ''}<ul${group ? ` aria-labelledby="${id}"` : ''}>${items.join('')}</ul>`;
       }).join('\n');
+      const tocItems = page.headings
+        .filter((h) => h.level === 2 || h.level === 3)
+        .map((h) => `<li class="toc-l${h.level}"><a class="toc-link" href="#${h.id}">${escapeHtml(h.text)}</a></li>`)
+        .join('\n');
       const pager = [
         ['docs_previous', DOCS_ORDER[position - 1], 'prev'],
         ['docs_next', DOCS_ORDER[position + 1], 'next'],
@@ -435,7 +530,10 @@ function main() {
         title: name === 'index' ? `${page.title} — Fushinban` : `${page.title} — Fushinban documentation`,
         description: page.description,
         menu: 'docs',
+        page_id: name,
         nav,
+        toc: tocItems,
+        anchorMap,
         heading: escapeHtml(page.title),
         content: page.html,
         edit_url: `${REPO_URL}/edit/main/docs/${lang}/${name}.md`,
@@ -480,6 +578,7 @@ function main() {
       title: t.skills_title,
       description: t.skills_description,
       menu: 'skills',
+      version: escapeHtml(releaseVersion),
       zip_size: formatBytes(manifest.plugin.zip.size, lang),
       tgz_size: formatBytes(manifest.plugin.tarGz.size, lang),
       zip_sha: manifest.plugin.zip.sha256,

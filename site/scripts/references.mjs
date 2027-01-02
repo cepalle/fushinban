@@ -17,7 +17,7 @@ const REFERENCES = {
   'fushinban-configure': ['configuration'],
   'fushinban-customize': ['checks', 'extend'],
   'fushinban-deploy-security': ['install', 'security', 'reference'],
-  'fushinban-ha-operations': ['high-availability', 'scaling', 'storage', 'integrations'],
+  'fushinban-ha-operations': ['console', 'dashboards', 'playbooks', 'high-availability', 'scaling', 'storage', 'integrations'],
   'fushinban-migrate-legacy': ['migration', 'compatibility'],
 };
 

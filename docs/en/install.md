@@ -23,6 +23,30 @@ The Web Console is in English or French. It follows the language of the browser,
 
 The ports only listen on your machine. Before opening them to others, set your own `FUSHINBAN_ADMIN_PASSWORD`, `FUSHINBAN_JWT_SECRET`, `FUSHINBAN_RPC_TOKEN`, `FUSHINBAN_NSCA_PASSWORD` and `POSTGRES_PASSWORD`, and set `FUSHINBAN_DEV_MODE` to `false`.
 
+### Prebuilt container images (GHCR)
+
+To start the demo immediately without cloning the repository or compiling from source, run the published multi-architecture images (`amd64` and `arm64`) from GitHub Container Registry:
+
+```bash
+docker network create fushinban
+docker run -d --name fushinban --network fushinban -p 127.0.0.1:8090:8090 \
+  -e FUSHINBAN_DEV_MODE=true ghcr.io/cepalle/fushinban:latest
+docker run -d --name fushinban-web --network fushinban -p 127.0.0.1:8085:8080 \
+  -e API_UPSTREAM=fushinban:8090 ghcr.io/cepalle/fushinban-web:latest
+```
+
+Open `http://localhost:8085` and sign in with `admin` and `fushinban-admin`. For persistence across restarts, pass `-e FUSHINBAN_DATABASE_URL=...` pointing at PostgreSQL or a mounted SQLite volume.
+
+### First 5 minutes in the demo
+
+Once signed in to `http://localhost:8085`, walk through Fushinban's flagship workflows on the built-in demo dataset:
+
+1. **See causes instead of alert noise**: Open *Root Problems*. `payment-gw-01` (`Gateway Link`) appears at the top with `checkout-worker-01` (`Settlement Queue`) counted underneath as a suppressed downstream impact, alongside a warning on `cache-01` (`Redis Hit Ratio`).
+2. **Inspect the causal diagnosis**: Click `payment-gw-01` to open the side *Details* panel without losing your place. Review *Where it comes from*, *Around the start*, and *What suffers from it*, then press `Esc` to close.
+3. **Trace business impact visually**: Open *Topology & Graph* and switch to the *Impact DAG* tab to follow the failure path from `payment-gw-01` up to the `Checkout Revenue Flow` composite `bp_rule` service.
+4. **Drill down at scale**: Open *Explorer* and toggle *Squares*, *Cards*, and *Lines* across realms, host groups, hosts, and services. Click any element to narrow the scope, or click *What is wrong here?* to inspect the group.
+5. **Explore charts and dashboards**: Click `web-01 / HTTP Latency` or `cache-01 / Redis Hit Ratio` to view live performance charts and thresholds, then open *Dashboards* and click *New dashboard* to try the *Control room* or *On call* templates. See the [Web Console guide](./console.md) and [Dashboards guide](./dashboards.md) for more.
+
 ## Cluster on one machine
 
 The same file can start a full cluster of 12 containers, to see a failover for yourself. Copy `.env.example` to `.env` first, and fill in its secrets.
@@ -79,6 +103,21 @@ FUSHINBAN_ADMIN_PASSWORD=your-password
 systemctl enable --now fushinban-all-in-one
 systemctl reload fushinban-all-in-one   # reads the configuration again
 ```
+
+## Windows Service
+
+The Windows binary runs natively under the Windows Service Control Manager with no wrapper required. Place `fushinban.exe` in `C:\Program Files\Fushinban\`, place your configuration in `C:\ProgramData\Fushinban\etc\`, and set system environment variables (`FUSHINBAN_DATABASE_URL`, `FUSHINBAN_JWT_SECRET`, `FUSHINBAN_RPC_TOKEN`, `FUSHINBAN_ADMIN_PASSWORD`) before registering the service from an elevated PowerShell prompt:
+
+```powershell
+New-Service -Name Fushinban `
+  -BinaryPathName '"C:\Program Files\Fushinban\fushinban.exe" all-in-one --config-dir "C:\ProgramData\Fushinban\etc"' `
+  -DisplayName "Fushinban" `
+  -Description "Fushinban distributed monitoring engine" `
+  -StartupType Automatic
+Start-Service Fushinban
+```
+
+To reload configuration on Windows without restarting the service, call `POST /api/v1/config/reload` or click *Hot Reload Arbiter* on the *Config & Validator* page. Stop or remove the service with `Stop-Service Fushinban` and `sc.exe delete Fushinban`.
 
 ## Kubernetes
 

@@ -33,7 +33,7 @@ Attachez-les à un hôte ou à un service avec `fushinban_triggers slow-is-serio
 | Combinaisons | `&&`, `\|\|`, `!` et les parenthèses |
 | Actions | `set_exit_code`, `set_output`, `add_metric` (son nom dans `target`), `set_business_impact` |
 
-Le champ est à gauche, la valeur fixe à droite. Une comparaison sur une mesure que le contrôle n'a pas renvoyée est fausse.
+Le champ est à gauche, la valeur fixe à droite. Une comparaison sur une mesure que le contrôle n'a pas renvoyée est fausse. Dans l'onglet *Objets compilés* de la Console web, les triggers apparaissent sous *Déclencheurs*.
 
 ## Packs de surveillance
 
@@ -123,6 +123,8 @@ define discoveryrule {
 }
 ```
 
+Une règle s'applique quand un des ports est ouvert et que le texte correspond au titre de la page ou à l'en-tête `Server`.
+
 ### Sources planifiées et analyseur d'hôte
 
 Déclarez des collecteurs d'inventaire planifiés avec `define fushinban_source` (`vmware`, `aws`, `azure`, `gcp`, `ovh`, `scaleway`, `kubernetes`, `csv`, `http_json`, `network`, ou `ldap` uniquement pour l'inventaire) :
@@ -149,7 +151,8 @@ Les collecteurs associent les actifs par identité stable, appliquent les règle
 
 Utilisez *Analyse d'un hôte* (`POST /api/v1/discovery/host-analyze`) pour inspecter un serveur via SNMPv2c ou WinRM et proposer disques, services et packs.
 
-Une règle s'applique quand un des ports est ouvert et que le texte correspond au titre de la page ou à l'en-tête `Server`.
+> [!NOTE]
+> Les réseaux privés (RFC 1918 et boucle locale) sont bloqués par défaut pour la découverte, les sources planifiées et les notifications. Autorisez explicitement vos plages internes avec `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` et `FUSHINBAN_NOTIFIER_ALLOWED_CIDRS`.
 
 ## Notifications
 

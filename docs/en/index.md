@@ -10,15 +10,19 @@ Fushinban monitors your servers, network and services. It loads Nagios 3/4 and S
 | Move from Nagios or Shinken | [Migrate](./migration.md) |
 | Know if your files are supported | [Compatibility](./compatibility.md) |
 | Know how many services it can check | [Scale](./scaling.md) |
+| Use the Explorer, Inspector, and Root Problems | [Web Console](./console.md) |
+| Build and automate custom dashboards | [Dashboards](./dashboards.md) |
+| Triage an outage, use shortcuts, reduce alert fatigue | [Operator playbooks](./playbooks.md) |
 | Add hosts and services | [Configure](./configuration.md) |
 | Monitor a website, a database or a cloud account | [Checks](./checks.md) |
-| Find a problem and its cause, or make a dashboard | [Web Console](./console.md) |
 | Survive the loss of a server | [High availability](./high-availability.md) |
 | Connect Thruk, NagVis, NSCA or a script | [Integrations](./integrations.md) |
 
 ## How it works
 
 Six roles share the work. They run together in one `all-in-one` process, or each on its own server.
+
+<!-- diagram:architecture -->
 
 | Role | What it does |
 | --- | --- |

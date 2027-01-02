@@ -23,6 +23,30 @@ La Console web est en français ou en anglais. Elle suit la langue du navigateur
 
 Les ports n'écoutent que sur votre machine. Avant de les ouvrir à d'autres, choisissez vos propres valeurs de `FUSHINBAN_ADMIN_PASSWORD`, `FUSHINBAN_JWT_SECRET`, `FUSHINBAN_RPC_TOKEN`, `FUSHINBAN_NSCA_PASSWORD` et `POSTGRES_PASSWORD`, et mettez `FUSHINBAN_DEV_MODE` à `false`.
 
+### Images prêtes à l'emploi (GHCR)
+
+Pour démarrer la démonstration tout de suite sans cloner le dépôt ni compiler depuis les sources, utilisez les images multi-architectures (`amd64` et `arm64`) publiées sur GitHub Container Registry :
+
+```bash
+docker network create fushinban
+docker run -d --name fushinban --network fushinban -p 127.0.0.1:8090:8090 \
+  -e FUSHINBAN_DEV_MODE=true ghcr.io/cepalle/fushinban:latest
+docker run -d --name fushinban-web --network fushinban -p 127.0.0.1:8085:8080 \
+  -e API_UPSTREAM=fushinban:8090 ghcr.io/cepalle/fushinban-web:latest
+```
+
+Ouvrez `http://localhost:8085` et connectez-vous avec `admin` et `fushinban-admin`. Pour conserver les données après redémarrage, ajoutez `-e FUSHINBAN_DATABASE_URL=...` vers PostgreSQL ou un volume SQLite monté.
+
+### Vos 5 premières minutes dans la démo
+
+Une fois connecté sur `http://localhost:8085`, parcourez les fonctions clés sur la configuration de démonstration intégrée :
+
+1. **Voir les causes plutôt que le bruit d'alertes** : Ouvrez *Problèmes racines*. `payment-gw-01` (`Gateway Link`) apparaît en tête avec `checkout-worker-01` (`Settlement Queue`) compté dessous en impact sans alerte, à côté d'un avertissement sur `cache-01` (`Redis Hit Ratio`).
+2. **Inspecter le diagnostic causal** : Cliquez sur `payment-gw-01` pour ouvrir le panneau latéral sans quitter la page. Consultez *D’où ça vient*, *Autour du début* et *Ce qui en souffre*, puis appuyez sur `Esc` pour fermer.
+3. **Suivre l'impact métier visuellement** : Ouvrez *Topologie et graphe* et passez sur l'onglet *Graphe d’impact* pour suivre la propagation depuis `payment-gw-01` jusqu'au service métier `bp_rule` `Checkout Revenue Flow`.
+4. **Explorer à grande échelle** : Ouvrez *Explorateur* et alternez entre *Carrés*, *Cartes* et *Lignes* des realms jusqu'aux services. Cliquez sur un élément pour y entrer, ou sur *Qu’est-ce qui ne va pas ici ?* pour inspecter le groupe.
+5. **Parcourir courbes et tableaux de bord** : Cliquez sur `web-01 / HTTP Latency` ou `cache-01 / Redis Hit Ratio` pour voir les courbes et seuils, puis ouvrez *Tableaux de bord* et cliquez sur *Nouveau tableau de bord* pour essayer les modèles *Salle de supervision* ou *Astreinte*. Voyez le [guide de la Console web](./console.md) et le [guide des tableaux de bord](./dashboards.md).
+
 ## Un cluster sur une seule machine
 
 Le même fichier peut lancer un cluster complet de 12 conteneurs, pour voir une bascule de vos propres yeux. Copiez d'abord `.env.example` en `.env`, et remplissez ses secrets.
@@ -79,6 +103,21 @@ FUSHINBAN_ADMIN_PASSWORD=your-password
 systemctl enable --now fushinban-all-in-one
 systemctl reload fushinban-all-in-one   # relit la configuration
 ```
+
+## Service Windows
+
+Le binaire Windows fonctionne nativement avec le gestionnaire de services Windows, sans programme tiers. Copiez `fushinban.exe` dans `C:\Program Files\Fushinban\`, placez votre configuration dans `C:\ProgramData\Fushinban\etc\`, puis définissez les variables système (`FUSHINBAN_DATABASE_URL`, `FUSHINBAN_JWT_SECRET`, `FUSHINBAN_RPC_TOKEN`, `FUSHINBAN_ADMIN_PASSWORD`) avant d'enregistrer le service dans un terminal PowerShell administrateur :
+
+```powershell
+New-Service -Name Fushinban `
+  -BinaryPathName '"C:\Program Files\Fushinban\fushinban.exe" all-in-one --config-dir "C:\ProgramData\Fushinban\etc"' `
+  -DisplayName "Fushinban" `
+  -Description "Fushinban distributed monitoring engine" `
+  -StartupType Automatic
+Start-Service Fushinban
+```
+
+Pour recharger la configuration sous Windows sans redémarrer le service, appelez `POST /api/v1/config/reload` ou cliquez sur *Recharger l’Arbiter* sur la page *Configuration*. Arrêtez ou supprimez le service avec `Stop-Service Fushinban` et `sc.exe delete Fushinban`.
 
 ## Kubernetes
 

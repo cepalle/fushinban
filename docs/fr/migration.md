@@ -2,6 +2,15 @@
 
 Quittez Nagios 3/4 ou Shinken 2.x sans toucher à l'installation d'origine. Elle continue de tourner jusqu'à ce que vous décidiez de basculer, et vous pouvez y revenir à tout moment.
 
+## Choisir votre parcours de migration
+
+| Origine | Chargé directement | Conversion automatique | Points d'attention | Commencer ici |
+| --- | --- | --- | --- | --- |
+| Nagios 3 / 4 | `nagios.cfg`, objets, modèles, macros, `cgi.cfg`, `nagios.cmd` | Plugins courants en `builtin://`, durées explicites | Autorisez vos plugins (`--plugin-dir`) ; les `broker_module` C passent par Livestatus / fichiers | [Essayez d'abord vos fichiers](#essayez-dabord-vos-fichiers) |
+| Shinken 2.x (Python) | `shinken.cfg`, realms, `bp_rule`, modulations, `duplicate_foreach`, `business_impact` | `criticity` en `business_impact`, intervalles, plugins | Réécrivez les `triggers.d` Python en [triggers](./extend.md#triggers) ; exportez `pickle-retention-file` en `retention.dat` | [Les étapes](#les-étapes) |
+| Centreon / Icinga 1 | Fichiers `.cfg` au format Nagios, `keep_unknown_macros` | Identique à Nagios 3/4 via `migrate-config` | Exportez d'abord les `.cfg` d'objets depuis Centreon/Icinga ; les fichiers DSL Icinga 2 ne sont pas lus | [Essayez d'abord vos fichiers](#essayez-dabord-vos-fichiers) |
+| Shinken-Go | La base et le journal des alertes envoyées restent intacts | `migrate-config` renomme les directives `fushinban_*` | Arrêtez Shinken-Go partout d'abord ; renommez `SHINKEN_*` en `FUSHINBAN_*` | [Venir de Shinken-Go](#venir-de-shinken-go) |
+
 ## Essayez d'abord vos fichiers
 
 Lancez `check-config` sur votre dossier actuel. La commande lit les fichiers et n'écrit rien :
@@ -97,6 +106,16 @@ Comparez pendant quelques jours : nombre d'hôtes et de services, problèmes ouv
 
 Pour revenir en arrière, arrêtez Fushinban et relancez l'ancien service : rien n'y a été changé.
 
+### Liste de vérification avant et après bascule
+
+- [ ] Sauvegarde datée de la configuration, des états, journaux, mesures et plugins conservée hors serveur avec sommes de contrôle.
+- [ ] `fushinban check-config -s --config-dir /etc/fushinban` renvoie zéro erreur et les mêmes compteurs d'hôtes, services, contacts, commandes et intervalles.
+- [ ] États, acquittements, maintenances, historique et mesures importés avec `fushinban import-legacy-data` et vérifiés dans la Console web.
+- [ ] Essai côte à côte terminé avec `builtin://notify_log` ; les problèmes racines ouverts concordent avec l'ancien moteur.
+- [ ] Notifications coupées sur l'ancien moteur avant d'activer les vraies commandes de notification dans Fushinban.
+- [ ] Émetteurs NSCA, cibles traps SNMP, clients Livestatus (Thruk/NagVis) et webhooks redirigés et vérifiés.
+- [ ] Plan de retour arrière prêt : arrêter Fushinban, réactiver les notifications et relancer l'ancien service intact ; garder les anciens fichiers 30 jours.
+
 ## Ce que change la conversion
 
 | Avant | Après |
@@ -175,7 +194,7 @@ Directives et objets que ni Nagios ni Shinken n'ont :
 | `stalk_on`, `obsess_over`, `process_performance_data` sur un objet | `stalking_options`, `obsess_over_host` ou `obsess_over_service`, `process_perf_data` |
 | `businessimpactmodulation_name` | `business_impact_modulation_name` |
 | `poller_tag`, `reactionner_tag` d'un démon | `poller_tags`, `reactionner_tags` |
-| `realm` sur un service | Rien : un service est dans le royaume de son hôte |
+| `realm` sur un service | Rien : un service est dans le realm de son hôte |
 | `$HOSTVALUE$`, `$SERVICEVALUE$`, `$HOSTLASTCHECK$`, `$SERVICELASTCHECK$` | `$HOSTIMPORTANCE$`, `$SERVICEIMPORTANCE$`, `$LASTHOSTCHECK$`, `$LASTSERVICECHECK$` |
 | `$LASTHOSTHARDSTATE$`, `$LASTSERVICEHARDSTATE$`, et avec `ID` | Rien |
 

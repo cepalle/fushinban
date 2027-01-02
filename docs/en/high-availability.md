@@ -9,7 +9,8 @@ Checks go on when a server stops, and an alert is never sent twice. This page sa
 | One `all-in-one` | A database outage | A single server, a site you can restart by hand |
 | Separate roles, with spares | The loss of any daemon | Production without interruption |
 
-Run **one `all-in-one` per database**. Two of them would both send the alerts. To share the load or survive the loss of a server, use the separate roles.
+> [!CAUTION]
+> Run **one `all-in-one` per database**. Two of them would both send the alerts. To share the load or survive the loss of a server, use the separate roles.
 
 The [database](./storage.md#choose-the-database) is yours to make reliable, with a synchronous replica or a managed service. SQLite only suits `all-in-one`.
 
@@ -100,17 +101,19 @@ The Helm chart and `docker compose --profile cluster` do all this for you. See [
 
 ## How a failover works
 
+<!-- diagram:failover -->
+
 - The Arbiters elect a leader in the database. Each change of owner gets a higher number, checked by every write: a former owner that wakes up can no longer change anything.
 - An Arbiter that misses three heartbeats of a Scheduler, 3 seconds apart, first tells it to stop, then gives its hosts to the spare.
 - The new Scheduler reads the states, acknowledgements, downtimes and comments from the database before it starts.
 - One Broker at a time stores the results of a Scheduler. Another one takes over if it stops.
 - A Scheduler records an alert in the database before handing it over, and only the owner of the host can do so.
 
-The *Topology* page of the Web Console and `GET /api/v1/topology` show who is active. All the daemons must have the same `config_hash`.
+The *Topology & Graph* page of the Web Console and `GET /api/v1/topology` show who is active. All the daemons must have the same `config_hash`.
 
 ## Test it
 
-Stop a Scheduler, then look at the *Topology* page: the spare must become active in about ten seconds. Do it before you need it.
+Stop a Scheduler, then look at the *Topology & Graph* page: the spare must become active in about ten seconds. Do it before you need it.
 
 ```bash
 docker compose --profile cluster stop scheduler-1

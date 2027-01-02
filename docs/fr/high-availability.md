@@ -9,7 +9,8 @@ Les contrôles continuent quand un serveur s'arrête, et une alerte n'est jamais
 | Un seul `all-in-one` | Une panne de la base | Un serveur unique, un site que vous pouvez relancer à la main |
 | Des rôles séparés, avec des réserves | La perte de n'importe quel démon | Une production sans interruption |
 
-Lancez **un seul `all-in-one` par base de données**. Deux enverraient chacun les alertes. Pour partager la charge ou survivre à la perte d'un serveur, utilisez les rôles séparés.
+> [!CAUTION]
+> Lancez **un seul `all-in-one` par base de données**. Deux enverraient chacun les alertes. Pour partager la charge ou survivre à la perte d'un serveur, utilisez les rôles séparés.
 
 La fiabilité de la [base de données](./storage.md#choisir-la-base) dépend de vous, avec un réplica synchrone ou un service géré. SQLite ne convient qu'à `all-in-one`.
 
@@ -99,6 +100,8 @@ Le chart Helm et `docker compose --profile cluster` font tout cela pour vous. Vo
 | `receiver` | 7773 |
 
 ## Comment se passe une bascule
+
+<!-- diagram:failover -->
 
 - Les Arbiters élisent un chef dans la base. Chaque changement de propriétaire reçoit un numéro plus grand, vérifié à chaque écriture : un ancien propriétaire qui se réveille ne peut plus rien changer.
 - Un Arbiter à qui manquent trois battements d'un Scheduler, espacés de 3 secondes, lui demande d'abord de s'arrêter, puis donne ses hôtes à la réserve.

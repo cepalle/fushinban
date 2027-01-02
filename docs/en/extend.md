@@ -33,7 +33,7 @@ Attach them to a host or a service with `fushinban_triggers slow-is-serious,mark
 | Combinations | `&&`, `\|\|`, `!` and parentheses |
 | Actions | `set_exit_code`, `set_output`, `add_metric` (its name in `target`), `set_business_impact` |
 
-The field is on the left, the fixed value on the right. A comparison on a measurement that the check did not return is false.
+The field is on the left, the fixed value on the right. A comparison on a measurement that the check did not return is false. In the Web Console's *Compiled Objects* browser, triggers appear under *Triggers*.
 
 ## Monitoring packs
 
@@ -123,6 +123,8 @@ define discoveryrule {
 }
 ```
 
+A rule applies when one of the ports is open and the text matches the page title or the `Server` header.
+
 ### Scheduled sources and Host Analyzer
 
 Declare scheduled inventory collectors with `define fushinban_source` (`vmware`, `aws`, `azure`, `gcp`, `ovh`, `scaleway`, `kubernetes`, `csv`, `http_json`, `network`, or `ldap` for inventory only):
@@ -149,7 +151,8 @@ Collectors match assets by stable identity, apply discovery rules, stage additio
 
 Use the *Host Analyzer* (`POST /api/v1/discovery/host-analyze`) to inspect a single server via SNMPv2c or WinRM and propose disks, services, and monitoring packs.
 
-A rule applies when one of the ports is open and the text matches the page title or the `Server` header.
+> [!NOTE]
+> Private networks (RFC 1918 and loopback) are blocked by default for discovery scans, scheduled sources, and notifications. Explicitly allow your internal ranges with `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` and `FUSHINBAN_NOTIFIER_ALLOWED_CIDRS`.
 
 ## Notifications
 

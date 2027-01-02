@@ -13,7 +13,8 @@ Fushinban garde les états, l'historique, les mesures, les comptes et les versio
 | Oracle | `oracle://user:password@host:1521/service` | 23ai | Toutes |
 | SQLite | `sqlite:/var/lib/fushinban/fushinban.db` | Intégrée | `all-in-one` seulement |
 
-**PostgreSQL est le moteur recommandé pour les déploiements à grande échelle et en haute disponibilité (jusqu'à 250 000 services).** Son schéma natif, ses partitions journalières de séries temporelles et les [chiffres de référence](./scaling.md#chiffres-de-référence) ont été conçus et mesurés pour lui. MySQL, MariaDB, Oracle, MongoDB et SQLite utilisent le moteur partagé `docstore`, adapté aux petites et moyennes installations (et SQLite reste limité à `all-in-one` lorsque vous ne souhaitez pas ajouter de base externe).
+> [!TIP]
+> **PostgreSQL est le moteur recommandé pour les déploiements à grande échelle et en haute disponibilité (jusqu'à 250 000 services).** Son schéma natif, ses partitions journalières de séries temporelles et les [chiffres de référence](./scaling.md#chiffres-de-référence) ont été conçus et mesurés pour lui. MySQL, MariaDB, Oracle, MongoDB et SQLite utilisent le moteur partagé `docstore`, adapté aux petites et moyennes installations (et SQLite reste limité à `all-in-one` lorsque vous ne souhaitez pas ajouter de base externe).
 
 Les fonctions et les garanties sont les mêmes partout : une alerte n'est jamais envoyée deux fois, et les mêmes tests passent sur chaque base.
 
@@ -36,7 +37,8 @@ Dans l'adresse, écrivez les caractères spéciaux du mot de passe comme dans un
 | Oracle | L'adresse nomme le service. L'utilisateur a besoin de `CREATE SESSION`, de `CREATE TABLE` et d'un quota sur son tablespace. Ajoutez `?SSL=true` pour chiffrer |
 | SQLite | Le fichier est créé pour vous. Mettez-le sur un disque local, jamais sur un partage réseau |
 
-Si la base a des réplicas, rendez-les synchrones. Après une bascule vers un réplica en retard, Fushinban pourrait oublier une alerte envoyée.
+> [!WARNING]
+> Si la base a des réplicas, rendez-les synchrones. Après une bascule vers un réplica en retard, Fushinban pourrait oublier une alerte envoyée.
 
 Les tables sont créées et mises à jour au démarrage. Pour le faire vous-même, mettez `FUSHINBAN_AUTO_MIGRATE=false` et lancez `fushinban migrate` avant chaque nouvelle version.
 
@@ -79,6 +81,8 @@ fushinban db-copy \
 La commande transfère les comptes (mots de passe hachés et liaisons OIDC compris), les fichiers de configuration et révisions, les états courants, maintenances, acquittements, commentaires, réglages modifiés, l'historique, les notifications, le journal d'audit et les mesures. Ajoutez `--skip-history` ou `--skip-perfdata` pour aller plus vite, et `--force` uniquement pour fusionner dans une base déjà remplie.
 
 ## Sous le capot
+
+<!-- diagram:storage -->
 
 - Avec PostgreSQL, les mesures sont rangées dans une partition par jour : une journée se supprime d'un coup, quelle que soit sa taille. Les états actuels sont dans des tables compactes, séparées des descriptions qui changent rarement.
 - Avec les autres bases (MySQL, MariaDB, Oracle, MongoDB et SQLite), le moteur partagé `docstore` maintient un miroir en RAM des états courants dans chaque Broker (comptez environ 1 Ko de plus par service) et sérialise les écritures via un verrou d'écrivain unique. Les petites et moyennes installations restent ainsi simples et identiques en comportement, tandis que PostgreSQL reste le bon choix dès que la concurrence d'écriture ou le nombre d'objets augmente.

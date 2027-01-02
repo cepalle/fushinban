@@ -18,7 +18,7 @@
 {{{nav}}}
         </nav>
       </div>
-      <article class="docs-content doc-section">
+      <article class="docs-content doc-section" data-doc-page="{{{page_id}}}">
         <h1>{{{heading}}}</h1>
 {{{content}}}
         <p class="docs-edit"><a href="{{{edit_url}}}">{{docs_edit}}</a></p>
@@ -26,4 +26,10 @@
 {{{pager}}}
         </nav>
       </article>
+      <aside class="docs-toc" id="docs-toc" aria-label="{{docs_on_this_page}}">
+        <p class="docs-toc-title">{{docs_on_this_page}}</p>
+        <ul class="docs-toc-list">
+{{{toc}}}
+        </ul>
+      </aside>
     </main>

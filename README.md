@@ -52,7 +52,7 @@ fushinban check-config -s --config-dir /etc/nagios
 | | |
 | --- | --- |
 | Start | [Install](./docs/en/install.md) · [Migrate from Nagios or Shinken](./docs/en/migration.md) · [Compatibility](./docs/en/compatibility.md) |
-| Use | [Configure](./docs/en/configuration.md) · [Checks](./docs/en/checks.md) · [Extend](./docs/en/extend.md) · [Integrations](./docs/en/integrations.md) |
+| Use | [Web Console](./docs/en/console.md) · [Dashboards](./docs/en/dashboards.md) · [Playbooks](./docs/en/playbooks.md) · [Configure](./docs/en/configuration.md) · [Checks](./docs/en/checks.md) · [Extend](./docs/en/extend.md) · [Integrations](./docs/en/integrations.md) |
 | Operate | [High availability](./docs/en/high-availability.md) · [Scale](./docs/en/scaling.md) · [Storage](./docs/en/storage.md) · [Security](./docs/en/security.md) |
 | Look up | [Commands, API and variables](./docs/en/reference.md) |
 
