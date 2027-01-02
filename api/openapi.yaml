@@ -1848,6 +1848,45 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /api/v1/topology/daemons/{name}/resync:
+    post:
+      tags:
+        - Topology
+      summary: Trigger an immediate targeted config push to a single satellite daemon (admin)
+      description: >-
+        Instructs the active Arbiter to bypass backoff timers and push the current
+        configuration slice and peer directory immediately to the named satellite daemon.
+        Records a `RESYNC_DAEMON` audit entry.
+      operationId: resyncTopologyDaemon
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: Configured satellite daemon name
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Targeted configuration push succeeded (or queued for passive DMZ satellite)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResyncDaemonResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
   /api/v1/impact-graph:
     get:
       tags:
@@ -2811,6 +2850,46 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /api/v1/admin/notifications/test:
+    post:
+      tags:
+        - Admin
+      summary: Dispatch a synthetic test notification via a safe built-in notifier channel (admin)
+      description: >-
+        Dispatches a `[FUSHINBAN TEST]` custom notification for a configured contact using
+        only compiled configuration commands resolving to safe built-in channels (`notify_log`,
+        `notify_webhook`, `notify_smtp`) protected by `netguard.SafeDialer` SSRF filtering.
+        External OS binaries and arbitrary shell execution are never permitted. Writes a
+        `TEST_NOTIFICATION` audit entry and returns redacted delivery diagnostics.
+      operationId: testNotificationDelivery
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NotificationTestRequest"
+      responses:
+        "200":
+          description: Redacted delivery outcome for the synthetic test notification
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationTestResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
   /api/v1/admin/maintenance/stats:
     get:
       tags:
@@ -3579,6 +3658,45 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BPRulePreview"
+
+  /api/v1/notifications/simulate:
+    post:
+      tags:
+        - Monitoring
+      summary: Simulate alert notification routing, suppression gates, and escalations
+      description: >-
+        Evaluates object-level suppression gates, timeperiods, escalations, contact downtimes,
+        business impact thresholds, and notification ways for a host or service without mutating
+        live state. Strictly enforces contact visibility scope and strips private contact details
+        and command arguments for non-admin callers.
+      operationId: simulateNotification
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NotificationSimulateRequest"
+      responses:
+        "200":
+          description: Structured notification routing simulation breakdown
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationSimulationResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/discovery/rules:
     get:
@@ -5439,6 +5557,9 @@ components:
         checks_in_flight:
           type: integer
           format: int64
+        external_in_flight:
+          type: integer
+          description: Currently running external OS plugin checks consuming Poller worker slots (excludes pure-Go built-in checks).
         actions_queued:
           type: integer
           format: int64
@@ -5483,6 +5604,29 @@ components:
           type: integer
         avg_exec_ms:
           type: number
+        exec_p95_ms:
+          type: number
+          description: 1-minute sliding-window p95 check execution duration in milliseconds (Poller).
+        exec_p95_5m_ms:
+          type: number
+          description: 5-minute sliding-window p95 check execution duration in milliseconds (Poller).
+        latency_p95_ms:
+          type: number
+          description: 1-minute sliding-window p95 check scheduling lag in milliseconds (Scheduler).
+        latency_p95_5m_ms:
+          type: number
+          description: 5-minute sliding-window p95 check scheduling lag in milliseconds (Scheduler).
+        timeouts_1m:
+          type: integer
+          format: int64
+          description: Check execution timeouts recorded over the last 1 minute (Poller).
+        max_slots:
+          type: integer
+          description: Maximum concurrent external plugin execution slots configured on the Poller.
+        overdue_checks:
+          type: integer
+          format: int64
+          description: Queued active checks currently past their scheduled execution time (Scheduler).
         errors:
           type: integer
           format: int64
@@ -5554,6 +5698,12 @@ components:
           format: date-time
         stats:
           $ref: "#/components/schemas/DaemonStats"
+        last_push_error:
+          type: string
+          description: Latest sanitized Arbiter configuration push error observed for this satellite, cleared on successful sync.
+        needs_config_streak:
+          type: integer
+          description: Consecutive Arbiter resync backoff retries while a Scheduler reports needing configuration.
 
     TopologySnapshot:
       type: object
@@ -8531,3 +8681,159 @@ components:
           type: string
         draft:
           $ref: "#/components/schemas/ConfigDraft"
+
+    NotificationSimulateRequest:
+      type: object
+      required:
+        - host_name
+      properties:
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        state:
+          type: string
+        notification_type:
+          type: string
+        notification_number:
+          type: integer
+        problem_duration_sec:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 2592000
+          description: Optional simulated problem duration in seconds (0 to 30 days) for evaluating first_notification_delay and time-based escalations.
+        timestamp:
+          type: string
+          format: date-time
+
+    SimulatedContactRoute:
+      type: object
+      required:
+        - contact_name
+        - eligible
+        - commands
+        - notification_ways
+      properties:
+        contact_name:
+          type: string
+        eligible:
+          type: boolean
+        commands:
+          type: array
+          items:
+            type: string
+        notification_ways:
+          type: array
+          items:
+            type: string
+        suppressed_reason:
+          type: string
+        from_escalation:
+          type: boolean
+
+    NotificationSimulationResult:
+      type: object
+      required:
+        - object_type
+        - host_name
+        - state
+        - notification_type
+        - notification_number
+        - timestamp
+        - would_notify
+        - suppression_reasons
+        - matched_escalations
+        - contacts
+      properties:
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        state:
+          type: string
+        notification_type:
+          type: string
+        notification_number:
+          type: integer
+        timestamp:
+          type: string
+          format: date-time
+        would_notify:
+          type: boolean
+        suppression_reasons:
+          type: array
+          items:
+            type: string
+        matched_escalations:
+          type: array
+          items:
+            type: string
+        contacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/SimulatedContactRoute"
+
+    NotificationTestRequest:
+      type: object
+      required:
+        - contact_name
+      properties:
+        contact_name:
+          type: string
+        command_name:
+          type: string
+        channel:
+          type: string
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        message:
+          type: string
+
+    NotificationTestResponse:
+      type: object
+      required:
+        - ok
+        - contact_name
+        - command
+        - channel
+        - latency_ms
+        - output
+      properties:
+        ok:
+          type: boolean
+        contact_name:
+          type: string
+        command:
+          type: string
+        channel:
+          type: string
+        latency_ms:
+          type: number
+        output:
+          type: string
+        error:
+          type: string
+
+    ResyncDaemonResponse:
+      type: object
+      required:
+        - ok
+        - daemon
+      properties:
+        ok:
+          type: boolean
+        daemon:
+          type: string
+        role:
+          $ref: "#/components/schemas/DaemonRole"
+        config_hash:
+          type: string
+        message:
+          type: string
+        error:
+          type: string

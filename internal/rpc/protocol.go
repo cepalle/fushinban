@@ -211,6 +211,16 @@ type ReloadResponse struct {
 	Message    string `json:"message,omitempty"`
 }
 
+// ResyncDaemonResponse reports the outcome of a targeted single-satellite config push.
+type ResyncDaemonResponse struct {
+	OK         bool              `json:"ok"`
+	Daemon     string            `json:"daemon"`
+	Role       domain.DaemonRole `json:"role,omitempty"`
+	ConfigHash string            `json:"config_hash,omitempty"`
+	Message    string            `json:"message,omitempty"`
+	Error      string            `json:"error,omitempty"`
+}
+
 // ConfigFilesResponse lists .cfg files managed by the Arbiter.
 type ConfigFilesResponse struct {
 	Files []domain.ConfigFileEntry `json:"files"`

@@ -180,7 +180,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		aio.Close() //nolint:contextcheck // singleton lease already released above with shutdownCtx; Close releases local resources
 	}()
 
-	apiSrv := apiCfg.buildServer(aio.Broker, st, trustedProxies, packReg, retPolicy, logger)
+	apiSrv := apiCfg.buildServer(aio.Broker, st, trustedProxies, packReg, retPolicy, notifierNetPolicy, logger)
 	defer apiSrv.Close()
 	if err := apiCfg.seedAdmin(ctx, apiSrv, st, logger); err != nil {
 		return err

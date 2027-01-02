@@ -417,6 +417,20 @@ func (d *Daemon) TriggerReload(ctx context.Context) (rpc.ReloadResponse, error) 
 	return resp, err
 }
 
+// ResyncDaemon instructs the active Arbiter to push configuration immediately to a single satellite.
+func (d *Daemon) ResyncDaemon(ctx context.Context, name string) (rpc.ResyncDaemonResponse, error) {
+	if len(d.arbiterCandidates()) == 0 {
+		return rpc.ResyncDaemonResponse{OK: false, Daemon: name, Error: "arbiter URL not configured"}, fmt.Errorf("arbiter URL not configured")
+	}
+	var resp rpc.ResyncDaemonResponse
+	err := d.withArbiter(ctx, func(arbURL string) error {
+		var callErr error
+		resp, callErr = d.client.ResyncDaemon(ctx, arbURL, name)
+		return callErr
+	})
+	return resp, err
+}
+
 // ListConfigFiles lists editable .cfg files managed by the active Arbiter.
 func (d *Daemon) ListConfigFiles(ctx context.Context) ([]domain.ConfigFileEntry, error) {
 	if len(d.arbiterCandidates()) == 0 {

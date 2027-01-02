@@ -1377,7 +1377,7 @@ func TestAPIFlags_PacksDirOverlayWiredToServer(t *testing.T) {
 	}
 
 	st := memory.New()
-	srv := apiCfg.buildServer(nil, st, proxies, packReg, store.RetentionPolicy{}, nil)
+	srv := apiCfg.buildServer(nil, st, proxies, packReg, store.RetentionPolicy{}, nil, nil)
 	if err := srv.Auth().SeedDefaultAdmin(context.Background(), st, "admin", "secret123"); err != nil {
 		t.Fatalf("seed admin: %v", err)
 	}
@@ -1611,6 +1611,14 @@ func TestArbiterAndReactionnerNewFlags(t *testing.T) {
 	err = run([]string{"reactionner", "--listen", "127.0.0.1:0", "--notifier-allowed-cidrs", "10.0.0.0/8", "--allow-private-notifiers", "--log-format", "invalid"}, &stdout, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "invalid log format") {
 		t.Fatalf("expected reactionner notifier flags to parse cleanly, got: %v", err)
+	}
+
+	// broker also accepts --notifier-allowed-cidrs and --allow-private-notifiers for live test-alert diagnostics.
+	stdout.Reset()
+	stderr.Reset()
+	err = run([]string{"broker", "--dev-mode", "--listen", "127.0.0.1:0", "--notifier-allowed-cidrs", "bad-cidr"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "notifier-allowed-cidrs") {
+		t.Fatalf("expected broker invalid --notifier-allowed-cidrs error, got: %v", err)
 	}
 }
 

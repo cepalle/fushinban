@@ -1049,6 +1049,7 @@ func TestPlanPhase2Jobs(t *testing.T) {
 
 	t.Run("steady-state skips all pushes and avoids calling buildSlices", func(t *testing.T) {
 		sliceCalls := 0
+		owners := map[string]string{"h1": "sched-only"}
 		sats := map[string]satState{
 			"sched-only": {
 				cfg:        domain.SatelliteConfig{Name: "sched-only", Role: domain.RoleScheduler, Address: "10.0.0.1", Port: 7768},
@@ -1056,14 +1057,22 @@ func TestPlanPhase2Jobs(t *testing.T) {
 				healthy:    true,
 				epoch:      2,
 				configHash: "cfg-v2",
-				pushed:     &pushedConfig{hash: "cfg-v2", peersHash: "hash-sched", active: true, sole: true, leaderEpoch: 1, schedEpoch: 2},
+				pushed: &pushedConfig{
+					hash:        "cfg-v2",
+					peersHash:   "hash-sched",
+					hostsHash:   computeSchedulerHostHashes(owners)["sched-only"],
+					active:      true,
+					sole:        true,
+					leaderEpoch: 1,
+					schedEpoch:  2,
+				},
 			},
 		}
 		plan := planPhase2Jobs(phase2PlanInput{
 			cfg:            cfg,
 			satellites:     sats,
-			prevHostOwners: map[string]string{"h1": "sched-only"},
-			newHostOwners:  map[string]string{"h1": "sched-only"},
+			prevHostOwners: owners,
+			newHostOwners:  owners,
 			peers:          bundle,
 			leaderEpoch:    1,
 			schedEpoch:     2,
@@ -1076,6 +1085,74 @@ func TestPlanPhase2Jobs(t *testing.T) {
 		})
 		if sliceCalls != 0 || len(plan.phase2a)+len(plan.phase2b)+len(plan.brokerPushes) != 0 {
 			t.Fatalf("expected zero pushes and zero buildSlices calls, got sliceCalls=%d plan=%+v", sliceCalls, plan)
+		}
+	})
+
+	t.Run("losing scheduler with stale pushed hostsHash is retried even after prevHostOwners updated", func(t *testing.T) {
+		// Reproduces HIGH #5: Phase 2a pushed h1 to sched-gain and updated pushedHostOwners,
+		// then Phase 2b failed on sched-lose so sched-lose still has pushed.hostsHash for {h1, h2}.
+		// On the next reconcile, prevHostOwners == newHostOwners, yet needsPush MUST still schedule sched-lose!
+		oldOwners := map[string]string{"h1": "sched-lose", "h2": "sched-lose"}
+		newOwners := map[string]string{"h1": "sched-gain", "h2": "sched-lose"}
+		oldHashes := computeSchedulerHostHashes(oldOwners)
+		newHashes := computeSchedulerHostHashes(newOwners)
+
+		sats := map[string]satState{
+			"sched-gain": {
+				cfg:        domain.SatelliteConfig{Name: "sched-gain", Role: domain.RoleScheduler, Address: "10.0.0.1", Port: 7768},
+				active:     true,
+				healthy:    true,
+				epoch:      2,
+				configHash: "cfg-v2",
+				pushed: &pushedConfig{
+					hash:        "cfg-v2",
+					peersHash:   "hash-sched",
+					hostsHash:   newHashes["sched-gain"],
+					active:      true,
+					leaderEpoch: 1,
+					schedEpoch:  2,
+				},
+			},
+			"sched-lose": {
+				cfg:        domain.SatelliteConfig{Name: "sched-lose", Role: domain.RoleScheduler, Address: "10.0.0.2", Port: 7768},
+				active:     true,
+				healthy:    true,
+				epoch:      2,
+				configHash: "cfg-v2",
+				pushed: &pushedConfig{
+					hash:        "cfg-v2",
+					peersHash:   "hash-sched",
+					hostsHash:   oldHashes["sched-lose"], // stale: still includes h1!
+					active:      true,
+					leaderEpoch: 1,
+					schedEpoch:  2,
+				},
+			},
+		}
+		plan := planPhase2Jobs(phase2PlanInput{
+			cfg:            cfg,
+			satellites:     sats,
+			prevHostOwners: newOwners, // Phase 2a already overwrote pushedHostOwners["h1"] = "sched-gain"
+			newHostOwners:  newOwners,
+			newHostHashes:  newHashes,
+			peers:          bundle,
+			leaderEpoch:    1,
+			schedEpoch:     2,
+			urls:           urls,
+			buildSlices: func() map[string]domain.RealmConfigSlice {
+				return map[string]domain.RealmConfigSlice{
+					"sched-lose": {SchedulerName: "sched-lose", Hosts: []domain.Host{{Name: "h2"}}},
+				}
+			},
+		})
+		if len(plan.phase2a) != 0 {
+			t.Fatalf("expected no phase2a jobs, got %+v", plan.phase2a)
+		}
+		if len(plan.phase2b) != 1 || plan.phase2b[0].name != "sched-lose" {
+			t.Fatalf("expected sched-lose scheduled in phase2b for retry, got %+v", plan.phase2b)
+		}
+		if plan.phase2b[0].want.hostsHash != newHashes["sched-lose"] {
+			t.Fatalf("want.hostsHash = %q, want %q", plan.phase2b[0].want.hostsHash, newHashes["sched-lose"])
 		}
 	})
 

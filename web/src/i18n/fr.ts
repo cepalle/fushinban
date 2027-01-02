@@ -1177,6 +1177,127 @@ export const fr = {
   'Rolled Up Last Run:': 'Agrégé au dernier passage :',
   'Pruned Last Run:': 'Purgé au dernier passage :',
 
+  // components/operations/NotificationDiagnosticsSection.tsx
+  'Notification routing simulation failed':
+    'Échec de la simulation de routage des notifications',
+  'Live test alert delivery failed': 'Échec de l’envoi de l’alerte de test',
+  'Notification Routing Simulator & Live Delivery Diagnostics':
+    'Simulateur de routage des notifications et diagnostic d’envoi',
+  'Dry-run suppression gates, escalations, timeperiods, and contact notification ways without mutating live state.':
+    'Simulez les filtres de suppression, escalades, périodes et voies de notification sans modifier l’état en direct.',
+  'Target Type': 'Type de cible',
+  'Simulation target type': 'Type de cible de la simulation',
+  'Target Host': 'Hôte cible',
+  'Target Service': 'Service cible',
+  'e.g. HTTP Latency': 'ex. HTTP Latency',
+  'Simulated State': 'État simulé',
+  'Notification Type': 'Type de notification',
+  'Notification # (Escalation)': 'N° de notification (escalade)',
+  'Problem Duration (min)': 'Durée du problème (min)',
+  'At Time (optional — test off-hours or contact downtime)':
+    'À la date/heure (facultatif — tester hors astreinte ou absence)',
+  'Clear time': 'Effacer la date',
+  'Simulating…': 'Simulation…',
+  'Simulate Routing': 'Simuler le routage',
+  'Would Notify ({count} eligible contact(s))':
+    'Une notification serait envoyée ({count} contact(s) éligible(s))',
+  'Suppressed — No alert would be sent': 'Supprimée — Aucune alerte ne serait envoyée',
+  'Object Suppression Gates ({count})': 'Filtres de suppression sur l’objet ({count})',
+  'Matched Escalations:': 'Escalades correspondantes :',
+  'No contacts resolved for this target.': 'Aucun contact résolu pour cette cible.',
+  Escalated: 'Escaladé',
+  Eligible: 'Éligible',
+  Blocked: 'Bloqué',
+  'Reasons & Gates': 'Motifs et filtres',
+  'Matched via escalation rule': 'Sélectionné par une règle d’escalade',
+  'All contact gates passed': 'Tous les filtres du contact sont passés',
+  'Notification Ways & Commands': 'Voies et commandes de notification',
+  'Send Test Alert': 'Envoyer une alerte test',
+  'Live Test-Alert Delivery': 'Test d’envoi d’alerte en direct',
+  'Dispatch a synthetic [FUSHINBAN TEST] alert through a safe built-in notifier channel (notify_log, notify_webhook, or notify_smtp).':
+    'Envoyez une alerte synthétique [FUSHINBAN TEST] via un canal intégré sûr (notify_log, notify_webhook ou notify_smtp).',
+  'Read-only ({role}): Admin role required to send live test alerts. Routing simulations above remain fully available.':
+    'Lecture seule ({role}) : le rôle admin est requis pour envoyer des alertes de test en direct. Les simulations ci-dessus restent entièrement disponibles.',
+  'Target Contact': 'Contact cible',
+  'Channel (optional)': 'Canal (facultatif)',
+  'Auto (contact default)': 'Auto (défaut du contact)',
+  'Custom Test Message (optional)': 'Message de test personnalisé (facultatif)',
+  '[FUSHINBAN TEST] On-call delivery check': '[FUSHINBAN TEST] Vérification d’envoi d’astreinte',
+  'Dispatched alerts are prefixed with [FUSHINBAN TEST] and recorded in the audit log.':
+    'Les alertes envoyées sont préfixées par [FUSHINBAN TEST] et consignées dans le journal d’audit.',
+  'Latency: {value}': 'Latence : {value}',
+
+  // components/operations/notifyDiagPure.ts
+  'Notifications are disabled globally or on this object.':
+    'Les notifications sont désactivées globalement ou sur cet objet.',
+  'In Downtime': 'En maintenance',
+  'An active downtime or maintenance period covers this object or parent host.':
+    'Une maintenance planifiée ou une période de maintenance couvre cet objet ou son hôte parent.',
+  'Problem is already acknowledged, suppressing further problem alerts.':
+    'Le problème est déjà acquitté, ce qui supprime les nouvelles alertes.',
+  Flapping: 'Instable (flapping)',
+  'Object is flapping; problem and recovery alerts are muted until stable.':
+    'L’objet oscille ; les alertes de problème et de rétablissement sont suspendues jusqu’à stabilisation.',
+  'Root-Cause Impact': 'Impact d’une cause racine',
+  'Suppressed because this object is a downstream impact of a root problem.':
+    'Supprimée car cet objet est un impact en aval d’un problème racine.',
+  'Parent Host Down': 'Hôte parent indisponible',
+  'Service alert suppressed because its parent host is currently DOWN or UNREACHABLE.':
+    'Alerte de service supprimée car son hôte parent est actuellement DOWN ou UNREACHABLE.',
+  'Dependency Suppressed': 'Supprimée par dépendance',
+  'A configured host or service dependency suppresses notifications for this target.':
+    'Une dépendance d’hôte ou de service supprime les notifications pour cette cible.',
+  'Outside Notification Period': 'Hors période de notification',
+  'The simulated timestamp falls outside the object notification timeperiod.':
+    'L’horodatage simulé se situe hors de la période de notification de l’objet.',
+  'First Notification Delay': 'Délai avant première notification',
+  'Problem duration has not yet passed the configured first_notification_delay.':
+    'La durée du problème n’a pas encore dépassé first_notification_delay.',
+  'State Option Disabled': 'Option d’état désactivée',
+  'The simulated state or notification type is excluded by notification_options.':
+    'L’état simulé ou le type de notification est exclu par notification_options.',
+  'Problems Held (Failover)': 'Problèmes retenus (bascule)',
+  'Scheduler failover hold window is temporarily deferring problem alerts.':
+    'La fenêtre de retenue de bascule du scheduler diffère temporairement les alertes.',
+  'No Eligible Contacts': 'Aucun contact éligible',
+  'No resolved contact passed all delivery gates for this scenario.':
+    'Aucun contact résolu n’a franchi tous les filtres d’envoi pour ce scénario.',
+  'Suppressed ({reason})': 'Supprimée ({reason})',
+  'Alert suppressed by gate "{code}".': 'Alerte supprimée par le filtre « {code} ».',
+  'Contact has an active silence window at the simulated timestamp.':
+    'Le contact a une absence active à l’horodatage simulé.',
+  'Outside Contact Period': 'Hors période du contact',
+  'Simulated timestamp is outside the contact or notification way timeperiod.':
+    'L’horodatage simulé se situe hors de la période du contact ou de la voie de notification.',
+  'Below Min Business Impact': 'Sous l’impact métier minimal',
+  'Object effective business impact is lower than contact/way min_business_impact.':
+    'L’impact métier réel de l’objet est inférieur au min_business_impact du contact ou de la voie.',
+  'Option Mismatch': 'Option incompatible',
+  'Contact notification options do not match this alert state or type.':
+    'Les options de notification du contact ne correspondent pas à cet état ou type d’alerte.',
+  'Below Minimum Importance': 'Sous l’importance minimale',
+  'Object importance is below the contact minimum_importance threshold.':
+    'L’importance de l’objet est inférieure au seuil minimum_importance du contact.',
+  'Contact Alerts Disabled': 'Alertes désactivées pour le contact',
+  'Host or service notifications are disabled on this contact.':
+    'Les notifications d’hôte ou de service sont désactivées sur ce contact.',
+  'Contact Not Found': 'Contact introuvable',
+  'Referenced contact does not exist in the compiled configuration.':
+    'Le contact référencé n’existe pas dans la configuration compilée.',
+  'No Matching Way': 'Aucune voie correspondante',
+  'None of the contact notification ways matched this scenario.':
+    'Aucune voie de notification du contact ne correspond à ce scénario.',
+  'Blocked ({reason})': 'Bloqué ({reason})',
+  'Contact blocked by gate "{code}".': 'Contact bloqué par le filtre « {code} ».',
+  'Service description is required when simulating a service.':
+    'La description du service est obligatoire pour simuler un service.',
+  'Notification number must be a positive whole number.':
+    'Le numéro de notification doit être un entier positif.',
+  'Problem duration must be a whole number of minutes between 0 and 43,200 (30 days).':
+    'La durée du problème doit être un nombre entier de minutes entre 0 et 43 200 (30 jours).',
+  'Invalid simulation timestamp.': 'Horodatage de simulation incorrect.',
+  'Target contact is required.': 'Le contact cible est obligatoire.',
+
   // components/operations/retentionOverrides.ts
   'TTL overrides must be positive whole numbers (invalid: {fields}).':
     'Les durées doivent être des nombres entiers positifs (à corriger : {fields}).',
@@ -2014,6 +2135,39 @@ export const fr = {
     '{count} démon(s) désynchronisé(s) avec l’empreinte de l’Arbiter',
   'Config hash mismatch: daemon has {actual}, cluster expects {expected}':
     'Écart de configuration : le démon a {actual}, le cluster attend {expected}',
+  'Consecutive Arbiter resync backoff retries while satellite requests config':
+    'Tentatives consécutives de resynchronisation de l’Arbiter pendant que le satellite demande sa configuration',
+  'sync retry ×{count}': 'essai sync ×{count}',
+  'Check execution p95: {p1m} (1m) · {p5m} (5m)':
+    'Exécution des contrôles p95 : {p1m} (1 min) · {p5m} (5 min)',
+  'exec p95 {value}': 'exéc p95 {value}',
+  'Check execution timeouts over the last 1 minute':
+    'Délais dépassés lors de l’exécution des contrôles sur la dernière minute',
+  'timeouts (1m): {count}': 'timeouts (1 min) : {count}',
+  'Scheduling lag p95: {p1m} (1m) · {p5m} (5m)':
+    'Latence d’ordonnancement p95 : {p1m} (1 min) · {p5m} (5 min)',
+  'lag p95 {value}': 'latence p95 {value}',
+  'Queued active checks past their scheduled execution time':
+    'Contrôles actifs en file ayant dépassé leur heure d’exécution prévue',
+  'overdue: {count}': 'en retard : {count}',
+  'Worker slots': 'Emplacements workers',
+  'External plugin slots in use (excludes pure-Go built-in checks)':
+    'Emplacements de plugins externes utilisés (hors contrôles intégrés Go)',
+  'Worker slot utilization for {name}': 'Utilisation des emplacements workers pour {name}',
+  'Last config push error:': 'Dernière erreur de diffusion de configuration :',
+  'Resync config to {name}': 'Resynchroniser la configuration vers {name}',
+  'Resyncing…': 'Resynchronisation…',
+  'Resync Config': 'Resynchroniser',
+  'Arbiter unavailable (503): {detail}': 'Arbiter indisponible (503) : {detail}',
+  'Satellite push failed (502): {detail}': 'Échec de diffusion au satellite (502) : {detail}',
+  'Daemon not found: {detail}': 'Démon introuvable : {detail}',
+  'Resync failed: {detail}': 'Échec de resynchronisation : {detail}',
+  'Targeted daemon resync failed.': 'Échec de la resynchronisation ciblée du démon.',
+  'Resynced {daemon} ({hash}): {detail}': '{daemon} resynchronisé ({hash}) : {detail}',
+  'Resynced {daemon}: {detail}': '{daemon} resynchronisé : {detail}',
+  'Resynced {daemon} to config {hash}.': '{daemon} resynchronisé sur la configuration {hash}.',
+  'Resynced {daemon}.': '{daemon} resynchronisé.',
+  'Simulate Alerts': 'Simuler les alertes',
   Healthy: 'En bonne santé',
 
   // pages/UsersPage.tsx

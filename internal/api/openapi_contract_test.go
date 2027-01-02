@@ -20,6 +20,7 @@ import (
 	"github.com/cepalle/fushinban/internal/config"
 	"github.com/cepalle/fushinban/internal/discovery"
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/fsm"
 	"github.com/cepalle/fushinban/internal/livestatus"
 	"github.com/cepalle/fushinban/internal/migration"
 	"github.com/cepalle/fushinban/internal/rpc"
@@ -408,6 +409,12 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 	assertSchemaMatchesStruct("SyncOutcome", collectors.SyncOutcome{})
 	assertSchemaMatchesStruct("PerfdataBatchTarget", perfdataBatchTarget{})
 	assertSchemaMatchesStruct("PerfdataBatchSeries", perfdataBatchSeries{})
+	assertSchemaMatchesStruct("NotificationSimulateRequest", NotificationSimulateRequest{})
+	assertSchemaMatchesStruct("SimulatedContactRoute", fsm.SimulatedContactRoute{})
+	assertSchemaMatchesStruct("NotificationSimulationResult", fsm.NotificationSimulationResult{})
+	assertSchemaMatchesStruct("NotificationTestRequest", NotificationTestRequest{})
+	assertSchemaMatchesStruct("NotificationTestResponse", NotificationTestResponse{})
+	assertSchemaMatchesStruct("ResyncDaemonResponse", rpc.ResyncDaemonResponse{})
 
 	// Verify PaginatedResponse, SaveConfigFileRequest, User requests & enterprise envelope contract fields.
 	for schemaName, wantFields := range map[string][]string{

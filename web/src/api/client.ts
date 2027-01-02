@@ -30,6 +30,8 @@ import {
   LoginResponseSchema,
   MigrateConfigResponseSchema,
   NotificationLogEntrySchema,
+  NotificationSimulationResultSchema,
+  NotificationTestResponseSchema,
   OIDCConfigResponseSchema,
   OverviewStatsSchema,
   PackManifestListSchema,
@@ -38,6 +40,7 @@ import {
   PerfdataResponseSchema,
   RawCommandResponseSchema,
   ReloadResponseSchema,
+  ResyncDaemonResponseSchema,
   RetentionStatsSchema,
   RollbackRevisionResponseSchema,
   SaveConfigFileResponseSchema,
@@ -80,6 +83,10 @@ import type {
   LoginResponse,
   MigrateConfigRequest,
   MigrateConfigResponse,
+  NotificationSimulateRequest,
+  NotificationSimulationResult,
+  NotificationTestRequest,
+  NotificationTestResponse,
   OIDCConfigResponse,
   ObjectType,
   OverviewStats,
@@ -90,6 +97,7 @@ import type {
   ProblemDetails,
   RawCommandResponse,
   ReloadResponse,
+  ResyncDaemonResponse,
   RetentionPruneRequest,
   RetentionStats,
   RollbackRevisionResponse,
@@ -607,6 +615,24 @@ export const api = {
   },
   topology: (): Promise<TopologySnapshot> =>
     requestValidated('/api/v1/topology', TopologySnapshotSchema),
+  resyncDaemon: (name: string): Promise<ResyncDaemonResponse> =>
+    requestValidated(
+      `/api/v1/topology/daemons/${encodeURIComponent(name)}/resync`,
+      ResyncDaemonResponseSchema,
+      { method: 'POST' },
+    ),
+  simulateNotifications: (
+    payload: NotificationSimulateRequest,
+  ): Promise<NotificationSimulationResult> =>
+    requestValidated('/api/v1/notifications/simulate', NotificationSimulationResultSchema, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  testNotification: (payload: NotificationTestRequest): Promise<NotificationTestResponse> =>
+    requestValidated('/api/v1/admin/notifications/test', NotificationTestResponseSchema, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   impactGraph: (params: ImpactGraphParams = {}): Promise<ImpactGraphData> => {
     const qs = buildQuery({
       root: params.root,

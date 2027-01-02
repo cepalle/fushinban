@@ -315,7 +315,7 @@ func (c *apiFlags) discoveryPolicy() netguard.Policy {
 	return p
 }
 
-func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedProxies []netip.Prefix, packReg *packs.Registry, retPolicy store.RetentionPolicy, logger *slog.Logger) *api.Server {
+func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedProxies []netip.Prefix, packReg *packs.Registry, retPolicy store.RetentionPolicy, notifierPolicy *netguard.Policy, logger *slog.Logger) *api.Server {
 	var discoveryPolicy *netguard.Policy
 	if p := c.discoveryPolicy(); p.AllowPrivate || len(p.AllowedCIDRs) > 0 {
 		discoveryPolicy = &p
@@ -331,6 +331,7 @@ func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedPro
 		CORSOrigins:          splitCSV(c.CORSOrigins),
 		TrustedProxies:       trustedProxies,
 		DiscoveryPolicy:      discoveryPolicy,
+		NotifierPolicy:       notifierPolicy,
 		MetricsToken:         c.effectiveMetricsToken(),
 		ProtectMetrics:       c.ProtectMetrics,
 		AllowInsecureCookies: c.effectiveAllowInsecureCookies(),

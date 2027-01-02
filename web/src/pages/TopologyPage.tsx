@@ -1,21 +1,55 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useMemo } from 'react';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { AlertTriangle, Cpu, GitMerge } from 'lucide-react';
-import { api } from '../api/client';
+import { useMemo, useState } from 'react';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { AlertTriangle, Cpu, GitMerge, RefreshCw } from 'lucide-react';
+import { api, getSessionUser } from '../api/client';
 import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
+import type { AuthUser } from '../api/types';
 import { ImpactGraph, type ImpactGraphFilterState } from '../components/ImpactGraph';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { TabBar } from '../components/TabBar';
 import { tabPanelProps } from '../components/tabBarLogic';
+import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { WallModeButton } from '../components/WallModeButton';
+import {
+  classifyResyncError,
+  formatLatencyMs,
+  formatResyncSuccess,
+  summarizeDaemonTelemetry,
+  type TelemetryTone,
+} from '../components/topology/daemonTelemetryPure';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useFilterValues } from '../hooks/useFilterValues';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { type Message, msg, t } from '../i18n/i18n';
+
+function pillToneClasses(tone: TelemetryTone): string {
+  switch (tone) {
+    case 'crit':
+      return 'border-rose-500/45 bg-rose-500/15 text-rose-900 dark:text-rose-200 font-semibold';
+    case 'warn':
+      return 'border-amber-500/45 bg-amber-500/15 text-amber-900 dark:text-amber-200 font-semibold';
+    case 'ok':
+      return 'border-emerald-500/35 bg-emerald-500/10 text-emerald-900 dark:text-emerald-300';
+    case 'neutral':
+      return 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-300';
+  }
+}
+
+function slotBarClasses(tone: TelemetryTone): string {
+  switch (tone) {
+    case 'crit':
+      return 'bg-rose-500';
+    case 'warn':
+      return 'bg-amber-500';
+    case 'ok':
+    case 'neutral':
+      return 'bg-emerald-500';
+  }
+}
 
 const roleOrder = ['arbiter', 'scheduler', 'poller', 'reactionner', 'broker', 'receiver'] as const;
 const roleDescriptions: Record<(typeof roleOrder)[number], Message> = {
@@ -36,10 +70,33 @@ const TOPOLOGY_URL_SCHEMA = {
   problems_only: { kind: 'boolean', defaultValue: false },
 } as const satisfies UrlFilterSchema;
 
-export const TopologyPage: React.FC = () => {
+export const TopologyPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
+  const qc = useQueryClient();
+  const effectiveUser = user ?? getSessionUser();
+  const isAdmin = effectiveUser?.role === 'admin';
+  const [resyncNotice, setResyncNotice] = useState<ToastNotice | null>(null);
+  const [resyncingDaemon, setResyncingDaemon] = useState<string | null>(null);
   const { filters, setFilter, setFilters } = useUrlSyncedFilters(TOPOLOGY_URL_SCHEMA);
   const { tab } = filters;
   const filterValues = useFilterValues();
+
+  const resyncMutation = useMutation({
+    mutationFn: (daemonName: string) => api.resyncDaemon(daemonName),
+    onMutate: (daemonName) => {
+      setResyncNotice(null);
+      setResyncingDaemon(daemonName);
+    },
+    onSuccess: (res) => {
+      setResyncNotice({ kind: 'success', message: formatResyncSuccess(res) });
+      void qc.invalidateQueries({ queryKey: queryKeys.topology });
+    },
+    onError: (err) => {
+      setResyncNotice({ kind: 'error', message: classifyResyncError(err) });
+    },
+    onSettled: () => {
+      setResyncingDaemon(null);
+    },
+  });
 
   const graphFilter: ImpactGraphFilterState = useMemo(
     () => ({
@@ -191,6 +248,8 @@ export const TopologyPage: React.FC = () => {
                   )}
                 </div>
 
+                <ToastBanner notice={resyncNotice} onDismiss={() => setResyncNotice(null)} />
+
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
                   {roleOrder.map((role) => {
                     const items = topo.daemons.filter((d) => d.role === role);
@@ -224,18 +283,24 @@ export const TopologyPage: React.FC = () => {
                                 Boolean(topo.config_hash) &&
                                 Boolean(d.config_hash) &&
                                 d.config_hash !== topo.config_hash;
+                              const telemetry = summarizeDaemonTelemetry(d, isAdmin);
+                              const hasTelemetryPills =
+                                telemetry.hasPollerExecP95 ||
+                                telemetry.showTimeouts ||
+                                telemetry.hasSchedulerLagP95 ||
+                                telemetry.showOverdue;
                               return (
                                 <div
                                   key={d.name}
-                                  className={`rounded-xl border p-3 text-xs space-y-1.5 ${
-                                    hasDrift
+                                  className={`rounded-xl border p-3 text-xs space-y-2 ${
+                                    hasDrift || telemetry.hasSyncIssue
                                       ? 'border-amber-500/60 bg-amber-500/5 dark:bg-amber-500/10'
                                       : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70'
                                   }`}
                                 >
                                   <div className="flex items-center justify-between gap-2">
                                     <span className="font-mono font-semibold">{d.name}</span>
-                                    <div className="flex items-center gap-1">
+                                    <div className="flex flex-wrap items-center justify-end gap-1">
                                       {hasDrift && (
                                         <span
                                           data-testid={`daemon-drift-${d.name}`}
@@ -250,6 +315,19 @@ export const TopologyPage: React.FC = () => {
                                         >
                                           <AlertTriangle className="h-3 w-3" aria-hidden="true" />
                                           DRIFT
+                                        </span>
+                                      )}
+                                      {telemetry.needsConfigStreak > 0 && (
+                                        <span
+                                          data-testid={`daemon-sync-streak-${d.name}`}
+                                          title={t(
+                                            'Consecutive Arbiter resync backoff retries while satellite requests config',
+                                          )}
+                                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] ${pillToneClasses(telemetry.syncStreakTone)}`}
+                                        >
+                                          {t('sync retry ×{count}', {
+                                            count: telemetry.needsConfigStreak,
+                                          })}
                                         </span>
                                       )}
                                       {d.spare && (
@@ -277,7 +355,125 @@ export const TopologyPage: React.FC = () => {
                                       hash={d.config_hash.slice(0, 8) || '—'}
                                     </span>
                                   </div>
-                                  <div className="flex flex-wrap gap-2 pt-1 font-mono text-[10px] text-slate-600 dark:text-slate-300 tabular-nums">
+
+                                  {hasTelemetryPills && (
+                                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5 font-mono text-[10px] tabular-nums">
+                                      {telemetry.hasPollerExecP95 && (
+                                        <span
+                                          data-testid={`daemon-exec-p95-${d.name}`}
+                                          title={t('Check execution p95: {p1m} (1m) · {p5m} (5m)', {
+                                            p1m: formatLatencyMs(telemetry.execP95_1m),
+                                            p5m: formatLatencyMs(telemetry.execP95_5m),
+                                          })}
+                                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 ${pillToneClasses(telemetry.execP95Tone)}`}
+                                        >
+                                          <span>
+                                            {t('exec p95 {value}', {
+                                              value: formatLatencyMs(telemetry.execP95_1m ?? 0),
+                                            })}
+                                          </span>
+                                          {telemetry.execP95_5m !== undefined &&
+                                            telemetry.execP95_5m > 0 && (
+                                              <span className="opacity-75">
+                                                {`(5m ${formatLatencyMs(telemetry.execP95_5m)})`}
+                                              </span>
+                                            )}
+                                        </span>
+                                      )}
+                                      {telemetry.showTimeouts && (
+                                        <span
+                                          data-testid={`daemon-timeouts-${d.name}`}
+                                          title={t('Check execution timeouts over the last 1 minute')}
+                                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 ${pillToneClasses(telemetry.timeoutsTone)}`}
+                                        >
+                                          {t('timeouts (1m): {count}', {
+                                            count: telemetry.timeouts1m,
+                                          })}
+                                        </span>
+                                      )}
+                                      {telemetry.hasSchedulerLagP95 && (
+                                        <span
+                                          data-testid={`daemon-lag-p95-${d.name}`}
+                                          title={t('Scheduling lag p95: {p1m} (1m) · {p5m} (5m)', {
+                                            p1m: formatLatencyMs(telemetry.latencyP95_1m),
+                                            p5m: formatLatencyMs(telemetry.latencyP95_5m),
+                                          })}
+                                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 ${pillToneClasses(telemetry.latencyP95Tone)}`}
+                                        >
+                                          <span>
+                                            {t('lag p95 {value}', {
+                                              value: formatLatencyMs(telemetry.latencyP95_1m ?? 0),
+                                            })}
+                                          </span>
+                                          {telemetry.latencyP95_5m !== undefined &&
+                                            telemetry.latencyP95_5m > 0 && (
+                                              <span className="opacity-75">
+                                                {`(5m ${formatLatencyMs(telemetry.latencyP95_5m)})`}
+                                              </span>
+                                            )}
+                                        </span>
+                                      )}
+                                      {telemetry.showOverdue && (
+                                        <span
+                                          data-testid={`daemon-overdue-${d.name}`}
+                                          title={t('Queued active checks past their scheduled execution time')}
+                                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 ${pillToneClasses(telemetry.overdueTone)}`}
+                                        >
+                                          {t('overdue: {count}', {
+                                            count: telemetry.overdueChecks,
+                                          })}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+
+                                  {telemetry.slotUtil && (
+                                    <div
+                                      data-testid={`daemon-slots-${d.name}`}
+                                      title={t('External plugin slots in use (excludes pure-Go built-in checks)')}
+                                      className="space-y-1 pt-0.5"
+                                    >
+                                      <div className="flex items-center justify-between font-mono text-[10px] text-slate-600 dark:text-slate-300 tabular-nums">
+                                        <span>{t('Worker slots')}</span>
+                                        <span>
+                                          {telemetry.slotUtil.running}/{telemetry.slotUtil.max} (
+                                          {telemetry.slotUtil.percent}%)
+                                        </span>
+                                      </div>
+                                      <div
+                                        role="progressbar"
+                                        aria-label={t('Worker slot utilization for {name}', {
+                                          name: d.name,
+                                        })}
+                                        aria-valuemin={0}
+                                        aria-valuemax={telemetry.slotUtil.max}
+                                        aria-valuenow={telemetry.slotUtil.running}
+                                        className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800"
+                                      >
+                                        <div
+                                          className={`h-full rounded-full transition-all ${slotBarClasses(telemetry.slotUtil.tone)}`}
+                                          style={{ width: `${telemetry.slotUtil.percent}%` }}
+                                        />
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {telemetry.lastPushError && (
+                                    <div
+                                      data-testid={`daemon-push-error-${d.name}`}
+                                      className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-900 dark:text-rose-200 space-y-0.5"
+                                    >
+                                      <div className="flex items-center gap-1 font-semibold">
+                                        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                        <span>{t('Last config push error:')}</span>
+                                      </div>
+                                      <div className="font-mono text-[10px] break-words">
+                                        {telemetry.lastPushError}
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  <div className="flex flex-wrap gap-2 pt-0.5 font-mono text-[10px] text-slate-600 dark:text-slate-300 tabular-nums">
                                     {d.stats.checks_executed !== undefined &&
                                       d.stats.checks_executed > 0 && (
                                         <span>checks={d.stats.checks_executed}</span>
@@ -338,6 +534,27 @@ export const TopologyPage: React.FC = () => {
                                         <span>passive={d.stats.passive_received}</span>
                                       )}
                                   </div>
+
+                                  {telemetry.canResync && (
+                                    <div className="flex justify-end border-t border-slate-200/80 dark:border-slate-800/80 pt-2">
+                                      <button
+                                        type="button"
+                                        disabled={resyncMutation.isPending}
+                                        data-testid={`daemon-resync-${d.name}`}
+                                        aria-label={t('Resync config to {name}', { name: d.name })}
+                                        onClick={() => resyncMutation.mutate(d.name)}
+                                        className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-800 dark:text-sky-300 hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+                                      >
+                                        <RefreshCw
+                                          className={`h-3 w-3 ${resyncingDaemon === d.name ? 'animate-spin' : ''}`}
+                                          aria-hidden="true"
+                                        />
+                                        {resyncingDaemon === d.name
+                                          ? t('Resyncing…')
+                                          : t('Resync Config')}
+                                      </button>
+                                    </div>
+                                  )}
                                 </div>
                               );
                             })

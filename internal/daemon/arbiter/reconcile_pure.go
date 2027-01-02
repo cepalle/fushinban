@@ -67,6 +67,7 @@ type satState struct {
 	needsConfig        bool
 	needsConfigStreak  int
 	needsConfigRetryAt time.Time
+	lastPushError      string
 	// working is what the satellite last said of itself, where active is what it is meant to be.
 	working bool
 	// epoch numbers the last time this Scheduler was given its hosts, or lost them. It is 0
@@ -78,9 +79,13 @@ type satState struct {
 }
 
 // pushedConfig sums up a configuration push: a satellite is pushed to again when it changes.
+// For Schedulers, hostsHash captures the sorted set of host names last successfully pushed
+// so a failed Phase 2b push to a losing Scheduler is always retried on the next reconcile
+// even after Phase 2a updates pushedHostOwners for the gaining Scheduler.
 type pushedConfig struct {
 	hash        string
 	peersHash   string
+	hostsHash   string
 	active      bool
 	sole        bool
 	leaderEpoch int64
@@ -93,6 +98,34 @@ func (s *satState) needsPush(want pushedConfig) bool {
 	return s.healthy && (s.pushed == nil || *s.pushed != want || s.configHash != want.hash)
 }
 
+// computeSchedulerHostHashes returns a deterministic SHA-256 digest of each scheduler's
+// sorted assigned host names. Schedulers with zero assigned hosts map to "".
+func computeSchedulerHostHashes(owners map[string]string) map[string]string {
+	if len(owners) == 0 {
+		return nil
+	}
+	bySched := make(map[string][]string)
+	for host, sched := range owners {
+		if sched == "" {
+			continue
+		}
+		bySched[sched] = append(bySched[sched], host)
+	}
+	out := make(map[string]string, len(bySched))
+	for sched, hosts := range bySched {
+		slices.Sort(hosts)
+		var b strings.Builder
+		for i, h := range hosts {
+			if i > 0 {
+				b.WriteByte(0)
+			}
+			b.WriteString(h)
+		}
+		out[sched] = sha256Hex([]byte(b.String()))
+	}
+	return out
+}
+
 // resetSatelliteAssignment clears the pushed-config marker and scheduler epoch on a
 // satellite when a newly promoted Arbiter leader takes over.
 func resetSatelliteAssignment(prev satState) satState {
@@ -101,14 +134,57 @@ func resetSatelliteAssignment(prev satState) satState {
 	return prev
 }
 
+const maxPushErrorBytes = 512
+
+func sanitizePushError(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxPushErrorBytes))
+	for _, r := range s {
+		if b.Len() >= maxPushErrorBytes {
+			break
+		}
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // applyPushSucceeded records that a satellite accepted a pushed configuration without
 // mutating prev.
 func applyPushSucceeded(prev satState, want pushedConfig, req rpc.PushConfigRequest) satState {
 	w := want
 	prev.pushed = &w
 	prev.configHash = req.ConfigHash
+	prev.lastPushError = ""
 	prev.info.Active = req.Active
 	prev.info.ConfigHash = req.ConfigHash
+	prev.info.LastPushError = ""
+	prev.info.NeedsConfigStreak = prev.needsConfigStreak
+	return prev
+}
+
+// applyPushFailed records the latest sanitized push error for a satellite without
+// mutating prev.
+func applyPushFailed(prev satState, errMsg string) satState {
+	clean := sanitizePushError(errMsg)
+	prev.lastPushError = clean
+	prev.info.LastPushError = clean
+	prev.info.NeedsConfigStreak = prev.needsConfigStreak
+	return prev
+}
+
+// prepareTargetResync clears cached push and backoff state on a satellite so an
+// immediate targeted config resync executes without waiting for cooldown timers.
+func prepareTargetResync(prev satState) satState {
+	prev.pushed = nil
+	prev.needsConfigRetryAt = time.Time{}
 	return prev
 }
 
@@ -292,6 +368,8 @@ func applyArbiterPingOutcome(prev satState, oc pingOutcome, maxMissed int, now t
 	info.LastHeartbeat = now
 	info.Stats = oc.resp.Stats
 	info.Stats.MissedHeartbeats = 0
+	info.LastPushError = next.lastPushError
+	info.NeedsConfigStreak = next.needsConfigStreak
 	next.info = info
 
 	return arbiterPingResult{
@@ -377,6 +455,8 @@ func applySatellitePingOutcome(prev satState, oc pingOutcome, maxMissed int, now
 	info.LastHeartbeat = now
 	info.Stats = oc.resp.Stats
 	info.Stats.MissedHeartbeats = 0
+	info.LastPushError = next.lastPushError
+	info.NeedsConfigStreak = next.needsConfigStreak
 	next.info = info
 
 	var ev satPingEvent
@@ -464,6 +544,8 @@ func applySatelliteCheckin(prev satState, req rpc.SatelliteCheckinRequest, now t
 	info.Healthy = true
 	info.LastHeartbeat = now
 	info.Stats.MissedHeartbeats = 0
+	info.LastPushError = next.lastPushError
+	info.NeedsConfigStreak = next.needsConfigStreak
 	next.info = info
 	next.configHash = req.ConfigHash
 
@@ -802,6 +884,7 @@ func assignSchedulerEpochsAt(sats map[string]satState, currentEpoch int64, failo
 				sat.needsConfigStreak = 0
 				sat.needsConfigRetryAt = time.Time{}
 			}
+			sat.info.NeedsConfigStreak = sat.needsConfigStreak
 			sat.epoch = next
 			sat.needsConfig = false
 			outSats[name] = sat
@@ -1197,6 +1280,7 @@ type phase2PlanInput struct {
 	activeScheds   []domain.SatelliteConfig
 	prevHostOwners map[string]string
 	newHostOwners  map[string]string
+	newHostHashes  map[string]string
 	peers          peerDirBundle
 	hbLeaseTTL     time.Duration
 	leaderEpoch    int64
@@ -1208,6 +1292,10 @@ type phase2PlanInput struct {
 
 func planPhase2Jobs(in phase2PlanInput) phase2Plan {
 	sole := in.singleInstance && countSchedulers(in.satellites) == 1
+	newHostHashes := in.newHostHashes
+	if newHostHashes == nil && len(in.newHostOwners) > 0 {
+		newHostHashes = computeSchedulerHostHashes(in.newHostOwners)
+	}
 	slicesFn := in.buildSlices
 	if slicesFn == nil {
 		slicesFn = func() map[string]domain.RealmConfigSlice {
@@ -1271,6 +1359,9 @@ func planPhase2Jobs(in phase2PlanInput) phase2Plan {
 		rebalanced := false
 		if sat.cfg.Role == domain.RoleScheduler {
 			want.schedEpoch, want.sole = sat.epoch, sole
+			if sat.active {
+				want.hostsHash = newHostHashes[name]
+			}
 			rebalanced = sat.healthy && (diff.gainedScheds[name] || diff.lostScheds[name])
 		}
 		if !rebalanced && !sat.needsPush(want) {

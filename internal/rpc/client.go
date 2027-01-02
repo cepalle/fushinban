@@ -388,6 +388,13 @@ func (c *Client) TriggerReload(ctx context.Context, baseURL string) (ReloadRespo
 	return out, err
 }
 
+// ResyncDaemon asks an Arbiter to push current configuration immediately to a single satellite.
+func (c *Client) ResyncDaemon(ctx context.Context, baseURL, name string) (ResyncDaemonResponse, error) {
+	var out ResyncDaemonResponse
+	err := c.doJSON(ctx, http.MethodPost, joinURL(baseURL, "/rpc/daemons/"+url.PathEscape(name)+"/resync"), nil, &out)
+	return out, err
+}
+
 // FetchRetention requests persisted state from a Broker for scheduler hydration.
 func (c *Client) FetchRetention(ctx context.Context, brokerURL string, req RetentionRequest) (domain.RetentionSnapshot, error) {
 	var out domain.RetentionSnapshot

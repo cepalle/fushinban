@@ -81,6 +81,20 @@ var daemonMetrics = []daemonMetric{
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.RawBytesSent) }},
 	{"fushinban_spool_pending_results", "gauge", "Check results queued in the local outage spool awaiting replay.", []domain.DaemonRole{domain.RolePoller},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.SpoolPending) }},
+	{"fushinban_check_exec_p95_ms", "gauge", "1-minute sliding-window p95 check execution duration in milliseconds.", []domain.DaemonRole{domain.RolePoller},
+		func(i domain.DaemonInfo) float64 { return i.Stats.ExecP95Ms }},
+	{"fushinban_check_exec_p95_5m_ms", "gauge", "5-minute sliding-window p95 check execution duration in milliseconds.", []domain.DaemonRole{domain.RolePoller},
+		func(i domain.DaemonInfo) float64 { return i.Stats.ExecP955mMs }},
+	{"fushinban_check_timeouts_1m", "gauge", "Check plugin timeouts observed in the last 1 minute.", []domain.DaemonRole{domain.RolePoller},
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.Timeouts1m) }},
+	{"fushinban_poller_max_slots", "gauge", "Configured maximum concurrent external plugin execution slots on this poller.", []domain.DaemonRole{domain.RolePoller},
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.MaxSlots) }},
+	{"fushinban_check_latency_p95_ms", "gauge", "1-minute sliding-window p95 check scheduling lag in milliseconds.", []domain.DaemonRole{domain.RoleScheduler},
+		func(i domain.DaemonInfo) float64 { return i.Stats.LatencyP95Ms }},
+	{"fushinban_check_latency_p95_5m_ms", "gauge", "5-minute sliding-window p95 check scheduling lag in milliseconds.", []domain.DaemonRole{domain.RoleScheduler},
+		func(i domain.DaemonInfo) float64 { return i.Stats.LatencyP955mMs }},
+	{"fushinban_overdue_checks", "gauge", "Queued active checks currently past their scheduled execution time.", []domain.DaemonRole{domain.RoleScheduler},
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OverdueChecks) }},
 }
 
 // FormatMetrics writes what a daemon knows about itself in the Prometheus text format.

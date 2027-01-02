@@ -16,7 +16,23 @@ import (
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/graph"
 	"github.com/cepalle/fushinban/internal/nagfmt"
+	"github.com/cepalle/fushinban/internal/rpc"
 )
+
+func redactTopologyForRole(topo rpc.TopologySnapshot, role string) rpc.TopologySnapshot {
+	topo.Realms = nonNilSlice(topo.Realms)
+	if isAdminRole(role) {
+		topo.Daemons = nonNilSlice(topo.Daemons)
+		return topo
+	}
+	daemons := make([]domain.DaemonInfo, len(topo.Daemons))
+	for i, d := range topo.Daemons {
+		d.LastPushError = ""
+		daemons[i] = d
+	}
+	topo.Daemons = daemons
+	return topo
+}
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	if s.topology == nil {
@@ -28,9 +44,66 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 		s.writeInternalError(w, r, "get topology failed", err)
 		return
 	}
-	topo.Realms = nonNilSlice(topo.Realms)
-	topo.Daemons = nonNilSlice(topo.Daemons)
+	topo = redactTopologyForRole(topo, currentRole(r))
 	writeJSON(w, http.StatusOK, topo)
+}
+
+func isArbiterUnavailableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if rpc.IsHTTPStatus(err, http.StatusServiceUnavailable) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "arbiter url not configured") ||
+		strings.Contains(msg, "no active arbiter available") ||
+		strings.Contains(msg, "arbiter is in standby") ||
+		strings.Contains(msg, "arbiter is not the active leader") ||
+		isTransportError(err)
+}
+
+func (s *Server) handleResyncDaemon(w http.ResponseWriter, r *http.Request) {
+	if s.daemonResync == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "arbiter_unavailable", "daemon resync broker is not configured")
+		return
+	}
+	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "daemon name is required")
+		return
+	}
+	actor := currentActor(r)
+	resp, err := s.daemonResync.ResyncDaemon(r.Context(), name)
+	auditPayload := map[string]any{
+		"daemon":      name,
+		"ok":          err == nil && resp.OK,
+		"config_hash": resp.ConfigHash,
+	}
+	if err != nil {
+		auditPayload["error"] = redactSecretString(err.Error())
+	} else if resp.Error != "" {
+		auditPayload["error"] = redactSecretString(resp.Error)
+	}
+	s.audit(r.Context(), actor, "RESYNC_DAEMON", name, mustJSON(auditPayload))
+	if err != nil {
+		switch {
+		case rpc.IsHTTPStatus(err, http.StatusNotFound) || isNotFoundErr(err):
+			writeProblemReq(w, r, http.StatusNotFound, "not_found", extractErrorDetail(err, "daemon not found"))
+		case rpc.IsHTTPStatus(err, http.StatusBadRequest):
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", extractErrorDetail(err, "daemon cannot be resynced"))
+		case isArbiterUnavailableErr(err):
+			writeProblemReq(w, r, http.StatusServiceUnavailable, "arbiter_unavailable", "active arbiter is unavailable")
+		default:
+			detail := resp.Error
+			if detail == "" {
+				detail = extractErrorDetail(err, "targeted daemon resync failed")
+			}
+			writeProblemReq(w, r, http.StatusBadGateway, "resync_failed", redactSecretString(detail))
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func parseImpactGraphParams(r *http.Request) (impactGraphQuery, string) {

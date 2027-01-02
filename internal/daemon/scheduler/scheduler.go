@@ -279,6 +279,8 @@ type Daemon struct {
 	statDeadLetterActions  atomic.Int64
 	statUnconfirmedActions atomic.Int64
 	statAlertsHeld         atomic.Int64
+	statOverdueChecks      atomic.Int64
+	latencyWin             domain.DualLatencyWindow
 }
 
 func generateBootID() string {
@@ -672,6 +674,8 @@ func (d *Daemon) tick() {
 		d.refreshBIModulationsLocked(fx)
 		d.refreshRuleMacrosLocked(fx)
 		unserved = d.findUnservedTagsLocked(fx.now)
+		overdueCutoff := fx.now.Add(-overdueCheckGracePeriod)
+		d.statOverdueChecks.Store(d.countOverdueLocked(overdueCutoff) + d.maintenanceChecks.countOverdueLocked(overdueCutoff))
 	}
 	active := d.active
 	d.shrinkHighChurnLocked()
@@ -789,6 +793,7 @@ func (d *Daemon) demoteLocked() {
 	d.active = false
 	d.activeAtomic.Store(false)
 	d.activeGen.Add(1)
+	d.statOverdueChecks.Store(0)
 	d.activatedAt = time.Time{}
 	d.arbiterSilent = false
 	d.needsHydration = false
@@ -849,7 +854,11 @@ func (d *Daemon) shrinkHighChurnLocked() {
 
 func (d *Daemon) syncQueueStatsLocked() {
 	d.needsConfig.Store(d.needsConfigLocked())
-	d.statChecksScheduled.Store(int64(d.checkHeapCountLocked() + d.maintenanceChecks.checkHeapCountLocked()))
+	scheduled := int64(d.checkHeapCountLocked() + d.maintenanceChecks.checkHeapCountLocked())
+	d.statChecksScheduled.Store(scheduled)
+	if scheduled == 0 {
+		d.statOverdueChecks.Store(0)
+	}
 	d.statChecksInFlight.Store(int64(len(d.inflight) + len(d.maintenanceChecks.inflight)))
 	waiting := int64(d.alerts.waitingCount())
 	d.statActionsQueued.Store(waiting)
@@ -862,6 +871,7 @@ func (d *Daemon) syncQueueStatsLocked() {
 // Info returns lock-free daemon metadata and live counters so /rpc/ping never blocks behind state locks.
 func (d *Daemon) Info() domain.DaemonInfo {
 	cfgHash, _ := d.configHashVal.Load().(string)
+	now := d.clk.Now()
 	var cs outputcodec.CodecStats
 	if d.outputCodec != nil {
 		cs = d.outputCodec.Stats()
@@ -876,7 +886,7 @@ func (d *Daemon) Info() domain.DaemonInfo {
 		Healthy:       true,
 		ConfigHash:    cfgHash,
 		Version:       d.opts.Version,
-		LastHeartbeat: d.clk.Now(),
+		LastHeartbeat: now,
 		StartedAt:     d.startedAt,
 		Stats: domain.DaemonStats{
 			ChecksScheduled:             d.statChecksScheduled.Load(),
@@ -889,6 +899,9 @@ func (d *Daemon) Info() domain.DaemonInfo {
 			BroksEmitted:                d.statBroksEmitted.Load(),
 			HostCount:                   int(d.statHostCount.Load()),
 			ServiceCount:                int(d.statServiceCount.Load()),
+			LatencyP95Ms:                domain.RoundMillis(d.latencyWin.P951m(now)),
+			LatencyP955mMs:              domain.RoundMillis(d.latencyWin.P955m(now)),
+			OverdueChecks:               d.statOverdueChecks.Load(),
 			OutputDictCount:             cs.DictCount,
 			OutputEncodeDictTotal:       cs.EncodeDictHits,
 			OutputEncodeStandaloneTotal: cs.EncodeStandalone,

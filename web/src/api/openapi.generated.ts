@@ -777,6 +777,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/topology/daemons/{name}/resync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Trigger an immediate targeted config push to a single satellite daemon (admin)
+         * @description Instructs the active Arbiter to bypass backoff timers and push the current configuration slice and peer directory immediately to the named satellite daemon. Records a `RESYNC_DAEMON` audit entry.
+         */
+        post: operations["resyncTopologyDaemon"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/impact-graph": {
         parameters: {
             query?: never;
@@ -1192,6 +1212,26 @@ export interface paths {
         post?: never;
         /** Delete an unreferenced output mutualization dictionary */
         delete: operations["deleteOutputDictionary"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/notifications/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Dispatch a synthetic test notification via a safe built-in notifier channel (admin)
+         * @description Dispatches a `[FUSHINBAN TEST]` custom notification for a configured contact using only compiled configuration commands resolving to safe built-in channels (`notify_log`, `notify_webhook`, `notify_smtp`) protected by `netguard.SafeDialer` SSRF filtering. External OS binaries and arbitrary shell execution are never permitted. Writes a `TEST_NOTIFICATION` audit entry and returns redacted delivery diagnostics.
+         */
+        post: operations["testNotificationDelivery"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -1628,6 +1668,26 @@ export interface paths {
         put?: never;
         /** Validate and live-evaluate a bp_rule business indicator expression */
         post: operations["previewBPRule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/simulate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Simulate alert notification routing, suppression gates, and escalations
+         * @description Evaluates object-level suppression gates, timeperiods, escalations, contact downtimes, business impact thresholds, and notification ways for a host or service without mutating live state. Strictly enforces contact visibility scope and strips private contact details and command arguments for non-admin callers.
+         */
+        post: operations["simulateNotification"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2315,6 +2375,8 @@ export interface components {
             checks_executed?: number;
             /** Format: int64 */
             checks_in_flight?: number;
+            /** @description Currently running external OS plugin checks consuming Poller worker slots (excludes pure-Go built-in checks). */
+            external_in_flight?: number;
             /** Format: int64 */
             actions_queued?: number;
             /** Format: int64 */
@@ -2348,6 +2410,26 @@ export interface components {
             host_count?: number;
             service_count?: number;
             avg_exec_ms?: number;
+            /** @description 1-minute sliding-window p95 check execution duration in milliseconds (Poller). */
+            exec_p95_ms?: number;
+            /** @description 5-minute sliding-window p95 check execution duration in milliseconds (Poller). */
+            exec_p95_5m_ms?: number;
+            /** @description 1-minute sliding-window p95 check scheduling lag in milliseconds (Scheduler). */
+            latency_p95_ms?: number;
+            /** @description 5-minute sliding-window p95 check scheduling lag in milliseconds (Scheduler). */
+            latency_p95_5m_ms?: number;
+            /**
+             * Format: int64
+             * @description Check execution timeouts recorded over the last 1 minute (Poller).
+             */
+            timeouts_1m?: number;
+            /** @description Maximum concurrent external plugin execution slots configured on the Poller. */
+            max_slots?: number;
+            /**
+             * Format: int64
+             * @description Queued active checks currently past their scheduled execution time (Scheduler).
+             */
+            overdue_checks?: number;
             /** Format: int64 */
             errors?: number;
             missed_heartbeats?: number;
@@ -2381,6 +2463,10 @@ export interface components {
             /** Format: date-time */
             started_at: string;
             stats: components["schemas"]["DaemonStats"];
+            /** @description Latest sanitized Arbiter configuration push error observed for this satellite, cleared on successful sync. */
+            last_push_error?: string;
+            /** @description Consecutive Arbiter resync backoff retries while a Scheduler reports needing configuration. */
+            needs_config_streak?: number;
         };
         TopologySnapshot: {
             config_hash: string;
@@ -3515,6 +3601,67 @@ export interface components {
             proposed_cfg?: string;
             diff?: string;
             draft?: components["schemas"]["ConfigDraft"];
+        };
+        NotificationSimulateRequest: {
+            host_name: string;
+            service_desc?: string;
+            state?: string;
+            notification_type?: string;
+            notification_number?: number;
+            /**
+             * Format: int64
+             * @description Optional simulated problem duration in seconds (0 to 30 days) for evaluating first_notification_delay and time-based escalations.
+             */
+            problem_duration_sec?: number;
+            /** Format: date-time */
+            timestamp?: string;
+        };
+        SimulatedContactRoute: {
+            contact_name: string;
+            eligible: boolean;
+            commands: string[];
+            notification_ways: string[];
+            suppressed_reason?: string;
+            from_escalation?: boolean;
+        };
+        NotificationSimulationResult: {
+            object_type: components["schemas"]["ObjectType"];
+            host_name: string;
+            service_desc?: string;
+            state: string;
+            notification_type: string;
+            notification_number: number;
+            /** Format: date-time */
+            timestamp: string;
+            would_notify: boolean;
+            suppression_reasons: string[];
+            matched_escalations: string[];
+            contacts: components["schemas"]["SimulatedContactRoute"][];
+        };
+        NotificationTestRequest: {
+            contact_name: string;
+            command_name?: string;
+            channel?: string;
+            host_name?: string;
+            service_desc?: string;
+            message?: string;
+        };
+        NotificationTestResponse: {
+            ok: boolean;
+            contact_name: string;
+            command: string;
+            channel: string;
+            latency_ms: number;
+            output: string;
+            error?: string;
+        };
+        ResyncDaemonResponse: {
+            ok: boolean;
+            daemon: string;
+            role?: components["schemas"]["DaemonRole"];
+            config_hash?: string;
+            message?: string;
+            error?: string;
         };
     };
     responses: {
@@ -5077,6 +5224,36 @@ export interface operations {
             503: components["responses"]["ServiceUnavailable"];
         };
     };
+    resyncTopologyDaemon: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Configured satellite daemon name */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Targeted configuration push succeeded (or queued for passive DMZ satellite) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResyncDaemonResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
     getImpactGraph: {
         parameters: {
             query?: {
@@ -5928,6 +6105,37 @@ export interface operations {
             503: components["responses"]["ServiceUnavailable"];
         };
     };
+    testNotificationDelivery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationTestRequest"];
+            };
+        };
+        responses: {
+            /** @description Redacted delivery outcome for the synthetic test notification */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationTestResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
     getMaintenanceStats: {
         parameters: {
             query?: never;
@@ -6610,6 +6818,37 @@ export interface operations {
                     "application/json": components["schemas"]["BPRulePreview"];
                 };
             };
+        };
+    };
+    simulateNotification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationSimulateRequest"];
+            };
+        };
+        responses: {
+            /** @description Structured notification routing simulation breakdown */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationSimulationResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["ServiceUnavailable"];
         };
     };
     listDiscoveryRules: {
