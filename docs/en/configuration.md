@@ -331,6 +331,18 @@ An invalid file is refused with the code `422`, and a file changed by someone el
 
 Files changed on disk and in the Web Console are merged at startup. If the same file changed on both sides, the Web Console version wins and the other one is kept in `.fushinban/backup` (the last 20).
 
+### Safer live config workbench
+
+The *File Editor*, *Change Drafts*, and *Compiled Objects* tabs of *Config & Validator* guard every edit before touching live monitoring:
+
+- **Write | Diff Preview**: switch between the line-numbered *Write* editor and a live colorized *Diff Preview* (with `+N/-M` line counters) comparing your unsaved edits against the currently saved file.
+- **Dry-run Validate & keyboard save**: click *Validate* (`POST /api/v1/config/validate`) to check syntax, object counts, errors, and warnings without writing to disk or reloading the Arbiter. Press `Ctrl+S` (`Cmd+S` on macOS) to trigger *Save & Hot Reload*.
+- **Click-to-line error jumping**: validation and save errors that report a line number include a *Line* button that switches back to *Write*, scrolls directly to the offending line, and selects it for immediate editing.
+- **Nagios/Shinken block snippet inserter**: click *Insert snippet* to drop a clean, properly spaced template block (`host`, `service`, `command`, `contact`, `timeperiod`, `servicedependency`, or `bp_rule`) right at the cursor.
+- **Confirmed Rollback with Diff vs current**: in *Revision History*, expand any revision's *Diff* and switch between *Diff vs parent* and *Diff vs current* to inspect exactly what restoring would change against the live file. Clicking *Rollback* opens a confirmation dialog (*Confirm Rollback*) showing revision metadata before restoring and hot-reloading.
+- **Colorized Change Drafts diffs**: staged file diffs in *Change Drafts* render with syntax-colorized headers, hunk markers, additions, and deletions for clear peer review.
+- **Compiled Objects provenance jump**: from *Compiled Objects*, click *Open source file* on any compiled host, service, group, command, time period, or contact to look up its definition via `GET /api/v1/config/provenance` and open the exact `.cfg` file and line inside *File Editor*.
+
 ### Change drafts and structured forms
 
 Besides editing raw `.cfg` files in *File Editor*, the *Config & Validator* page provides structured workflows backed by validated, multi-file **Change Drafts**:

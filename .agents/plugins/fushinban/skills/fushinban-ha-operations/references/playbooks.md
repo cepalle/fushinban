@@ -29,9 +29,9 @@ When a pager fires or the unhandled counter spikes, follow this repeatable seque
 
 ### Minute 3–4: Stabilize and communicate
 
-1. If you are taking ownership of a multi-host symptom, click *Acknowledge them all* (or *Put them all in downtime* during an active mitigation) with your ticket ID in the comment. Set `sticky` so the acknowledgement clears automatically upon recovery.
+1. If you are taking ownership of a multi-host symptom, click *Acknowledge them all* (or *Put them all in downtime* during an active mitigation) with your ticket ID in the comment. Set `sticky` so the acknowledgement clears automatically upon recovery. For a single transient item you are actively fixing, use 1-click *Snooze* (`30m` / `2h` / `8h`) or press `a` / `d` / `r` directly from the keyboard.
 2. Click *Copy the summary* inside the Object Inspector to paste the state, diagnosis clues, and permalink directly into your incident channel or ticket.
-3. For complex outages, open *Topology & Graph* → *Impact DAG* and filter by the failing *Root* node to confirm which business services are impacted.
+3. For complex outages, open *Topology & Graph* → *Impact DAG* and filter by *Root:*, *Realm:*, or *Problems only* to confirm which business services are impacted.
 
 ### Minute 4–5: Verify recovery and close the loop
 
@@ -45,25 +45,57 @@ Move through the Web Console without leaving the keyboard:
 
 | Context | Shortcut | Action |
 | --- | --- | --- |
-| Anywhere | `Ctrl+K` or `Cmd+K` | Open or toggle *Global quick search* (pages, hosts, and services) |
-| Anywhere (outside inputs) | `/` | Open *Global quick search* |
-| Anywhere (outside inputs) | `?` | Open the Keyboard Shortcuts cheat sheet |
-| Quick search modal | `ArrowUp` / `ArrowDown` | Move through matching pages, hosts, and services |
-| Quick search modal | `Enter` | Open the selected result |
-| Quick search modal / dialogs | `Esc` | Close the active modal and restore focus |
-| Details panel (Inspector) | `Esc` | Close the side *Details* panel |
+| Anywhere | `Ctrl+K` or `Cmd+K` | Open or toggle the *Operator Command Palette* (*Global quick search*) |
+| Anywhere (outside inputs) | `/` | Open the *Operator Command Palette* |
+| Anywhere (outside inputs) | `?` | Open the *Keyboard Shortcuts* cheat sheet |
+| Anywhere | `Esc` | Close the active modal, *Details* panel, fullscreen widget, or *Wall Mode* |
+| Command Palette | `>` | Filter *Quick Actions* (theme, *Wall Mode*, language, sidebar rail, *Refresh Data*) |
+| Command Palette | `!` | Filter open *Unhandled Problems* |
+| Command Palette | `g:` | Jump to *Groups & Realms* in *Explorer* |
+| Command Palette | `d:` | Jump directly to *Dashboards* |
+| Command Palette | `ArrowUp` / `ArrowDown` | Move through matching results and *Recent* items |
+| Command Palette | `Enter` | Open the selected page, host, service, or dashboard |
+| Command Palette | `Shift+Enter` | Open the matched object or group directly in the docked *Details* inspector |
+| *Root Problems* & *Event Console* | `j` / `k` | Move active triage highlight down or up |
+| *Root Problems* & *Event Console* | `Enter` | Open active item in the *Details* inspector |
+| *Root Problems* & *Event Console* | `a` | Acknowledge active item (`operator`+) |
+| *Root Problems* & *Event Console* | `d` | Schedule downtime for active item (`operator`+) |
+| *Root Problems* & *Event Console* | `r` | Force recheck on active item (`operator`+) |
+| Details panel (resize handle) | `ArrowLeft` / `ArrowRight` | Resize the docked *Details* panel |
+| Details panel (resize handle) | `Home` | Reset the docked *Details* panel width to default |
 | Details panel / Explorer | Browser *Back* (`Alt+Left`) | Step back to the previous inspected object, symptom, or Explorer breadcrumb |
+| SRE Performance Charts | Pointer drag | Brush drag-to-zoom into an exact time window (*Reset zoom* clears) |
+| Perfdata, SLA trend & State History | `ArrowLeft` / `ArrowRight` / `Home` / `End` / `Esc` | Scrub samples, daily SLA bars, or roving *State transition timeline* segments |
+| State History timeline | `Enter` or `Space` | Highlight and scroll straight to the focused transition row |
+| Impact Graph (*Find node…*) | `Enter` / `Shift+Enter` | Pan to next or previous matching node |
+| Impact Graph (node) | `Ctrl+Click` | Open the node's full host or service page instead of the *Details* panel |
+| Dashboard editor | `Ctrl+Z` | Undo last layout change (up to 30 steps; `Cmd+Z` on macOS) |
+| Dashboard editor | `Ctrl+Shift+Z` or `Ctrl+Y` | Redo layout change (`Cmd+Shift+Z` on macOS) |
 | Dashboard editor (resize corner) | `ArrowLeft` / `ArrowRight` | Shrink or widen the focused widget by 1 column (`2`–`12`) |
 | Dashboard editor (resize corner) | `ArrowUp` / `ArrowDown` | Shrink or grow widget height by 1 step (`80px`, `0` = auto) |
+| Config file editor | `Ctrl+S` or `Cmd+S` | Trigger *Save & Hot Reload* |
 | Config file editor | `Tab` | Insert 2 spaces at cursor |
 | Config file editor | `Esc` | Exit the code editor textarea |
 
 ### Power-user tips
 
-- **Share exact views by URL**: *Explorer*, *Root Problems*, *Hosts*, *Services*, *Config & Validator*, and *Dashboards* (`?scope=...&range=...`) mirror their state in the URL. Send the address directly in chat.
+- **Share exact views by URL**: *Explorer*, *Root Problems*, *Hosts*, *Services*, *Topology & Graph*, *Reports & SLA*, *Config & Validator*, and *Dashboards* (`?scope=...&range=...`) mirror their state in the URL. Send the address directly in chat.
 - **Bookmark recurring queries**: Use *Saved filters* on list pages to store team-specific filters (for example `realm=Europe` + `unhandled=true`) with one click.
 - **Pin any view to a board**: Click *Add to a dashboard* on *Explorer* or *Root Problems* to turn your current filter into a live dashboard card.
-- **Dedicate a wall screen**: Toggle *Wall Mode* on *Explorer*, *Root Problems*, or any *Dashboard* to hide navigation chrome on NOC TVs.
+- **Dedicate a wall screen**: Toggle *Wall Mode* on *Explorer*, *Root Problems*, *Topology & Graph*, or any *Dashboard* to hide navigation chrome on NOC TVs.
+
+## NOC Wall TV playlist
+
+Turn any browser display into a hands-free rotating NOC screen without external scripts:
+
+1. Create two or more boards on *Dashboards* (for example a *Control room* board, a *Team or realm* board, and an *SLA and performance* board).
+2. On *All dashboards*, click *TV Playlist* to enter *Wall Mode* and cycle every visible board every 30 seconds (`/portals?playlist=all&every=30`), or bookmark a curated subset with a custom dwell time (`5`–`600` seconds):
+
+```text
+https://monitoring.example.com/portals?playlist=<view-id-1>,<view-id-2>&every=30
+```
+
+3. Move the pointer during an incident to reveal the auto-hiding bottom HUD and click *Pause playlist* (or jump with *Previous dashboard* / *Next dashboard*), then resume rotation once the bridge call ends. See [Dashboards](./dashboards.md#refresh-cadence-and-wall-mode-tv-playlists) for details.
 
 ## Alert-fatigue and business impact modeling
 

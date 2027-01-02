@@ -1,6 +1,7 @@
 // Fushinban site (no dependencies). Every page can be read without this file:
-// it adds the theme button, tabs, copy buttons, outage board, site-wide Ctrl+K search,
-// heading copy-links, scrollspy TOC, EN/FR hash preservation, and reference variable filtering.
+// it adds the theme button, tabs with scroll-fade hints, accessible screenshot lightbox,
+// copy buttons, outage board, site-wide Ctrl+K search, heading copy-links, scrollspy TOC,
+// EN/FR hash preservation, and reference variable filtering.
 
 const TEXT = JSON.parse(document.getElementById('texts').textContent);
 const t = (key) => TEXT[`js_${key}`];
@@ -35,6 +36,37 @@ function safeDecodeHash(hash) {
   }
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function syncBodyModalLock() {
+  const searchOpen = document.getElementById('site-search-modal')?.hidden === false;
+  const lightboxOpen = document.getElementById('site-lightbox')?.hidden === false;
+  document.body.classList.toggle('modal-open', searchOpen || lightboxOpen);
+}
+
+function trapFocus(container, e, fallbackEl) {
+  const focusables = [...container.querySelectorAll(FOCUSABLE_SELECTOR)].filter(
+    (el) => el instanceof HTMLElement && el.offsetParent !== null
+  );
+  if (!focusables.length) {
+    e.preventDefault();
+    fallbackEl?.focus();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (e.shiftKey) {
+    if (document.activeElement === first || !container.contains(document.activeElement)) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (document.activeElement === last || !container.contains(document.activeElement)) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
 function initTheme() {
   const button = document.getElementById('theme-toggle');
   const root = document.documentElement;
@@ -47,6 +79,7 @@ function initTheme() {
       // Storage refused: the choice lasts as long as the page.
     }
     label();
+    document.dispatchEvent(new CustomEvent('fushinban:theme-change'));
   });
   label();
 }
@@ -74,40 +107,184 @@ function initDisclosure(button, block, className) {
 }
 
 function initTabs() {
+  const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
   for (const group of document.querySelectorAll('[data-tabs]')) {
     const list = group.querySelector('.tabs');
+    if (!list) continue;
+    const wrap = list.closest('.tabs-wrap');
     const tabs = [...list.querySelectorAll('.tab-btn')];
+    if (!tabs.length) continue;
     const panelOf = (tab) => document.getElementById(tab.dataset.tab);
-    const select = (selected) => {
+
+    const updateScrollHints = () => {
+      if (!wrap) return;
+      const maxScroll = list.scrollWidth - list.clientWidth;
+      wrap.classList.toggle('has-scroll-left', maxScroll > 2 && list.scrollLeft > 4);
+      wrap.classList.toggle('has-scroll-right', maxScroll > 2 && list.scrollLeft < maxScroll - 4);
+    };
+
+    const select = (selected, scrollIntoView = false) => {
       for (const tab of tabs) {
         const on = tab === selected;
         tab.classList.toggle('active', on);
         tab.setAttribute('aria-selected', String(on));
         tab.tabIndex = on ? 0 : -1;
-        panelOf(tab).classList.toggle('active', on);
+        panelOf(tab)?.classList.toggle('active', on);
+      }
+      if (scrollIntoView) {
+        selected.scrollIntoView({
+          block: 'nearest',
+          inline: 'nearest',
+          behavior: reducedMotion() ? 'auto' : 'smooth',
+        });
       }
     };
+
     list.setAttribute('role', 'tablist');
     tabs.forEach((tab, i) => {
       const panel = panelOf(tab);
+      if (!panel) return;
       tab.id = `tab-${panel.id}`;
       tab.setAttribute('role', 'tab');
       tab.setAttribute('aria-controls', panel.id);
       panel.setAttribute('role', 'tabpanel');
       panel.setAttribute('aria-labelledby', tab.id);
       panel.tabIndex = 0;
-      tab.addEventListener('click', () => select(tab));
+      tab.addEventListener('click', () => select(tab, true));
       tab.addEventListener('keydown', (e) => {
         const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
         if (next === undefined) return;
         e.preventDefault();
         const target = tabs[(next + tabs.length) % tabs.length];
-        select(target);
+        select(target, true);
         target.focus();
       });
     });
-    select(tabs[0]);
+
+    if (wrap) {
+      list.addEventListener('scroll', updateScrollHints, { passive: true });
+      window.addEventListener('resize', updateScrollHints);
+      if ('ResizeObserver' in window) {
+        new ResizeObserver(updateScrollHints).observe(list);
+      }
+      updateScrollHints();
+    }
+
+    select(tabs[0], false);
   }
+}
+
+function getThemedShotImage(figure) {
+  const isLight = document.documentElement.dataset.theme === 'light';
+  const preferred = isLight ? '.only-light' : '.only-dark';
+  const fallback = isLight ? '.only-dark' : '.only-light';
+  const pick = (selector) => {
+    const el = figure.querySelector(selector);
+    if (!el) return null;
+    return el.tagName === 'IMG' ? el : el.querySelector('img');
+  };
+  return pick(preferred) || pick(fallback) || figure.querySelector('img');
+}
+
+function initLightbox() {
+  const modal = document.getElementById('site-lightbox');
+  const closeBtn = document.getElementById('site-lightbox-close');
+  const imgEl = document.getElementById('site-lightbox-img');
+  const captionEl = document.getElementById('site-lightbox-caption');
+  if (!modal || !closeBtn || !imgEl || !captionEl) return;
+
+  const figures = [...document.querySelectorAll('.console figure, figure.doc-shot, figure.docs-figure')];
+  if (!figures.length) return;
+
+  let activeFigure = null;
+  let opener = null;
+
+  const syncImage = () => {
+    if (!activeFigure) return;
+    const sourceImg = getThemedShotImage(activeFigure);
+    if (!sourceImg) return;
+    imgEl.src = sourceImg.currentSrc || sourceImg.src || sourceImg.getAttribute('src') || '';
+    imgEl.alt = sourceImg.alt || '';
+    const caption = activeFigure.querySelector('figcaption')?.textContent?.trim() || sourceImg.alt || '';
+    captionEl.textContent = caption;
+    captionEl.hidden = !caption;
+  };
+
+  const openLightbox = (figure, trigger) => {
+    activeFigure = figure;
+    opener = trigger instanceof HTMLElement ? trigger : document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    syncImage();
+    modal.hidden = false;
+    syncBodyModalLock();
+    closeBtn.focus();
+  };
+
+  const closeLightbox = () => {
+    if (modal.hidden) return;
+    modal.hidden = true;
+    activeFigure = null;
+    syncBodyModalLock();
+    if (opener?.isConnected) opener.focus();
+    opener = null;
+  };
+
+  const createZoomIcon = () => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    circle.setAttribute('cx', '11');
+    circle.setAttribute('cy', '11');
+    circle.setAttribute('r', '7');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', 'm20 20-3.8-3.8M11 8v6M8 11h6');
+    svg.append(circle, path);
+    return svg;
+  };
+
+  for (const figure of figures) {
+    if (figure.querySelector('.shot-zoom-btn')) continue;
+    const mediaNodes = [...figure.children].filter((child) => child.tagName === 'IMG' || child.tagName === 'PICTURE');
+    if (!mediaNodes.length) continue;
+
+    const firstImg = getThemedShotImage(figure);
+    const alt = firstImg?.alt?.trim() || figure.querySelector('figcaption')?.textContent?.trim() || '';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'shot-zoom-btn';
+    button.setAttribute('aria-haspopup', 'dialog');
+    button.setAttribute('aria-controls', 'site-lightbox');
+    button.setAttribute('aria-label', t('zoom_open').replace('{alt}', alt));
+
+    const pill = document.createElement('span');
+    pill.className = 'shot-zoom-pill';
+    pill.setAttribute('aria-hidden', 'true');
+    pill.append(createZoomIcon(), document.createTextNode(t('zoom_badge')));
+
+    mediaNodes[0].before(button);
+    for (const node of mediaNodes) button.append(node);
+    button.append(pill);
+
+    button.addEventListener('click', () => openLightbox(figure, button));
+  }
+
+  closeBtn.addEventListener('click', closeLightbox);
+  modal.querySelector('[data-close-lightbox]')?.addEventListener('click', closeLightbox);
+  document.addEventListener('fushinban:theme-change', () => {
+    if (!modal.hidden) syncImage();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (modal.hidden) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeLightbox();
+      return;
+    }
+    if (e.key === 'Tab') {
+      trapFocus(modal, e, closeBtn);
+    }
+  });
 }
 
 function initCopy() {
@@ -426,7 +603,7 @@ function initGlobalSearch() {
     if (!modal.hidden) return;
     opener = document.activeElement instanceof HTMLElement ? document.activeElement : openBtn;
     modal.hidden = false;
-    document.body.classList.add('modal-open');
+    syncBodyModalLock();
     loadSearchIndex(indexUrl).catch(() => {});
     input.focus();
     input.select();
@@ -436,7 +613,7 @@ function initGlobalSearch() {
   const closeModal = () => {
     if (modal.hidden) return;
     modal.hidden = true;
-    document.body.classList.remove('modal-open');
+    syncBodyModalLock();
     if (opener?.isConnected) opener.focus();
   };
 
@@ -469,13 +646,15 @@ function initGlobalSearch() {
   });
 
   document.addEventListener('keydown', (e) => {
+    const lightboxOpen = document.getElementById('site-lightbox')?.hidden === false;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
+      if (lightboxOpen) document.getElementById('site-lightbox-close')?.click();
       if (modal.hidden) openModal();
       else closeModal();
       return;
     }
-    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && modal.hidden && !isTypingTarget(e.target)) {
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && modal.hidden && !lightboxOpen && !isTypingTarget(e.target)) {
       e.preventDefault();
       openModal();
       return;
@@ -487,27 +666,7 @@ function initGlobalSearch() {
       return;
     }
     if (e.key === 'Tab') {
-      const focusables = [
-        ...modal.querySelectorAll(
-          'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-        ),
-      ].filter((el) => el instanceof HTMLElement && el.offsetParent !== null);
-      if (!focusables.length) {
-        e.preventDefault();
-        input.focus();
-        return;
-      }
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (e.shiftKey) {
-        if (document.activeElement === first || !modal.contains(document.activeElement)) {
-          e.preventDefault();
-          last.focus();
-        }
-      } else if (document.activeElement === last || !modal.contains(document.activeElement)) {
-        e.preventDefault();
-        first.focus();
-      }
+      trapFocus(modal, e, input);
     }
   });
 }
@@ -775,6 +934,7 @@ initTheme();
 initDisclosure(document.getElementById('mobile-menu-btn'), document.getElementById('nav-links'), 'open');
 initDisclosure(document.getElementById('docs-toc-toggle'), document.getElementById('docs-nav'), 'open');
 initTabs();
+initLightbox();
 initCopy();
 initHeadingAnchors();
 initScrollable();

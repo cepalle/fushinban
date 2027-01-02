@@ -78,7 +78,7 @@ Toutes les routes de lecture respectent le périmètre de contact et masquent le
 | `GET /api/v1/events` | `viewer`+ | Console d'événements épinglant les problèmes racines en tête devant les changements d'état et notifications |
 | `GET /api/v1/weather` | `viewer`+ | Météo de santé regroupée par realm, groupe d'hôtes, groupe de services ou impact métier |
 | `GET /api/v1/downtimes`, `GET /api/v1/comments`, `GET /api/v1/acknowledgements`, `GET /api/v1/contact-downtimes` | `viewer`+ | Annotations actives ou planifiées et absences de contacts |
-| `GET /api/v1/perfdata`, `POST /api/v1/perfdata/batch` | `viewer`+ | Mesures de performance d'une série ou d'un lot (jusqu'à 16 cibles) et agrégats horaires |
+| `GET /api/v1/perfdata`, `POST /api/v1/perfdata/batch` | `viewer`+ | Mesures de performance d'une série ou d'un lot (jusqu'à 16 cibles) et agrégats horaires. Accepte `from`, `to` optionnel en RFC3339 (pour le zoom par glisser) et `points` |
 | `GET /api/v1/history` | `viewer`+ | Changements d'état, notifications et (pour `admin`) entrées d'audit avec pagination par curseur |
 | `GET /api/v1/reports/availability`, `/summary`, `/histogram` | `viewer`+ | Disponibilité façon Nagios, principaux émetteurs d'alertes et histogrammes de transitions |
 | `GET /api/v1/reports/sla-compliance`, `GET /api/v1/reports/sla-trend` | `viewer`+ | Respect des SLA, consommation du budget d'erreur et tendance quotidienne |
@@ -92,7 +92,7 @@ Toutes les routes de lecture respectent le périmètre de contact et masquent le
 | `GET /api/v1/views/default` | `viewer`+ | Résoudre le tableau de bord ouvert par défaut pour l'utilisateur ou son groupe de contacts |
 | `GET /api/v1/views/{id}`, `PUT /api/v1/views/{id}`, `DELETE /api/v1/views/{id}` | `viewer`+ | Lire, modifier (propriétaire, éditeur partagé ou `admin`) ou supprimer (propriétaire ou `admin`) une vue |
 | `GET /api/v1/topology` | `viewer`+ | Santé des six démons, rôles actifs ou réserve, synchronisation `config_hash` et retard d'ingestion |
-| `GET /api/v1/impact-graph` | `viewer`+ | Graphe causal des dépendances et `bp_rule`, filtrable par nœud racine, rayon et limite de nœuds |
+| `GET /api/v1/impact-graph` | `viewer`+ | Graphe causal des dépendances et `bp_rule`. Filtrable par `root`, `radius`, `max_nodes`, `realm` et `problems_only` |
 | `POST /api/v1/bp-rules/preview` | `viewer`+ | Évaluer une expression `bp_rule` sur les états en direct et générer son bloc `.cfg` |
 | `POST /api/v1/livestatus` | `viewer`+ | Exécuter une requête Livestatus LQL sous le rôle et le périmètre contact de l'appelant |
 
@@ -101,8 +101,8 @@ Toutes les routes de lecture respectent le périmètre de contact et masquent le
 | Méthode et chemin | Rôle | Usage |
 | --- | --- | --- |
 | `POST /api/v1/commands/force-check` | `operator`+ | Planifier un contrôle forcé immédiat sur un hôte ou un service |
-| `POST /api/v1/commands/acknowledge`, `POST /api/v1/commands/remove-ack` | `operator`+ | Acquitter un problème (`sticky`, `persistent`, `notify`, `expire_time`) ou retirer l'acquittement |
-| `POST /api/v1/commands/problems` | `operator`+ | Action groupée `acknowledge` ou `downtime` sur tous les problèmes racines correspondants (5 000 max par appel) |
+| `POST /api/v1/commands/acknowledge`, `POST /api/v1/commands/remove-ack` | `operator`+ | Acquitter un problème (`sticky`, `persistent`, `notify`, `expire_time` optionnel en RFC3339 pour les sourdines temporaires) ou retirer l'acquittement |
+| `POST /api/v1/commands/problems` | `operator`+ | Action groupée `acknowledge`, `downtime` ou `force_check` sur tous les problèmes racines correspondants (5 000 max par appel) |
 | `POST /api/v1/commands/downtime`, `DELETE /api/v1/commands/downtime/{id}` | `operator`+ | Planifier ou annuler une maintenance d'hôte ou de service |
 | `POST /api/v1/commands/contact-downtime`, `DELETE /api/v1/commands/contact-downtime/{id}` | `operator`+ | Suspendre ou réactiver les alertes d'un contact |
 | `POST /api/v1/commands/comment`, `DELETE /api/v1/commands/comment/{id}` | `operator`+ | Ajouter ou supprimer un commentaire opérateur |
@@ -115,7 +115,7 @@ Toutes les routes de lecture respectent le périmètre de contact et masquent le
 | Méthode et chemin | Rôle | Usage |
 | --- | --- | --- |
 | `GET /api/v1/config`, `/config/contacts`, `/config/filter-values` | `viewer`+ | Instantané compilé des objets, liste des contacts et valeurs de filtre |
-| `POST /api/v1/config/validate`, `POST /api/v1/config/migrate` | `viewer`+ | Validation d'essai `.cfg` et convertisseur Nagios/Shinken |
+| `POST /api/v1/config/validate`, `POST /api/v1/config/migrate` | `viewer`+ (`overlay: true` : `admin` / délégué) | Validation d'essai `.cfg` (bac à sable isolé ou superposition sur la configuration active) et convertisseur Nagios/Shinken |
 | `POST /api/v1/config/reload` | `admin` | Déclencher un rechargement à chaud de l'Arbiter |
 | `GET /api/v1/config/files`, `GET /api/v1/config/file`, `PUT /api/v1/config/file`, `DELETE /api/v1/config/file` | `admin` / délégué | Parcourir et éditer les fichiers `.cfg` avec verrou optimiste `expected_sha256` et rechargement à chaud |
 | `GET /api/v1/config/revisions`, `POST /api/v1/config/revisions/{id}/rollback` | `admin` (retour arrière : `admin` / délégué) | Consulter l'historique des révisions en diff et restaurer une version |

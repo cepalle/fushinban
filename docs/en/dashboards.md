@@ -1,10 +1,12 @@
 # Dashboards
 
-Build custom operational views on a 12-column grid, slice any shared board on the fly with URL parameters, edit layouts directly as `version: 2` JSON, or provision dashboards automatically through `/api/v1/views`.
+Build custom operational views on a 12-column grid, slice any shared board on the fly with URL parameters, rotate boards automatically on NOC wall screens, edit layouts visually or as `version: 2` JSON, and provision dashboards automatically through `/api/v1/views`.
+
+![Global NOC Control Room free-form dashboard with fleet KPIs, active root causes, frontend HTTP latency chart with threshold badges, and realm health cards](console:dashboards "Free-form 12-column dashboard with fleet KPIs, active root causes, frontend HTTP latency chart with off-scale threshold badges, and realm health cards.")
 
 ## Starter templates
 
-Open *Dashboards* (`/portals`) and click *New dashboard* to start from one of four built-in templates:
+Open *Dashboards* (`/portals`) and click *New dashboard* to start from one of four built-in templates — each card displays an SVG wireframe preview of its grid layout before creation:
 
 | Template | Best for | Pre-populated elements |
 | --- | --- | --- |
@@ -14,6 +16,28 @@ Open *Dashboards* (`/portals`) and click *New dashboard* to start from one of fo
 | *Blank* | Custom boards built from scratch | Empty grid ready for individual elements or pasted JSON |
 
 To see every dashboard and saved filter visible to your account — even when a default team board opens first — visit `/portals?view=all` or click *All dashboards*. Use *Duplicate* to fork any shared dashboard into a private copy you can customize freely.
+
+## Visual editing, undo/redo and widget focus
+
+Click *Edit* on any dashboard you own (or have shared `edit` access to) to rearrange, resize, and configure elements live on the 12-column grid:
+
+- **Template & widget wireframe previews**: both the *New dashboard* picker and the *Add an element* gallery display wireframe layout thumbnails so you can preview card structure before adding it.
+- **Undo / Redo history**: every layout edit is tracked in a bounded 30-step history. Use the toolbar *Undo* / *Redo* buttons or press `Ctrl+Z` and `Ctrl+Shift+Z` / `Ctrl+Y` (`Cmd` on macOS) outside text inputs.
+- **Click-anywhere selection & grip-only drag**: click anywhere inside a card to select it and open its configuration in the side panel (inner links stay inert while editing). Reorder cards strictly from the top-left grip handle (*Drag to reorder*) so selecting text or clicking controls never drags a widget accidentally.
+- **12-column snap guides & live resize pill**: dragging a widget's bottom-right corner displays dashed 12-column snap guides across the grid and a live column-by-row dimension badge (`2`–`12` cols, `Auto` or `1`–`12` rows). Focus the corner handle and use `ArrowLeft` / `ArrowRight` / `ArrowUp` / `ArrowDown` for exact keyboard resizing. On narrower screens, click *Collapse* / *Expand* to tuck the editor panel out of the way.
+- **Batch Measure Picker**: inside a *Measures* (`multi_perfdata`) widget's settings, use the searchable host combobox, choose a service, and tick multiple metrics at once to add them in a single batch (up to 16 targets per card).
+- **Fullscreen widget focus**: in view mode, click *Focus fullscreen* in any card header to expand a single chart, problem list, or mosaic into a full-viewport modal (`Esc` closes).
+
+## Refresh cadence and Wall-Mode TV playlists
+
+View mode includes live refresh controls and hands-free NOC rotation:
+
+- **Refresh cadence & pause**: pick a view-mode polling cadence in the top toolbar (`Live`, `15s`, `30s`, `60s`, or `Paused`), click *Pause* / *Resume* to freeze all charts while investigating an incident, or click *Refresh All* to force an immediate refresh of every widget on screen.
+- **Wall-Mode TV Playlist rotation**: when two or more dashboards are visible, click *TV Playlist* on the *All dashboards* page to enter *Wall Mode* and rotate through all dashboards every 30 seconds (`/portals?playlist=all&every=30`). You can also link a wall screen straight to a chosen subset and interval:
+  - `?playlist=id1,id2&every=30` rotates only the listed dashboard IDs in order (unknown or unauthorized IDs are skipped automatically).
+  - `?playlist=all&every=30` rotates every dashboard visible to the signed-in account.
+  - `every` sets the dwell time in seconds (`5` to `600`, default `30`).
+  - A floating bottom HUD shows the current slide index, countdown, and *Previous dashboard* / *Pause playlist* / *Next dashboard* / *Stop playlist* controls. It hides automatically after 4 seconds of pointer inactivity and reappears on pointer movement (or stays visible while paused).
 
 ## Layout JSON specification (`version: 2`)
 
@@ -197,7 +221,7 @@ Paste any of the following layouts into *Edit* → *As text* → *Apply*, or sen
 
 ## Sharing, permissions and RBAC
 
-Open *Name and sharing* on any dashboard you own (or edit) to configure visibility:
+Open *Name and sharing* on any dashboard you own (or edit) to configure visibility. When sharing with contact groups, the *Contact groups* chip combobox suggests configured groups and lets you pick from suggestions or type a group name and press `Enter` to add removable chips:
 
 | Field | Values | Rule |
 | --- | --- | --- |

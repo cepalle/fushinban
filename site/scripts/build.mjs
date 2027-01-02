@@ -292,7 +292,7 @@ function renderThemedImage(root) {
       }
     }
     return (
-      `<figure class="doc-shot">` +
+      `<figure class="doc-shot docs-figure">` +
       `<picture class="only-dark"><img src="${root}${darkRel}" width="1600" height="900" loading="lazy" alt="${escapeHtml(alt)}" /></picture>` +
       `<picture class="only-light"><img src="${root}${lightRel}" width="1600" height="900" loading="lazy" alt="${escapeHtml(alt)}" /></picture>` +
       `<figcaption>${escapeHtml(caption)}</figcaption>` +

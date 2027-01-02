@@ -1,10 +1,12 @@
 # Tableaux de bord
 
-Composez des vues opérationnelles libres sur une grille de 12 colonnes, filtrez un tableau partagé à la volée par l'URL, modifiez sa mise en page en JSON `version: 2` ou automatisez vos tableaux de bord via `/api/v1/views`.
+Composez des vues opérationnelles libres sur une grille de 12 colonnes, filtrez un tableau partagé à la volée par l'URL, faites défiler vos écrans automatiquement sur un mur NOC, modifiez la mise en page visuellement ou en JSON `version: 2` et automatisez vos tableaux de bord via `/api/v1/views`.
+
+![Tableau de bord libre Global NOC Control Room avec indicateurs globaux, causes racines actives, courbe de latence HTTP avec badges de seuils et santé par realm](console:dashboards "Tableau de bord libre sur 12 colonnes avec indicateurs du parc, causes racines actives, courbe de latence HTTP avec badges de seuils hors échelle et santé par realm.")
 
 ## Modèles de départ
 
-Ouvrez *Tableaux de bord* (`/portals`) et cliquez sur *Nouveau tableau de bord* pour partir d'un des quatre modèles intégrés :
+Ouvrez *Tableaux de bord* (`/portals`) et cliquez sur *Nouveau tableau de bord* pour partir d'un des quatre modèles intégrés — chaque carte affiche un aperçu schématique SVG de sa grille avant création :
 
 | Modèle | Idéal pour | Éléments pré-configurés |
 | --- | --- | --- |
@@ -14,6 +16,28 @@ Ouvrez *Tableaux de bord* (`/portals`) et cliquez sur *Nouveau tableau de bord* 
 | *Vide* | Tableaux sur mesure partis de zéro | Grille vide prête pour vos éléments ou un JSON collé |
 
 Pour voir tous les tableaux de bord et filtres enregistrés accessibles à votre compte — même lorsqu'un tableau d'équipe s'ouvre par défaut — ouvrez `/portals?view=all` ou cliquez sur *Tous les tableaux de bord*. Cliquez sur *Dupliquer* pour cloner un tableau partagé en copie privée.
+
+## Édition visuelle, annuler/rétablir et affichage en grand
+
+Cliquez sur *Modifier* sur un tableau dont vous êtes propriétaire (ou disposant du droit `edit`) pour réorganiser, redimensionner et régler chaque élément en direct sur la grille 12 colonnes :
+
+- **Aperçus schématiques des modèles et éléments** : le sélecteur *Nouveau tableau de bord* comme la galerie *Ajouter un élément* présentent des vignettes filaires SVG afin de visualiser la structure avant ajout.
+- **Historique Annuler / Rétablir** : chaque modification de mise en page est mémorisée jusqu'à 30 étapes. Utilisez les boutons *Annuler* / *Rétablir* de la barre haute ou les raccourcis `Ctrl+Z` et `Ctrl+Shift+Z` / `Ctrl+Y` (`Cmd` sur macOS) hors champ texte.
+- **Sélection par clic et glisser par poignée** : cliquez n'importe où dans une carte pour la sélectionner et ouvrir ses réglages (les liens internes restent inactifs pendant l'édition). Le glisser-déposer s'amorce uniquement depuis la poignée en haut à gauche (*Glisser pour réorganiser*) pour éviter tout déplacement involontaire lors d'une sélection de texte.
+- **Guides d'alignement 12 colonnes et pastille de taille** : tirer le coin inférieur droit d'un élément affiche des guides pointillés sur les 12 colonnes et une pastille de dimensions en direct (`2`–`12` col., `Auto` ou `1`–`12` lignes). Donnez le focus à la poignée et utilisez `ArrowLeft` / `ArrowRight` / `ArrowUp` / `ArrowDown` pour ajuster au clavier. Sur écran plus étroit, cliquez sur *Replier* / *Déplier* pour escamoter le panneau d'édition.
+- **Sélecteur de mesures par lot** : dans les réglages d'un élément *Mesures* (`multi_perfdata`), utilisez le champ d'hôte avec autocomplétion clavier, choisissez un service puis cochez plusieurs métriques pour les ajouter en une seule fois (jusqu'à 16 cibles par carte).
+- **Affichage d'un élément en grand** : en consultation, cliquez sur *Afficher en grand* dans l'en-tête d'une carte pour ouvrir une courbe, une liste de problèmes ou une mosaïque en plein écran (`Esc` ferme la vue).
+
+## Fréquence d'actualisation et rotation TV en mode mural
+
+Le mode consultation offre des contrôles de rafraîchissement et une rotation automatique pour écrans muraux :
+
+- **Fréquence d'actualisation et pause** : choisissez la cadence en haut du tableau (`Live`, `15s`, `30s`, `60s` ou `Paused` — en français : *Direct*, *15 s*, *30 s*, *60 s*, *En pause*), cliquez sur *Pause* / *Reprendre* pour figer toutes les courbes pendant une analyse, ou sur *Tout actualiser* pour forcer le rechargement immédiat de tous les éléments.
+- **Rotation TV en mode mural** : dès que deux tableaux de bord ou plus sont visibles, cliquez sur *Rotation TV* depuis *Tous les tableaux de bord* pour passer en *Mode mural* et alterner tous les tableaux toutes les 30 secondes (`/portals?playlist=all&every=30`). Vous pouvez aussi ouvrir directement une sélection précise par URL :
+  - `?playlist=id1,id2&every=30` fait tourner uniquement les identifiants listés dans cet ordre (les identifiants inconnus ou non autorisés sont ignorés).
+  - `?playlist=all&every=30` fait tourner tous les tableaux de bord visibles par le compte connecté.
+  - `every` règle la durée d'affichage en secondes (`5` à `600`, `30` par défaut).
+  - Un bandeau flottant en bas affiche la position dans la rotation, le compte à rebours et les boutons *Tableau de bord précédent* / *Mettre la rotation en pause* / *Tableau de bord suivant* / *Arrêter la rotation*. Il disparaît automatiquement après 4 secondes d'inactivité du pointeur et réapparaît au moindre mouvement (ou reste visible en pause).
 
 ## Spécification du JSON de mise en page (`version: 2`)
 
@@ -197,7 +221,7 @@ Collez n'importe laquelle de ces mises en page dans *Modifier* → *En texte* �
 
 ## Partage, droits et RBAC
 
-Ouvrez *Nom et partage* sur un tableau dont vous êtes propriétaire (ou éditeur) pour régler sa visibilité :
+Ouvrez *Nom et partage* sur un tableau dont vous êtes propriétaire (ou éditeur) pour régler sa visibilité. Pour le partage par groupe, le sélecteur à puces *Groupes de contacts* propose les groupes configurés et permet d'en choisir ou d'en saisir un puis d'appuyer sur `Enter` pour l'ajouter sous forme de puce retirable :
 
 | Champ | Valeurs | Règle |
 | --- | --- | --- |
