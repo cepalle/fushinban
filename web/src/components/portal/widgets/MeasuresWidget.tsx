@@ -24,7 +24,7 @@ import {
 } from '../measureSeries';
 import { measuresConfig } from '../portalWidgets';
 import { SeriesChart } from './SeriesChart';
-import type { WidgetProps } from './widgetProps';
+import { resolveWidgetRefetch, type WidgetProps } from './widgetProps';
 
 const LEVEL_TEXT: Readonly<Record<MeasureLevel, string>> = {
   critical: 'text-rose-800 dark:text-rose-400',
@@ -122,18 +122,25 @@ const Lines: React.FC<{ series: readonly MeasureSeries[] }> = ({ series }) => (
 );
 
 /** Measures of any objects: their last values, their recent past in short, or as curves to compare. */
-export const MeasuresWidget: React.FC<WidgetProps> = ({ config: raw, range }) => {
+export const MeasuresWidget: React.FC<WidgetProps> = ({
+  config: raw,
+  range,
+  refetchInterval: refreshOverride,
+  paused = false,
+}) => {
   const config = measuresConfig(raw);
   const all = parseBatchTargets(config.targets);
   const targets = all.slice(0, MAX_TARGETS);
   const points = config.display === 'chart' ? 180 : 40;
-  const refetchInterval = useFallbackRefetchInterval(30_000, 60_000);
+  const fallbackInterval = useFallbackRefetchInterval(30_000, 60_000);
   const query = useQuery({
     queryKey: [...queryKeys.portalPerfdataBatch, range, points, JSON.stringify(targets)],
     queryFn: () => enterpriseApi.perfdataBatch({ from: range, points, targets }),
     enabled: targets.length > 0,
     placeholderData: keepPreviousData,
-    refetchInterval,
+    refetchInterval: resolveWidgetRefetch(refreshOverride, fallbackInterval),
+    refetchOnWindowFocus: !paused,
+    refetchOnReconnect: !paused,
   });
   const batch = query.data?.series;
   const series = useMemo(() => readSeries(batch ?? []), [batch]);

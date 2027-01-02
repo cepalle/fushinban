@@ -343,6 +343,7 @@ test.describe('Configuration Editor, Validator & Legacy Importer', () => {
     await revisionCard.getByRole('button', { name: 'Diff' }).click();
     await expect(revisionCard.getByText(markerComment)).toBeVisible();
     await revisionCard.getByRole('button', { name: 'Rollback' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Confirm Rollback' }).click();
     await expect(editorSection.getByText(/Rolled back/i)).toBeVisible();
     await expect(fileTextarea).not.toHaveValue(new RegExp(markerComment));
 

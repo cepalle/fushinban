@@ -47,33 +47,157 @@ func impactEdgeNodeID(obj, host, svc string) string {
 	return "host:" + host
 }
 
-func parseImpactGraphQueryParams(rawRoot, rawRadius, rawMaxNodes string) (rootParam string, radius, maxNodes int, errMsg string) {
-	rootParam = strings.TrimSpace(rawRoot)
+type impactGraphQuery struct {
+	root         string
+	radius       int
+	maxNodes     int
+	realm        string
+	problemsOnly bool
+}
 
-	radius = defaultImpactRadius
+func parseImpactGraphQueryParams(rawRoot, rawRadius, rawMaxNodes, rawRealm, rawProblemsOnly string) (impactGraphQuery, string) {
+	q := impactGraphQuery{
+		root:     strings.TrimSpace(rawRoot),
+		radius:   defaultImpactRadius,
+		maxNodes: defaultImpactMaxNodes,
+		realm:    strings.TrimSpace(rawRealm),
+	}
+
 	if rawR := strings.TrimSpace(rawRadius); rawR != "" {
 		parsed, err := strconv.Atoi(rawR)
 		if err != nil || parsed < 0 {
-			return "", 0, 0, "radius must be a non-negative integer"
+			return impactGraphQuery{}, "radius must be a non-negative integer"
 		}
 		if parsed > maxImpactRadius {
 			parsed = maxImpactRadius
 		}
-		radius = parsed
+		q.radius = parsed
 	}
 
-	maxNodes = defaultImpactMaxNodes
 	if rawMax := strings.TrimSpace(rawMaxNodes); rawMax != "" {
 		parsed, err := strconv.Atoi(rawMax)
 		if err != nil || parsed <= 0 {
-			return "", 0, 0, "max_nodes must be a positive integer"
+			return impactGraphQuery{}, "max_nodes must be a positive integer"
 		}
 		if parsed > maxImpactMaxNodes {
 			parsed = maxImpactMaxNodes
 		}
-		maxNodes = parsed
+		q.maxNodes = parsed
 	}
-	return rootParam, radius, maxNodes, ""
+
+	if rawProb := strings.TrimSpace(rawProblemsOnly); rawProb != "" {
+		switch strings.ToLower(rawProb) {
+		case "1", "true":
+			q.problemsOnly = true
+		case "0", "false":
+			q.problemsOnly = false
+		default:
+			return impactGraphQuery{}, "problems_only must be a boolean"
+		}
+	}
+	return q, ""
+}
+
+func filterImpactNodes(nodes []impactNodeDTO, realm string, problemsOnly bool) []impactNodeDTO {
+	if realm == "" && !problemsOnly {
+		return nodes
+	}
+	filtered := make([]impactNodeDTO, 0, len(nodes))
+	for _, n := range nodes {
+		if !matchesImpactNodeFilter(n.Realm, n.IsProblem, n.IsImpact, realm, problemsOnly) {
+			continue
+		}
+		filtered = append(filtered, n)
+	}
+	return filtered
+}
+
+func matchesImpactNodeFilter(nodeRealm string, isProblem, isImpact bool, realm string, problemsOnly bool) bool {
+	if realm != "" && !strings.EqualFold(nodeRealm, realm) {
+		return false
+	}
+	if problemsOnly && !isProblem && !isImpact {
+		return false
+	}
+	return true
+}
+
+func hostToImpactNodeDTO(h *domain.HostStatus) impactNodeDTO {
+	return impactNodeDTO{
+		ID:                      "host:" + h.Name,
+		ObjectType:              "host",
+		HostName:                h.Name,
+		Label:                   h.Name,
+		State:                   h.State.String(),
+		IsProblem:               h.IsProblem,
+		IsImpact:                h.IsImpact,
+		BusinessImpact:          int(h.BusinessImpact),
+		EffectiveBusinessImpact: int(h.EffectiveBusinessImpact),
+		Realm:                   h.Realm,
+	}
+}
+
+func serviceToImpactNodeDTO(svc *domain.ServiceStatus) impactNodeDTO {
+	return impactNodeDTO{
+		ID:                      "service:" + svc.HostName + "/" + svc.Description,
+		ObjectType:              "service",
+		HostName:                svc.HostName,
+		ServiceDesc:             svc.Description,
+		Label:                   svc.Description,
+		State:                   svc.State.String(),
+		IsProblem:               svc.IsProblem,
+		IsImpact:                svc.IsImpact,
+		IsBPRule:                svc.BPRule != "",
+		BusinessImpact:          int(svc.BusinessImpact),
+		EffectiveBusinessImpact: int(svc.EffectiveBusinessImpact),
+		Realm:                   svc.Realm,
+	}
+}
+
+// selectImpactNodesFromView projects matching, scoped hosts and services from a cached
+// stateView directly into impactNodeDTOs without copying the full fleet or allocating
+// DTOs for non-matching objects. Priority (problem/impact) nodes are kept first up to maxNodes.
+func selectImpactNodesFromView(v *stateView, query impactGraphQuery) (nodes []impactNodeDTO, totalNodes int, truncated bool) {
+	emptyFilter := objectFilter{}
+	priority := make([]impactNodeDTO, 0, min(query.maxNodes, 64))
+	var healthy []impactNodeDTO
+	if !query.problemsOnly {
+		healthy = make([]impactNodeDTO, 0, min(query.maxNodes, 64))
+	}
+
+	visit := func(nodeRealm string, isProblem, isImpact bool, makeDTO func() impactNodeDTO) {
+		if !matchesImpactNodeFilter(nodeRealm, isProblem, isImpact, query.realm, query.problemsOnly) {
+			return
+		}
+		totalNodes++
+		if isProblem || isImpact {
+			if len(priority) < query.maxNodes {
+				priority = append(priority, makeDTO())
+			}
+			return
+		}
+		if len(priority)+len(healthy) < query.maxNodes {
+			healthy = append(healthy, makeDTO())
+		}
+	}
+
+	v.eachHost(&emptyFilter, func(h *domain.HostStatus) {
+		visit(h.Realm, h.IsProblem, h.IsImpact, func() impactNodeDTO { return hostToImpactNodeDTO(h) })
+	})
+	v.eachService(&emptyFilter, func(_ int, svc *domain.ServiceStatus) {
+		visit(svc.Realm, svc.IsProblem, svc.IsImpact, func() impactNodeDTO { return serviceToImpactNodeDTO(svc) })
+	})
+
+	if len(priority) >= query.maxNodes || len(healthy) == 0 {
+		nodes = priority
+	} else {
+		need := min(query.maxNodes-len(priority), len(healthy))
+		nodes = make([]impactNodeDTO, 0, len(priority)+need)
+		nodes = append(nodes, priority...)
+		nodes = append(nodes, healthy[:need]...)
+	}
+	truncated = totalNodes > len(nodes)
+	return nodes, totalNodes, truncated
 }
 
 func buildImpactNodeDTOs(hosts []domain.HostStatus, services []domain.ServiceStatus) ([]impactNodeDTO, map[string]int) {
@@ -231,29 +355,58 @@ func selectRootedImpactSubgraph(
 	nodeIndex map[string]int,
 	adj map[string][]string,
 ) ([]impactNodeDTO, bool) {
+	kept, _, truncated := selectFilteredRootedImpactSubgraph(rootParam, radius, maxNodes, "", false, nodes, nodeIndex, adj)
+	return kept, truncated
+}
+
+// selectFilteredRootedImpactSubgraph walks BFS from rootParam up to radius hops, always
+// keeping the root node and filtering neighbors by realm/problemsOnly BEFORE applying maxNodes
+// so matching problems are never lost to pre-filter truncation and totalNodes stays exact.
+func selectFilteredRootedImpactSubgraph(
+	rootParam string,
+	radius, maxNodes int,
+	realm string,
+	problemsOnly bool,
+	nodes []impactNodeDTO,
+	nodeIndex map[string]int,
+	adj map[string][]string,
+) (kept []impactNodeDTO, totalNodes int, truncated bool) {
 	rootID, ok := resolveImpactRootID(rootParam, func(id string) bool {
 		_, exists := nodeIndex[id]
 		return exists
 	})
 	if !ok {
-		return []impactNodeDTO{}, false
+		return []impactNodeDTO{}, 0, false
 	}
-	kept := make([]impactNodeDTO, 0, min(maxNodes, len(nodes)))
-	truncated := walkImpactBFS(
+	hasFilter := realm != "" || problemsOnly
+	kept = make([]impactNodeDTO, 0, min(maxNodes, len(nodes)))
+	bfsTruncated := walkImpactBFS(
 		rootID,
 		radius,
 		adj,
-		func() bool { return len(kept) < maxNodes },
+		func() bool { return hasFilter || len(kept) < maxNodes },
 		func(id string) {
-			if idx, exists := nodeIndex[id]; exists {
-				kept = append(kept, nodes[idx])
+			idx, exists := nodeIndex[id]
+			if !exists {
+				return
+			}
+			n := nodes[idx]
+			if id != rootID && !matchesImpactNodeFilter(n.Realm, n.IsProblem, n.IsImpact, realm, problemsOnly) {
+				return
+			}
+			totalNodes++
+			if len(kept) < maxNodes {
+				kept = append(kept, n)
 			}
 		},
 		func(queued int) bool {
+			if hasFilter {
+				return true
+			}
 			return len(kept)+queued < maxNodes
 		},
 	)
-	return kept, truncated
+	return kept, totalNodes, bfsTruncated || totalNodes > len(kept)
 }
 
 // planImpactGraphExpansion walks adj from rootParam up to radius hops and returns
@@ -340,24 +493,6 @@ func impactGraphRoleBucket(role string) string {
 	default:
 		return "viewer"
 	}
-}
-
-type scopedObjects struct {
-	hosts    []domain.HostStatus
-	services []domain.ServiceStatus
-}
-
-// selectScopedObjects extracts the hosts and services visible to v's contact scope
-// without issuing uncached DB queries.
-func selectScopedObjects(v *stateView) scopedObjects {
-	var out scopedObjects
-	v.eachHost(&objectFilter{}, func(h *domain.HostStatus) {
-		out.hosts = append(out.hosts, *h)
-	})
-	v.eachService(&objectFilter{}, func(_ int, s *domain.ServiceStatus) {
-		out.services = append(out.services, *s)
-	})
-	return out
 }
 
 func contactNames(c *catalog.Catalog) []string {

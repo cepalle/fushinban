@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { RefreshCw } from 'lucide-react';
 import { api, getErrorMessage } from '../api/client';
 import { invalidateAfterConfigChange, queryKeys } from '../api/queryKeys';
 import type { AuthUser } from '../api/types';
-import { ConfigFileEditor } from '../components/ConfigFileEditor';
+import { ConfigFileEditor, type ConfigFileJumpTarget } from '../components/ConfigFileEditor';
 import { LegacyConfigImporter } from '../components/LegacyConfigImporter';
 import { ValidatorSandbox } from '../components/config/ValidatorSandbox';
 import { ObjectBrowser } from '../components/config/ObjectBrowser';
@@ -59,6 +59,16 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const setActiveSection = (section: ConfigSection) => {
     setFilter('section', section, { replace: false });
   };
+  const canEditConfig = user.role === 'admin' || user.can_manage_config === true;
+  const jumpTokenRef = useRef(0);
+  const [jumpTarget, setJumpTarget] = useState<ConfigFileJumpTarget | null>(null);
+  const openSourceFile = canEditConfig
+    ? (path: string, line?: number) => {
+        jumpTokenRef.current += 1;
+        setJumpTarget({ path, line, token: jumpTokenRef.current });
+        setActiveSection('editor');
+      }
+    : undefined;
   // Lazy-fetch compiled config objects only when the Compiled Objects tab is active
   // so opening the Editor, Validator, or Legacy Importer doesn't eagerly download & parse the snapshot.
   const { data: cfg, isLoading, isError, error, refetch } = useQuery({
@@ -138,7 +148,13 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         {(() => {
           switch (activeSection) {
             case 'editor':
-              return <ConfigFileEditor user={user} />;
+              return (
+                <ConfigFileEditor
+                  user={user}
+                  jumpTarget={jumpTarget}
+                  onJumpConsumed={() => setJumpTarget(null)}
+                />
+              );
             case 'forms':
               return <ObjectFormEditor user={user} onDraftCreated={() => setActiveSection('drafts')} />;
             case 'drafts':
@@ -176,7 +192,7 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     </div>
                   </QueryStateGuard>
 
-                  <ObjectBrowser cfg={cfg} />
+                  <ObjectBrowser cfg={cfg} onOpenSourceFile={openSourceFile} />
                 </>
               );
             default:

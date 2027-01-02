@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useMemo, useReducer, useRef } from 'react';
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { FileCode2, FilePlus2, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
@@ -19,7 +19,17 @@ import {
 } from './config/configEditorMachine';
 import { t } from '../i18n/i18n';
 
-export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
+export interface ConfigFileJumpTarget {
+  readonly path: string;
+  readonly line?: number;
+  readonly token: number;
+}
+
+export const ConfigFileEditor: React.FC<{
+  user: AuthUser;
+  jumpTarget?: ConfigFileJumpTarget | null;
+  onJumpConsumed?: () => void;
+}> = ({ user, jumpTarget = null, onJumpConsumed }) => {
   const qc = useQueryClient();
   const isAdmin = user.role === 'admin';
   const canEditConfig = isAdmin || user.can_manage_config === true;
@@ -29,6 +39,11 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     user.username,
     (username) => recallConfigDraft(username) ?? createInitialConfigEditorModel(),
   );
+  const [jumpToLine, setJumpToLine] = useState<{
+    readonly line: number;
+    readonly token: number;
+  } | null>(null);
+  const handledJumpTokenRef = useRef<number>(-1);
 
   const latestModelRef = useRef(model);
   useEffect(() => {
@@ -40,6 +55,18 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     },
     [user.username],
   );
+
+  // Open a target file (and optional line) when navigated from ObjectBrowser provenance.
+  useEffect(() => {
+    if (!jumpTarget || !jumpTarget.path) return;
+    if (handledJumpTokenRef.current === jumpTarget.token) return;
+    handledJumpTokenRef.current = jumpTarget.token;
+    dispatch({ type: 'select_file', path: jumpTarget.path });
+    if (jumpTarget.line && jumpTarget.line > 0) {
+      setJumpToLine({ line: jumpTarget.line, token: jumpTarget.token });
+    }
+    onJumpConsumed?.();
+  }, [jumpTarget, onJumpConsumed]);
 
   const {
     data: filesResp,
@@ -84,10 +111,10 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   useEffect(() => {
     const firstFile = files[0];
-    if (!model.creatingNew && !model.selectedPath && firstFile) {
+    if (!model.creatingNew && !model.selectedPath && !jumpTarget?.path && firstFile) {
       dispatch({ type: 'select_file', path: firstFile.path });
     }
-  }, [files, model.creatingNew, model.selectedPath]);
+  }, [files, model.creatingNew, model.selectedPath, jumpTarget?.path]);
 
   const revFilterPath =
     model.filterRevsBySelected && model.selectedPath && !model.creatingNew
@@ -118,7 +145,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           <div>
             <h2 className="text-base font-semibold">{t('Config File Editor & Revisions')}</h2>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              {t('Edit live Arbiter .cfg files with optimistic locking, atomic validation, hot reload, line-diff history, and 1-click rollback.')}
+              {t('Edit live Arbiter .cfg files with optimistic locking, dry-run validation, diff preview, hot reload, and confirmed rollback.')}
             </p>
           </div>
         </div>
@@ -132,7 +159,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Refresh Files')}
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> {t('Refresh Files')}
           </button>
           {canEditConfig && (
             <button
@@ -141,7 +168,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
               onClick={() => dispatch({ type: 'start_new_file' })}
               className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('New .cfg File')}
+              <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" /> {t('New .cfg File')}
             </button>
           )}
         </div>
@@ -166,6 +193,11 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           canEditConfig={canEditConfig}
           isAdmin={isAdmin}
           dispatch={dispatch}
+          jumpToLine={
+            jumpToLine && (!jumpTarget?.path || model.loadedPath === jumpTarget.path)
+              ? jumpToLine
+              : null
+          }
         />
       </div>
 
@@ -177,6 +209,8 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         error={revisionsError}
         selectedPath={model.selectedPath}
         creatingNew={model.creatingNew}
+        currentContent={model.loadedPath === model.selectedPath ? model.savedContent : undefined}
+        editorDirty={isDirty}
         filterRevsBySelected={model.filterRevsBySelected}
         expandedDiffId={model.expandedDiffId}
         rollingBackId={rollingBackId}

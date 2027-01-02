@@ -1862,6 +1862,8 @@ paths:
         - $ref: "#/components/parameters/ImpactRootParam"
         - $ref: "#/components/parameters/ImpactRadiusParam"
         - $ref: "#/components/parameters/ImpactMaxNodesParam"
+        - $ref: "#/components/parameters/ImpactRealmParam"
+        - $ref: "#/components/parameters/ImpactProblemsOnlyParam"
       responses:
         "200":
           description: Dependency graph nodes and edges
@@ -2049,10 +2051,16 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/config/migrate:
     post:
@@ -3798,6 +3806,19 @@ components:
         minimum: 1
         maximum: 1000
         default: 500
+    ImpactRealmParam:
+      name: realm
+      in: query
+      description: Optional realm name filter restricting graph nodes to a single realm (case-insensitive)
+      schema:
+        type: string
+    ImpactProblemsOnlyParam:
+      name: problems_only
+      in: query
+      description: When true, return only root problems and impacted downstream nodes
+      schema:
+        type: boolean
+        default: false
     ConfigPathParam:
       name: path
       in: query
@@ -5651,6 +5672,9 @@ components:
           default: sandbox.cfg
         content:
           type: string
+        overlay:
+          type: boolean
+          description: When true (admins or delegated config editors only), validate the edited file overlaid onto the live Arbiter configuration bundle.
 
     MigrateConfigRequest:
       type: object

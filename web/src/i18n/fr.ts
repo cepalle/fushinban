@@ -80,8 +80,8 @@ export const fr = {
   'Rollback failed for revision #{id}': 'Impossible de revenir à la révision nº {id}',
   'Config File Editor and Revisions': 'Éditeur de configuration et révisions',
   'Config File Editor & Revisions': 'Éditeur de configuration et révisions',
-  'Edit live Arbiter .cfg files with optimistic locking, atomic validation, hot reload, line-diff history, and 1-click rollback.':
-    'Modifiez les fichiers .cfg en service : verrou contre les écritures simultanées, validation, rechargement à chaud, historique et retour arrière en un clic.',
+  'Edit live Arbiter .cfg files with optimistic locking, dry-run validation, diff preview, hot reload, and confirmed rollback.':
+    'Modifiez les fichiers .cfg en service : verrou optimiste, validation à blanc, aperçu des différences, rechargement à chaud et retour arrière confirmé.',
   'Refresh Files': 'Actualiser les fichiers',
   'New .cfg File': 'Nouveau fichier .cfg',
 
@@ -154,7 +154,13 @@ export const fr = {
   Root: 'racine',
   'Causal impact dependency graph with {nodes} nodes and {edges} edges. Drag to pan, scroll to zoom, click a node to inspect, or open the Accessible Node List for keyboard navigation.':
     'Graphe d’impact de {nodes} nœuds et {edges} liens. Glissez pour vous déplacer, utilisez la molette pour zoomer, cliquez sur un nœud pour l’ouvrir, ou ouvrez la liste accessible des nœuds au clavier.',
-  'Click node to open details': 'Cliquez sur le nœud pour ouvrir sa fiche',
+  'Business Impact {bi}': 'Impact métier {bi}',
+  'Root Problem': 'Problème racine',
+  Impact: 'Impact',
+  'Click to inspect · Ctrl+Click for full page':
+    'Cliquer pour inspecter · Ctrl+Clic pour la page complète',
+  'Graph overview minimap — click or drag to pan':
+    'Mini-carte d’aperçu du graphe — cliquer ou glisser pour se déplacer',
 
   // components/LanguageSelect.tsx
   Language: 'Langue',
@@ -461,8 +467,26 @@ export const fr = {
   'Loading file content…': 'Chargement du fichier…',
   'Select a file on the left or click New .cfg File.':
     'Choisissez un fichier à gauche ou cliquez sur Nouveau fichier .cfg.',
-  'Keyboard: press {tab} to insert 2 spaces, or {escape} to exit the editor.':
-    'Clavier : {tab} insère 2 espaces, {escape} quitte l’éditeur.',
+  'Line {line}': 'Ligne {line}',
+  'Editor view mode': 'Mode d’affichage de l’éditeur',
+  Write: 'Écrire',
+  'Diff Preview': 'Aperçu des différences',
+  'Insert snippet': 'Insérer un bloc',
+  'Configuration block snippets': 'Modèles de blocs de configuration',
+  'Unsaved file': 'Fichier non enregistré',
+  'No unsaved changes to preview.': 'Aucune modification non enregistrée à prévisualiser.',
+  'Keyboard: press {save} to save, {tab} to insert 2 spaces, or {escape} to exit the editor.':
+    'Clavier : {save} enregistre, {tab} insère 2 espaces, {escape} quitte l’éditeur.',
+  'Dry-run validation passed': 'Validation à blanc réussie',
+  'Dry-run validation found {count} error(s)':
+    'La validation à blanc a trouvé {count} erreur(s)',
+  'Host block': 'Bloc hôte',
+  'Service block': 'Bloc service',
+  'Command block': 'Bloc commande',
+  'Contact block': 'Bloc contact',
+  'Timeperiod block': 'Bloc période',
+  'Service dependency': 'Dépendance de service',
+  'BP Rule service': 'Service à règle métier',
   'Commit Message': 'Message de modification',
   'Describe this configuration change…': 'Décrivez cette modification…',
   'Validating & Reloading…': 'Validation et rechargement…',
@@ -501,6 +525,18 @@ export const fr = {
   Diff: 'Différences',
   'Rolling back…': 'Retour en arrière…',
   Rollback: 'Revenir à cette version',
+  'Comparing revision #{id} against current live file':
+    'Comparaison de la révision nº {id} avec le fichier actuel',
+  'Comparing revision #{id} against its parent':
+    'Comparaison de la révision nº {id} avec sa version précédente',
+  'Diff vs parent': 'Diff. vs précédente',
+  'Diff vs current': 'Diff. vs actuelle',
+  'Confirm configuration rollback': 'Confirmer le retour arrière',
+  'Restore {path} to revision #{id} and hot-reload Arbiter immediately?':
+    'Restaurer {path} à la révision nº {id} et recharger immédiatement l’Arbiter ?',
+  'You have unsaved edits in the editor above; confirming will prompt before discarding them.':
+    'Vous avez des modifications non enregistrées ci-dessus ; une confirmation sera demandée avant de les abandonner.',
+  'Confirm Rollback': 'Confirmer le retour arrière',
 
   // components/config/ConfigTabs.ts
   Sun: 'dim.',
@@ -565,6 +601,12 @@ export const fr = {
   'Filter compiled objects': 'Filtrer les objets compilés',
   'Filter compiled objects…': 'Filtrer les objets compilés…',
   'Compiled object categories': 'Catégories d’objets compilés',
+  'Locating source file…': 'Recherche du fichier source…',
+  'Source file not available for {name}.': 'Fichier source indisponible pour {name}.',
+  'Could not locate source file for {name}.':
+    'Impossible de localiser le fichier source pour {name}.',
+  'Open source file': 'Ouvrir le fichier source',
+  'Open source file for {name}': 'Ouvrir le fichier source de {name}',
 
   // components/config/ObjectFormEditor.tsx
   'Render preview failed': 'Échec de l’aperçu',
@@ -947,7 +989,20 @@ export const fr = {
   'Max Nodes:': 'Nœuds max. :',
   'Maximum nodes': 'Nombre maximal de nœuds',
   '{nodes} nodes · {edges} edges': '{nodes} nœuds · {edges} liens',
-  'Reset graph view': 'Recadrer le graphe',
+  'Clear root filter': 'Effacer le filtre racine',
+  'Root node suggestions': 'Suggestions de nœuds racines',
+  'Realm:': 'Realm :',
+  'Filter graph by realm': 'Filtrer le graphe par realm',
+  'All realms': 'Tous les realms',
+  'Problems only': 'Problèmes uniquement',
+  'Find node in graph': 'Chercher un nœud dans le graphe',
+  'Find node…': 'Chercher un nœud…',
+  'Previous matching node': 'Nœud correspondant précédent',
+  'Next matching node': 'Nœud correspondant suivant',
+  'Reset graph view': 'Ajuster le graphe à la vue',
+  'Fit view': 'Ajuster',
+  'Toggle overview minimap': 'Afficher ou masquer la mini-carte',
+  'Overview minimap': 'Mini-carte',
   'Accessible Node List ({count})': 'Liste accessible des nœuds ({count})',
 
   // components/impactGraphLayout.ts
@@ -1146,6 +1201,11 @@ export const fr = {
   Settings: 'Réglages',
   'Open {title} in full': 'Ouvrir {title} en entier',
   'Open in full': 'Ouvrir en entier',
+  'Drag to reorder': 'Glisser pour réorganiser',
+  'Expand {title}': 'Agrandir {title}',
+  'Focus fullscreen': 'Afficher en grand',
+  '{w} cols × {h} rows': '{w} col. × {h} lignes',
+  '{w} cols × Auto': '{w} col. × Auto',
 
   // components/portal/DashboardForm.tsx
   'Only me': 'Moi uniquement',
@@ -1161,13 +1221,23 @@ export const fr = {
   'What they can do': 'Ce qu’ils peuvent faire',
   'Look at it': 'Le consulter',
   'Look at it and edit it': 'Le consulter et le modifier',
-  'Contact groups, separated by commas': 'Groupes de contacts, séparés par des virgules',
+  'Contact groups': 'Groupes de contacts',
+  'Pick from configured groups or press Enter to add a group.':
+    'Choisissez dans les groupes configurés ou appuyez sur Entrée pour en ajouter un.',
+  'Type or pick contact groups…': 'Saisissez ou choisissez des groupes…',
+  'Add group…': 'Ajouter un groupe…',
+  'Contact group suggestions': 'Suggestions de groupes de contacts',
+  'Remove group {group}': 'Retirer le groupe {group}',
   'Open this one first': 'L’ouvrir en premier',
   'Create the dashboard': 'Créer le tableau de bord',
 
   // components/portal/EditorSide.tsx
   'As text': 'En texte',
   'Add an element': 'Ajouter un élément',
+  'Expand editor panel': 'Déplier le panneau d’édition',
+  'Collapse editor panel': 'Replier le panneau d’édition',
+  Expand: 'Déplier',
+  Collapse: 'Replier',
 
   // components/portal/LayoutText.tsx
   'This is not valid JSON.': 'Ce n’est pas du JSON valide.',
@@ -1181,8 +1251,12 @@ export const fr = {
   'Measures shown': 'Mesures affichées',
   'None yet.': 'Aucune pour l’instant.',
   'Type a few letters…': 'Tapez quelques lettres…',
-  Measure: 'Mesure',
+  'Matching hosts': 'Hôtes correspondants',
+  'Pick a host first to see its available measures.':
+    'Choisissez d’abord un hôte pour voir ses mesures disponibles.',
+  added: 'ajoutée',
   'This check gives no measure.': 'Ce contrôle ne donne aucune mesure.',
+  'Add {count} measures': 'Ajouter {count} mesures',
   'Add this measure': 'Ajouter cette mesure',
   'Write them as text': 'Les écrire en texte',
   'One measure per line': 'Une mesure par ligne',
@@ -1203,6 +1277,20 @@ export const fr = {
   'This dashboard is empty: edit it to add its first element.': 'Ce tableau de bord est vide : modifiez-le pour ajouter son premier élément.',
   'This dashboard is empty.': 'Ce tableau de bord est vide.',
   'Measures and service levels are those chosen for this dashboard, whatever its scope.': 'Les mesures et les niveaux de service sont ceux choisis pour ce tableau de bord, quel que soit son périmètre.',
+  Live: 'Direct',
+  '15s': '15 s',
+  '30s': '30 s',
+  '60s': '60 s',
+  'Undo layout change': 'Annuler la modification de mise en page',
+  'Undo (Ctrl+Z)': 'Annuler (Ctrl+Z)',
+  Undo: 'Annuler',
+  'Redo layout change': 'Rétablir la modification de mise en page',
+  'Redo (Ctrl+Shift+Z)': 'Rétablir (Ctrl+Maj+Z)',
+  Redo: 'Rétablir',
+  'Refresh cadence': 'Fréquence d’actualisation',
+  'Resume auto-refresh': 'Reprendre l’actualisation automatique',
+  'Pause auto-refresh': 'Mettre en pause l’actualisation automatique',
+  'Refresh all widgets': 'Actualiser tous les éléments',
 
   // components/portal/SavedViewCard.tsx
   '· team: {team}': '· équipe : {team}',
@@ -1750,6 +1838,13 @@ export const fr = {
   'Go to another dashboard': 'Aller à un autre tableau de bord',
   'What you want to keep in sight, from one figure to every detail, for you or for your team.': 'Ce que vous voulez garder sous les yeux, d’un seul chiffre à tous les détails, pour vous ou votre équipe.',
   'New dashboard': 'Nouveau tableau de bord',
+  'TV Playlist': 'Rotation TV',
+  'TV Playlist controls': 'Commandes de la rotation TV',
+  'Previous dashboard': 'Tableau de bord précédent',
+  'Resume playlist': 'Reprendre la rotation',
+  'Pause playlist': 'Mettre la rotation en pause',
+  'Next dashboard': 'Tableau de bord suivant',
+  'Stop playlist': 'Arrêter la rotation',
   'Loading the dashboards…': 'Chargement des tableaux de bord…',
   'Unable to load the dashboards': 'Impossible de charger les tableaux de bord',
   'Name and sharing': 'Nom et partage',
@@ -1914,6 +2009,11 @@ export const fr = {
   'Impact / Unreachable': 'Impact ou injoignable',
   'Parent Edge / Warning': 'Lien de parenté ou avertissement',
   'BP Rule Edge': 'Lien de règle métier',
+  'Service Dependency': 'Dépendance de service',
+  '{count} daemon(s) out of sync with Arbiter config hash':
+    '{count} démon(s) désynchronisé(s) avec l’empreinte de l’Arbiter',
+  'Config hash mismatch: daemon has {actual}, cluster expects {expected}':
+    'Écart de configuration : le démon a {actual}, le cluster attend {expected}',
   Healthy: 'En bonne santé',
 
   // pages/UsersPage.tsx
@@ -2006,6 +2106,13 @@ export const fr = {
   '{count} to handle': '{count} à traiter',
   '1 impact': '1 impact',
   '{count} impacts': '{count} impacts',
+  'No problems match the current graph filters.':
+    'Aucun problème ne correspond aux filtres actuels du graphe.',
+  'No nodes match the current graph filters.':
+    'Aucun nœud ne correspond aux filtres actuels du graphe.',
+  'Reset graph filters': 'Réinitialiser les filtres du graphe',
+  'TV Playlist requires at least two accessible dashboards matching the playlist parameter.':
+    'La playlist TV nécessite au moins deux tableaux de bord accessibles correspondant au paramètre.',
 
   // utils/relativeTime.ts
   'just now': 'à l’instant',

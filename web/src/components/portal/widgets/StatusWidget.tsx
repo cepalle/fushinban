@@ -15,7 +15,7 @@ import { StateBar } from '../../explore/StateBar';
 import { QueryStateGuard } from '../../QueryStateGuard';
 import { FIGURE_LABELS, statusConfig, type StatusFigure } from '../portalWidgets';
 import { useStatusLevel } from './useStatusLevel';
-import type { WidgetProps } from './widgetProps';
+import { resolveWidgetRefetch, type WidgetProps } from './widgetProps';
 
 interface FigureView {
   readonly value: number;
@@ -86,7 +86,12 @@ const Figures: React.FC<{ figures: readonly StatusFigure[]; node: ExploreNode; s
 );
 
 /** How a part of the installation is doing, as finely as its author wants: from one figure to lines. */
-export const StatusWidget: React.FC<WidgetProps> = ({ config: raw, selection }) => {
+export const StatusWidget: React.FC<WidgetProps> = ({
+  config: raw,
+  selection,
+  refetchInterval: refreshOverride,
+  paused = false,
+}) => {
   const config = statusConfig(raw);
   const { detail, show, sort, limit } = config;
   const level = useStatusLevel(config.level, selection);
@@ -98,7 +103,9 @@ export const StatusWidget: React.FC<WidgetProps> = ({ config: raw, selection }) 
     queryKey: [...queryKeys.explore, params],
     queryFn: () => exploreApi.explore(params),
     placeholderData: keepPreviousData,
-    refetchInterval: AGGREGATE_REFRESH_MS,
+    refetchInterval: resolveWidgetRefetch(refreshOverride, AGGREGATE_REFRESH_MS),
+    refetchOnWindowFocus: !paused,
+    refetchOnReconnect: !paused,
   });
   const { data } = query;
   // While another level loads, the previous one stays with its own names.

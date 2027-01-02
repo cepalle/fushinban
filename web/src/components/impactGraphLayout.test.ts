@@ -17,17 +17,23 @@ import {
   ROW_START_Y,
   ROW_STEP,
   applyPanDelta,
+  centerOnNode,
   clampPan,
   clampZoom,
   computeImpactGraphLayout,
+  computeMinimapGeometry,
   computeViewportHeight,
   computeWorldFrustum,
+  findMatchingNodes,
+  fitViewportToBounds,
   getRelatedNodeIds,
   hitTestLayoutAtClientPoint,
   hitTestLayoutAtWorldPoint,
+  impactNodeIdForObject,
   isColumnVisible,
   isEdgeVisible,
   isRectVisible,
+  minimapPointToPan,
   resetViewport,
   stepZoom,
   zoomAroundClientPoint,
@@ -337,5 +343,104 @@ describe('frustum culling & viewport pan/zoom/clamp math', () => {
     expect(zoomed.zoom).toBe(1.12);
     expect((200 - zoomed.pan.x) / zoomed.zoom).toBeCloseTo(200, 4);
     expect((100 - zoomed.pan.y) / zoomed.zoom).toBeCloseTo(100, 4);
+  });
+});
+
+describe('fitViewportToBounds, centerOnNode, findMatchingNodes & minimap geometry', () => {
+  it('fits large multi-column graphs into the viewport without exceeding zoom 1', () => {
+    const empty = computeImpactGraphLayout({ nodes: [], edges: [] });
+    expect(fitViewportToBounds(empty, 900, 420)).toEqual(resetViewport());
+
+    // Wide 6-column chain (worldWidth > 1400) scales down cleanly to fit inside 800x420.
+    const nodes = Array.from({ length: 6 }, (_, i) => makeNode(`h-${i}`, { label: `h-${i}` }));
+    const edges = Array.from({ length: 5 }, (_, i) => ({
+      from: `h-${i}`,
+      to: `h-${i + 1}`,
+      kind: 'parent' as const,
+    }));
+    const layout = computeImpactGraphLayout({ nodes, edges });
+    const fitted = fitViewportToBounds(layout, 800, 420, 24);
+    expect(fitted.zoom).toBeGreaterThanOrEqual(MIN_ZOOM);
+    expect(fitted.zoom).toBeLessThan(1);
+
+    // Every node rect projects inside [0, 800] x [0, 420].
+    for (const rect of layout.rects) {
+      const sx1 = rect.x * fitted.zoom + fitted.pan.x;
+      const sx2 = (rect.x + rect.w) * fitted.zoom + fitted.pan.x;
+      const sy1 = rect.y * fitted.zoom + fitted.pan.y;
+      const sy2 = (rect.y + rect.h) * fitted.zoom + fitted.pan.y;
+      expect(sx1).toBeGreaterThanOrEqual(0);
+      expect(sx2).toBeLessThanOrEqual(800);
+      expect(sy1).toBeGreaterThanOrEqual(0);
+      expect(sy2).toBeLessThanOrEqual(420);
+    }
+
+    // Small single-node graph caps zoom at 1 (never blows up giant cards).
+    const small = computeImpactGraphLayout({ nodes: [makeNode('host:only')], edges: [] });
+    expect(fitViewportToBounds(small, 980, 420).zoom).toBe(1);
+  });
+
+  it('centers viewport on a target node and returns null for unknown IDs', () => {
+    const nodes = Array.from({ length: 12 }, (_, i) =>
+      makeNode(`host:n-${i}`, { label: `n-${i}`, effective_business_impact: 5 - (i % 5) }),
+    );
+    const layout = computeImpactGraphLayout({ nodes, edges: [] });
+    expect(centerOnNode(layout, 'host:missing', 900, 420, 1)).toBeNull();
+
+    const targetId = 'host:n-8';
+    const rect = layout.positions.get(targetId);
+    expect(rect).toBeDefined();
+    if (!rect) return;
+
+    const centered = centerOnNode(layout, targetId, 900, 420, 0.5, 0.9);
+    expect(centered).not.toBeNull();
+    if (!centered) return;
+    expect(centered.zoom).toBe(0.9);
+    const projectedCenterX = (rect.x + rect.w / 2) * centered.zoom + centered.pan.x;
+    const projectedCenterY = (rect.y + rect.h / 2) * centered.zoom + centered.pan.y;
+    expect(projectedCenterX).toBeCloseTo(450, 0);
+    expect(projectedCenterY).toBeCloseTo(210, 0);
+  });
+
+  it('ranks matching nodes with exact/prefix matches before substring matches', () => {
+    const nodes = [
+      makeNode('host:app-db-01', { host_name: 'app-db-01', label: 'app-db-01', effective_business_impact: 5 }),
+      makeNode('host:db-01', { host_name: 'db-01', label: 'db-01', effective_business_impact: 3 }),
+      makeNode('host:db', { host_name: 'db', label: 'db', effective_business_impact: 2 }),
+      makeNode('host:web-01', { host_name: 'web-01', label: 'web-01', realm: 'db-realm' }),
+    ];
+    expect(findMatchingNodes(nodes, '   ')).toEqual([]);
+    expect(findMatchingNodes(nodes, 'db').map((n) => n.id)).toEqual([
+      'host:db',
+      'host:db-01',
+      'host:app-db-01',
+      'host:web-01',
+    ]);
+    expect(impactNodeIdForObject('web-01')).toBe('host:web-01');
+    expect(impactNodeIdForObject('web-01', 'HTTP')).toBe('service:web-01/HTTP');
+  });
+
+  it('computes minimap viewport projection and converts minimap clicks back to clamped pan', () => {
+    const layout = computeImpactGraphLayout({
+      nodes: Array.from({ length: 10 }, (_, i) => makeNode(`host:h-${i}`)),
+      edges: [],
+    });
+    const geom = computeMinimapGeometry(
+      layout,
+      { zoom: 1, pan: { x: 0, y: 0 } },
+      800,
+      420,
+      176,
+      100,
+    );
+    expect(geom.scale).toBeGreaterThan(0);
+    expect(geom.viewportRect.w).toBeGreaterThanOrEqual(6);
+    expect(geom.viewportRect.h).toBeGreaterThanOrEqual(6);
+    expect(geom.viewportRect.x + geom.viewportRect.w).toBeLessThanOrEqual(176);
+    expect(geom.viewportRect.y + geom.viewportRect.h).toBeLessThanOrEqual(100);
+
+    const panned = minimapPointToPan(88, 50, layout, 1, 800, 420, 176, 100);
+    expect(Number.isFinite(panned.x)).toBe(true);
+    expect(Number.isFinite(panned.y)).toBe(true);
   });
 });

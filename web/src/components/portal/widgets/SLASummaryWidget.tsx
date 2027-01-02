@@ -12,7 +12,7 @@ import { InspectLink } from '../../inspector/InspectLink';
 import { inspectObject } from '../../inspector/inspectTarget';
 import { QueryStateGuard } from '../../QueryStateGuard';
 import { slaConfig } from '../portalWidgets';
-import type { WidgetProps } from './widgetProps';
+import { resolveWidgetRefetch, type WidgetProps } from './widgetProps';
 
 /** The worst first, which is also the order of the figures. */
 const STATUSES: readonly SLAComplianceStatus[] = ['breached', 'warning', 'met'];
@@ -24,13 +24,19 @@ const STATUS_VIEWS: Readonly<Record<SLAComplianceStatus, { readonly label: Messa
 };
 
 /** Service levels: how many hold, and those that do not by name. */
-export const SLASummaryWidget: React.FC<WidgetProps> = ({ config }) => {
+export const SLASummaryWidget: React.FC<WidgetProps> = ({
+  config,
+  refetchInterval: refreshOverride,
+  paused = false,
+}) => {
   const { window: period, limit } = slaConfig(config);
-  const refetchInterval = useFallbackRefetchInterval(60_000);
+  const fallbackInterval = useFallbackRefetchInterval(60_000);
   const query = useQuery({
     queryKey: [...queryKeys.portalSla, period],
     queryFn: () => enterpriseApi.slaCompliance({ window: period || undefined }),
-    refetchInterval,
+    refetchInterval: resolveWidgetRefetch(refreshOverride, fallbackInterval),
+    refetchOnWindowFocus: !paused,
+    refetchOnReconnect: !paused,
   });
   const { data } = query;
   const items = STATUSES.flatMap((status) => (data?.items ?? []).filter((item) => item.status === status)).slice(0, limit);

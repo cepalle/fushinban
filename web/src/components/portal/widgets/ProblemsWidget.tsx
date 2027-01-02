@@ -13,12 +13,14 @@ import { ObjectRow } from '../../explore/ObjectRow';
 import { ProblemGroupRow } from '../../explore/ProblemGroupRow';
 import { QueryStateGuard } from '../../QueryStateGuard';
 import { problemsConfig } from '../portalWidgets';
-import type { WidgetProps } from './widgetProps';
+import { resolveWidgetRefetch, type WidgetProps } from './widgetProps';
 
 interface Asked {
   readonly selection: Selection;
   readonly unhandled: boolean;
   readonly limit: number;
+  readonly refetchInterval?: number | false;
+  readonly paused?: boolean;
 }
 
 const AllClear: React.FC = () => (
@@ -35,12 +37,19 @@ const SeeAll: React.FC<{ shown: number; total: number; selection: Selection }> =
     </Link>
   );
 
-const Groups: React.FC<Asked & { by: ProblemGroupBy }> = ({ by, ...asked }) => {
+const Groups: React.FC<Asked & { by: ProblemGroupBy }> = ({
+  by,
+  refetchInterval: refreshOverride,
+  paused = false,
+  ...asked
+}) => {
   const query = useQuery({
     queryKey: [...queryKeys.problemGroups, by, asked],
     queryFn: () => exploreApi.problemGroups({ groupBy: by, ...asked }),
     placeholderData: keepPreviousData,
-    refetchInterval: AGGREGATE_REFRESH_MS,
+    refetchInterval: resolveWidgetRefetch(refreshOverride, AGGREGATE_REFRESH_MS),
+    refetchOnWindowFocus: !paused,
+    refetchOnReconnect: !paused,
   });
   const { data } = query;
   return (
@@ -67,13 +76,19 @@ const Groups: React.FC<Asked & { by: ProblemGroupBy }> = ({ by, ...asked }) => {
   );
 };
 
-const OneByOne: React.FC<Asked> = (asked) => {
-  const refetchInterval = useFallbackRefetchInterval(15_000);
+const OneByOne: React.FC<Asked> = ({
+  refetchInterval: refreshOverride,
+  paused = false,
+  ...asked
+}) => {
+  const fallbackInterval = useFallbackRefetchInterval(15_000);
   const query = useQuery({
     queryKey: [...queryKeys.portalProblems, asked],
     queryFn: () => exploreApi.problems(asked),
     placeholderData: keepPreviousData,
-    refetchInterval,
+    refetchInterval: resolveWidgetRefetch(refreshOverride, fallbackInterval),
+    refetchOnWindowFocus: !paused,
+    refetchOnReconnect: !paused,
   });
   const { data } = query;
   return (
@@ -104,8 +119,13 @@ const OneByOne: React.FC<Asked> = (asked) => {
 };
 
 /** What is wrong: in groups when there is much of it, or one by one. */
-export const ProblemsWidget: React.FC<WidgetProps> = ({ config, selection }) => {
+export const ProblemsWidget: React.FC<WidgetProps> = ({
+  config,
+  selection,
+  refetchInterval,
+  paused,
+}) => {
   const { group_by: by, unhandled, limit } = problemsConfig(config);
-  const asked = { selection, unhandled, limit };
+  const asked = { selection, unhandled, limit, refetchInterval, paused };
   return by === 'none' ? <OneByOne {...asked} /> : <Groups by={by} {...asked} />;
 };

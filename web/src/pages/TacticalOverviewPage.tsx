@@ -319,8 +319,16 @@ export const TacticalOverviewPage: React.FC = () => {
               <SummaryCard
                 title={t('Cluster Daemons')}
                 accent={daemonKpiAccent(ov)}
-                primary={formatCount(ov.daemons_healthy)}
-                total={formatCount(ov.daemons_total)}
+                primary={formatCount(
+                  ov.daemons_total > 0
+                    ? ov.daemons_healthy
+                    : (topoQuery.data?.daemons.filter((d) => d.healthy).length ?? 0),
+                )}
+                total={formatCount(
+                  ov.daemons_total > 0
+                    ? ov.daemons_total
+                    : (topoQuery.data?.daemons.length ?? 0),
+                )}
                 subtitle={t('healthy')}
                 icon={<Cpu className="h-5 w-5 text-indigo-400" aria-hidden="true" />}
                 pills={daemonRoles.map((r) => ({

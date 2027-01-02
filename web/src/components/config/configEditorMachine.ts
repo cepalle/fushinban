@@ -7,6 +7,7 @@ import type {
   SaveConfigFileRequest,
   SaveConfigFileResponse,
   ValidationIssue,
+  ValidationResult,
 } from '../../api/types';
 import { assertNever } from '../../utils/assertNever';
 import { type DisplayText, type Phrase, phrase } from '../../i18n/i18n';
@@ -21,6 +22,12 @@ define command {
 export type ConfigEditorOperation =
   | { readonly kind: 'idle' }
   | { readonly kind: 'loading'; readonly epoch: number; readonly path: string }
+  | {
+      readonly kind: 'validating';
+      readonly epoch: number;
+      readonly filename: string;
+      readonly content: string;
+    }
   | { readonly kind: 'saving'; readonly epoch: number; readonly request: SaveConfigFileRequest }
   | {
       readonly kind: 'deleting';
@@ -49,6 +56,7 @@ export interface ConfigEditorModel {
   readonly newFilePath: string;
   readonly editorContent: string;
   readonly savedContent: string;
+  readonly usesCrlf: boolean;
   readonly loadedSha: string;
   readonly loadedUpdatedAt: string;
   readonly commitMessage: string;
@@ -57,6 +65,8 @@ export interface ConfigEditorModel {
   readonly saveError: DisplayText;
   readonly saveErrorCode: string;
   readonly saveIssues: readonly ValidationIssue[];
+  readonly validationResult: ValidationResult | null;
+  readonly validationError: DisplayText;
   readonly filterRevsBySelected: boolean;
   readonly expandedDiffId: number | null;
   readonly rollbackBanner: DisplayText;
@@ -83,6 +93,17 @@ export type ConfigEditorMsg =
   | { readonly type: 'set_new_file_path'; readonly path: string }
   | { readonly type: 'set_editor_content'; readonly content: string }
   | { readonly type: 'set_commit_message'; readonly message: string }
+  | { readonly type: 'request_validate' }
+  | {
+      readonly type: 'validate_succeeded';
+      readonly epoch: number;
+      readonly result: ValidationResult;
+    }
+  | {
+      readonly type: 'validate_failed';
+      readonly epoch: number;
+      readonly message: DisplayText;
+    }
   | { readonly type: 'request_save'; readonly canEditConfig: boolean }
   | {
       readonly type: 'save_succeeded';
@@ -130,6 +151,7 @@ export function createInitialConfigEditorModel(): ConfigEditorModel {
     newFilePath: '',
     editorContent: '',
     savedContent: '',
+    usesCrlf: false,
     loadedSha: '',
     loadedUpdatedAt: '',
     commitMessage: '',
@@ -138,6 +160,8 @@ export function createInitialConfigEditorModel(): ConfigEditorModel {
     saveError: '',
     saveErrorCode: '',
     saveIssues: [],
+    validationResult: null,
+    validationError: '',
     filterRevsBySelected: false,
     expandedDiffId: null,
     rollbackBanner: '',
@@ -179,6 +203,7 @@ export function isConfigEditorMutating(operation: ConfigEditorOperation): boolea
   switch (operation.kind) {
     case 'idle':
     case 'loading':
+    case 'validating':
       return false;
     case 'saving':
     case 'deleting':
@@ -220,6 +245,8 @@ function beginLoadingFile(model: ConfigEditorModel, path: string): ConfigEditorM
     saveError: '',
     saveErrorCode: '',
     saveIssues: [],
+    validationResult: null,
+    validationError: '',
   };
 }
 
@@ -234,6 +261,7 @@ function enterNewFileMode(model: ConfigEditorModel): ConfigEditorModel {
     newFilePath: '',
     editorContent: NEW_FILE_TEMPLATE,
     savedContent: NEW_FILE_TEMPLATE,
+    usesCrlf: false,
     loadedSha: '',
     loadedUpdatedAt: '',
     commitMessage: '',
@@ -243,6 +271,8 @@ function enterNewFileMode(model: ConfigEditorModel): ConfigEditorModel {
     saveError: '',
     saveErrorCode: '',
     saveIssues: [],
+    validationResult: null,
+    validationError: '',
   };
 }
 
@@ -291,13 +321,16 @@ export function updateConfigEditor(
       if (model.operation.kind !== 'loading' || model.operation.epoch !== msg.epoch) {
         return model;
       }
-      const content = msg.entry.content ?? '';
+      const raw = msg.entry.content ?? '';
+      const usesCrlf = raw.includes('\r\n');
+      const content = usesCrlf ? raw.replace(/\r\n/g, '\n') : raw;
       return {
         ...model,
         operation: { kind: 'idle' },
         loadedPath: msg.entry.path || msg.fallbackPath,
         editorContent: content,
         savedContent: content,
+        usesCrlf,
         loadedSha: msg.entry.sha256,
         loadedUpdatedAt: msg.entry.updated_at,
       };
@@ -333,14 +366,81 @@ export function updateConfigEditor(
     case 'set_new_file_path':
       return { ...model, newFilePath: msg.path };
 
-    case 'set_editor_content':
-      return { ...model, editorContent: msg.content };
+    case 'set_editor_content': {
+      const normalized = msg.content.includes('\r\n')
+        ? msg.content.replace(/\r\n/g, '\n')
+        : msg.content;
+      const cancelValidation = model.operation.kind === 'validating';
+      return {
+        ...model,
+        epoch: cancelValidation ? model.epoch + 1 : model.epoch,
+        operation: cancelValidation ? { kind: 'idle' } : model.operation,
+        editorContent: normalized,
+        validationResult: null,
+        validationError: '',
+      };
+    }
 
     case 'set_commit_message':
       return { ...model, commitMessage: msg.message };
 
+    case 'request_validate': {
+      if (
+        isConfigEditorMutating(model.operation) ||
+        model.operation.kind === 'loading' ||
+        model.operation.kind === 'validating' ||
+        !hasLoadedSelectedFile(model)
+      ) {
+        return model;
+      }
+      const filename = activeTargetPath(model).trim() || 'sandbox.cfg';
+      const nextEpoch = model.epoch + 1;
+      return {
+        ...model,
+        epoch: nextEpoch,
+        operation: {
+          kind: 'validating',
+          epoch: nextEpoch,
+          filename,
+          content: model.editorContent,
+        },
+        validationResult: null,
+        validationError: '',
+      };
+    }
+
+    case 'validate_succeeded': {
+      if (model.operation.kind !== 'validating' || model.operation.epoch !== msg.epoch) {
+        return model;
+      }
+      return {
+        ...model,
+        operation: { kind: 'idle' },
+        validationResult: msg.result,
+        validationError: '',
+      };
+    }
+
+    case 'validate_failed': {
+      if (model.operation.kind !== 'validating' || model.operation.epoch !== msg.epoch) {
+        return model;
+      }
+      return {
+        ...model,
+        operation: { kind: 'idle' },
+        validationResult: null,
+        validationError: msg.message,
+      };
+    }
+
     case 'request_save': {
-      if (!msg.canEditConfig || isConfigEditorMutating(model.operation)) return model;
+      if (
+        !msg.canEditConfig ||
+        isConfigEditorMutating(model.operation) ||
+        model.operation.kind === 'validating'
+      ) {
+        return model;
+      }
       const targetPath = (model.creatingNew ? model.newFilePath : model.selectedPath).trim();
       if (!targetPath) {
         return {
@@ -356,9 +456,12 @@ export function updateConfigEditor(
       }
 
       const nextEpoch = model.epoch + 1;
+      const wireContent = model.usesCrlf
+        ? model.editorContent.replace(/\n/g, '\r\n')
+        : model.editorContent;
       const request: SaveConfigFileRequest = {
         path: targetPath,
-        content: model.editorContent,
+        content: wireContent,
         message:
           model.commitMessage.trim() ||
           (model.creatingNew ? `Create ${targetPath}` : `Update ${targetPath}`),
@@ -373,6 +476,8 @@ export function updateConfigEditor(
         saveError: '',
         saveErrorCode: '',
         saveIssues: [],
+        validationResult: null,
+        validationError: '',
       };
     }
 
@@ -386,13 +491,14 @@ export function updateConfigEditor(
         msg.response.config_hash ? ` · config ${msg.response.config_hash}` : ''
       }${msg.response.message ? ` · ${msg.response.message}` : ''}`;
 
+      const savedNormalized = model.operation.request.content.replace(/\r\n/g, '\n');
       return {
         ...model,
         operation: { kind: 'idle' },
         creatingNew: false,
         selectedPath: savedPath,
         loadedPath: savedPath,
-        savedContent: model.operation.request.content,
+        savedContent: savedNormalized,
         loadedSha: msg.response.sha256,
         loadedUpdatedAt: msg.savedAtIso,
         commitMessage: '',

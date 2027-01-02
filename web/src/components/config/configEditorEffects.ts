@@ -32,6 +32,14 @@ async function run(op: RunningOperation, qc: QueryClient): Promise<ConfigEditorM
         const message = errorText(err, phrase('Failed to load {path}', { path: op.path }));
         return { type: 'load_failed', epoch, path: op.path, message };
       }
+    case 'validating':
+      try {
+        const result = await api.validateConfig(op.content, op.filename, true);
+        return { type: 'validate_succeeded', epoch, result };
+      } catch (err) {
+        const message = errorText(err, phrase('Validation request failed'));
+        return { type: 'validate_failed', epoch, message };
+      }
     case 'saving':
       try {
         const response = await api.saveConfigFile(op.request);
