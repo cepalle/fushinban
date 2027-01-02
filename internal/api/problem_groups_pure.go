@@ -67,17 +67,13 @@ func selectProblems(v *stateView, q problemQuery) []foundProblem {
 		}
 		out = append(out, p)
 	}
-	v.eachHost(&q.objectFilter, func(h *domain.HostStatus) {
-		if h.IsProblem && h.State.IsProblem() {
-			add(foundProblem{ProblemSummary: store.HostProblem(h), hostGroups: h.HostGroups}, h.Acknowledged || h.InDowntime)
-		}
+	v.eachRootHostProblem(&q.objectFilter, func(h *domain.HostStatus) {
+		add(foundProblem{ProblemSummary: store.HostProblem(h), hostGroups: h.HostGroups}, h.Acknowledged || h.InDowntime)
 	})
-	v.eachService(&q.objectFilter, func(i int, s *domain.ServiceStatus) {
-		if s.IsProblem && s.State.IsProblem() {
-			add(foundProblem{
-				ProblemSummary: store.ServiceProblem(s), hostGroups: v.hostGroupsOf(i), serviceGroups: s.ServiceGroups,
-			}, s.Acknowledged || s.InDowntime)
-		}
+	v.eachRootServiceProblem(&q.objectFilter, func(i int, s *domain.ServiceStatus) {
+		add(foundProblem{
+			ProblemSummary: store.ServiceProblem(s), hostGroups: v.hostGroupsOf(i), serviceGroups: s.ServiceGroups,
+		}, s.Acknowledged || s.InDowntime)
 	})
 	slices.SortFunc(out, func(a, b foundProblem) int { return store.CompareProblems(&a.ProblemSummary, &b.ProblemSummary) })
 	return out

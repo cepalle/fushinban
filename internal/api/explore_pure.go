@@ -34,13 +34,14 @@ const (
 // ExploreQuery asks for what an installation is made of, at one level, within a selection.
 type ExploreQuery struct {
 	objectFilter
-	GroupBy string
-	State   string // keeps what has at least one object in this state
-	Show    string
-	Search  string // found in the name; also in the output at the level of services
-	Sort    string // severity (default) | problems | size | name
-	Limit   int
-	Offset  int
+	GroupBy     string
+	State       string // keeps what has at least one object in this state
+	Show        string
+	Search      string // found in the name; also in the output at the level of services
+	Sort        string // severity (default) | problems | size | name
+	SummaryOnly bool   // skips group map allocation and sorting, computing only Summary
+	Limit       int
+	Offset      int
 	// Redact, when set, is what the caller does to an output before showing it: Search then only
 	// finds what is left.
 	Redact func(string) string
@@ -192,11 +193,15 @@ func (n *ExploreNode) has(state string) bool {
 func Explore(v *stateView, q ExploreQuery) ExploreResult {
 	q.State = strings.ToUpper(strings.TrimSpace(q.State))
 	q.Search = strings.ToLower(strings.TrimSpace(q.Search))
-	out := ExploreResult{GroupBy: q.GroupBy}
+	out := ExploreResult{GroupBy: q.GroupBy, Items: []ExploreNode{}}
 	out.Summary.Key, out.Summary.GroupBy = showAll, showAll
-	if q.GroupBy == levelService {
+	switch {
+	case q.SummaryOnly:
+		v.eachHost(&q.objectFilter, out.Summary.addHost)
+		v.eachService(&q.objectFilter, func(_ int, s *domain.ServiceStatus) { out.Summary.addService(s) })
+	case q.GroupBy == levelService:
 		out.Items, out.Total = exploreServices(v, &q, &out.Summary)
-	} else {
+	default:
 		out.Items, out.Total = exploreGroups(v, &q, &out.Summary)
 	}
 	out.Summary.conclude()

@@ -146,6 +146,8 @@ describe('sseMachine pure helpers', () => {
     expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.comments);
     expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.acknowledgements);
     expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.filterValues);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.globalSearchHosts);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.globalSearchServices);
   });
 
   it('builds stream URL paths with optional last_event_id and ticket', () => {
@@ -690,6 +692,8 @@ describe('updateSseModel transitions', () => {
       ['portal-events'],
       ['portal-perfdata-batch'],
       ['portal-sla'],
+      ['global-search-hosts'],
+      ['global-search-services'],
     ]) {
       expect(RESYNC_QUERY_KEYS).toContainEqual(expectedKey);
     }
@@ -897,6 +901,8 @@ describe('updateSseModel transitions', () => {
     const live = connectLive();
     const deferred = updateSseModel(live, { type: 'aggregates_deferred', delayMs: 1200 });
     expect(deferred.effects).toEqual([{ type: 'schedule_timer', timer: 'aggregates', delayMs: 1200 }]);
+    expect(updateSseModel(live, { type: 'aggregates_deferred', delayMs: 0 }).effects).toEqual([]);
+    expect(updateSseModel(live, { type: 'aggregates_deferred', delayMs: -50 }).effects).toEqual([]);
     expect(updateSseModel(deferred.model, { type: 'aggregates_timer_fired' }).effects).toEqual([
       { type: 'invalidate_old_aggregates' },
     ]);

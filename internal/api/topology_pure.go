@@ -342,6 +342,24 @@ func impactGraphRoleBucket(role string) string {
 	}
 }
 
+type scopedObjects struct {
+	hosts    []domain.HostStatus
+	services []domain.ServiceStatus
+}
+
+// selectScopedObjects extracts the hosts and services visible to v's contact scope
+// without issuing uncached DB queries.
+func selectScopedObjects(v *stateView) scopedObjects {
+	var out scopedObjects
+	v.eachHost(&objectFilter{}, func(h *domain.HostStatus) {
+		out.hosts = append(out.hosts, *h)
+	})
+	v.eachService(&objectFilter{}, func(_ int, s *domain.ServiceStatus) {
+		out.services = append(out.services, *s)
+	})
+	return out
+}
+
 func contactNames(c *catalog.Catalog) []string {
 	contacts := c.Contacts()
 	names := make([]string, 0, len(contacts))

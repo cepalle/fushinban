@@ -15,12 +15,17 @@ const (
 	defaultRealm = "default"
 )
 
-// stateIndex finds the objects of a snapshot by name.
+// stateIndex finds the objects of a snapshot by name and pre-indexes root problems.
 type stateIndex struct {
 	hosts    map[string]int32
 	services map[domain.ServiceKey]int32
 	// hostOf gives the position of the host of each service, or -1.
 	hostOf []int32
+	// rootHostProblems and rootServiceProblems list the indices of objects with
+	// IsProblem && State.IsProblem(), computed once per snapshot so problem selection
+	// and diagnosis run in O(P) instead of scanning all 250k services.
+	rootHostProblems    []int32
+	rootServiceProblems []int32
 }
 
 func newStateIndex(hosts []domain.HostStatus, services []domain.ServiceStatus) *stateIndex {
@@ -31,12 +36,18 @@ func newStateIndex(hosts []domain.HostStatus, services []domain.ServiceStatus) *
 	}
 	for i := range hosts {
 		idx.hosts[hosts[i].Name] = int32(i) //nolint:gosec // far fewer hosts than an int32 counts
+		if hosts[i].IsProblem && hosts[i].State.IsProblem() {
+			idx.rootHostProblems = append(idx.rootHostProblems, int32(i)) //nolint:gosec // as above
+		}
 	}
 	for i := range services {
 		idx.services[services[i].Key()] = int32(i) //nolint:gosec // as above
 		idx.hostOf[i] = -1
 		if at, ok := idx.hosts[services[i].HostName]; ok {
 			idx.hostOf[i] = at
+		}
+		if services[i].IsProblem && services[i].State.IsProblem() {
+			idx.rootServiceProblems = append(idx.rootServiceProblems, int32(i)) //nolint:gosec // as above
 		}
 	}
 	return idx
@@ -122,6 +133,24 @@ type objectFilter struct {
 // belong to no service group.
 func (f *objectFilter) aboutServices() bool { return f.ServiceGroup != "" || f.Check != "" }
 
+func (v *stateView) matchesHost(h *domain.HostStatus, f *objectFilter, impact domain.BusinessImpact, anyImpact, all bool) bool {
+	return (f.Realm == "" || inRealm(h.Realm, f.Realm)) &&
+		(f.Host == "" || h.Name == f.Host) &&
+		(anyImpact || h.EffectiveBusinessImpact == impact) &&
+		(f.HostGroup == "" || inGroup(h.HostGroups, f.HostGroup)) &&
+		(all || v.scope.AllowsHost(h.Name))
+}
+
+func (v *stateView) matchesService(i int, s *domain.ServiceStatus, f *objectFilter, impact domain.BusinessImpact, anyImpact, all bool) bool {
+	return (f.Realm == "" || inRealm(s.Realm, f.Realm)) &&
+		(f.Host == "" || s.HostName == f.Host) &&
+		(f.Check == "" || s.Description == f.Check) &&
+		(anyImpact || s.EffectiveBusinessImpact == impact) &&
+		(f.ServiceGroup == "" || inGroup(s.ServiceGroups, f.ServiceGroup)) &&
+		(f.HostGroup == "" || inGroup(v.hostGroupsOf(i), f.HostGroup)) &&
+		(all || v.scope.AllowsService(s.HostName, s.Description))
+}
+
 // eachHost calls fn with every host within reach that the filter lets through.
 func (v *stateView) eachHost(f *objectFilter, fn func(*domain.HostStatus)) {
 	if f.aboutServices() {
@@ -131,13 +160,9 @@ func (v *stateView) eachHost(f *objectFilter, fn func(*domain.HostStatus)) {
 	all := v.scope.Unrestricted()
 	for i := range v.hosts {
 		h := &v.hosts[i]
-		if (f.Realm != "" && !inRealm(h.Realm, f.Realm)) || (f.Host != "" && h.Name != f.Host) ||
-			(!anyImpact && h.EffectiveBusinessImpact != impact) ||
-			(f.HostGroup != "" && !inGroup(h.HostGroups, f.HostGroup)) ||
-			(!all && !v.scope.AllowsHost(h.Name)) {
-			continue
+		if v.matchesHost(h, f, impact, anyImpact, all) {
+			fn(h)
 		}
-		fn(h)
 	}
 }
 
@@ -148,15 +173,37 @@ func (v *stateView) eachService(f *objectFilter, fn func(int, *domain.ServiceSta
 	all := v.scope.Unrestricted()
 	for i := range v.services {
 		s := &v.services[i]
-		if (f.Realm != "" && !inRealm(s.Realm, f.Realm)) || (f.Host != "" && s.HostName != f.Host) ||
-			(f.Check != "" && s.Description != f.Check) ||
-			(!anyImpact && s.EffectiveBusinessImpact != impact) ||
-			(f.ServiceGroup != "" && !inGroup(s.ServiceGroups, f.ServiceGroup)) ||
-			(f.HostGroup != "" && !inGroup(v.hostGroupsOf(i), f.HostGroup)) ||
-			(!all && !v.scope.AllowsService(s.HostName, s.Description)) {
-			continue
+		if v.matchesService(i, s, f, impact, anyImpact, all) {
+			fn(i, s)
 		}
-		fn(i, s)
+	}
+}
+
+// eachRootHostProblem calls fn with every pre-indexed root host problem within reach matching f.
+func (v *stateView) eachRootHostProblem(f *objectFilter, fn func(*domain.HostStatus)) {
+	if f.aboutServices() {
+		return
+	}
+	impact, anyImpact := parseImpact(f.Impact)
+	all := v.scope.Unrestricted()
+	for _, at := range v.index.rootHostProblems {
+		h := &v.hosts[at]
+		if v.matchesHost(h, f, impact, anyImpact, all) {
+			fn(h)
+		}
+	}
+}
+
+// eachRootServiceProblem calls fn with every pre-indexed root service problem within reach matching f.
+func (v *stateView) eachRootServiceProblem(f *objectFilter, fn func(int, *domain.ServiceStatus)) {
+	impact, anyImpact := parseImpact(f.Impact)
+	all := v.scope.Unrestricted()
+	for _, at := range v.index.rootServiceProblems {
+		i := int(at)
+		s := &v.services[i]
+		if v.matchesService(i, s, f, impact, anyImpact, all) {
+			fn(i, s)
+		}
 	}
 }
 

@@ -62,6 +62,7 @@ type stateSnapshotCache struct {
 	sf         singleflight.Group
 	refreshing atomic.Bool
 	mu         sync.RWMutex
+	gen        uint64
 	cur        *liveStateSnapshot
 	// settledAt is when the effect of the last command is in the store for sure.
 	settledAt time.Time
@@ -73,6 +74,7 @@ type stateSnapshotCache struct {
 func (c *stateSnapshotCache) load(ctx context.Context, st store.StateStore, now time.Time) (*liveStateSnapshot, error) {
 	c.mu.RLock()
 	cur := c.cur
+	gen := c.gen
 	c.mu.RUnlock()
 	if cur != nil {
 		age := now.Sub(cur.fetchedAt)
@@ -81,12 +83,20 @@ func (c *stateSnapshotCache) load(ctx context.Context, st store.StateStore, now 
 		}
 		if age < 2*cur.ttl && !cur.settling {
 			if c.refreshing.CompareAndSwap(false, true) {
-				go func(ctx context.Context) {
+				bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightQueryTimeout)
+				go func() {
+					defer cancel()
 					defer c.refreshing.Store(false)
-					if _, err := c.reload(ctx, st, now); err != nil {
+					c.mu.RLock()
+					stale := c.gen != gen
+					c.mu.RUnlock()
+					if stale {
+						return
+					}
+					if _, err := c.reload(bgCtx, st, now); err != nil {
 						slog.Warn("refresh of the live state failed", "error", err)
 					}
-				}(context.WithoutCancel(ctx))
+				}()
 			}
 			return cur, nil
 		}
@@ -95,18 +105,25 @@ func (c *stateSnapshotCache) load(ctx context.Context, st store.StateStore, now 
 }
 
 // forget makes the next callers wait for a fresh state: an operator sees the effect of a command
-// as soon as it is in the store.
+// as soon as it is in the store. A monotonic generation counter and singleflight Forget ensure
+// an older in-flight reload cannot overwrite the cache or coalesce post-command callers.
 func (c *stateSnapshotCache) forget(now time.Time) {
 	c.mu.Lock()
+	c.gen++
 	c.cur = nil
 	c.settledAt = now.Add(commandSettles)
+	c.sf.Forget("snapshot")
 	c.mu.Unlock()
 }
 
 func (c *stateSnapshotCache) reload(ctx context.Context, st store.StateStore, now time.Time) (*liveStateSnapshot, error) {
 	return doSingleflight(ctx, &c.sf, "snapshot", func(sfCtx context.Context) (*liveStateSnapshot, error) {
+		c.mu.RLock()
+		startGen := c.gen
+		c.mu.RUnlock()
+
 		started := time.Now()
-		snap := &liveStateSnapshot{fetchedAt: now}
+		snap := &liveStateSnapshot{}
 		g, gCtx := errgroup.WithContext(sfCtx)
 		g.Go(func() (err error) {
 			snap.hosts, err = st.ListHosts(gCtx, store.HostFilter{StatesOnly: true})
@@ -120,13 +137,17 @@ func (c *stateSnapshotCache) reload(ctx context.Context, st store.StateStore, no
 			return nil, err
 		}
 		took := time.Since(started)
+		snap.fetchedAt = now.Add(took)
+
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		snap.ttl = snapshotTTL(c.ttl, took)
 		if snap.settling = now.Before(c.settledAt); snap.settling {
 			snap.ttl = min(snap.ttl, snapshotTTL(settlingTTL, took))
 		}
-		c.cur = snap
+		if c.gen == startGen {
+			c.cur = snap
+		}
 		return snap, nil
 	})
 }

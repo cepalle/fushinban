@@ -307,9 +307,10 @@ describe('computeInvalidationKeys', () => {
     });
 
     // initial_sync must match RESYNC_QUERY_KEYS exactly (no drift!)
-    expect(computeInvalidationKeys(mk('initial_sync'))).toEqual(
-      RESYNC_QUERY_KEYS.map((k) => [...k]),
-    );
+    const initSyncKeys = computeInvalidationKeys(mk('initial_sync'));
+    expect(initSyncKeys).toEqual(RESYNC_QUERY_KEYS.map((k) => [...k]));
+    expect(initSyncKeys).toContainEqual([...queryKeys.globalSearchHosts]);
+    expect(initSyncKeys).toContainEqual([...queryKeys.globalSearchServices]);
 
     expect(computeInvalidationKeys(mk('daemon_status'))).toEqual([
       [...queryKeys.overview],

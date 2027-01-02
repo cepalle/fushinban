@@ -125,9 +125,23 @@ function invalidateAggregates(qc: QueryClient): Promise<void>[] {
   return AGGREGATE_QUERY_KEYS.map((queryKey) => qc.invalidateQueries({ queryKey }));
 }
 
+let commandSettleTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Cancels any pending post-command aggregate settle timer (used on teardown and in tests). */
+export function cancelPendingCommandSettle(): void {
+  if (commandSettleTimer !== null) {
+    clearTimeout(commandSettleTimer);
+    commandSettleTimer = null;
+  }
+}
+
 /** Once at once, and once more when the command has taken effect, for what is computed from states. */
 export function invalidateAfterCommand(qc: QueryClient): Promise<unknown[]> {
-  setTimeout(() => void Promise.all(invalidateAggregates(qc)), COMMAND_SETTLES_MS);
+  cancelPendingCommandSettle();
+  commandSettleTimer = setTimeout(() => {
+    commandSettleTimer = null;
+    void Promise.all(invalidateAggregates(qc));
+  }, COMMAND_SETTLES_MS);
   return Promise.all([
     qc.invalidateQueries({ queryKey: queryKeys.overview }),
     qc.invalidateQueries({ queryKey: queryKeys.hosts }),

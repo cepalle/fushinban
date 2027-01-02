@@ -46,6 +46,7 @@ export interface ExploreParams {
   readonly state?: string;
   readonly q?: string;
   readonly sort?: ExploreSort;
+  readonly summaryOnly?: boolean;
   readonly limit?: number;
   readonly offset?: number;
 }
@@ -96,6 +97,7 @@ export const exploreApi = {
       state: params.state || undefined,
       q: params.q || undefined,
       sort: params.sort === 'severity' ? undefined : params.sort,
+      summary_only: params.summaryOnly ? 'true' : undefined,
       limit: params.limit,
       offset: params.offset || undefined,
     });

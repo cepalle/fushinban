@@ -183,6 +183,8 @@ class LiveStreamStore {
 
   private source: EventSource | null = null;
   private dropUpdates = false;
+  private aggregatesDirtyAt = 0;
+  private readonly refreshedAggregates = new Set<string>();
   private dispatchQueue: SseMsg[] = [];
   private dispatching = false;
   private timers: Record<SseTimerKind, ReturnType<typeof setTimeout> | null> = {
@@ -286,9 +288,15 @@ class LiveStreamStore {
         case 'invalidate_queries':
           this.invalidateQueries(effect.queryKeys);
           break;
-        case 'invalidate_old_aggregates':
-          this.invalidateOldAggregates(AGGREGATE_QUERY_KEYS, Date.now());
+        case 'invalidate_old_aggregates': {
+          const waitMs = this.invalidateOldAggregates(AGGREGATE_QUERY_KEYS, Date.now());
+          if (waitMs > 0) {
+            this.dispatch({ type: 'aggregates_deferred', delayMs: waitMs });
+          } else {
+            this.aggregatesDirtyAt = 0;
+          }
           break;
+        }
         case 'handle_unauthorized':
           clearSession();
           window.dispatchEvent(new Event('fushinban:unauthorized'));
@@ -326,6 +334,7 @@ class LiveStreamStore {
   }
 
   private clearAllTimers(): void {
+    this.aggregatesDirtyAt = 0;
     this.cancelTimer('batch');
     this.cancelTimer('debounce');
     this.cancelTimer('max_wait');
@@ -478,35 +487,69 @@ class LiveStreamStore {
     const qc = this.queryClient;
     if (qc === null) return;
     const now = Date.now();
+    const aggregateKeys: (readonly string[])[] = [];
     for (const queryKey of queryKeys) {
-      if (!isAggregateKey(queryKey)) {
+      if (isAggregateKey(queryKey)) {
+        aggregateKeys.push(queryKey);
+      } else {
         void qc.invalidateQueries({ queryKey, refetchType: 'active' });
       }
     }
-    const waitMs = this.invalidateOldAggregates(queryKeys.filter(isAggregateKey), now);
-    if (waitMs > 0) this.dispatch({ type: 'aggregates_deferred', delayMs: waitMs });
+    if (aggregateKeys.length === 0) return;
+    this.aggregatesDirtyAt = Math.max(this.aggregatesDirtyAt, now);
+    this.refreshedAggregates.clear();
+    const waitMs = this.invalidateOldAggregates(aggregateKeys, now);
+    if (waitMs > 0) {
+      this.dispatch({ type: 'aggregates_deferred', delayMs: waitMs });
+    } else {
+      this.aggregatesDirtyAt = 0;
+      this.refreshedAggregates.clear();
+    }
   }
 
-  /** Returns in how long the last of the others is old enough, 0 if there is none. */
+  /**
+   * Invalidates eligible aggregate queries that have reached AGGREGATE_MIN_AGE_MS and
+   * returns the earliest positive remaining wait (ms) among younger active queries,
+   * or 0 when no active aggregate query still awaits a deferred refresh.
+   */
   private invalidateOldAggregates(
     queryKeys: readonly (readonly string[])[],
     now: number,
   ): number {
     const qc = this.queryClient;
     if (qc === null) return 0;
+    const dirtyAt = this.aggregatesDirtyAt;
     const waitMs = (query: Query) => query.state.dataUpdatedAt + AGGREGATE_MIN_AGE_MS - now;
-    let longest = 0;
+    // A fetch completing shortly after dirtyAt without being triggered by us may still hold an
+    // older server snapshot; once we invalidate a query for the current dirty epoch we record its
+    // hash so its fresh refetch is never invalidated a second time.
+    const needsRefresh = (query: Query) =>
+      !this.refreshedAggregates.has(query.queryHash) &&
+      (dirtyAt === 0 || query.state.dataUpdatedAt <= dirtyAt + AGGREGATE_MIN_AGE_MS);
+    let earliest = Number.POSITIVE_INFINITY;
     for (const queryKey of queryKeys) {
-      for (const query of qc.getQueryCache().findAll({ queryKey })) {
-        longest = Math.max(longest, waitMs(query));
+      for (const query of qc.getQueryCache().findAll({ queryKey, type: 'active' })) {
+        if (query.state.isInvalidated || query.state.dataUpdatedAt <= 0 || !needsRefresh(query)) {
+          continue;
+        }
+        const remaining = waitMs(query);
+        if (remaining > 0 && remaining < earliest) {
+          earliest = remaining;
+        }
       }
       void qc.invalidateQueries({
         queryKey,
         refetchType: 'active',
-        predicate: (query) => waitMs(query) <= 0,
+        predicate: (query) => {
+          if (waitMs(query) <= 0 && needsRefresh(query)) {
+            this.refreshedAggregates.add(query.queryHash);
+            return true;
+          }
+          return false;
+        },
       });
     }
-    return longest;
+    return Number.isFinite(earliest) ? earliest : 0;
   }
 
   /** @internal Schedules a coalesced reconnect via the SSE state machine. */

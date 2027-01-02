@@ -55,10 +55,14 @@ func TestCommandOptions(t *testing.T) {
 func TestHandlePassive_ServiceScopeAndCGIStateInvalidation(t *testing.T) {
 	srv, _, br, tokens := setupContactScopeTestServer(t)
 
-	// Pre-populate cgiState cache so we can verify SubmitPassive invalidates it.
+	// Pre-populate cgiState and stateCache so we can verify SubmitPassive invalidates both.
 	srv.cgiState.mu.Lock()
 	srv.cgiState.state = &domain.RetentionSnapshot{}
 	srv.cgiState.mu.Unlock()
+	srv.stateCache.mu.Lock()
+	srv.stateCache.cur = &liveStateSnapshot{}
+	beforeGen := srv.stateCache.gen
+	srv.stateCache.mu.Unlock()
 
 	// Alice is NOT a contact on host-b, but IS a contact on host-b/SHARED.
 	// Submitting a passive service check to host-b/SHARED must be allowed (ObjectService),
@@ -80,6 +84,14 @@ func TestHandlePassive_ServiceScopeAndCGIStateInvalidation(t *testing.T) {
 	srv.cgiState.mu.Unlock()
 	if cachedAfter != nil {
 		t.Fatal("expected handlePassive to invalidate cgiState cache")
+	}
+	// Passive check traffic is continuous at 250k scale and must not drop the fleet-wide stateCache.
+	srv.stateCache.mu.RLock()
+	stateCur := srv.stateCache.cur
+	afterGen := srv.stateCache.gen
+	srv.stateCache.mu.RUnlock()
+	if stateCur == nil || afterGen != beforeGen {
+		t.Fatalf("expected handlePassive to keep fleet stateCache warm (cur=%v, gen=%d->%d)", stateCur, beforeGen, afterGen)
 	}
 
 	recDenied := doAuthedJSON(t, srv, http.MethodPost, "/api/v1/passive", tokens["alice_op"], map[string]any{

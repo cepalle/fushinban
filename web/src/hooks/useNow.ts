@@ -21,6 +21,7 @@ function onVisibilityChange(): void {
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   if (listeners.size === 1) {
+    nowMs = Date.now();
     timer = window.setInterval(tick, REFRESH_MS);
     document.addEventListener('visibilitychange', onVisibilityChange);
   }
@@ -28,14 +29,13 @@ function subscribe(listener: () => void): () => void {
     listeners.delete(listener);
     if (listeners.size === 0) {
       window.clearInterval(timer);
+      timer = undefined;
       document.removeEventListener('visibilitychange', onVisibilityChange);
     }
   };
 }
 
 function getSnapshot(): number {
-  // Nobody kept the clock running: it may have stopped long ago.
-  if (listeners.size === 0 && Math.abs(Date.now() - nowMs) >= REFRESH_MS) nowMs = Date.now();
   return nowMs;
 }
 

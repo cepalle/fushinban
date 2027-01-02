@@ -16,7 +16,6 @@ import (
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/graph"
 	"github.com/cepalle/fushinban/internal/nagfmt"
-	"github.com/cepalle/fushinban/internal/store"
 )
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
@@ -109,14 +108,12 @@ func (s *Server) computeImpactGraph(ctx context.Context, reqID, rootParam string
 }
 
 func (s *Server) listObjectsInScope(ctx context.Context, scope *catalog.Scope) ([]domain.HostStatus, []domain.ServiceStatus, error) {
-	hosts, err := s.stateStore.ListHosts(ctx, store.HostFilter{AllowedHosts: scope.Hosts(), OmitLongOutput: true})
+	snap, err := s.stateCache.load(ctx, s.stateStore, s.nowTime().UTC())
 	if err != nil {
 		return nil, nil, err
 	}
-	services, err := s.stateStore.ListServices(ctx, store.ServiceFilter{
-		AllowedHosts: scope.Hosts(), AllowedServices: scope.Services(), OmitLongOutput: true,
-	})
-	return hosts, services, err
+	res := selectScopedObjects(snap.view(scope))
+	return res.hosts, res.services, nil
 }
 
 func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
