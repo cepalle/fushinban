@@ -182,7 +182,7 @@ export const ObjectInspector: React.FC<{
                 <CauseChain chain={data.chain} />
               </DiagnosisSection>
             )}
-            <MetricSection host={host} service={service} metric={metric} measures={data.measures} />
+            <MetricSection host={host} service={service} metric={metric} measures={data.measures} user={user} />
             {!service && <HostServices host={host} />}
             <RelatedObjects title={t('What suffers from it')} total={data.impacts.total} items={data.impacts.items} />
             <RelatedObjects

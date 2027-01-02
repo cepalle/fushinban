@@ -9,11 +9,15 @@ import { enterpriseApi, type ConsoleEvent } from '../api/enterprise';
 import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuthUser } from '../api/types';
+import { InspectLink } from '../components/inspector/InspectLink';
+import { inspectObject } from '../components/inspector/inspectTarget';
+import { ScopePicker } from '../components/portal/ScopePicker';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { SavedFiltersMenu } from '../components/SavedFiltersMenu';
 import { ObjectFlagPills, StateBadge } from '../components/StateBadge';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { Timestamp } from '../components/Timestamp';
+import { cleanSelection, selectionParams } from '../explore/selection';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
@@ -27,14 +31,25 @@ const getEventKey = (ev: ConsoleEvent) => ev.id;
 const EVENT_CONSOLE_FILTER_SCHEMA = {
   kind: { kind: 'string' },
   state: { kind: 'string' },
-  q: { kind: 'string', aliases: ['realm'] },
+  q: { kind: 'string' },
+  realm: { kind: 'string' },
+  hostgroup: { kind: 'string' },
+  servicegroup: { kind: 'string' },
+  business_impact: { kind: 'string' },
+  check: { kind: 'string' },
+  host: { kind: 'string' },
   unhandled: { kind: 'boolean' },
 } as const satisfies UrlFilterSchema;
 
 export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const canOperate = user.role === 'admin' || user.role === 'operator';
-  const { filters, setFilter } = useUrlSyncedFilters(EVENT_CONSOLE_FILTER_SCHEMA);
+  const { filters, setFilter, setFilters } = useUrlSyncedFilters(EVENT_CONSOLE_FILTER_SCHEMA);
+  const { realm, hostgroup, servicegroup, business_impact, check, host } = filters;
+  const selection = useMemo(
+    () => cleanSelection({ realm, hostgroup, servicegroup, business_impact, check, host }),
+    [realm, hostgroup, servicegroup, business_impact, check, host],
+  );
   const debouncedQ = useDebouncedValue(filters.q, 250);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [ackComment, setAckComment] = useState('Acknowledged from Event Console');
@@ -45,6 +60,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
     filters.state,
     debouncedQ,
     filters.unhandled,
+    selection,
   ]);
   useEffect(() => {
     setSelected({});
@@ -58,6 +74,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
       filters.state,
       debouncedQ,
       filters.unhandled,
+      selection,
     ],
     initialPageParam: '',
     queryFn: ({ pageParam }) =>
@@ -66,6 +83,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
         state: filters.state || undefined,
         q: debouncedQ.trim() || undefined,
         unhandled: filters.unhandled || undefined,
+        selection,
         limit: 100,
         cursor: pageParam || undefined,
       }),
@@ -171,7 +189,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
 
       <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-3">
-        <div className="relative flex-1 min-w-[200px]">
+        <div className="relative flex-1 min-w-[180px]">
           <Search
             className="pointer-events-none absolute left-2.5 top-2 h-4 w-4 text-slate-400"
             aria-hidden="true"
@@ -209,6 +227,20 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <option value="OK">OK</option>
           <option value="UP">UP</option>
         </select>
+        <ScopePicker
+          scope={selection}
+          onChange={(next) => {
+            const params = selectionParams(next);
+            setFilters({
+              realm: params.realm ?? '',
+              hostgroup: params.hostgroup ?? '',
+              servicegroup: params.servicegroup ?? '',
+              business_impact: params.business_impact ?? '',
+              check: params.check ?? '',
+              host: params.host ?? '',
+            });
+          }}
+        />
         <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
           <input
             type="checkbox"
@@ -316,10 +348,13 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 className: 'font-mono',
                 cell: (ev) => (
                   <div className="inline-flex flex-wrap items-center gap-1.5">
-                    <span className="font-semibold">{ev.host_name}</span>
-                    {ev.service_desc ? (
-                      <span className="text-slate-600 dark:text-slate-400">/ {ev.service_desc}</span>
-                    ) : null}
+                    <InspectLink
+                      target={inspectObject(ev.host_name, ev.service_desc)}
+                      className="inline-flex flex-wrap items-center gap-1.5 text-sky-700 hover:underline dark:text-sky-400"
+                    >
+                      <span className="font-semibold">{ev.host_name}</span>
+                      {ev.service_desc ? <span>/ {ev.service_desc}</span> : null}
+                    </InspectLink>
                     <ObjectFlagPills
                       acknowledged={ev.acknowledged}
                       inDowntime={ev.in_downtime}

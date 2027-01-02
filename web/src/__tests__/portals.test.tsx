@@ -6,11 +6,13 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Link, MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { api, ApiError } from '../api/client';
 import { enterpriseApi } from '../api/enterprise';
+import { exploreApi } from '../api/explore';
 import { ProblemsWidget } from '../components/portal/widgets/ProblemsWidget';
 import { HostsPage } from '../pages/HostsPage';
 import { PortalsPage } from '../pages/PortalsPage';
 import { WeatherPage } from '../pages/WeatherPage';
 import { EventConsolePage } from '../pages/EventConsolePage';
+import { exploreResponse } from './exploreFixtures';
 
 function renderAt(ui: React.ReactElement, initialEntry = '/') {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -60,20 +62,7 @@ describe('Lot 3 — Multi-Widget Portals, Weather & Event Console URL sync', () 
         updated_at: '2027-01-01T00:00:00Z',
       },
     ]);
-    vi.spyOn(api, 'overview').mockResolvedValue({
-      hosts_by_state: { UP: 10, DOWN: 0, UNREACHABLE: 0 },
-      services_by_state: { OK: 38, WARNING: 2, CRITICAL: 0, UNKNOWN: 0 },
-      total_hosts: 10,
-      total_services: 40,
-      unhandled_problems: 0,
-      root_problems: 0,
-      impacted_nodes: 0,
-      bp_rule_services: 0,
-      daemons_total: 6,
-      daemons_healthy: 6,
-      storage_backend: 'PostgreSQL 16',
-      top_impacts: [],
-    });
+    vi.spyOn(exploreApi, 'explore').mockResolvedValue(exploreResponse('realm', []));
     vi.spyOn(enterpriseApi, 'perfdataBatch').mockResolvedValue({
       from: '2027-01-01T00:00:00Z',
       to: '2027-01-01T01:00:00Z',
@@ -94,12 +83,13 @@ describe('Lot 3 — Multi-Widget Portals, Weather & Event Console URL sync', () 
     renderAt(<PortalsPage user={adminUser} />, '/portals?view=view-team-1');
     await waitFor(() => {
       expect(screen.getAllByText('Payments Team Wall').length).toBeGreaterThanOrEqual(1);
-      expect(screen.getByTestId('multi-perfdata-svg')).toBeInTheDocument();
+      expect(screen.getByTestId('series-chart')).toBeInTheDocument();
+      expect(screen.getByText('Hosts down / 6,135')).toBeInTheDocument();
       expect(screen.getByText('Check payment gateway')).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Edit Widgets' }));
-    expect(screen.getByRole('button', { name: 'Save Layout' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
   });
 
   it('syncs WeatherPage group_by from URL and renders pending + handled badges', async () => {
@@ -167,7 +157,7 @@ describe('Lot 3 — Multi-Widget Portals, Weather & Event Console URL sync', () 
     expect(spy).toHaveBeenCalledWith(expect.objectContaining({ state: 'DOWN', unhandled: true }));
   });
 
-  it('preserves array-typed MultiPerfdataWidget targets in editor and surfaces onSaveLayout errors cleanly', async () => {
+  it('keeps the measures of earlier versions in the editor, and the changes when saving fails', async () => {
     vi.spyOn(enterpriseApi, 'listViews').mockResolvedValue([
       {
         id: 'view-arr-1',
@@ -209,17 +199,19 @@ describe('Lot 3 — Multi-Widget Portals, Weather & Event Console URL sync', () 
       expect(screen.getAllByText('Array Targets Wall').length).toBeGreaterThanOrEqual(1);
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Edit Widgets' }));
-    const textarea = screen.getByPlaceholderText(/web-01\/HTTP\/time/i);
-    expect(textarea).toHaveValue('web-01/HTTP/time\nweb-02/HTTP/time');
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Settings of "Multi Array Chart"' }));
+    expect(screen.getByText('web-01/HTTP/time')).toBeInTheDocument();
+    expect(screen.getByText('web-02/HTTP/time')).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Title' }), { target: { value: 'Latency' } });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Save Layout' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => {
       const alerts = screen.getAllByRole('alert');
       expect(alerts.some((el) => /permission denied/i.test(el.textContent))).toBe(true);
     });
-    // Still in edit mode after failure so user edits are not lost
-    expect(screen.getByRole('button', { name: 'Save Layout' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+    expect(screen.getByRole('region', { name: 'Latency' })).toBeInTheDocument();
   });
 
   it('debounces EventConsolePage search query and virtualizes large event tables', async () => {
@@ -408,13 +400,13 @@ describe('Lot 3 — Multi-Widget Portals, Weather & Event Console URL sync', () 
     expect(screen.getByTestId('current-url')).toHaveTextContent('/hosts?state=DOWN');
   });
 
-  it('prevents false-green "All clear" in ProblemsWidget when api.problemsPage rejects and offers Retry', async () => {
+  it('prevents false-green "All clear" in ProblemsWidget when the API fails and offers Retry', async () => {
     const spy = vi
-      .spyOn(api, 'problemsPage')
+      .spyOn(exploreApi, 'problems')
       .mockRejectedValueOnce(new ApiError(503, 'Broker unavailable'))
       .mockResolvedValueOnce({ items: [], total: 0, limit: 8 });
 
-    renderAt(<ProblemsWidget config={{ limit: 8 }} />);
+    renderAt(<ProblemsWidget config={{ limit: 8 }} selection={{}} range="6h" />);
 
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(/Broker unavailable/i);

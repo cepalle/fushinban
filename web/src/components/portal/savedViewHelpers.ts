@@ -11,10 +11,6 @@ import { INSPECT_PARAM } from '../inspector/inspectTarget';
 import { assertNever } from '../../utils/assertNever';
 import { msg, t } from '../../i18n/i18n';
 
-export function isSavedViewKind(value: string): value is SavedViewKind {
-  return value === 'portal' || value === 'weather' || value === 'events' || value === 'list';
-}
-
 /** Who sees a view. Those saved before one could choose only say whether they are shared. */
 export function shareScopeOf(view: SavedView): ShareScope {
   return view.share_scope ?? (view.shared ? 'all' : 'private');
@@ -123,7 +119,7 @@ const LIST_LABELS = {
 export function viewKindLabel(view: SavedView): string {
   switch (view.kind) {
     case 'portal':
-      return t('Portal');
+      return t('Dashboard');
     case 'weather':
       return t('Service Weather');
     case 'events':

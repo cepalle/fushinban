@@ -17,7 +17,9 @@ import {
   PROBLEM_GROUPINGS,
   PROBLEM_STATES,
   problemSearchOf,
+  problemSelection,
 } from '../components/problems/problemFilters';
+import { AddToDashboard } from '../components/portal/AddToDashboard';
 import { SavedFiltersMenu } from '../components/SavedFiltersMenu';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
@@ -80,6 +82,17 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <SavedFiltersMenu page="problems" user={user} />
+          <AddToDashboard
+            user={user}
+            widget={{
+              type: 'problems',
+              title: '',
+              width: 6,
+              height: 0,
+              scope: problemSelection(filters),
+              config: { group_by: filters.group, unhandled: filters.unhandled, limit: 10 },
+            }}
+          />
           <button type="button" disabled={exportCsv.isPending} onClick={() => exportCsv.mutate()} className={BUTTON}>
             <Download className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Export CSV')}
           </button>

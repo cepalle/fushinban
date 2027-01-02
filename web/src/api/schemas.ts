@@ -1217,7 +1217,6 @@ export const AuthUserListSchema = z.array(AuthUserSchema);
 export const DiscoveryRunListSchema = z.array(DiscoveryRunSchema);
 export const HostStatusListSchema = z.array(HostStatusSchema);
 export const ServiceStatusListSchema = z.array(ServiceStatusSchema);
-export const ProblemSummaryListSchema = z.array(ProblemSummarySchema);
 export const DowntimeListSchema = z.array(DowntimeSchema);
 export const CommentListSchema = z.array(CommentSchema);
 export const AcknowledgementListSchema = z.array(AcknowledgementSchema);

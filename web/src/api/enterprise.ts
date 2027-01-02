@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { selectionParams, type Selection } from '../explore/selection';
 import { buildQuery, requestValidated, requestVoid } from './client';
 import type { components } from './openapi.generated';
 import {
@@ -59,23 +60,6 @@ export type SLAComplianceResponse = Omit<Schemas['ComplianceResult'], 'items' | 
 export type SavedViewKind = Schemas['SavedView']['kind'];
 export type ShareScope = NonNullable<Schemas['SavedView']['share_scope']>;
 export type ShareAccess = NonNullable<Schemas['SavedView']['share_access']>;
-
-export type PortalWidgetType =
-  | 'counters'
-  | 'weather'
-  | 'problems'
-  | 'events'
-  | 'multi_perfdata'
-  | 'sla_summary'
-  | 'markdown_note';
-
-export interface PortalWidgetConfig {
-  id: string;
-  type: PortalWidgetType;
-  title: string;
-  span?: 1 | 2;
-  config: Record<string, unknown>;
-}
 
 export type SavedView = Schemas['SavedView'];
 
@@ -268,8 +252,10 @@ export const enterpriseApi = {
     unhandled?: boolean;
     limit?: number;
     cursor?: string;
+    selection?: Selection;
   }): Promise<EventConsoleResponse> => {
     const qs = buildQuery({
+      ...selectionParams(params.selection ?? {}),
       kind: params.kind,
       state: params.state,
       q: params.q,

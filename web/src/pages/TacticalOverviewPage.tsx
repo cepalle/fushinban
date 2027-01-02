@@ -11,8 +11,13 @@ import { BusinessImpactBar, StateBadge } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { WallModeButton } from '../components/WallModeButton';
 import { Timestamp } from '../components/Timestamp';
-import { objectPath } from '../utils/objectLink';
+import { objectLabel } from '../utils/objectLink';
+import { formatCount } from '../utils/numberFormat';
 import { DataTable } from '../components/DataTable';
+import { InspectLink } from '../components/inspector/InspectLink';
+import { inspectObject } from '../components/inspector/inspectTarget';
+import { ProblemsWidget } from '../components/portal/widgets/ProblemsWidget';
+import { StatusWidget } from '../components/portal/widgets/StatusWidget';
 import { t } from '../i18n/i18n';
 
 function readStringField(data: unknown, key: string): string | undefined {
@@ -72,6 +77,11 @@ const LiveBrokStreamPanel: React.FC = () => {
   );
 };
 
+/** The page shows the whole installation: its elements are those of a dashboard without any scope. */
+const EVERYTHING = {};
+const SYMPTOMS = { group_by: 'symptom', limit: 8 };
+const PLACES = { detail: 'table', level: 'auto', limit: 12 };
+
 export const TacticalOverviewPage: React.FC = () => {
   const refetchInterval = useFallbackRefetchInterval(15_000);
   const { data: ov, isLoading, isError, error, refetch } = useQuery({
@@ -116,19 +126,20 @@ export const TacticalOverviewPage: React.FC = () => {
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
               <SummaryCard
                 title={t('Hosts')}
-                primary={`${hostUp} / ${ov.total_hosts}`}
+                primary={formatCount(hostUp)}
+                total={formatCount(ov.total_hosts)}
                 subtitle="UP"
                 icon={<CheckCircle2 className="h-5 w-5 text-emerald-400" aria-hidden="true" />}
                 pills={[
                   {
-                    label: `${hostDown} DOWN`,
+                    label: `${formatCount(hostDown)} DOWN`,
                     to: '/hosts?state=DOWN',
                     cls: hostDown
                       ? 'text-rose-800 dark:text-rose-400 bg-rose-500/10'
                       : 'text-slate-600 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
                   },
                   {
-                    label: `${hostUnreach} UNREACH`,
+                    label: `${formatCount(hostUnreach)} UNREACH`,
                     to: '/hosts?state=UNREACHABLE',
                     cls: hostUnreach
                       ? 'text-violet-700 dark:text-violet-400 bg-violet-500/10'
@@ -137,7 +148,7 @@ export const TacticalOverviewPage: React.FC = () => {
                   ...(hostPending > 0
                     ? [
                         {
-                          label: `${hostPending} PENDING`,
+                          label: `${formatCount(hostPending)} PENDING`,
                           to: '/hosts?state=PENDING',
                           cls: 'text-slate-600 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
                         },
@@ -147,19 +158,20 @@ export const TacticalOverviewPage: React.FC = () => {
               />
               <SummaryCard
                 title={t('Services')}
-                primary={`${svcOk} / ${ov.total_services}`}
+                primary={formatCount(svcOk)}
+                total={formatCount(ov.total_services)}
                 subtitle={`OK · ${ov.bp_rule_services} BP`}
                 icon={<ShieldAlert className="h-5 w-5 text-sky-400" aria-hidden="true" />}
                 pills={[
                   {
-                    label: `${svcWarn} WARN`,
+                    label: `${formatCount(svcWarn)} WARN`,
                     to: '/services?state=WARNING',
                     cls: svcWarn
                       ? 'text-amber-800 dark:text-amber-400 bg-amber-500/10'
                       : 'text-slate-600 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
                   },
                   {
-                    label: `${svcCrit} CRIT`,
+                    label: `${formatCount(svcCrit)} CRIT`,
                     to: '/services?state=CRITICAL',
                     cls: svcCrit
                       ? 'text-rose-800 dark:text-rose-400 bg-rose-500/10'
@@ -168,7 +180,7 @@ export const TacticalOverviewPage: React.FC = () => {
                   ...(svcUnknown > 0
                     ? [
                         {
-                          label: `${svcUnknown} UNKNOWN`,
+                          label: `${formatCount(svcUnknown)} UNKNOWN`,
                           to: '/services?state=UNKNOWN',
                           cls: 'text-violet-700 dark:text-violet-400 bg-violet-500/10',
                         },
@@ -177,7 +189,7 @@ export const TacticalOverviewPage: React.FC = () => {
                   ...(svcPending > 0
                     ? [
                         {
-                          label: `${svcPending} PENDING`,
+                          label: `${formatCount(svcPending)} PENDING`,
                           to: '/services?state=PENDING',
                           cls: 'text-slate-600 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
                         },
@@ -187,12 +199,12 @@ export const TacticalOverviewPage: React.FC = () => {
               />
               <SummaryCard
                 title={t('Root-Cause Isolation')}
-                primary={`${ov.root_problems}`}
-                subtitle={t('{count} unhandled', { count: ov.unhandled_problems })}
+                primary={formatCount(ov.root_problems)}
+                subtitle={t('{count} unhandled', { count: formatCount(ov.unhandled_problems) })}
                 icon={<AlertTriangle className="h-5 w-5 text-rose-400" aria-hidden="true" />}
                 pills={[
                   {
-                    label: t('{count} impacts suppressed', { count: ov.impacted_nodes }),
+                    label: t('{count} impacts suppressed', { count: formatCount(ov.impacted_nodes) }),
                     to: '/problems',
                     cls: 'text-violet-700 dark:text-violet-400 bg-violet-500/10',
                   },
@@ -200,7 +212,8 @@ export const TacticalOverviewPage: React.FC = () => {
               />
               <SummaryCard
                 title={t('Cluster Daemons')}
-                primary={`${ov.daemons_healthy} / ${ov.daemons_total}`}
+                primary={formatCount(ov.daemons_healthy)}
+                total={formatCount(ov.daemons_total)}
                 subtitle={t('healthy')}
                 icon={<Cpu className="h-5 w-5 text-indigo-400" aria-hidden="true" />}
                 pills={['Arbiter', 'Sched', 'Poll', 'React', 'Broker', 'Recv'].map((role) => ({
@@ -210,12 +223,33 @@ export const TacticalOverviewPage: React.FC = () => {
               />
             </div>
 
+            <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-3">
+              <section className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900/70 xl:col-span-2">
+                <div className="mb-3 flex items-center justify-between gap-3">
+                  <h2 className="text-base font-semibold">{t('What is wrong, by symptom')}</h2>
+                  <Link to="/problems" className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline">
+                    {t('Open triage view →')}
+                  </Link>
+                </div>
+                <ProblemsWidget config={SYMPTOMS} selection={EVERYTHING} range="6h" />
+              </section>
+              <section className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900/70">
+                <div className="mb-3 flex items-center justify-between gap-3">
+                  <h2 className="text-base font-semibold">{t('Where it is')}</h2>
+                  <Link to="/explore" className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline">
+                    {t('Open the explorer →')}
+                  </Link>
+                </div>
+                <StatusWidget config={PLACES} selection={EVERYTHING} range="6h" />
+              </section>
+            </div>
+
             <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
               <div className="xl:col-span-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
                 <div className="mb-4 flex items-center justify-between">
                   <h2 className="text-base font-semibold">{t('Top Root Problems by Business Impact')}</h2>
-                  <Link to="/problems" className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline">
-                    {t('Open triage view →')}
+                  <Link to="/problems?group=none" className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline">
+                    {t('One by one →')}
                   </Link>
                 </div>
 
@@ -236,10 +270,9 @@ export const TacticalOverviewPage: React.FC = () => {
                           card: 'title',
                           className: 'font-mono text-xs',
                           cell: (p) => (
-                            <Link to={objectPath(p.host_name, p.service_desc)} className="font-semibold text-sky-700 dark:text-sky-400 hover:underline">
-                              {p.host_name}
-                              {p.service_desc ? ` / ${p.service_desc}` : ''}
-                            </Link>
+                            <InspectLink target={inspectObject(p.host_name, p.service_desc)} className="font-semibold text-sky-700 dark:text-sky-400 hover:underline">
+                              {objectLabel(p.host_name, p.service_desc)}
+                            </InspectLink>
                           ),
                         },
                         {
@@ -284,10 +317,11 @@ export const TacticalOverviewPage: React.FC = () => {
 const SummaryCard: React.FC<{
   title: string;
   primary: string;
+  total?: string;
   subtitle: string;
   icon: React.ReactNode;
   pills: ReadonlyArray<{ label: string; cls: string; to?: string }>;
-}> = ({ title, primary, subtitle, icon, pills }) => (
+}> = ({ title, primary, total, subtitle, icon, pills }) => (
   <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
     <div className="flex items-center justify-between">
       <span className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
@@ -295,8 +329,11 @@ const SummaryCard: React.FC<{
       </span>
       {icon}
     </div>
-    <div className="mt-3 flex items-baseline gap-2">
-      <span className="text-3xl font-bold font-mono tabular-nums tracking-tight">{primary}</span>
+    <div className="mt-3 flex flex-wrap items-baseline gap-x-2">
+      <span className="whitespace-nowrap text-3xl font-bold tabular-nums tracking-tight">
+        {primary}
+        {total !== undefined && <span className="text-lg font-semibold text-slate-600 dark:text-slate-400"> / {total}</span>}
+      </span>
       <span className="text-xs text-slate-600 dark:text-slate-400">{subtitle}</span>
     </div>
     <div className="mt-3 flex flex-wrap gap-1.5">

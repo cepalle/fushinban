@@ -5,11 +5,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { ApiError } from '../api/client';
+import { enterpriseApi } from '../api/enterprise';
+import { ApiError, api } from '../api/client';
 import { exploreApi } from '../api/explore';
 import type { AuthUser } from '../api/types';
 import { DiagnosisCard } from '../components/diagnosis/DiagnosisCard';
 import { InspectorPanel } from '../components/inspector/InspectorPanel';
+import { EventConsolePage } from '../pages/EventConsolePage';
 import { ExplorerPage } from '../pages/ExplorerPage';
 import { ProblemsPage } from '../pages/ProblemsPage';
 import {
@@ -187,5 +189,35 @@ describe('The details of an object', () => {
     renderAt(<DiagnosisCard host="db-1" />, '/hosts/db-1');
     await waitFor(() => expect(screen.queryByRole('region', { name: 'Diagnosis' })).not.toBeInTheDocument());
     expect(diagnosis).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Event console', () => {
+  it('keeps to the place a dashboard sends it, and opens the details of an event', async () => {
+    const events = vi.spyOn(enterpriseApi, 'events').mockResolvedValue({
+      total: 1,
+      open_problems_count: 0,
+      events: [
+        {
+          id: 'e1',
+          kind: 'state_change',
+          object_type: 'service',
+          host_name: 'db-1',
+          service_desc: 'CPU',
+          state: 'CRITICAL',
+          message: 'load 40',
+          occurred_at: '2027-01-01T10:00:00Z',
+        },
+      ],
+    });
+    vi.spyOn(exploreApi, 'diagnosis').mockResolvedValue(diagnosisOf('db-1', 'CPU'));
+    vi.spyOn(api, 'perfdata').mockResolvedValue({ metrics: [], points: [] });
+    renderAt(<EventConsolePage user={operator} />, '/events?realm=Paris&hostgroup=role-db&kind=state_change');
+    fireEvent.click(await screen.findByRole('link', { name: 'db-1 / CPU' }));
+    expect(events).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'state_change', q: undefined, selection: { realm: 'Paris', hostgroup: 'role-db' } }),
+    );
+    expect(await screen.findByTestId('inspector')).toBeInTheDocument();
+    expect(where()).toContain('realm=Paris');
   });
 });

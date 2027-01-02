@@ -4,10 +4,13 @@ import { describe, expect, it } from 'vitest';
 import type { SavedView } from '../../api/enterprise';
 import {
   createInitialPortalBuilderModel,
+  isDirty,
   updatePortalBuilder,
+  type PortalBuilderModel,
+  type PortalBuilderMsg,
 } from './portalBuilderMachine';
 
-function makePortalView(overrides: Partial<SavedView> = {}): SavedView {
+function view(overrides: Partial<SavedView> = {}): SavedView {
   return {
     id: 'portal-1',
     name: 'Payments Wall',
@@ -16,9 +19,11 @@ function makePortalView(overrides: Partial<SavedView> = {}): SavedView {
     shared: true,
     filters: {},
     layout: {
+      version: 2,
       widgets: [
-        { id: 'w-1', type: 'counters', title: 'KPIs', span: 2, config: {} },
-        { id: 'w-5', type: 'weather', title: 'Weather', span: 1, config: { group_by: 'realm' } },
+        { id: 'w-1', type: 'status', width: 12, config: { detail: 'number' } },
+        { id: 'w-5', type: 'problems', width: 6, config: {} },
+        { id: 'w-2', type: 'events', width: 6, config: {} },
       ],
     },
     created_at: '2027-01-01T00:00:00Z',
@@ -27,111 +32,122 @@ function makePortalView(overrides: Partial<SavedView> = {}): SavedView {
   };
 }
 
-describe('portalBuilderMachine', () => {
-  it('generates deterministic monotonic widget IDs without Date.now() collisions', () => {
-    let m = createInitialPortalBuilderModel(makePortalView());
-    // Existing highest numeric ID is w-5 -> nextWidgetSeq starts at 6
-    expect(m.nextWidgetSeq).toBe(6);
-    expect(m.dirty).toBe(false);
+const play = (model: PortalBuilderModel, ...msgs: readonly PortalBuilderMsg[]) => msgs.reduce(updatePortalBuilder, model);
+const idsOf = (model: PortalBuilderModel) => model.draft.widgets.map(({ id }) => id);
+const editing = () => play(createInitialPortalBuilderModel(view()), { type: 'start_editing' });
 
-    m = updatePortalBuilder(m, { type: 'set_new_widget_type', widgetType: 'markdown_note' });
-    m = updatePortalBuilder(m, { type: 'add_widget' });
-    expect(m.widgets[2]?.id).toBe('w-6');
-    expect(m.widgets[2]?.type).toBe('markdown_note');
-    expect(m.nextWidgetSeq).toBe(7);
-    expect(m.dirty).toBe(true);
-
-    m = updatePortalBuilder(m, { type: 'add_widget' });
-    expect(m.widgets[3]?.id).toBe('w-7');
-    expect(m.nextWidgetSeq).toBe(8);
+describe('editing a dashboard', () => {
+  it('adds an element, which opens its settings', () => {
+    const model = play(editing(), { type: 'add_widget', widgetType: 'markdown_note' });
+    expect(idsOf(model)).toEqual(['w-1', 'w-5', 'w-2', 'w-6']);
+    expect(model.panel).toEqual({ kind: 'widget', id: 'w-6' });
+    expect(isDirty(model)).toBe(true);
   });
 
-  it('reorders widgets via move_widget and drag-and-drop and updates title/span/config/remove', () => {
-    let m = createInitialPortalBuilderModel(makePortalView());
-    m = updatePortalBuilder(m, { type: 'toggle_editing' });
-    expect(m.editing).toBe(true);
+  it('puts a copy right after the original', () => {
+    const model = play(editing(), { type: 'duplicate_widget', id: 'w-5' });
+    expect(idsOf(model)).toEqual(['w-1', 'w-5', 'w-6', 'w-2']);
+    expect(model.draft.widgets[2]?.type).toBe('problems');
+  });
 
-    m = updatePortalBuilder(m, { type: 'move_widget', from: 0, to: 1 });
-    expect(m.widgets.map((w) => w.id)).toEqual(['w-5', 'w-1']);
-    expect(m.dirty).toBe(true);
+  it('removes an element and closes its settings', () => {
+    const model = play(
+      editing(),
+      { type: 'open_panel', panel: { kind: 'widget', id: 'w-5' } },
+      { type: 'remove_widget', id: 'w-5' },
+    );
+    expect(idsOf(model)).toEqual(['w-1', 'w-2']);
+    expect(model.panel).toEqual({ kind: 'gallery' });
+  });
 
-    // Drag & drop back
-    m = updatePortalBuilder(m, { type: 'drag_start', index: 1 });
-    expect(m.dragIndex).toBe(1);
-    m = updatePortalBuilder(m, { type: 'drop_on', targetIndex: 0 });
-    expect(m.dragIndex).toBeNull();
-    expect(m.widgets.map((w) => w.id)).toEqual(['w-1', 'w-5']);
+  it('moves with the buttons and by dragging, never past the ends', () => {
+    const model = editing();
+    expect(play(model, { type: 'move_widget', id: 'w-1', by: -1 })).toBe(model);
+    expect(idsOf(play(model, { type: 'move_widget', id: 'w-1', by: 1 }))).toEqual(['w-5', 'w-1', 'w-2']);
+    const dropped = play(
+      model,
+      { type: 'drag_start', id: 'w-2' },
+      { type: 'drag_over', id: 'w-5' },
+      { type: 'drag_over', id: 'w-1' },
+      { type: 'drop' },
+    );
+    expect(idsOf(dropped)).toEqual(['w-2', 'w-1', 'w-5']);
+    expect([dropped.dragId, dropped.dropId]).toEqual([null, null]);
+    expect(isDirty(play(model, { type: 'drag_start', id: 'w-2' }, { type: 'drag_end' }))).toBe(false);
+  });
 
-    // Update title, span, config, remove
-    m = updatePortalBuilder(m, { type: 'update_widget_title', id: 'w-5', title: 'EU Weather' });
-    m = updatePortalBuilder(m, { type: 'toggle_widget_span', id: 'w-5' });
-    m = updatePortalBuilder(m, {
-      type: 'update_widget_config',
+  it('changes the title, the size, the place and the settings of one element', () => {
+    const model = play(
+      editing(),
+      { type: 'update_widget', id: 'w-5', patch: { title: 'Now', width: 40, height: 3, scope: { realm: 'Paris' } } },
+      { type: 'update_widget_config', id: 'w-5', patch: { limit: 3 } },
+      { type: 'update_widget', id: 'gone', patch: { title: 'x' } },
+    );
+    expect(model.draft.widgets[1]).toEqual({
       id: 'w-5',
-      patch: { group_by: 'hostgroup' },
+      type: 'problems',
+      title: 'Now',
+      width: 12,
+      height: 3,
+      scope: { realm: 'Paris' },
+      config: { limit: 3 },
     });
-    expect(m.widgets[1]).toEqual({
-      id: 'w-5',
-      type: 'weather',
-      title: 'EU Weather',
-      span: 2,
-      config: { group_by: 'hostgroup' },
-    });
-
-    m = updatePortalBuilder(m, { type: 'remove_widget', id: 'w-1' });
-    expect(m.widgets.map((w) => w.id)).toEqual(['w-5']);
+    const everywhere = play(model, { type: 'update_widget', id: 'w-5', patch: { scope: {} } });
+    expect(everywhere.draft.widgets[1]).not.toHaveProperty('scope');
   });
 
-  it('reconciles server updates only when clean, preserving unsaved edits across background refetches', () => {
-    const v1 = makePortalView({ updated_at: '2027-01-01T00:00:00Z' });
-    const v2 = makePortalView({
-      updated_at: '2027-01-01T00:05:00Z',
-      layout: {
-        widgets: [{ id: 'w-9', type: 'sla_summary', title: 'Server SLA', span: 1, config: {} }],
-      },
-    });
-
-    // Clean model accepts server updates
-    const clean0 = createInitialPortalBuilderModel(v1);
-    const cleanSynced = updatePortalBuilder(clean0, { type: 'sync_from_server', view: v2 });
-    expect(cleanSynced.widgets.map((w) => w.id)).toEqual(['w-9']);
-    expect(cleanSynced.syncedUpdatedAt).toBe('2027-01-01T00:05:00Z');
-    expect(cleanSynced.nextWidgetSeq).toBe(10);
-
-    // Dirty model ignores background refetch so unsaved edits are never clobbered
-    let dirty = updatePortalBuilder(clean0, { type: 'toggle_editing' });
-    dirty = updatePortalBuilder(dirty, { type: 'add_widget' });
-    expect(dirty.dirty).toBe(true);
-    const afterBgRefetch = updatePortalBuilder(dirty, { type: 'sync_from_server', view: v2 });
-    expect(afterBgRefetch).toBe(dirty);
-    expect(afterBgRefetch.editing).toBe(true);
-    expect(afterBgRefetch.widgets).toHaveLength(3);
-
-    // Switching to a completely different view ID resets cleanly even if dirty
-    const otherPortal = makePortalView({ id: 'portal-2', updated_at: '2027-01-01T00:00:00Z' });
-    const switched = updatePortalBuilder(dirty, { type: 'sync_from_server', view: otherPortal });
-    expect(switched.viewId).toBe('portal-2');
-    expect(switched.dirty).toBe(false);
-    expect(switched.editing).toBe(false);
+  it('has nothing to save once a change is undone by hand', () => {
+    const wider = play(editing(), { type: 'update_widget', id: 'w-5', patch: { width: 8 } });
+    expect(isDirty(wider)).toBe(true);
+    expect(isDirty(play(wider, { type: 'update_widget', id: 'w-5', patch: { width: 6 } }))).toBe(false);
   });
 
-  it('keeps edit mode and dirty flag on save_failed and exits cleanly on save_succeeded', () => {
-    let m = createInitialPortalBuilderModel(makePortalView());
-    m = updatePortalBuilder(m, { type: 'toggle_editing' });
-    m = updatePortalBuilder(m, { type: 'add_widget' });
+  it('goes back to what is saved on Cancel', () => {
+    const model = play(
+      editing(),
+      { type: 'set_range', range: '7d' },
+      { type: 'set_scope', scope: { realm: 'Paris' } },
+      { type: 'remove_widget', id: 'w-1' },
+      { type: 'cancel_editing' },
+    );
+    expect(model.editing).toBe(false);
+    expect(isDirty(model)).toBe(false);
+    expect(idsOf(model)).toEqual(['w-1', 'w-5', 'w-2']);
+    expect(model.draft.range).toBe('6h');
+  });
+});
 
-    m = updatePortalBuilder(m, { type: 'save_started' });
-    m = updatePortalBuilder(m, { type: 'save_failed', message: 'permission denied' });
-    expect(m.editing).toBe(true);
-    expect(m.dirty).toBe(true);
-    expect(m.saveError).toBe('permission denied');
+describe('what the server holds', () => {
+  const newer = view({
+    updated_at: '2027-01-01T00:05:00Z',
+    layout: { version: 2, widgets: [{ id: 'w-9', type: 'sla_summary', width: 6 }] },
+  });
 
-    m = updatePortalBuilder(m, { type: 'dismiss_save_error' });
-    expect(m.saveError).toBeNull();
+  it('comes on screen, except over what is being changed', () => {
+    expect(idsOf(play(createInitialPortalBuilderModel(view()), { type: 'sync_from_server', view: newer }))).toEqual(['w-9']);
+    const changed = play(editing(), { type: 'add_widget', widgetType: 'events' });
+    expect(play(changed, { type: 'sync_from_server', view: newer })).toBe(changed);
+  });
 
-    m = updatePortalBuilder(m, { type: 'save_succeeded' });
-    expect(m.editing).toBe(false);
-    expect(m.dirty).toBe(false);
-    expect(m.saveError).toBeNull();
+  it('replaces everything when it is another dashboard', () => {
+    const changed = play(editing(), { type: 'add_widget', widgetType: 'events' });
+    const other = play(changed, { type: 'sync_from_server', view: view({ id: 'portal-2' }) });
+    expect(other).toMatchObject({ viewId: 'portal-2', editing: false });
+    expect(isDirty(other)).toBe(false);
+  });
+
+  it('keeps the changes when saving fails, and ends the edition when it works', () => {
+    const failed = play(
+      editing(),
+      { type: 'add_widget', widgetType: 'events' },
+      { type: 'save_started' },
+      { type: 'save_failed', message: 'permission denied' },
+    );
+    expect(failed).toMatchObject({ editing: true, saveError: 'permission denied' });
+    expect(isDirty(failed)).toBe(true);
+    const saved = play(failed, { type: 'save_started' }, { type: 'save_succeeded' });
+    expect(saved).toMatchObject({ editing: false, saveError: null });
+    expect(isDirty(saved)).toBe(false);
+    expect(saved.draft.widgets).toHaveLength(4);
   });
 });

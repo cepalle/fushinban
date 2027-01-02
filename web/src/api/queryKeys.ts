@@ -55,7 +55,6 @@ export const queryKeys = {
   problemGroups: ['problem-groups'] as const,
   diagnosis: ['diagnosis'] as const,
   eventConsole: ['event-console'] as const,
-  portalWeather: ['portal-weather'] as const,
   portalProblems: ['portal-problems'] as const,
   portalEvents: ['portal-events'] as const,
   portalPerfdataBatch: ['portal-perfdata-batch'] as const,
@@ -105,7 +104,6 @@ export function invalidateAfterConfigChange(
     qc.invalidateQueries({ queryKey: queryKeys.discoveryRules }),
     qc.invalidateQueries({ queryKey: queryKeys.collectorSources }),
     ...invalidateAggregates(qc),
-    qc.invalidateQueries({ queryKey: queryKeys.portalWeather }),
   ];
   if (opts?.includeRevisions !== false) {
     tasks.push(qc.invalidateQueries({ queryKey: queryKeys.configRevisions() }));
@@ -139,7 +137,6 @@ export function invalidateAfterCommand(qc: QueryClient): Promise<unknown[]> {
     qc.invalidateQueries({ queryKey: queryKeys.contactDowntimes }),
     qc.invalidateQueries({ queryKey: queryKeys.eventConsole }),
     ...invalidateAggregates(qc),
-    qc.invalidateQueries({ queryKey: queryKeys.portalWeather }),
     qc.invalidateQueries({ queryKey: queryKeys.portalProblems }),
     qc.invalidateQueries({ queryKey: queryKeys.portalEvents }),
     qc.invalidateQueries({ queryKey: queryKeys.portalSla }),

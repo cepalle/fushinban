@@ -1,61 +1,111 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { api } from '../../../api/client';
-import { queryKeys } from '../../../api/queryKeys';
+import { exploreApi, type ProblemGroupBy } from '../../../api/explore';
+import { AGGREGATE_REFRESH_MS, queryKeys } from '../../../api/queryKeys';
 import { useFallbackRefetchInterval } from '../../../api/sse';
-import { QueryStateGuard } from '../../QueryStateGuard';
-import { StateBadge } from '../../StateBadge';
+import { problemsPath, type Selection } from '../../../explore/selection';
 import { t } from '../../../i18n/i18n';
+import { formatCount } from '../../../utils/numberFormat';
+import { ObjectRow } from '../../explore/ObjectRow';
+import { ProblemGroupRow } from '../../explore/ProblemGroupRow';
+import { QueryStateGuard } from '../../QueryStateGuard';
+import { problemsConfig } from '../portalWidgets';
+import type { WidgetProps } from './widgetProps';
 
-export const ProblemsWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
-  const limit = typeof config.limit === 'number' && config.limit > 0 ? config.limit : 8;
-  const refetchInterval = useFallbackRefetchInterval(15_000);
-  const q = useQuery({
-    queryKey: [...queryKeys.portalProblems, limit],
-    queryFn: () => api.problemsPage({ limit }),
-    refetchInterval,
+interface Asked {
+  readonly selection: Selection;
+  readonly unhandled: boolean;
+  readonly limit: number;
+}
+
+const AllClear: React.FC = () => (
+  <p className="text-xs text-emerald-800 dark:text-emerald-400">{t('All clear — no open root problems.')}</p>
+);
+
+const SeeAll: React.FC<{ shown: number; total: number; selection: Selection }> = ({ shown, total, selection }) =>
+  total > shown && (
+    <Link
+      to={problemsPath(selection)}
+      className="block text-[11px] font-semibold text-sky-700 hover:underline dark:text-sky-400"
+    >
+      {t('{shown} of {total} shown: see them all', { shown: formatCount(shown), total: formatCount(total) })}
+    </Link>
+  );
+
+const Groups: React.FC<Asked & { by: ProblemGroupBy }> = ({ by, ...asked }) => {
+  const query = useQuery({
+    queryKey: [...queryKeys.problemGroups, by, asked],
+    queryFn: () => exploreApi.problemGroups({ groupBy: by, ...asked }),
+    placeholderData: keepPreviousData,
+    refetchInterval: AGGREGATE_REFRESH_MS,
   });
-  const items = q.data?.items ?? [];
-
+  const { data } = query;
   return (
     <QueryStateGuard
       compact
-      isLoading={q.isLoading}
-      isError={q.isError}
-      error={q.error}
-      hasData={q.data !== undefined}
+      isLoading={query.isLoading}
+      isError={query.isError}
+      error={query.error}
+      hasData={data !== undefined}
       loadingLabel={t('Loading root problems…')}
       title={t('Unable to verify root problems')}
-      onRetry={() => void q.refetch()}
+      onRetry={() => void query.refetch()}
     >
-      {items.length === 0 ? (
-        <div className="text-xs text-emerald-800 dark:text-emerald-400">
-          {t('All clear — no open root problems.')}
-        </div>
-      ) : (
-        <ul className="space-y-1.5 text-xs">
-          {items.map((p) => (
-            <li
-              key={`${p.object_type}:${p.host_name}:${p.service_desc ?? ''}`}
-              className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1.5"
-            >
-              <div className="min-w-0 truncate font-mono">
-                <Link
-                  to={`/hosts/${encodeURIComponent(p.host_name)}`}
-                  className="font-semibold hover:underline"
-                >
-                  {p.host_name}
-                </Link>
-                {p.service_desc ? <span className="text-slate-600 dark:text-slate-400"> / {p.service_desc}</span> : null}
-              </div>
-              <StateBadge state={p.state} />
-            </li>
+      {data && data.items.length === 0 && <AllClear />}
+      {data && data.items.length > 0 && (
+        <div className="-mx-2">
+          {data.items.map((group) => (
+            <ProblemGroupRow key={group.key} group={group} by={data.group_by} selection={asked.selection} />
           ))}
-        </ul>
+        </div>
       )}
+      {data && <SeeAll shown={data.items.length} total={data.total} selection={asked.selection} />}
     </QueryStateGuard>
   );
+};
+
+const OneByOne: React.FC<Asked> = (asked) => {
+  const refetchInterval = useFallbackRefetchInterval(15_000);
+  const query = useQuery({
+    queryKey: [...queryKeys.portalProblems, asked],
+    queryFn: () => exploreApi.problems(asked),
+    placeholderData: keepPreviousData,
+    refetchInterval,
+  });
+  const { data } = query;
+  return (
+    <QueryStateGuard
+      compact
+      isLoading={query.isLoading}
+      isError={query.isError}
+      error={query.error}
+      hasData={data !== undefined}
+      loadingLabel={t('Loading root problems…')}
+      title={t('Unable to verify root problems')}
+      onRetry={() => void query.refetch()}
+    >
+      {data && data.items.length === 0 && <AllClear />}
+      {data && data.items.length > 0 && (
+        <div className="-mx-2">
+          {data.items.map((p) => (
+            <ObjectRow
+              key={`${p.object_type}:${p.host_name}:${p.service_desc ?? ''}`}
+              object={{ ...p, flapping: false, since: p.problem_started_at }}
+            />
+          ))}
+        </div>
+      )}
+      {data && <SeeAll shown={data.items.length} total={data.total} selection={asked.selection} />}
+    </QueryStateGuard>
+  );
+};
+
+/** What is wrong: in groups when there is much of it, or one by one. */
+export const ProblemsWidget: React.FC<WidgetProps> = ({ config, selection }) => {
+  const { group_by: by, unhandled, limit } = problemsConfig(config);
+  const asked = { selection, unhandled, limit };
+  return by === 'none' ? <OneByOne {...asked} /> : <Groups by={by} {...asked} />;
 };

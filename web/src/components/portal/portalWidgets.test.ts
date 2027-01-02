@@ -1,156 +1,131 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { afterEach, describe, expect, it } from 'vitest';
-import type { PerfdataBatchSeries, SavedView } from '../../api/enterprise';
 import { setLocale } from '../../i18n/i18n';
+import { DASHBOARD_TEMPLATES } from './dashboardTemplates';
 import {
-  computeMultiSeriesGeometry,
-  extractWidgets,
-  formatBatchTargetsInput,
-  parseBatchTargets,
-  parsePortalWidgetType,
-  parseWeatherGroupBy,
+  clampHeight,
+  clampWidth,
+  decodeScope,
+  encodeScope,
+  eventsConfig,
+  nextWidgetId,
+  parseLayoutText,
+  problemsConfig,
+  readLayout,
+  statusConfig,
   widgetTitle,
+  writeLayout,
+  type DashboardWidget,
 } from './portalWidgets';
 
-function makeView(layout: Record<string, unknown>): SavedView {
-  return {
-    id: 'view-1',
-    name: 'NOC Wall',
-    kind: 'portal',
-    owner: 'alice',
-    shared: true,
-    filters: {},
-    layout,
-    created_at: '2027-01-01T00:00:00Z',
-    updated_at: '2027-01-01T00:00:00Z',
-  };
+function widget(patch: Partial<DashboardWidget> = {}): DashboardWidget {
+  return { id: 'w-1', type: 'status', title: '', width: 6, height: 0, config: {}, ...patch };
 }
 
-describe('widget titles', () => {
-  afterEach(() => setLocale('en'));
+describe('a saved dashboard', () => {
+  it('reads those of earlier versions: their elements, their halves of a page and their realm', () => {
+    const layout = readLayout({
+      filters: { realm: 'Paris' },
+      layout: {
+        widgets: [
+          { id: 'a', type: 'counters', title: 'Infrastructure Overview', span: 2, config: {} },
+          { id: 'b', type: 'weather', title: 'Our sites', span: 1, config: { group_by: 'hostgroup' } },
+          { id: 'c', type: 'problems', title: 'Active Root Problems', config: { limit: 5 } },
+        ],
+      },
+    });
+    expect(layout.scope).toEqual({ realm: 'Paris' });
+    expect(layout.widgets).toEqual([
+      { id: 'a', type: 'status', title: '', width: 12, height: 0, config: { detail: 'number' } },
+      { id: 'b', type: 'status', title: 'Our sites', width: 6, height: 0, config: { detail: 'tiles', level: 'hostgroup' } },
+      { id: 'c', type: 'problems', title: '', width: 6, height: 0, config: { limit: 5 } },
+    ]);
+    // One by one is what this element showed then.
+    expect(problemsConfig(layout.widgets[2]?.config ?? {})).toMatchObject({ group_by: 'none', limit: 5 });
+  });
 
-  it('saves them in English and translates only those nobody changed', async () => {
-    await setLocale('fr');
-    const [counters] = extractWidgets(makeView({}));
-    if (!counters) throw new Error('expected the default widgets');
-    expect(counters.title).toBe('Infrastructure Overview');
-    expect(widgetTitle(counters)).toBe('Vue de l’infrastructure');
-    expect(widgetTitle({ ...counters, title: 'Service Weather' })).toBe('Service Weather');
+  it('comes back as it was saved', () => {
+    for (const { widgets } of DASHBOARD_TEMPLATES) {
+      const layout = { scope: { hostgroup: 'db' }, range: '24h' as const, widgets };
+      expect(readLayout({ filters: {}, layout: writeLayout(layout) })).toEqual(layout);
+    }
+  });
+
+  it('leaves out what it cannot read, and shows something when nothing can be', () => {
+    const view = {
+      filters: {},
+      layout: { widgets: [null, 42, { type: 'not_a_widget' }, { type: 'events', width: 99, height: -3, config: 'x' }] },
+    };
+    expect(readLayout(view).widgets).toEqual([{ id: 'w-4', type: 'events', title: '', width: 12, height: 0, config: {} }]);
+    expect(readLayout({ filters: {}, layout: {} }).widgets.length).toBeGreaterThan(0);
+  });
+
+  it('stays empty when it was emptied on purpose', () => {
+    expect(readLayout({ filters: {}, layout: { version: 2, widgets: [] } }).widgets).toEqual([]);
+  });
+
+  it('gives each element its own identifier', () => {
+    const { widgets } = readLayout({ filters: {}, layout: { widgets: [widget(), widget(), widget({ id: 'w-7' })] } });
+    expect(new Set(widgets.map(({ id }) => id)).size).toBe(3);
+    expect(nextWidgetId(widgets)).toBe('w-8');
+    expect(nextWidgetId([])).toBe('w-1');
   });
 });
 
-describe('portalWidgets', () => {
-  it('validates widgets via Zod, drops malformed/unknown types, and falls back to defaults when empty', () => {
-    const view = makeView({
-      widgets: [
-        null,
-        42,
-        { id: 'bad', type: 'not_a_widget', title: 'Bad' },
-        { id: 'w1', type: 'weather', title: 'Regional Weather', span: 2, config: { group_by: 'hostgroup' } },
-        { type: 'problems', span: 99, config: 'invalid' },
-      ],
+describe('a dashboard as text', () => {
+  it('reads what it writes', () => {
+    const layout = { scope: {}, range: '7d' as const, widgets: [widget({ scope: { realm: 'Lyon' } })] };
+    expect(parseLayoutText(JSON.stringify(writeLayout(layout)))).toEqual({ ok: true, layout });
+  });
+
+  it('says what is wrong and where', () => {
+    expect(parseLayoutText('{')).toEqual({ ok: false, reason: 'not_json' });
+    expect(parseLayoutText('[]')).toEqual({ ok: false, reason: 'no_widgets' });
+    expect(parseLayoutText('{"widgets":[{"type":"status"},{"type":"pie"}]}')).toEqual({
+      ok: false,
+      reason: 'bad_widget',
+      position: 2,
     });
-    expect(extractWidgets(view)).toEqual([
-      { id: 'w1', type: 'weather', title: 'Regional Weather', span: 2, config: { group_by: 'hostgroup' } },
-      { id: 'w-5', type: 'problems', title: 'Active Root Problems', span: 1, config: {} },
-    ]);
+  });
+});
 
-    const emptyDefaults = extractWidgets(makeView({ widgets: [{ type: 'unknown' }] }));
-    expect(emptyDefaults.map((w) => w.type)).toEqual(['counters', 'weather', 'problems']);
+describe('the settings of an element', () => {
+  it('fall back to what makes sense one by one', () => {
+    expect(statusConfig({ detail: 'hologram', level: 'hostgroup', limit: 9999 })).toMatchObject({
+      detail: 'tiles',
+      level: 'hostgroup',
+      show: 'all',
+      limit: 12,
+    });
+    expect(statusConfig({ detail: 'mosaic' }).limit).toBe(500);
+    expect(statusConfig({ figures: [] }).figures).toHaveLength(6);
+    expect(eventsConfig({ kind: 'gossip' })).toMatchObject({ kind: '', limit: 10 });
   });
 
-  it('validates WeatherGroupBy and PortalWidgetType safely without unchecked casts', () => {
-    expect(parseWeatherGroupBy('realm')).toBe('realm');
-    expect(parseWeatherGroupBy('hostgroup')).toBe('hostgroup');
-    expect(parseWeatherGroupBy('servicegroup')).toBe('servicegroup');
-    expect(parseWeatherGroupBy('business_impact')).toBe('business_impact');
-    expect(parseWeatherGroupBy('invalid')).toBe('realm');
-    expect(parseWeatherGroupBy(123)).toBe('realm');
-
-    expect(parsePortalWidgetType('multi_perfdata')).toBe('multi_perfdata');
-    expect(parsePortalWidgetType('bogus', 'events')).toBe('events');
+  it('keep sizes within the page', () => {
+    expect([clampWidth(0), clampWidth(6.4), clampWidth(40)]).toEqual([2, 6, 12]);
+    expect([clampHeight(-1), clampHeight(40)]).toEqual([0, 12]);
   });
+});
 
-  it('parses and formats string, object-array, and mixed multi-perfdata targets', () => {
-    expect(parseBatchTargets('web-01/HTTP/time\nweb-02/HTTP, db-01')).toEqual([
-      { host: 'web-01', service: 'HTTP', metric: 'time' },
-      { host: 'web-02', service: 'HTTP', metric: undefined },
-      { host: 'db-01', service: undefined, metric: undefined },
-    ]);
+describe('the name of an element', () => {
+  afterEach(() => setLocale('en'));
 
-    const arrayTargets = [
-      { host: 'web-01', service: 'HTTP', metric: 'time', label: 'Web 1' },
-      { host: 'web-02', service: 'HTTP' },
-      { host: '   ' },
-      'db-01/PG/conn',
-      null,
-    ];
-    expect(parseBatchTargets(arrayTargets)).toEqual([
-      { host: 'web-01', service: 'HTTP', metric: 'time', label: 'Web 1' },
-      { host: 'web-02', service: 'HTTP', metric: undefined, label: undefined },
-      { host: 'db-01', service: 'PG', metric: 'conn' },
-    ]);
-
-    expect(formatBatchTargetsInput(arrayTargets)).toBe(
-      'web-01/HTTP/time\nweb-02/HTTP\ndb-01/PG/conn',
-    );
-    expect(formatBatchTargetsInput('web-01/HTTP/time')).toBe('web-01/HTTP/time');
-    expect(formatBatchTargetsInput(null)).toBe('');
+  it('is the one someone gave, or what it shows, in the language of the reader', async () => {
+    expect(widgetTitle(widget({ title: 'Service Weather' }))).toBe('Service Weather');
+    expect(widgetTitle(widget({ config: { detail: 'number' } }))).toBe('Overview');
+    expect(widgetTitle(widget({ config: { detail: 'tiles', level: 'auto' } }), 'hostgroup')).toBe('Host groups');
+    expect(widgetTitle(widget({ type: 'multi_perfdata', config: { targets: 'db-1/CPU/load' } }))).toBe('load · db-1 / CPU');
+    await setLocale('fr');
+    expect(widgetTitle(widget({ config: { detail: 'tiles', level: 'host' } }))).toBe('Hôtes');
   });
+});
 
-  it('computes multi-series geometry cleanly with finite loops, skipping invalid points and handling large series without stack overflow', () => {
-    expect(computeMultiSeriesGeometry([])).toBeNull();
-    expect(
-      computeMultiSeriesGeometry([
-        {
-          host: 'web-01',
-          metric: 'rta',
-          label: 'web-01',
-          points: [
-            { time: 'not-a-date', host_name: 'web-01', metric: 'rta', value: 1 },
-            { time: '2027-01-01T00:00:00Z', host_name: 'web-01', metric: 'rta', value: Number.NaN },
-          ],
-        },
-      ]),
-    ).toBeNull();
-
-    const series: PerfdataBatchSeries[] = [
-      {
-        host: 'web-01',
-        service: 'HTTP',
-        metric: 'time',
-        label: 'web-01 / HTTP (time)',
-        points: [
-          { time: '2027-01-01T00:00:00Z', host_name: 'web-01', service_desc: 'HTTP', metric: 'time', value: 10 },
-          { time: '2027-01-01T00:10:00Z', host_name: 'web-01', service_desc: 'HTTP', metric: 'time', value: 20 },
-        ],
-      },
-    ];
-    const geo = computeMultiSeriesGeometry(series);
-    expect(geo).not.toBeNull();
-    expect(geo?.polylines).toEqual([
-      {
-        key: 'web-01/HTTP/time',
-        label: 'web-01 / HTTP (time)',
-        color: '#0ea5e9',
-        points: '10.0,118.0 410.0,14.0',
-      },
-    ]);
-
-    // Large array (> 150k points would overflow Math.min(...arr) on V8) completes cleanly
-    const hugePoints = Array.from({ length: 160_000 }, (_, i) => ({
-      time: new Date(1_800_000_000_000 + i * 1000).toISOString(),
-      host_name: 'web-01',
-      metric: 'cpu',
-      value: i % 100,
-    }));
-    const hugeGeo = computeMultiSeriesGeometry([
-      { host: 'web-01', metric: 'cpu', label: 'cpu', points: hugePoints },
-    ]);
-    expect(hugeGeo).not.toBeNull();
-    expect(hugeGeo?.minValue).toBe(0);
-    expect(hugeGeo?.maxValue).toBe(99);
-    expect(hugeGeo?.polylines).toHaveLength(1);
+describe('the scope in an address', () => {
+  it('reads back what it writes', () => {
+    const scope = { realm: 'Île & co', hostgroup: 'a=b' };
+    expect(decodeScope(encodeScope(scope))).toEqual(scope);
+    expect(encodeScope({})).toBe('');
   });
 });
