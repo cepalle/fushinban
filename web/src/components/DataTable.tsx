@@ -29,6 +29,12 @@ export interface Sorting {
   readonly onSort: (sort: ListSort) => void;
 }
 
+export interface DataTableRowAttributes {
+  readonly 'aria-current'?: 'true';
+  readonly 'data-triage-active'?: 'true';
+  readonly 'data-urgency'?: string;
+}
+
 interface Props<T> {
   readonly items: readonly T[];
   /** `false` stands for a column this user does not get. */
@@ -41,7 +47,8 @@ interface Props<T> {
   readonly rows?: VirtualRows;
   readonly className?: string;
   readonly cellPadding?: string;
-  readonly rowClassName?: string | ((item: T) => string);
+  readonly rowClassName?: string | ((item: T, index: number) => string);
+  readonly rowProps?: (item: T, index: number) => DataTableRowAttributes | undefined;
 }
 
 const Spacer: React.FC<{ height: number; span: number }> = ({ height, span }) =>
@@ -65,6 +72,7 @@ export function DataTable<T>({
   className = 'text-xs',
   cellPadding = 'px-4 py-2.5',
   rowClassName = '',
+  rowProps,
 }: Props<T>) {
   const columns: Array<{ readonly key: string; readonly column: TableColumn<T> }> = [];
   allColumns.forEach((column, idx) => {
@@ -78,12 +86,16 @@ export function DataTable<T>({
   const row = (index: number) => {
     const item = items[index];
     if (item === undefined) return null;
-    const extra = typeof rowClassName === 'string' ? rowClassName : rowClassName(item);
+    const extra = typeof rowClassName === 'string' ? rowClassName : rowClassName(item, index);
+    const attrs = rowProps ? rowProps(item, index) : undefined;
     return (
       <tr
         key={rowKey(item, index)}
         ref={rows?.virtualizer.measureElement}
         data-index={rows && index}
+        aria-current={attrs?.['aria-current']}
+        data-triage-active={attrs?.['data-triage-active']}
+        data-urgency={attrs?.['data-urgency']}
         className={`border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40 ${extra}`}
       >
         {columns.map(({ key, column }) => (

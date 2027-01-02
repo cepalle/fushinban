@@ -13,7 +13,11 @@ import {
 function isInteractiveTarget(target: EventTarget | null): boolean {
   return (
     target instanceof HTMLElement &&
-    Boolean(target.closest('button, a[href], summary, [role="button"], [role="tab"], [role="menuitem"]'))
+    Boolean(
+      target.closest(
+        'button, a[href], summary, input, select, textarea, [role="button"], [role="tab"], [role="menuitem"]',
+      ),
+    )
   );
 }
 
@@ -31,11 +35,12 @@ interface UseTriageKeyboardOptions {
   readonly onAck?: (index: number) => void;
   readonly onDowntime?: (index: number) => void;
   readonly onRecheck?: (index: number) => void;
+  readonly onToggleSelect?: (index: number) => void;
   readonly onMove?: (index: number) => void;
 }
 
 /**
- * Wires keyboard-first incident triage (`j`/`k`/`Enter`/`a`/`d`/`r`) to a list view,
+ * Wires keyboard-first incident triage (`j`/`k`/`Enter`/`a`/`d`/`r`/`Space`) to a list view,
  * delegating all key resolution to pure `resolveTriageKey`.
  */
 export function useTriageKeyboard({
@@ -47,6 +52,7 @@ export function useTriageKeyboard({
   onAck,
   onDowntime,
   onRecheck,
+  onToggleSelect,
   onMove,
 }: UseTriageKeyboardOptions): {
   readonly activeIndex: number;
@@ -73,6 +79,7 @@ export function useTriageKeyboard({
     onAck,
     onDowntime,
     onRecheck,
+    onToggleSelect,
     onMove,
   });
   latestRef.current = {
@@ -84,6 +91,7 @@ export function useTriageKeyboard({
     onAck,
     onDowntime,
     onRecheck,
+    onToggleSelect,
     onMove,
   };
 
@@ -114,6 +122,9 @@ export function useTriageKeyboard({
         canOperate: state.canOperate,
       });
       if (command === null) return;
+      if (command.type === 'toggle_select' && state.onToggleSelect === undefined) {
+        return;
+      }
       e.preventDefault();
       switch (command.type) {
         case 'move':
@@ -135,6 +146,9 @@ export function useTriageKeyboard({
           break;
         case 'recheck':
           state.onRecheck?.(command.index);
+          break;
+        case 'toggle_select':
+          state.onToggleSelect?.(command.index);
           break;
         default:
           assertNever(command, 'TriageCommand');

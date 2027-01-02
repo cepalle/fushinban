@@ -63,12 +63,12 @@ export async function runBounded<T>(
 
 /**
  * Escapes a CSV cell using RFC 4180 quoting and neutralizes spreadsheet
- * formula injection (leading =, +, -, @, tab, or CR).
+ * formula injection (leading =, +, -, @ — even after leading whitespace — or leading tab/CR/LF).
  */
 export function csvEscapeCell(value: string | number | boolean | null | undefined): string {
   if (value === null || value === undefined) return '';
   let str = String(value);
-  if (typeof value === 'string' && /^[=+\-@\t\r]/.test(str)) {
+  if (typeof value === 'string' && (/^[\t\r\n]/.test(str) || /^\s*[=+\-@]/.test(str))) {
     str = `'${str}`;
   }
   if (/[",\r\n]/.test(str)) {

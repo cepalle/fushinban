@@ -12,9 +12,12 @@ import { buildHostsCsv } from '../utils/bulkActions';
 const HOSTS: ObjectListDefinition<HostStatus> = {
   page: 'hosts',
   queryKey: queryKeys.hosts,
-  fetchPage: ({ group, flag, ...query }) =>
-    api.hostsPage({ ...query, hostgroup: group, unhandled: flag }),
-  filters: objectListFilters('hostgroup', 'unhandled'),
+  fetchPage: ({ group, bpOnly: _bpOnly, ...query }, options) =>
+    options?.signal
+      ? api.hostsPage({ ...query, hostgroup: group }, options)
+      : api.hostsPage({ ...query, hostgroup: group }),
+  filters: objectListFilters('hostgroup'),
+  hasBpFilter: false,
   groupNames: (values) => values.hostGroups,
   states: ['UP', 'DOWN', 'UNREACHABLE'],
   text: {
@@ -32,7 +35,6 @@ const HOSTS: ObjectListDefinition<HostStatus> = {
     filterRealm: msg('Filter hosts by realm'),
     filterGroup: msg('Filter hosts by hostgroup'),
     groupPlaceholder: msg('Hostgroup…'),
-    flag: msg('Unhandled only'),
     bulkActions: msg('Bulk host actions'),
     selectAll: msg('Select all visible hosts'),
     nameColumn: msg('Host'),
@@ -56,7 +58,7 @@ const HOSTS: ObjectListDefinition<HostStatus> = {
       cell: (h) => h.realm,
     },
   ],
-  widths: { name: 'w-[18%]', flags: 'w-[12%]', output: 'w-[22%]' },
+  widths: { name: 'w-[24%] min-w-[220px]', flags: 'w-[11%]', output: 'w-[18%]' },
 };
 
 export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => (
