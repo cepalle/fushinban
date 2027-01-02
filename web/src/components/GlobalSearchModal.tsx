@@ -16,7 +16,13 @@ import {
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { ModalDialog } from './ModalDialog';
 import { StateBadge } from './StateBadge';
-import { type Message, t } from '../i18n/i18n';
+import { type Message, msg, t } from '../i18n/i18n';
+
+const SEARCH_KIND_LABELS: Readonly<Record<SearchResultEntry['kind'], Message>> = {
+  page: msg('page'),
+  host: msg('host'),
+  service: msg('service'),
+};
 
 export interface SearchNavItem {
   to: string;
@@ -78,6 +84,7 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
   const navigate = useNavigate();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLUListElement | null>(null);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const listId = useId();
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -246,7 +253,12 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
                 <button
                   type="button"
                   tabIndex={-1}
-                  onMouseMove={() => setActiveIndex(idx)}
+                  onMouseMove={(e) => {
+                    const prev = lastPointerRef.current;
+                    if (prev && prev.x === e.clientX && prev.y === e.clientY) return;
+                    lastPointerRef.current = { x: e.clientX, y: e.clientY };
+                    setActiveIndex(idx);
+                  }}
                   onClick={() => goTo(entry)}
                   className={`flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs transition-colors ${
                     selected
@@ -277,7 +289,7 @@ export const GlobalSearchModal: React.FC<Props> = ({ open, onClose, navItems }) 
                   <div className="flex items-center gap-2 shrink-0">
                     {entry.state && <StateBadge state={entry.state} />}
                     <span className="rounded bg-slate-200/80 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-600 dark:text-slate-400">
-                      {entry.kind}
+                      {t(SEARCH_KIND_LABELS[entry.kind])}
                     </span>
                     <ArrowRight className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
                   </div>

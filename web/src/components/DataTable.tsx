@@ -93,7 +93,11 @@ export function DataTable<T>({
             data-label={column.card ? undefined : column.label}
             className={cellClass(column, column.className)}
           >
-            {column.cell(item, index)}
+            {column.card ? (
+              column.cell(item, index)
+            ) : (
+              <div className="card-cell-value">{column.cell(item, index)}</div>
+            )}
           </td>
         ))}
       </tr>

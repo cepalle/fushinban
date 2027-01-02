@@ -5,13 +5,17 @@ import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { NavigationType, Outlet, useLocation, useNavigationType } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
+  BookOpen,
   Database,
   ExternalLink,
   GitBranch,
   Info,
+  Keyboard,
   LogOut,
   Menu,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Search,
   Sun,
   X,
@@ -19,25 +23,30 @@ import {
 import type { AuthUser } from '../api/types';
 import { api } from '../api/client';
 import { queryKeys } from '../api/queryKeys';
-import { useFallbackRefetchInterval, useStreamStatus, type StreamStatus } from '../api/sse';
+import { useFallbackRefetchInterval, type StreamStatus } from '../api/sse';
 import { isTypingTarget } from '../utils/keyboard';
 import { isModalOpen, useFocusTrap } from '../hooks/useFocusTrap';
-import {
-  NAGIOS_DATE_FORMATS,
-  isValidDateFormat,
-  useDateFormat,
-} from '../utils/dateFormat';
+import { docsUrl } from '../utils/docsUrl';
 import { documentTitle } from '../utils/pageTitle';
+import { useDarkTheme } from '../utils/theme';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { InspectorPanel } from './inspector/InspectorPanel';
-import { LanguageSelect } from './LanguageSelect';
 import { ModalDialog } from './ModalDialog';
+import { PreferencesPopover } from './PreferencesPopover';
+import { ShortcutsModal } from './ShortcutsModal';
 import { SidebarNav } from './SidebarNav';
-import { navGroupsFor, parseClosedGroups, toggleClosedGroup } from './navigation';
+import { StreamStatusPill } from './StreamStatusPill';
+import { WallModeHud } from './WallModeHud';
+import {
+  SIDEBAR_COLLAPSED_STORAGE_KEY,
+  navGroupsFor,
+  parseClosedGroups,
+  parseSidebarCollapsed,
+  toggleClosedGroup,
+} from './navigation';
 import { Trans } from '../i18n/Trans';
-import { type Message, msg, show, t, useLocale } from '../i18n/i18n';
+import { msg, t, useLocale } from '../i18n/i18n';
 
-const THEME_STORAGE_KEY = 'fushinban_theme';
 const CLOSED_GROUPS_STORAGE_KEY = 'fushinban_closed_nav_groups';
 
 function readClosedGroups(): readonly string[] {
@@ -48,18 +57,12 @@ function readClosedGroups(): readonly string[] {
   }
 }
 
-function resolveInitialDarkTheme(): boolean {
+function readSidebarCollapsed(): boolean {
   try {
-    const saved = localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'dark') return true;
-    if (saved === 'light') return false;
+    return parseSidebarCollapsed(localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY));
   } catch {
-    // ignore storage failures
+    return false;
   }
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    return window.matchMedia('(prefers-color-scheme: dark)').matches;
-  }
-  return true;
 }
 
 interface Props {
@@ -68,37 +71,6 @@ interface Props {
   /** Optional override for tests; live status is subscribed externally via useStreamStatus(). */
   streamStatus?: StreamStatus;
 }
-
-const STREAM_STATUS_LABELS: Readonly<Record<StreamStatus, Message>> = {
-  connecting: msg('CONNECTING'),
-  live: msg('LIVE SSE'),
-  reconnecting: msg('RECONNECTING'),
-  disconnected: msg('DISCONNECTED'),
-  unauthorized: msg('SIGNED OUT'),
-};
-
-const StreamStatusPill: React.FC<{ override?: StreamStatus }> = ({ override }) => {
-  const liveStatus = useStreamStatus();
-  const status = override ?? liveStatus;
-  const isLive = status === 'live';
-
-  return (
-    <span
-      data-testid="stream-status-pill"
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-mono font-semibold ${
-        isLive
-          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-400'
-          : 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-400'
-      }`}
-    >
-      <span
-        aria-hidden="true"
-        className={`h-1.5 w-1.5 rounded-full ${isLive ? 'bg-emerald-500 animate-pulse' : 'bg-amber-400'}`}
-      />
-      {t(STREAM_STATUS_LABELS[status])}
-    </span>
-  );
-};
 
 function useShellOverview() {
   const fallbackInterval = useFallbackRefetchInterval(15_000);
@@ -140,11 +112,30 @@ const UnhandledProblemsBadge: React.FC = () => {
   );
 };
 
+const UnhandledProblemsRailBadge: React.FC = () => {
+  useLocale();
+  const { data: overview, isError } = useShellOverview();
+  const unhandled = isError ? 0 : (overview?.unhandled_problems ?? 0);
+  if (unhandled === 0) return null;
+  return (
+    <span
+      aria-hidden="true"
+      className="absolute right-0.5 top-0.5 rounded-full bg-rose-700 px-1 py-0.5 font-mono text-[9px] font-bold leading-none text-white tabular-nums"
+    >
+      {unhandled > 99 ? '99+' : unhandled}
+    </span>
+  );
+};
+
 const NAV_BADGES: Readonly<Record<string, React.ReactNode>> = {
   '/problems': <UnhandledProblemsBadge />,
 };
 
-const StorageBackendLabel: React.FC = memo(() => {
+const RAIL_NAV_BADGES: Readonly<Record<string, React.ReactNode>> = {
+  '/problems': <UnhandledProblemsRailBadge />,
+};
+
+const StorageBackendLabel: React.FC<{ readonly collapsed?: boolean }> = memo(({ collapsed = false }) => {
   useLocale();
   const { data: overview, isError: overviewError } = useShellOverview();
   const storageBackend = overviewError
@@ -153,9 +144,10 @@ const StorageBackendLabel: React.FC = memo(() => {
 
   return (
     <div
-      className={`flex items-center gap-2 px-2 py-1 ${
+      className={`flex items-center gap-2 ${collapsed ? 'justify-center px-1 py-1.5' : 'px-2 py-1'} ${
         overviewError ? 'text-amber-800 dark:text-amber-400' : ''
       }`}
+      title={collapsed ? storageBackend : undefined}
       data-testid="storage-backend-label"
       role={overviewError ? 'status' : undefined}
     >
@@ -165,7 +157,7 @@ const StorageBackendLabel: React.FC = memo(() => {
         }`}
         aria-hidden="true"
       />
-      <span className="truncate font-mono">{storageBackend}</span>
+      {!collapsed && <span className="truncate font-mono">{storageBackend}</span>}
     </div>
   );
 });
@@ -173,11 +165,13 @@ const StorageBackendLabel: React.FC = memo(() => {
 export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
   const location = useLocation();
   const navigationType = useNavigationType();
-  const [dark, setDark] = useState<boolean>(resolveInitialDarkTheme);
-  const [dateFormat, setDateFormat] = useDateFormat();
+  const locale = useLocale();
+  const [dark, , toggleDark] = useDarkTheme();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readSidebarCollapsed);
   const [closedGroups, setClosedGroups] = useState<readonly string[]>(readClosedGroups);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const prevPathRef = useRef(location.pathname);
@@ -185,6 +179,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
 
   const closeMobileNav = useCallback(() => setMobileNavOpen(false), []);
   const closeAbout = useCallback(() => setAboutOpen(false), []);
+  const closeShortcuts = useCallback(() => setShortcutsOpen(false), []);
   const closeSearch = useCallback(() => setSearchOpen(false), []);
 
   useFocusTrap(mobileDrawerRef, mobileNavOpen, closeMobileNav);
@@ -197,24 +192,20 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
         setSearchOpen((prev) => !prev && !isModalOpen());
         return;
       }
-      const slash = e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey;
-      if (slash && !isModalOpen() && !isTypingTarget(e.target)) {
+      if (e.ctrlKey || e.metaKey || e.altKey || isModalOpen() || isTypingTarget(e.target)) {
+        return;
+      }
+      if (e.key === '/') {
         e.preventDefault();
         setSearchOpen(true);
+      } else if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen(true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
-
-  useEffect(() => {
-    document.documentElement.classList.toggle('dark', dark);
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, dark ? 'dark' : 'light');
-    } catch {
-      // ignore storage failures
-    }
-  }, [dark]);
 
   useEffect(() => {
     if (prevPathRef.current !== location.pathname) {
@@ -235,6 +226,18 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
     }
   };
 
+  const handleToggleSidebarCollapsed = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage failures
+      }
+      return next;
+    });
+  };
+
   const handleLogout = async () => {
     setLoggingOut(true);
     try {
@@ -245,69 +248,119 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
   };
 
   const searchLinks = navGroupsFor(user.role === 'admin').flatMap((group) => group.items);
+  const docsHref = docsUrl(locale);
 
-  const renderSidebarBody = (onNavigate?: () => void) => (
-    <>
-      <div className="flex items-center justify-between gap-2.5 border-b border-slate-200 dark:border-slate-800 px-4 py-4">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 text-white shadow-sm">
-            <GitBranch className="h-4 w-4" aria-hidden="true" />
-          </div>
-          <div>
-            <div className="text-sm font-bold tracking-tight">Fushinban</div>
-            <div className="text-[10px] font-mono text-slate-600 dark:text-slate-400">
-              {t('6-Daemon Monitoring')}
-            </div>
-          </div>
-        </div>
-        {onNavigate && (
-          <button
-            type="button"
-            onClick={onNavigate}
-            aria-label={t('Close navigation menu')}
-            className="rounded-lg p-1.5 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 lg:hidden"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        )}
-      </div>
-
-      <SidebarNav
-        isAdmin={user.role === 'admin'}
-        closedGroups={closedGroups}
-        onToggleGroup={handleToggleGroup}
-        badges={NAV_BADGES}
-        onNavigate={onNavigate}
-      />
-
-      <div className="border-t border-slate-200 dark:border-slate-800 p-3 space-y-1.5 text-xs text-slate-600 dark:text-slate-400">
-        <a
-          href="/nagios/cgi-bin/tac.cgi"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100 transition-colors"
+  const renderSidebarBody = (options: { onNavigate?: () => void; collapsed?: boolean } = {}) => {
+    const { onNavigate, collapsed = false } = options;
+    return (
+      <>
+        <div
+          className={`flex items-center border-b border-slate-200 dark:border-slate-800 ${
+            collapsed ? 'flex-col gap-2 px-2 py-3' : 'justify-between gap-2.5 px-4 py-4'
+          }`}
         >
-          <span className="font-medium">{t('Nagios Classic UI')}</span>
-          <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-        </a>
-        {onNavigate && (
-          <button
-            type="button"
-            onClick={() => {
-              onNavigate();
-              setAboutOpen(true);
-            }}
-            className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800/70 sm:hidden"
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 text-white shadow-sm">
+              <GitBranch className="h-4 w-4" aria-hidden="true" />
+            </div>
+            {!collapsed && (
+              <div className="min-w-0">
+                <div className="truncate text-sm font-bold tracking-tight">Fushinban</div>
+                <div className="truncate text-[10px] font-mono text-slate-600 dark:text-slate-400">
+                  {t('6-Daemon Monitoring')}
+                </div>
+              </div>
+            )}
+          </div>
+          {onNavigate ? (
+            <button
+              type="button"
+              onClick={onNavigate}
+              aria-label={t('Close navigation menu')}
+              className="rounded-lg p-1.5 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 lg:hidden"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleToggleSidebarCollapsed}
+              aria-label={collapsed ? t('Expand sidebar') : t('Collapse sidebar')}
+              aria-expanded={!collapsed}
+              title={collapsed ? t('Expand sidebar') : t('Collapse sidebar')}
+              data-testid="sidebar-collapse-toggle"
+              className="hidden rounded-lg p-1.5 text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800 lg:inline-flex"
+            >
+              {collapsed ? (
+                <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+          )}
+        </div>
+
+        <SidebarNav
+          isAdmin={user.role === 'admin'}
+          closedGroups={closedGroups}
+          onToggleGroup={handleToggleGroup}
+          badges={NAV_BADGES}
+          railBadges={RAIL_NAV_BADGES}
+          collapsed={collapsed}
+          onNavigate={onNavigate}
+        />
+
+        <div
+          className={`border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 ${
+            collapsed ? 'space-y-1 p-2' : 'space-y-1.5 p-3'
+          }`}
+        >
+          <a
+            href={docsHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={collapsed ? t('Documentation') : undefined}
+            aria-label={collapsed ? t('Documentation') : undefined}
+            className={`flex items-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100 ${
+              collapsed ? 'mx-auto h-9 w-9 justify-center' : 'justify-between gap-2 px-2 py-1.5'
+            }`}
           >
-            {t('About Fushinban')}
-            <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          </button>
-        )}
-        <StorageBackendLabel />
-        <LanguageSelect className="px-2" />
-      </div>
-    </>
-  );
+            {collapsed ? (
+              <BookOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
+            ) : (
+              <>
+                <span className="inline-flex items-center gap-2 font-medium">
+                  <BookOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  {t('Documentation')}
+                </span>
+                <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              </>
+            )}
+          </a>
+          <a
+            href="/nagios/cgi-bin/tac.cgi"
+            target="_blank"
+            rel="noopener noreferrer"
+            title={collapsed ? t('Nagios Classic UI') : undefined}
+            aria-label={collapsed ? t('Nagios Classic UI') : undefined}
+            className={`flex items-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100 ${
+              collapsed ? 'mx-auto h-9 w-9 justify-center' : 'justify-between gap-2 px-2 py-1.5'
+            }`}
+          >
+            {collapsed ? (
+              <ExternalLink className="h-4 w-4 shrink-0" aria-hidden="true" />
+            ) : (
+              <>
+                <span className="font-medium">{t('Nagios Classic UI')}</span>
+                <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              </>
+            )}
+          </a>
+          <StorageBackendLabel collapsed={collapsed} />
+        </div>
+      </>
+    );
+  };
 
   return (
     <div className="flex min-h-screen bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
@@ -319,11 +372,15 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
         {t('Skip to content')}
       </a>
 
-      {/* Desktop persistent sidebar */}
+      {/* Desktop persistent sidebar (expandable / icon rail) */}
       <aside
         aria-label={t('Sidebar')}
-        className="fushinban-app-sidebar sticky top-0 hidden lg:flex h-screen w-60 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80">
-        {renderSidebarBody()}
+        data-collapsed={sidebarCollapsed ? 'true' : 'false'}
+        className={`fushinban-app-sidebar sticky top-0 hidden lg:flex h-screen shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 transition-[width] duration-200 ${
+          sidebarCollapsed ? 'w-16' : 'w-60'
+        }`}
+      >
+        {renderSidebarBody({ collapsed: sidebarCollapsed })}
       </aside>
 
       {/* Responsive mobile drawer */}
@@ -343,14 +400,14 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
             className="fixed inset-0 bg-black/60 backdrop-blur-xs"
           />
           <aside className="relative z-10 flex h-full w-64 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl">
-            {renderSidebarBody(closeMobileNav)}
+            {renderSidebarBody({ onNavigate: closeMobileNav })}
           </aside>
         </div>
       )}
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="fushinban-app-header sticky top-0 z-20 flex h-14 items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-950/85 px-4 sm:px-6 backdrop-blur-sm">
-          <div className="flex items-center gap-3">
+        <header className="fushinban-app-header sticky top-0 z-20 flex h-14 items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-950/85 px-3 sm:px-6 backdrop-blur-sm">
+          <div className="flex items-center gap-2.5 sm:gap-3">
             <button
               type="button"
               onClick={() => setMobileNavOpen((open) => !open)}
@@ -364,13 +421,13 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
             <StreamStatusPill override={streamStatus} />
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-3">
+          <div className="flex items-center gap-1.5 sm:gap-2.5">
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
               aria-label={t('Search… Ctrl+K (open global quick search)')}
               title={t('Quick search (Ctrl+K or /)')}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-2 py-1.5 sm:px-2.5 text-xs text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <Search className="h-3.5 w-3.5" aria-hidden="true" />
               <span aria-hidden="true" className="hidden sm:inline">
@@ -383,51 +440,38 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
                 Ctrl+K
               </kbd>
             </button>
-            <select
-              aria-label={t('Date format')}
-              title={t('Nagios date_format')}
-              value={dateFormat}
-              onChange={(e) => {
-                if (isValidDateFormat(e.target.value)) setDateFormat(e.target.value);
-              }}
-              className="hidden md:block rounded-lg border border-slate-200 dark:border-slate-800 bg-transparent px-2 py-1 font-mono text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 focus:border-sky-500 focus:outline-none"
+            <button
+              type="button"
+              onClick={() => setShortcutsOpen(true)}
+              aria-label={t('Keyboard Shortcuts')}
+              title={t('Keyboard Shortcuts (?)')}
+              className="hidden rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 md:inline-flex"
             >
-              {NAGIOS_DATE_FORMATS.map((fmt) => (
-                <option
-                  key={fmt.value}
-                  value={fmt.value}
-                  className="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
-                >
-                  {show(fmt.label)}
-                </option>
-              ))}
-            </select>
+              <Keyboard className="h-4 w-4" aria-hidden="true" />
+            </button>
             <button
               type="button"
               onClick={() => setAboutOpen(true)}
               aria-label={t('About Fushinban')}
               title={t('About Fushinban')}
-              className="hidden rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 sm:block"
+              className="hidden rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 sm:inline-flex"
             >
               <Info className="h-4 w-4" aria-hidden="true" />
             </button>
             <button
               type="button"
-              onClick={() => setDark((d) => !d)}
+              onClick={toggleDark}
               aria-label={dark ? t('Switch to light theme') : t('Switch to dark theme')}
-              className="rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="hidden rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 sm:inline-flex"
               title={t('Toggle theme')}
             >
               {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
-            <div className="flex min-w-0 items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1 text-xs">
-              <span className="max-w-20 truncate font-semibold sm:max-w-48" title={user.username}>
-                {user.username}
-              </span>
-              <span className="hidden rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] uppercase text-sky-700 dark:text-sky-400 sm:inline">
-                {user.role}
-              </span>
-            </div>
+            <PreferencesPopover
+              user={user}
+              onOpenShortcuts={() => setShortcutsOpen(true)}
+              onOpenAbout={() => setAboutOpen(true)}
+            />
             <button
               type="button"
               disabled={loggingOut}
@@ -441,15 +485,26 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
           </div>
         </header>
 
-        <main id="main-content" tabIndex={-1} className="focus:outline-none mx-auto w-full max-w-[1440px] flex-1 p-4 sm:p-6">
-          <Outlet />
-        </main>
+        <div className="flex min-w-0 flex-1 items-start">
+          <main
+            id="main-content"
+            tabIndex={-1}
+            className="focus:outline-none mx-auto w-full min-w-0 max-w-[1440px] flex-1 p-4 sm:p-6"
+          >
+            <Outlet />
+          </main>
+          <InspectorPanel user={user} />
+        </div>
       </div>
 
-      <InspectorPanel user={user} />
+      {/* Live status & exit bar visible whenever Wall Mode hides header chrome */}
+      <WallModeHud streamStatus={streamStatus} />
 
       {/* Global Quick Search Modal (Ctrl+K / /) */}
       <GlobalSearchModal open={searchOpen} onClose={closeSearch} navItems={searchLinks} />
+
+      {/* Keyboard Shortcuts Cheat-Sheet Modal (?) */}
+      <ShortcutsModal open={shortcutsOpen} onClose={closeShortcuts} />
 
       {/* Accessible About & Compatibility Modal */}
       <ModalDialog
@@ -509,15 +564,27 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
-          <a
-            href="https://github.com/cepalle/fushinban"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 font-medium text-sky-700 dark:text-sky-400 hover:underline"
-          >
-            github.com/cepalle/fushinban
-            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-          </a>
+          <div className="flex flex-wrap items-center gap-4">
+            <a
+              href={docsHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 font-medium text-sky-700 dark:text-sky-400 hover:underline"
+            >
+              <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+              {t('Documentation')}
+              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+            </a>
+            <a
+              href="https://github.com/cepalle/fushinban"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 font-medium text-sky-700 dark:text-sky-400 hover:underline"
+            >
+              github.com/cepalle/fushinban
+              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+            </a>
+          </div>
           <button
             type="button"
             onClick={closeAbout}

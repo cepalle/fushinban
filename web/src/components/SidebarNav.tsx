@@ -13,6 +13,9 @@ interface Props {
   onToggleGroup: (id: string) => void;
   /** What to show beside a menu entry, or beside its group while the entry is hidden. */
   badges: Readonly<Record<string, React.ReactNode>>;
+  /** Compact badges rendered in collapsed desktop icon-rail mode. */
+  railBadges?: Readonly<Record<string, React.ReactNode>>;
+  collapsed?: boolean;
   onNavigate?: () => void;
 }
 
@@ -22,14 +25,57 @@ export const SidebarNav: React.FC<Props> = ({
   closedGroups,
   onToggleGroup,
   badges,
+  railBadges,
+  collapsed = false,
   onNavigate,
 }) => {
   const { pathname } = useLocation();
   const baseId = useId();
+  const groups = navGroupsFor(isAdmin);
+
+  if (collapsed) {
+    return (
+      <nav aria-label={t('Primary navigation')} className="flex-1 space-y-2 overflow-y-auto px-2 py-3">
+        {groups.map((group, groupIndex) => (
+          <div
+            key={group.id}
+            className={groupIndex > 0 ? 'border-t border-slate-200 pt-2 dark:border-slate-800' : ''}
+          >
+            <ul className="space-y-1">
+              {group.items.map(({ to, label, icon: Icon }) => {
+                const text = t(label);
+                return (
+                  <li key={to}>
+                    <NavLink
+                      to={to}
+                      end={to === '/'}
+                      onClick={onNavigate}
+                      title={text}
+                      aria-label={text}
+                      className={({ isActive }) =>
+                        `relative mx-auto flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
+                          isActive
+                            ? 'bg-sky-500/15 text-sky-700 dark:text-sky-400'
+                            : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100'
+                        }`
+                      }
+                    >
+                      <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      {railBadges?.[to]}
+                    </NavLink>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ))}
+      </nav>
+    );
+  }
 
   return (
     <nav aria-label={t('Primary navigation')} className="flex-1 space-y-3 overflow-y-auto p-3">
-      {navGroupsFor(isAdmin).map((group) => {
+      {groups.map((group) => {
         const open = !closedGroups.includes(group.id);
         const listId = `${baseId}-${group.id}`;
         const shown = open

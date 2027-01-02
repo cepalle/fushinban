@@ -9,8 +9,12 @@ import { queryKeys } from '../api/queryKeys';
 import type { AuthUser } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { DowntimeStatusBadge } from '../components/StateBadge';
+import { TabBar } from '../components/TabBar';
+import { tabPanelProps } from '../components/tabBarLogic';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { Timestamp } from '../components/Timestamp';
+import { InspectLink } from '../components/inspector/InspectLink';
+import { inspectObject } from '../components/inspector/inspectTarget';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
@@ -97,32 +101,17 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div
-          role="tablist"
-          aria-label={t('Annotation category')}
-          className="flex flex-wrap rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
-        >
-          {(
-            [
-              ['downtimes', t('Downtimes'), Clock],
-              ['comments', t('Comments'), MessageSquare],
-              ['acknowledgements', t('Acknowledgements'), CheckCircle2],
-            ] as const
-          ).map(([id, label, Icon]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={tab === id}
-              onClick={() => setFilter('tab', id, { replace: false })}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${
-                tab === id ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" aria-hidden="true" /> {label}
-            </button>
-          ))}
-        </div>
+        <TabBar
+          label={t('Annotation category')}
+          idPrefix="downtimes"
+          activeId={tab}
+          onChange={(id) => setFilter('tab', id, { replace: false })}
+          tabs={[
+            { id: 'downtimes', label: t('Downtimes'), icon: Clock },
+            { id: 'comments', label: t('Comments'), icon: MessageSquare },
+            { id: 'acknowledgements', label: t('Acknowledgements'), icon: CheckCircle2 },
+          ]}
+        />
 
         <div className="flex items-center gap-3">
           <input
@@ -145,6 +134,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
       </div>
 
+      <div {...tabPanelProps('downtimes', tab)}>
       {tab === 'downtimes' && (
         <QueryStateGuard
           isLoading={downtimesQuery.isLoading}
@@ -166,8 +156,17 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 {
                   label: t('Target'),
                   card: 'title',
-                  className: 'font-semibold text-sky-700 dark:text-sky-400',
-                  cell: (dt) => objectLabel(dt.host_name, dt.service_desc),
+                  cell: (dt) =>
+                    dt.host_name ? (
+                      <InspectLink
+                        target={inspectObject(dt.host_name, dt.service_desc)}
+                        className="font-semibold text-sky-700 hover:underline dark:text-sky-400"
+                      >
+                        {objectLabel(dt.host_name, dt.service_desc)}
+                      </InspectLink>
+                    ) : (
+                      objectLabel(dt.host_name, dt.service_desc)
+                    ),
                 },
                 {
                   label: t('Status'),
@@ -242,8 +241,17 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 {
                   label: t('Target'),
                   card: 'title',
-                  className: 'font-semibold text-sky-700 dark:text-sky-400',
-                  cell: (c) => objectLabel(c.host_name ?? '', c.service_desc),
+                  cell: (c) =>
+                    c.host_name ? (
+                      <InspectLink
+                        target={inspectObject(c.host_name, c.service_desc)}
+                        className="font-semibold text-sky-700 hover:underline dark:text-sky-400"
+                      >
+                        {objectLabel(c.host_name, c.service_desc)}
+                      </InspectLink>
+                    ) : (
+                      objectLabel(c.host_name ?? '', c.service_desc)
+                    ),
                 },
                 { label: t('Author'), cell: (c) => c.author },
                 {
@@ -301,8 +309,17 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 {
                   label: t('Target'),
                   card: 'title',
-                  className: 'font-semibold text-sky-700 dark:text-sky-400',
-                  cell: (ack) => objectLabel(ack.host_name ?? '', ack.service_desc),
+                  cell: (ack) =>
+                    ack.host_name ? (
+                      <InspectLink
+                        target={inspectObject(ack.host_name, ack.service_desc)}
+                        className="font-semibold text-sky-700 hover:underline dark:text-sky-400"
+                      >
+                        {objectLabel(ack.host_name, ack.service_desc)}
+                      </InspectLink>
+                    ) : (
+                      objectLabel(ack.host_name ?? '', ack.service_desc)
+                    ),
                 },
                 { label: t('Author'), cell: (ack) => ack.author },
                 {
@@ -342,6 +359,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           </div>
         </QueryStateGuard>
       )}
+      </div>
     </div>
   );
 };

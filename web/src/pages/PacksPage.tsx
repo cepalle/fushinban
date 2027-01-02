@@ -188,7 +188,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
             >
-              {cat}
+              {cat === 'all' ? t('All') : cat}
             </button>
           ))}
         </div>

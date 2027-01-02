@@ -9,6 +9,9 @@ import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import { ImpactGraph, type ImpactGraphFilterState } from '../components/ImpactGraph';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { TabBar } from '../components/TabBar';
+import { tabPanelProps } from '../components/tabBarLogic';
+import { WallModeButton } from '../components/WallModeButton';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { type Message, msg, t } from '../i18n/i18n';
@@ -73,37 +76,23 @@ export const TopologyPage: React.FC = () => {
             {t('Distributed 6-daemon Fushinban cluster health, config hash sync, and interactive causal dependency DAG.')}
           </p>
         </div>
-        <div
-          role="tablist"
-          aria-label={t('Topology views')}
-          className="flex flex-wrap rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'daemons'}
-            onClick={() => setFilter('tab', 'daemons', { replace: false })}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${
-              tab === 'daemons' ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            <Cpu className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('6 Daemons')}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'graph'}
-            onClick={() => setFilter('tab', 'graph', { replace: false })}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${
-              tab === 'graph' ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Impact DAG')}
-          </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <TabBar
+            label={t('Topology views')}
+            idPrefix="topology"
+            activeId={tab}
+            onChange={(id) => setFilter('tab', id, { replace: false })}
+            tabs={[
+              { id: 'daemons', label: t('6 Daemons'), icon: Cpu },
+              { id: 'graph', label: t('Impact DAG'), icon: GitMerge },
+            ]}
+          />
+          <WallModeButton />
         </div>
       </div>
 
-      {tab === 'daemons' ? (
+      <div {...tabPanelProps('topology', tab)}>
+        {tab === 'daemons' ? (
         <QueryStateGuard
           isLoading={topoQuery.isLoading}
           isError={topoQuery.isError}
@@ -291,6 +280,7 @@ export const TopologyPage: React.FC = () => {
           )}
         </QueryStateGuard>
       )}
+      </div>
     </div>
   );
 };

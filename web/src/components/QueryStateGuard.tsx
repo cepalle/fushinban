@@ -148,9 +148,41 @@ export const QueryStateGuard: React.FC<Props> = ({
 
   if (isLoading && !hasData) {
     return compact ? (
-      <div className="py-4 text-xs text-slate-600 dark:text-slate-400">{loadingLabel}</div>
+      <div
+        role="status"
+        aria-busy="true"
+        data-testid="query-loading-skeleton"
+        className="space-y-2 py-2"
+      >
+        <div className="animate-pulse space-y-2" aria-hidden="true">
+          <div className="h-3 w-2/3 rounded bg-slate-200/80 dark:bg-slate-800/80" />
+          <div className="h-3 w-full rounded bg-slate-200/70 dark:bg-slate-800/70" />
+          <div className="h-3 w-4/5 rounded bg-slate-200/60 dark:bg-slate-800/60" />
+        </div>
+        <p className="text-[11px] text-slate-600 dark:text-slate-400">{loadingLabel}</p>
+      </div>
     ) : (
-      <div className="py-12 text-center text-sm text-slate-600 dark:text-slate-400">{loadingLabel}</div>
+      <div
+        role="status"
+        aria-busy="true"
+        data-testid="query-loading-skeleton"
+        className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900/70"
+      >
+        <div className="animate-pulse space-y-3" aria-hidden="true">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="h-14 rounded-xl bg-slate-200/80 dark:bg-slate-800/80" />
+            <div className="h-14 rounded-xl bg-slate-200/80 dark:bg-slate-800/80" />
+            <div className="h-14 rounded-xl bg-slate-200/70 dark:bg-slate-800/70" />
+            <div className="h-14 rounded-xl bg-slate-200/70 dark:bg-slate-800/70" />
+          </div>
+          <div className="space-y-2 pt-1">
+            <div className="h-8 w-full rounded-lg bg-slate-200/70 dark:bg-slate-800/70" />
+            <div className="h-8 w-full rounded-lg bg-slate-200/60 dark:bg-slate-800/60" />
+            <div className="h-8 w-11/12 rounded-lg bg-slate-200/50 dark:bg-slate-800/50" />
+          </div>
+        </div>
+        <p className="text-center text-xs text-slate-600 dark:text-slate-400">{loadingLabel}</p>
+      </div>
     );
   }
 

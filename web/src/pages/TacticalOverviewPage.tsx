@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, CheckCircle2, Cpu, Radio, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Cpu, Pause, Play, Radio, ShieldAlert } from 'lucide-react';
 import { api } from '../api/client';
 import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval, useStreamEvents } from '../api/sse';
+import type { StreamEvent } from '../api/types';
 import { BusinessImpactBar, StateBadge } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { SegmentedControl } from '../components/SegmentedControl';
 import { WallModeButton } from '../components/WallModeButton';
 import { Timestamp } from '../components/Timestamp';
 import { objectLabel } from '../utils/objectLink';
@@ -19,11 +22,54 @@ import { inspectObject } from '../components/inspector/inspectTarget';
 import { ProblemsWidget } from '../components/portal/widgets/ProblemsWidget';
 import { StatusWidget } from '../components/portal/widgets/StatusWidget';
 import { t } from '../i18n/i18n';
+import {
+  daemonKpiAccent,
+  extractBrokTarget,
+  hostKpiAccent,
+  problemKpiAccent,
+  serviceKpiAccent,
+  summarizeDaemonRoles,
+  type DaemonRoleHealth,
+  type KpiAccent,
+} from './tacticalOverview';
 
-function readStringField(data: unknown, key: string): string | undefined {
-  if (typeof data !== 'object' || data === null) return undefined;
-  const value: unknown = Reflect.get(data, key);
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
+function accentBorderClass(accent: KpiAccent): string {
+  switch (accent) {
+    case 'critical':
+      return 'border-t-2 border-t-rose-500';
+    case 'warning':
+      return 'border-t-2 border-t-amber-500';
+    case 'healthy':
+      return 'border-t-2 border-t-emerald-500';
+    case 'neutral':
+      return 'border-t-2 border-t-slate-300 dark:border-t-slate-700';
+  }
+}
+
+function daemonDotClass(health: DaemonRoleHealth): string {
+  switch (health) {
+    case 'healthy':
+      return 'bg-emerald-500';
+    case 'degraded':
+      return 'bg-amber-500';
+    case 'down':
+      return 'bg-rose-500';
+    case 'unknown':
+      return 'bg-slate-400 dark:bg-slate-600';
+  }
+}
+
+function daemonPillClass(health: DaemonRoleHealth): string {
+  switch (health) {
+    case 'healthy':
+      return 'text-emerald-900 dark:text-emerald-300 bg-emerald-500/10';
+    case 'degraded':
+      return 'text-amber-900 dark:text-amber-300 bg-amber-500/15';
+    case 'down':
+      return 'text-rose-900 dark:text-rose-300 bg-rose-500/15';
+    case 'unknown':
+      return 'text-slate-600 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40';
+  }
 }
 
 /**
@@ -31,49 +77,91 @@ function readStringField(data: unknown, key: string): string | undefined {
  * this panel instead of TacticalOverviewPage or the root AppShell.
  */
 const LiveBrokStreamPanel: React.FC = () => {
-  const events = useStreamEvents();
+  const liveEvents = useStreamEvents();
+  const [frozenEvents, setFrozenEvents] = useState<readonly StreamEvent[] | null>(null);
+  const paused = frozenEvents !== null;
+  const shownEvents = frozenEvents ?? liveEvents;
+
+  const togglePause = () => {
+    setFrozenEvents((prev) => (prev === null ? [...liveEvents] : null));
+  };
 
   return (
-    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
-      <div className="mb-3 flex items-center gap-2">
-        <Radio className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-        <h2 className="text-base font-semibold">{t('Live Brok Stream')}</h2>
+    <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900/70">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Radio
+            className={`h-4 w-4 ${paused ? 'text-amber-500' : 'text-emerald-500'}`}
+            aria-hidden="true"
+          />
+          <h2 className="text-base font-semibold">{t('Live Brok Stream')}</h2>
+          {paused && (
+            <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-amber-800 dark:text-amber-300">
+              {t('Paused')}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          aria-pressed={paused}
+          onClick={togglePause}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+        >
+          {paused ? (
+            <>
+              <Play className="h-3 w-3" aria-hidden="true" />
+              {t('Resume')}
+            </>
+          ) : (
+            <>
+              <Pause className="h-3 w-3" aria-hidden="true" />
+              {t('Pause')}
+            </>
+          )}
+        </button>
       </div>
-      <div tabIndex={0} className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
-        {events.length === 0 ? (
-          <div className="py-10 text-center text-xs text-slate-600 dark:text-slate-400">
+      <div
+        tabIndex={0}
+        className="grid max-h-[240px] grid-cols-1 gap-2 overflow-y-auto pr-1 md:grid-cols-2 xl:grid-cols-3"
+      >
+        {shownEvents.length === 0 ? (
+          <div className="col-span-full py-8 text-center text-xs text-slate-600 dark:text-slate-400">
             {t('Listening for Scheduler events…')}
           </div>
         ) : (
-          events.slice(0, 14).map((ev, i) => {
-            const target =
-              readStringField(ev.data, 'name') ??
-              readStringField(ev.data, 'host_name') ??
-              ev.source;
-            const description = readStringField(ev.data, 'description');
+          shownEvents.slice(0, 12).map((ev, i) => {
+            const target = extractBrokTarget(ev);
             return (
               <div
-                key={`${ev.timestamp}-${i}`}
-                className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 text-xs"
+                key={`${ev.timestamp}-${ev.type}-${i}`}
+                className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono font-semibold text-sky-700 dark:text-sky-400">
+                  <span className="truncate font-mono font-semibold text-sky-700 dark:text-sky-400">
                     {ev.type}
                   </span>
-                  <span className="font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
+                  <span className="shrink-0 font-mono text-[10px] text-slate-600 tabular-nums dark:text-slate-400">
                     <Timestamp value={ev.timestamp} />
                   </span>
                 </div>
                 <div className="mt-0.5 truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                  {target}
-                  {description ? ` / ${description}` : ''}
+                  {target.inspectTarget ? (
+                    <InspectLink
+                      target={target.inspectTarget}
+                      className="text-sky-700 hover:underline dark:text-sky-400"
+                    >
+                      {target.label}
+                    </InspectLink>
+                  ) : (
+                    target.label
+                  )}
                 </div>
               </div>
             );
           })
         )}
       </div>
-    </div>
+    </section>
   );
 };
 
@@ -82,12 +170,25 @@ const EVERYTHING = {};
 const SYMPTOMS = { group_by: 'symptom', limit: 8 };
 const PLACES = { detail: 'table', level: 'auto', limit: 12 };
 
+type ProblemViewMode = 'symptom' | 'bi';
+
 export const TacticalOverviewPage: React.FC = () => {
   const refetchInterval = useFallbackRefetchInterval(15_000);
+  const [problemView, setProblemView] = useState<ProblemViewMode>('symptom');
+
   const { data: ov, isLoading, isError, error, refetch } = useQuery({
     queryKey: queryKeys.overview,
     queryFn: api.overview,
     refetchInterval,
+  });
+
+  // Live per-role daemon health dots degrade gracefully if topology is unavailable.
+  const topoQuery = useQuery({
+    queryKey: queryKeys.topology,
+    queryFn: api.topology,
+    refetchInterval,
+    staleTime: 10_000,
+    retry: false,
   });
 
   const hostUp = ov?.hosts_by_state.UP ?? 0;
@@ -100,8 +201,10 @@ export const TacticalOverviewPage: React.FC = () => {
   const svcUnknown = ov?.services_by_state.UNKNOWN ?? 0;
   const svcPending = ov?.services_by_state.PENDING ?? 0;
 
+  const daemonRoles = summarizeDaemonRoles(topoQuery.data?.daemons);
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">{t('Tactical Overview')}</h1>
@@ -126,6 +229,7 @@ export const TacticalOverviewPage: React.FC = () => {
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
               <SummaryCard
                 title={t('Hosts')}
+                accent={hostKpiAccent(ov)}
                 primary={formatCount(hostUp)}
                 total={formatCount(ov.total_hosts)}
                 subtitle="UP"
@@ -158,6 +262,7 @@ export const TacticalOverviewPage: React.FC = () => {
               />
               <SummaryCard
                 title={t('Services')}
+                accent={serviceKpiAccent(ov)}
                 primary={formatCount(svcOk)}
                 total={formatCount(ov.total_services)}
                 subtitle={`OK · ${ov.bp_rule_services} BP`}
@@ -199,6 +304,7 @@ export const TacticalOverviewPage: React.FC = () => {
               />
               <SummaryCard
                 title={t('Root-Cause Isolation')}
+                accent={problemKpiAccent(ov)}
                 primary={formatCount(ov.root_problems)}
                 subtitle={t('{count} unhandled', { count: formatCount(ov.unhandled_problems) })}
                 icon={<AlertTriangle className="h-5 w-5 text-rose-400" aria-hidden="true" />}
@@ -212,48 +318,54 @@ export const TacticalOverviewPage: React.FC = () => {
               />
               <SummaryCard
                 title={t('Cluster Daemons')}
+                accent={daemonKpiAccent(ov)}
                 primary={formatCount(ov.daemons_healthy)}
                 total={formatCount(ov.daemons_total)}
                 subtitle={t('healthy')}
                 icon={<Cpu className="h-5 w-5 text-indigo-400" aria-hidden="true" />}
-                pills={['Arbiter', 'Sched', 'Poll', 'React', 'Broker', 'Recv'].map((role) => ({
-                  label: role,
-                  cls: 'text-slate-600 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800/40',
+                pills={daemonRoles.map((r) => ({
+                  label: r.label,
+                  to: '/topology',
+                  dotClass: daemonDotClass(r.health),
+                  title:
+                    r.totalCount > 0
+                      ? t('{role}: {healthy}/{total} healthy', {
+                          role: r.role,
+                          healthy: r.healthyCount,
+                          total: r.totalCount,
+                        })
+                      : t('{role}: view topology', { role: r.role }),
+                  cls: daemonPillClass(r.health),
                 }))}
               />
             </div>
 
-            <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-3">
+            <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-3">
               <section className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900/70 xl:col-span-2">
-                <div className="mb-3 flex items-center justify-between gap-3">
-                  <h2 className="text-base font-semibold">{t('What is wrong, by symptom')}</h2>
-                  <Link to="/problems" className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline">
-                    {t('Open triage view →')}
-                  </Link>
-                </div>
-                <ProblemsWidget config={SYMPTOMS} selection={EVERYTHING} range="6h" />
-              </section>
-              <section className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900/70">
-                <div className="mb-3 flex items-center justify-between gap-3">
-                  <h2 className="text-base font-semibold">{t('Where it is')}</h2>
-                  <Link to="/explore" className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline">
-                    {t('Open the explorer →')}
-                  </Link>
-                </div>
-                <StatusWidget config={PLACES} selection={EVERYTHING} range="6h" />
-              </section>
-            </div>
-
-            <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
-              <div className="xl:col-span-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
-                <div className="mb-4 flex items-center justify-between">
-                  <h2 className="text-base font-semibold">{t('Top Root Problems by Business Impact')}</h2>
-                  <Link to="/problems?group=none" className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline">
-                    {t('One by one →')}
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <h2 className="text-base font-semibold">{t('Active Root Problems')}</h2>
+                    <SegmentedControl
+                      label={t('Active root problems view')}
+                      value={problemView}
+                      onChange={setProblemView}
+                      segments={[
+                        { value: 'symptom', label: t('By symptom') },
+                        { value: 'bi', label: t('By BI') },
+                      ]}
+                    />
+                  </div>
+                  <Link
+                    to={problemView === 'symptom' ? '/problems' : '/problems?group=none'}
+                    className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400"
+                  >
+                    {problemView === 'symptom' ? t('Open triage view →') : t('One by one →')}
                   </Link>
                 </div>
 
-                {ov.top_impacts.length === 0 ? (
+                {problemView === 'symptom' ? (
+                  <ProblemsWidget config={SYMPTOMS} selection={EVERYTHING} range="6h" />
+                ) : ov.top_impacts.length === 0 ? (
                   <div className="py-10 text-center text-sm text-emerald-800 dark:text-emerald-400">
                     {t('All systems healthy — zero active root problems.')}
                   </div>
@@ -270,7 +382,10 @@ export const TacticalOverviewPage: React.FC = () => {
                           card: 'title',
                           className: 'font-mono text-xs',
                           cell: (p) => (
-                            <InspectLink target={inspectObject(p.host_name, p.service_desc)} className="font-semibold text-sky-700 dark:text-sky-400 hover:underline">
+                            <InspectLink
+                              target={inspectObject(p.host_name, p.service_desc)}
+                              className="font-semibold text-sky-700 hover:underline dark:text-sky-400"
+                            >
                               {objectLabel(p.host_name, p.service_desc)}
                             </InspectLink>
                           ),
@@ -303,10 +418,23 @@ export const TacticalOverviewPage: React.FC = () => {
                     />
                   </div>
                 )}
-              </div>
+              </section>
 
-              <LiveBrokStreamPanel />
+              <section className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900/70">
+                <div className="mb-3 flex items-center justify-between gap-3">
+                  <h2 className="text-base font-semibold">{t('Where it is')}</h2>
+                  <Link
+                    to="/explore"
+                    className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400"
+                  >
+                    {t('Open the explorer →')}
+                  </Link>
+                </div>
+                <StatusWidget config={PLACES} selection={EVERYTHING} range="6h" />
+              </section>
             </div>
+
+            <LiveBrokStreamPanel />
           </>
         )}
       </QueryStateGuard>
@@ -314,15 +442,27 @@ export const TacticalOverviewPage: React.FC = () => {
   );
 };
 
+interface SummaryPill {
+  readonly label: string;
+  readonly cls: string;
+  readonly to?: string;
+  readonly dotClass?: string;
+  readonly title?: string;
+}
+
 const SummaryCard: React.FC<{
   title: string;
+  accent: KpiAccent;
   primary: string;
   total?: string;
   subtitle: string;
   icon: React.ReactNode;
-  pills: ReadonlyArray<{ label: string; cls: string; to?: string }>;
-}> = ({ title, primary, total, subtitle, icon, pills }) => (
-  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
+  pills: readonly SummaryPill[];
+}> = ({ title, accent, primary, total, subtitle, icon, pills }) => (
+  <div
+    data-accent={accent}
+    className={`rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900/70 ${accentBorderClass(accent)}`}
+  >
     <div className="flex items-center justify-between">
       <span className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
         {title}
@@ -332,20 +472,33 @@ const SummaryCard: React.FC<{
     <div className="mt-3 flex flex-wrap items-baseline gap-x-2">
       <span className="whitespace-nowrap text-3xl font-bold tabular-nums tracking-tight">
         {primary}
-        {total !== undefined && <span className="text-lg font-semibold text-slate-600 dark:text-slate-400"> / {total}</span>}
+        {total !== undefined && (
+          <span className="text-lg font-semibold text-slate-600 dark:text-slate-400"> / {total}</span>
+        )}
       </span>
       <span className="text-xs text-slate-600 dark:text-slate-400">{subtitle}</span>
     </div>
     <div className="mt-3 flex flex-wrap gap-1.5">
       {pills.map((p) => {
-        const className = `rounded-md px-2 py-0.5 font-mono text-[10px] font-medium ${p.cls}`;
-        return p.to !== undefined ? (
-          <Link key={p.label} to={p.to} className={`${className} hover:underline`}>
+        const className = `inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-medium ${p.cls}`;
+        const inner = (
+          <>
+            {p.dotClass && (
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${p.dotClass}`}
+              />
+            )}
             {p.label}
+          </>
+        );
+        return p.to !== undefined ? (
+          <Link key={p.label} to={p.to} title={p.title} className={`${className} hover:underline`}>
+            {inner}
           </Link>
         ) : (
-          <span key={p.label} className={className}>
-            {p.label}
+          <span key={p.label} title={p.title} className={className}>
+            {inner}
           </span>
         );
       })}

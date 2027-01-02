@@ -13,7 +13,10 @@ import { ValidatorSandbox } from '../components/config/ValidatorSandbox';
 import { ObjectBrowser } from '../components/config/ObjectBrowser';
 import { ObjectFormEditor } from '../components/config/ObjectFormEditor';
 import { DraftWorkbench } from '../components/config/DraftWorkbench';
+import { HelpLink } from '../components/HelpLink';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { TabBar } from '../components/TabBar';
+import { tabPanelProps } from '../components/tabBarLogic';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { assertNever } from '../utils/assertNever';
@@ -29,6 +32,15 @@ const CONFIG_SECTIONS: ReadonlyArray<{ id: ConfigSection; label: Message }> = [
   { id: 'validator', label: msg('Validator Sandbox') },
   { id: 'migration', label: msg('Legacy Importer') },
   { id: 'objects', label: msg('Compiled Objects') },
+];
+
+const CONFIG_OBJECT_COUNTS: ReadonlyArray<{ readonly key: string; readonly label: Message }> = [
+  { key: 'hosts', label: msg('Hosts') },
+  { key: 'services', label: msg('Services') },
+  { key: 'commands', label: msg('Commands') },
+  { key: 'contacts', label: msg('Contacts') },
+  { key: 'time_periods', label: msg('Time periods') },
+  { key: 'realms', label: msg('Realms') },
 ];
 
 const CONFIG_URL_SCHEMA = {
@@ -76,7 +88,10 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-2xl font-bold tracking-tight">{t('Config & Validator')}</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-bold tracking-tight">{t('Config & Validator')}</h1>
+            <HelpLink page="configuration" topic={t('Config & Validator')} />
+          </div>
           <p className="text-sm text-slate-600 dark:text-slate-400">
             {t('Active compiled snapshot, live hot reload, and Nagios/Shinken .cfg validation sandbox.')}
           </p>
@@ -109,37 +124,17 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       <ToastBanner notice={reloadNotice} onDismiss={() => setReloadNotice(null)} />
 
-      <div
-        role="tablist"
-        aria-label={t('Configuration sections')}
-        className="flex flex-wrap gap-2 border-b border-slate-200 dark:border-slate-800 pb-3"
-      >
-        {CONFIG_SECTIONS.map((sec) => (
-          <button
-            key={sec.id}
-            id={`config-section-tab-${sec.id}`}
-            type="button"
-            role="tab"
-            aria-selected={activeSection === sec.id}
-            aria-controls={`config-section-panel-${sec.id}`}
-            onClick={() => setActiveSection(sec.id)}
-            className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
-              activeSection === sec.id
-                ? 'bg-sky-700 text-white shadow-xs'
-                : 'border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-            }`}
-          >
-            {t(sec.label)}
-          </button>
-        ))}
+      <div className="border-b border-slate-200 pb-3 dark:border-slate-800">
+        <TabBar
+          label={t('Configuration sections')}
+          idPrefix="config-section"
+          activeId={activeSection}
+          onChange={setActiveSection}
+          tabs={CONFIG_SECTIONS.map((sec) => ({ id: sec.id, label: t(sec.label) }))}
+        />
       </div>
 
-      <div
-        role="tabpanel"
-        id={`config-section-panel-${activeSection}`}
-        aria-labelledby={`config-section-tab-${activeSection}`}
-        className="space-y-6"
-      >
+      <div {...tabPanelProps('config-section', activeSection)} className="space-y-6">
         {(() => {
           switch (activeSection) {
             case 'editor':
@@ -165,21 +160,19 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     onRetry={() => void refetch()}
                   >
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-                      {['hosts', 'services', 'commands', 'contacts', 'time_periods', 'realms'].map(
-                        (k) => (
-                          <div
-                            key={k}
-                            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-3"
-                          >
-                            <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                              {k.replace('_', ' ')}
-                            </div>
-                            <div className="mt-1 font-mono text-xl font-bold tabular-nums">
-                              {counts[k] ?? 0}
-                            </div>
+                      {CONFIG_OBJECT_COUNTS.map(({ key, label }) => (
+                        <div
+                          key={key}
+                          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-3"
+                        >
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+                            {t(label)}
                           </div>
-                        ),
-                      )}
+                          <div className="mt-1 font-mono text-xl font-bold tabular-nums">
+                            {counts[key] ?? 0}
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   </QueryStateGuard>
 

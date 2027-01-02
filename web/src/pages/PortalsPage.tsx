@@ -9,6 +9,7 @@ import { errorText } from '../api/client';
 import { enterpriseApi, type SavedView } from '../api/enterprise';
 import { queryKeys } from '../api/queryKeys';
 import type { AuthUser } from '../api/types';
+import { HelpLink } from '../components/HelpLink';
 import { ModalDialog } from '../components/ModalDialog';
 import { DashboardForm, type DashboardInput } from '../components/portal/DashboardForm';
 import { BUTTON, PRIMARY_BUTTON } from '../components/portal/formStyles';
@@ -138,7 +139,14 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
               {t('All dashboards')}
             </Link>
-            <h1 className="break-words text-2xl font-bold tracking-tight">{view.name}</h1>
+            <div className="flex items-center gap-2">
+              <h1 className="break-words text-2xl font-bold tracking-tight">{view.name}</h1>
+              <HelpLink
+                page="console"
+                anchor={{ en: 'dashboards', fr: 'tableaux-de-bord' }}
+                topic={t('Dashboards')}
+              />
+            </div>
             {view.description && <p className="text-sm text-slate-600 dark:text-slate-400">{view.description}</p>}
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -183,10 +191,17 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       ) : (
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
-            <h1 className="inline-flex items-center gap-2 text-2xl font-bold tracking-tight">
-              <LayoutGrid className="h-6 w-6 text-sky-500" aria-hidden="true" />
-              {t('Dashboards')}
-            </h1>
+            <div className="flex items-center gap-2">
+              <h1 className="inline-flex items-center gap-2 text-2xl font-bold tracking-tight">
+                <LayoutGrid className="h-6 w-6 text-sky-500" aria-hidden="true" />
+                {t('Dashboards')}
+              </h1>
+              <HelpLink
+                page="console"
+                anchor={{ en: 'dashboards', fr: 'tableaux-de-bord' }}
+                topic={t('Dashboards')}
+              />
+            </div>
             <p className="text-sm text-slate-600 dark:text-slate-400">
               {t('What you want to keep in sight, from one figure to every detail, for you or for your team.')}
             </p>

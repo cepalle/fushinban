@@ -17,14 +17,29 @@ import { SavedFiltersMenu } from '../components/SavedFiltersMenu';
 import { ObjectFlagPills, StateBadge } from '../components/StateBadge';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { Timestamp } from '../components/Timestamp';
+import { WallModeButton } from '../components/WallModeButton';
 import { cleanSelection, selectionParams } from '../explore/selection';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
+import { assertNever } from '../utils/assertNever';
 import { formatBulkNotice, runBounded } from '../utils/bulkActions';
 import { DataTable } from '../components/DataTable';
 import { phrase, t } from '../i18n/i18n';
+
+function eventKindLabel(kind: ConsoleEvent['kind']): string {
+  switch (kind) {
+    case 'problem':
+      return t('Problem');
+    case 'state_change':
+      return t('State change');
+    case 'notification':
+      return t('Notification');
+    default:
+      return assertNever(kind, 'ConsoleEvent.kind');
+  }
+}
 
 const getEventKey = (ev: ConsoleEvent) => ev.id;
 
@@ -175,6 +190,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <SavedFiltersMenu page="events" user={user} />
+          <WallModeButton />
           <button
             type="button"
             onClick={() => void query.refetch()}
@@ -293,7 +309,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
           ref={scrollRef}
           data-testid="event-console-virtual-scroll"
           tabIndex={0}
-          className="max-h-[640px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
+          className="max-h-[70vh] overflow-auto rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/70 md:max-h-none md:h-[calc(100vh-20rem)] md:min-h-[24rem]"
         >
           <DataTable
             items={events}
@@ -333,7 +349,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     {ev.kind === 'problem' && (
                       <Pin className="h-2.5 w-2.5 text-rose-500" aria-hidden="true" />
                     )}
-                    {ev.kind.replace('_', ' ')}
+                    {eventKindLabel(ev.kind)}
                   </span>
                 ),
               },

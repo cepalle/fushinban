@@ -34,6 +34,7 @@ import {
   sanitizeReturnToPath,
 } from './utils/safeRedirect';
 import { t, useLocale } from './i18n/i18n';
+import { initTheme } from './utils/theme';
 
 const LoginPage = lazy(() => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })));
 const TacticalOverviewPage = lazy(() =>
@@ -148,20 +149,20 @@ const RequireAuth: React.FC<{
   switch (model.tag) {
     case 'api_unavailable':
       return (
-        <div className="scheme-dark flex min-h-screen items-center justify-center bg-slate-950 p-4 text-slate-100">
+        <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
           <div
             role="alert"
             data-testid="api-unavailable-banner"
-            className="w-full max-w-md space-y-4 rounded-2xl border border-amber-500/40 bg-slate-900/90 p-6 shadow-2xl"
+            className="w-full max-w-md space-y-4 rounded-2xl border border-amber-500/40 bg-white p-6 shadow-xl dark:bg-slate-900/90 dark:shadow-2xl"
           >
             <div className="space-y-1.5">
-              <h1 className="text-base font-semibold text-amber-300">
+              <h1 className="text-base font-semibold text-amber-800 dark:text-amber-300">
                 {t('API temporarily unavailable')}
               </h1>
-              <p className="text-xs text-slate-300">
+              <p className="text-xs text-slate-600 dark:text-slate-300">
                 {t('Reconnecting to the Fushinban Broker. Your session will resume automatically as soon as the API responds.')}
               </p>
-              <p className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono text-[11px] text-amber-200/90">
+              <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-[11px] text-amber-900 dark:border-slate-800 dark:bg-slate-950/70 dark:text-amber-200/90">
                 {model.error}
               </p>
             </div>
@@ -557,6 +558,9 @@ export const AppRoutes: React.FC = () => {
 export const App: React.FC = () => {
   // Every element below is created again when the language changes, so that `t` is called again.
   useLocale();
+  useEffect(() => {
+    initTheme();
+  }, []);
   return (
     <ErrorBoundary title={t('Fushinban Console Error')}>
       <QueryClientProvider client={queryClient}>

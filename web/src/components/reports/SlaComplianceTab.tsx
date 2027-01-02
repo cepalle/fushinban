@@ -29,6 +29,19 @@ function slaStatusBadgeClass(status: SLAComplianceStatus): string {
   }
 }
 
+function slaStatusLabel(status: SLAComplianceStatus): string {
+  switch (status) {
+    case 'breached':
+      return t('Breached');
+    case 'warning':
+      return t('At Risk');
+    case 'met':
+      return t('Met');
+    default:
+      return assertNever(status, 'SLAComplianceStatus');
+  }
+}
+
 export interface SlaTrendTarget {
   readonly host: string;
   readonly service?: string;
@@ -303,7 +316,7 @@ export const SlaComplianceTab: React.FC<Props> = ({
                       <span
                         className={`inline-flex rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${slaStatusBadgeClass(item.status)}`}
                       >
-                        {item.status}
+                        {slaStatusLabel(item.status)}
                       </span>
                     ),
                   },

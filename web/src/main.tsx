@@ -4,7 +4,10 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { initLocale } from './i18n/i18n';
+import { initTheme } from './utils/theme';
 import './index.css';
+
+initTheme();
 
 const rootEl = document.getElementById('root');
 if (!rootEl) {
