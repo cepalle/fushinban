@@ -35,8 +35,19 @@ func (s *Server) configFileClient() ConfigFileBroker {
 	return s.configFiles
 }
 
-// sendCommand carries out a command on behalf of a user, provided it stays within reach.
+// sendCommand carries out a command on behalf of a user, provided it stays within reach,
+// and invalidates the live state and CGI caches once dispatched.
 func (s *Server) sendCommand(ctx context.Context, scope *catalog.Scope, actor string, cmd domain.ExternalCommand) error {
+	return s.sendCommandWithOptions(ctx, scope, actor, cmd, true)
+}
+
+// sendCommandNoForget dispatches a command without invalidating caches so batch callers
+// can invalidate stateCache and cgiState once after all targets complete.
+func (s *Server) sendCommandNoForget(ctx context.Context, scope *catalog.Scope, actor string, cmd domain.ExternalCommand) error {
+	return s.sendCommandWithOptions(ctx, scope, actor, cmd, false)
+}
+
+func (s *Server) sendCommandWithOptions(ctx context.Context, scope *catalog.Scope, actor string, cmd domain.ExternalCommand, forgetCache bool) error {
 	if cmd.Kind == domain.CmdProcessFile {
 		return domain.ErrProcessFileSource
 	}
@@ -54,9 +65,15 @@ func (s *Server) sendCommand(ctx context.Context, scope *catalog.Scope, actor st
 	if err := s.dispatchCommand(ctx, cmd); err != nil {
 		return err
 	}
+	if forgetCache {
+		s.forgetCommandCaches()
+	}
+	return nil
+}
+
+func (s *Server) forgetCommandCaches() {
 	s.cgiState.forget()
 	s.stateCache.forget(s.nowTime().UTC())
-	return nil
 }
 
 // rawCommandAction is the action of such commands in the audit log.

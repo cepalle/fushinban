@@ -43,7 +43,7 @@ const (
 	singleflightQueryTimeout  = 10 * time.Second
 	metricsQueryTimeout       = 3 * time.Second
 	corsAllowHeaders          = "Authorization, Content-Type, If-Match, X-Request-ID, Last-Event-ID, X-Metrics-Token, traceparent"
-	corsExposeHeaders         = "X-Request-ID, X-Total-Count, X-Next-Cursor, ETag, Retry-After"
+	corsExposeHeaders         = "X-Request-ID, X-Total-Count, X-Next-Cursor, X-Export-Truncated, Content-Disposition, ETag, Retry-After"
 )
 
 // Options configures the public HTTP API Server.
@@ -118,6 +118,8 @@ type Server struct {
 	slaRollupStore       store.SLARollupStore
 	configDraftStore     store.ConfigDraftStore
 	collectorRunStore    store.CollectorRunStore
+	exportStreamStore    store.ExportStreamStore
+	exportTruncProber    store.ExportTruncatedProber
 	delegationStore      store.UserDelegationStore
 	retentionPolicy      store.RetentionPolicy
 	dictStore            store.OutputDictionaryStore
@@ -175,6 +177,8 @@ type Server struct {
 	basicAuth            basicAuthCache
 	cgiConfig            cgiConfigFile
 	cgiState             cgiStateCache
+	csvBatchSize         int
+	csvMaxRows           int
 }
 
 type httpMetricKey struct {
@@ -453,6 +457,12 @@ func NewServer(opts Options) *Server {
 		if sbp, ok := st.(store.StorageBackendProvider); ok {
 			s.storageBackend = sbp.StorageBackend()
 		}
+		if es, ok := st.(store.ExportStreamStore); ok {
+			s.exportStreamStore = es
+		}
+		if ep, ok := st.(store.ExportTruncatedProber); ok {
+			s.exportTruncProber = ep
+		}
 	}
 	if authSt != nil {
 		if ds, ok := authSt.(store.UserDelegationStore); ok {
@@ -588,8 +598,10 @@ func (s *Server) routes() {
 	// Monitoring reads (viewer+).
 	m.HandleFunc("GET /api/v1/overview", s.scoped(s.handleOverview))
 	m.HandleFunc("GET /api/v1/hosts", s.scoped(s.handleListHosts))
+	m.HandleFunc("GET /api/v1/hosts/export.csv", s.configReadLimiter.Middleware(s.scoped(s.handleExportHostsCSV)))
 	m.HandleFunc("GET /api/v1/hosts/{name}", s.scoped(s.handleGetHost))
 	m.HandleFunc("GET /api/v1/services", s.scoped(s.handleListServices))
+	m.HandleFunc("GET /api/v1/services/export.csv", s.configReadLimiter.Middleware(s.scoped(s.handleExportServicesCSV)))
 	m.HandleFunc("GET /api/v1/services/{host}/{service}", s.scoped(s.handleGetService))
 	m.HandleFunc("GET /api/v1/problems", s.scoped(s.handleProblems))
 	m.HandleFunc("GET /api/v1/problems/groups", s.scoped(s.handleProblemGroups))
@@ -680,6 +692,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/v1/commands/acknowledge", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleAcknowledge)))
 	m.HandleFunc("POST /api/v1/commands/remove-ack", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleRemoveAck)))
 	m.HandleFunc("POST /api/v1/commands/problems", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleProblemCommand)))
+	m.HandleFunc("POST /api/v1/commands/bulk", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleBulkCommands)))
 	m.HandleFunc("POST /api/v1/commands/downtime", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleScheduleDowntime)))
 	m.HandleFunc("DELETE /api/v1/commands/downtime/{id}", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleCancelDowntime)))
 	m.HandleFunc("POST /api/v1/commands/contact-downtime", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleScheduleContactDowntime)))
@@ -1219,6 +1232,9 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func(req *http.Request) {
 			if rec := recover(); rec != nil {
+				if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+					panic(http.ErrAbortHandler)
+				}
 				s.logger.Error("http panic recovered",
 					"request_id", RequestIDFromContext(req.Context()),
 					"path", req.URL.Path,

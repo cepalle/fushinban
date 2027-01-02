@@ -270,6 +270,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/hosts/export.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream filtered monitored hosts as RFC 4180 formula-safe CSV
+         * @description Streams up to 50,000 monitored hosts in paginated keyset chunks, honoring all host list filters, caller contact scope, role-based secret redaction, and CWE-1236 spreadsheet formula neutralization.
+         */
+        get: operations["exportHostsCSV"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/hosts/{name}": {
         parameters: {
             query?: never;
@@ -296,6 +316,26 @@ export interface paths {
         };
         /** List monitored services with filtering and pagination */
         get: operations["listServices"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/services/export.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream filtered monitored services as RFC 4180 formula-safe CSV
+         * @description Streams up to 50,000 monitored services in paginated keyset chunks, honoring all service list filters (including hostgroup and runtime facets), caller contact scope, role-based secret redaction, and CWE-1236 spreadsheet formula neutralization.
+         */
+        get: operations["exportServicesCSV"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1319,6 +1359,26 @@ export interface paths {
          * @description The criteria are those of `GET /api/v1/problems`. At least one of them is required, and the command is refused past 5,000 problems. Only the problems the caller may see are concerned.
          */
         post: operations["commandProblems"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/commands/bulk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Execute a single operator command across up to 500 hosts/services in one batch (operator+)
+         * @description Deduplicates targets, strictly enforces caller contact scope per target, rate-limits once per batch, dispatches through the broker command pipeline, and records a single concise `BULK_COMMAND` audit event. Returns 403 when every target is outside the caller's scope.
+         */
+        post: operations["executeBulkCommands"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2727,6 +2787,52 @@ export interface components {
             /** @description The first failures, at most 20 */
             errors: string[];
         };
+        BulkCommandTarget: {
+            host_name: string;
+            service_desc?: string;
+        };
+        BulkCommandRequest: {
+            /** @enum {string} */
+            action: "acknowledge" | "downtime" | "force_check" | "enable_notifications" | "disable_notifications" | "enable_checks" | "disable_checks";
+            targets: components["schemas"]["BulkCommandTarget"][];
+            comment?: string;
+            sticky?: boolean;
+            notify?: boolean;
+            persistent?: boolean;
+            /** Format: date-time */
+            expire_time?: string | null;
+            /** Format: date-time */
+            start_time?: string | null;
+            /** Format: date-time */
+            end_time?: string | null;
+            /**
+             * Format: int64
+             * @description Optional flexible downtime duration in seconds (preferred over duration when both are set).
+             */
+            duration_sec?: number | null;
+            /**
+             * Format: int64
+             * @description Optional flexible downtime duration in seconds (legacy alias for duration_sec).
+             */
+            duration?: number;
+            fixed?: boolean | null;
+        };
+        BulkCommandResult: {
+            host_name: string;
+            service_desc?: string;
+            /** @enum {string} */
+            status: "ok" | "failed" | "denied";
+            error?: string;
+        };
+        BulkCommandResponse: {
+            /** @enum {string} */
+            action: "acknowledge" | "downtime" | "force_check" | "enable_notifications" | "disable_notifications" | "enable_checks" | "disable_checks";
+            requested: number;
+            succeeded: number;
+            failed: number;
+            denied: number;
+            results: components["schemas"]["BulkCommandResult"][];
+        };
         ScheduleDowntimeRequest: {
             object_type?: components["schemas"]["ObjectType"];
             host_name: string;
@@ -3828,6 +3934,18 @@ export interface components {
         OffsetParam: number;
         /** @description When `true` or `1`, wraps the JSON array in a `PaginatedResponse` object */
         EnvelopeParam: boolean;
+        /** @description Optional tri-state filter matching flapping (`true`) or non-flapping (`false`) objects */
+        FlappingParam: boolean;
+        /** @description Optional tri-state filter matching objects currently in downtime (`true`) or not (`false`) */
+        InDowntimeParam: boolean;
+        /** @description Optional tri-state filter matching acknowledged (`true`) or unacknowledged (`false`) objects */
+        AcknowledgedParam: boolean;
+        /** @description Optional state type filter (`soft` or `hard`, case-insensitive) */
+        StateTypeParam: "soft" | "hard";
+        /** @description Optional tri-state filter matching objects with active checks disabled (`true`) or enabled (`false`) */
+        ChecksDisabledParam: boolean;
+        /** @description Optional tri-state filter matching objects with notifications disabled (`true`) or enabled (`false`) */
+        NotificationsDisabledParam: boolean;
         /** @description Optional focal node ID (`host:<name>`, `service:<host>/<desc>`, or bare host name) for ego-subgraph BFS */
         ImpactRootParam: string;
         /** @description BFS hop radius around `root` (0..10, default 2) */
@@ -3853,6 +3971,10 @@ export interface components {
         XTotalCount: number;
         /** @description Opaque pagination cursor for the next page, omitted on the final page */
         XNextCursor: string;
+        /** @description Whether the CSV export was truncated at the 50,000-row safety cap */
+        XExportTruncated: boolean;
+        /** @description Attachment download filename header for streamed exports */
+        ContentDisposition: string;
         /** @description Quoted SHA-256 content hash of the configuration file */
         ETag: string;
         /** @description Recommended seconds to wait before retrying */
@@ -4332,6 +4454,18 @@ export interface operations {
                 hostgroup?: string;
                 problem?: boolean;
                 unhandled?: boolean;
+                /** @description Optional tri-state filter matching flapping (`true`) or non-flapping (`false`) objects */
+                flapping?: components["parameters"]["FlappingParam"];
+                /** @description Optional tri-state filter matching objects currently in downtime (`true`) or not (`false`) */
+                in_downtime?: components["parameters"]["InDowntimeParam"];
+                /** @description Optional tri-state filter matching acknowledged (`true`) or unacknowledged (`false`) objects */
+                acknowledged?: components["parameters"]["AcknowledgedParam"];
+                /** @description Optional state type filter (`soft` or `hard`, case-insensitive) */
+                state_type?: components["parameters"]["StateTypeParam"];
+                /** @description Optional tri-state filter matching objects with active checks disabled (`true`) or enabled (`false`) */
+                checks_disabled?: components["parameters"]["ChecksDisabledParam"];
+                /** @description Optional tri-state filter matching objects with notifications disabled (`true`) or enabled (`false`) */
+                notifications_disabled?: components["parameters"]["NotificationsDisabledParam"];
                 /** @description Free-text search filter across host name, alias, address, and output */
                 q?: string;
                 /** @description Order of the list: `impact` (highest effective business impact first), `state` (worst state first) or `name` (A to Z). Any other value means `name`. A cursor is only valid for the order it was made with. */
@@ -4369,6 +4503,55 @@ export interface operations {
             500: components["responses"]["InternalError"];
         };
     };
+    exportHostsCSV: {
+        parameters: {
+            query?: {
+                state?: "UP" | "DOWN" | "UNREACHABLE" | "PENDING";
+                realm?: string;
+                hostgroup?: string;
+                problem?: boolean;
+                unhandled?: boolean;
+                /** @description Optional tri-state filter matching flapping (`true`) or non-flapping (`false`) objects */
+                flapping?: components["parameters"]["FlappingParam"];
+                /** @description Optional tri-state filter matching objects currently in downtime (`true`) or not (`false`) */
+                in_downtime?: components["parameters"]["InDowntimeParam"];
+                /** @description Optional tri-state filter matching acknowledged (`true`) or unacknowledged (`false`) objects */
+                acknowledged?: components["parameters"]["AcknowledgedParam"];
+                /** @description Optional state type filter (`soft` or `hard`, case-insensitive) */
+                state_type?: components["parameters"]["StateTypeParam"];
+                /** @description Optional tri-state filter matching objects with active checks disabled (`true`) or enabled (`false`) */
+                checks_disabled?: components["parameters"]["ChecksDisabledParam"];
+                /** @description Optional tri-state filter matching objects with notifications disabled (`true`) or enabled (`false`) */
+                notifications_disabled?: components["parameters"]["NotificationsDisabledParam"];
+                /** @description Free-text search filter across host name, alias, address, and output */
+                q?: string;
+                /** @description Order of exported rows: `impact` (highest effective business impact first), `state` (worst state first) or `name` (A to Z). */
+                sort?: "name" | "state" | "impact";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description RFC 4180 formula-safe CSV stream of matching hosts */
+            200: {
+                headers: {
+                    "Content-Disposition": components["headers"]["ContentDisposition"];
+                    "X-Export-Truncated": components["headers"]["XExportTruncated"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
     getHost: {
         parameters: {
             query?: {
@@ -4403,10 +4586,24 @@ export interface operations {
                 state?: "OK" | "WARNING" | "CRITICAL" | "UNKNOWN" | "PENDING";
                 host?: string;
                 realm?: string;
+                /** @description Filter services belonging to hosts that are members of this hostgroup */
+                hostgroup?: string;
                 servicegroup?: string;
                 bp_only?: boolean;
                 problem?: boolean;
                 unhandled?: boolean;
+                /** @description Optional tri-state filter matching flapping (`true`) or non-flapping (`false`) objects */
+                flapping?: components["parameters"]["FlappingParam"];
+                /** @description Optional tri-state filter matching objects currently in downtime (`true`) or not (`false`) */
+                in_downtime?: components["parameters"]["InDowntimeParam"];
+                /** @description Optional tri-state filter matching acknowledged (`true`) or unacknowledged (`false`) objects */
+                acknowledged?: components["parameters"]["AcknowledgedParam"];
+                /** @description Optional state type filter (`soft` or `hard`, case-insensitive) */
+                state_type?: components["parameters"]["StateTypeParam"];
+                /** @description Optional tri-state filter matching objects with active checks disabled (`true`) or enabled (`false`) */
+                checks_disabled?: components["parameters"]["ChecksDisabledParam"];
+                /** @description Optional tri-state filter matching objects with notifications disabled (`true`) or enabled (`false`) */
+                notifications_disabled?: components["parameters"]["NotificationsDisabledParam"];
                 /** @description Free-text search filter across host, description, and output */
                 q?: string;
                 /** @description Order of the list: `impact` (highest effective business impact first), `state` (worst state first) or `name` (A to Z). Any other value means `name`. A cursor is only valid for the order it was made with. */
@@ -4442,6 +4639,59 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             500: components["responses"]["InternalError"];
+        };
+    };
+    exportServicesCSV: {
+        parameters: {
+            query?: {
+                state?: "OK" | "WARNING" | "CRITICAL" | "UNKNOWN" | "PENDING";
+                host?: string;
+                realm?: string;
+                /** @description Filter services belonging to hosts that are members of this hostgroup */
+                hostgroup?: string;
+                servicegroup?: string;
+                bp_only?: boolean;
+                problem?: boolean;
+                unhandled?: boolean;
+                /** @description Optional tri-state filter matching flapping (`true`) or non-flapping (`false`) objects */
+                flapping?: components["parameters"]["FlappingParam"];
+                /** @description Optional tri-state filter matching objects currently in downtime (`true`) or not (`false`) */
+                in_downtime?: components["parameters"]["InDowntimeParam"];
+                /** @description Optional tri-state filter matching acknowledged (`true`) or unacknowledged (`false`) objects */
+                acknowledged?: components["parameters"]["AcknowledgedParam"];
+                /** @description Optional state type filter (`soft` or `hard`, case-insensitive) */
+                state_type?: components["parameters"]["StateTypeParam"];
+                /** @description Optional tri-state filter matching objects with active checks disabled (`true`) or enabled (`false`) */
+                checks_disabled?: components["parameters"]["ChecksDisabledParam"];
+                /** @description Optional tri-state filter matching objects with notifications disabled (`true`) or enabled (`false`) */
+                notifications_disabled?: components["parameters"]["NotificationsDisabledParam"];
+                /** @description Free-text search filter across host, description, and output */
+                q?: string;
+                /** @description Order of exported rows: `impact` (highest effective business impact first), `state` (worst state first) or `name` (A to Z). */
+                sort?: "name" | "state" | "impact";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description RFC 4180 formula-safe CSV stream of matching services */
+            200: {
+                headers: {
+                    "Content-Disposition": components["headers"]["ContentDisposition"];
+                    "X-Export-Truncated": components["headers"]["XExportTruncated"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
         };
     };
     getService: {
@@ -6257,6 +6507,36 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProblemCommandResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    executeBulkCommands: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkCommandRequest"];
+            };
+        };
+        responses: {
+            /** @description Batch execution summary and ordered per-target outcomes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkCommandResponse"];
                 };
             };
             400: components["responses"]["BadRequest"];

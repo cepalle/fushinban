@@ -36,3 +36,60 @@ func (s *ServiceStatus) StateSummary() ServiceStatus {
 		BPRule: s.BPRule,
 	}
 }
+
+// CompactExport returns only the 21 fields emitted by host CSV export, skipping unused
+// slices, maps, long_output, and ack_comment.
+func (h *HostStatus) CompactExport() HostStatus {
+	return HostStatus{
+		Name:                    h.Name,
+		Alias:                   h.Alias,
+		Address:                 h.Address,
+		Realm:                   h.Realm,
+		HostGroups:              CloneStrings(h.HostGroups),
+		State:                   h.State,
+		StateType:               h.StateType,
+		Attempt:                 h.Attempt,
+		MaxAttempts:             h.MaxAttempts,
+		BusinessImpact:          h.BusinessImpact,
+		EffectiveBusinessImpact: h.EffectiveBusinessImpact,
+		Acknowledged:            h.Acknowledged,
+		InDowntime:              h.InDowntime,
+		Flapping:                h.Flapping,
+		ActiveChecksEnabled:     h.ActiveChecksEnabled,
+		NotificationsEnabled:    h.NotificationsEnabled,
+		IsProblem:               h.IsProblem,
+		IsImpact:                h.IsImpact,
+		LastCheck:               CloneTimePtr(h.LastCheck),
+		LastStateChange:         CloneTimePtr(h.LastStateChange),
+		Output:                  h.Output,
+	}
+}
+
+// CompactExport returns only the 22 fields emitted by service CSV export, skipping unused
+// slices, maps, long_output, and ack_comment.
+func (s *ServiceStatus) CompactExport() ServiceStatus {
+	return ServiceStatus{
+		HostName:                s.HostName,
+		Description:             s.Description,
+		DisplayName:             s.DisplayName,
+		Realm:                   s.Realm,
+		ServiceGroups:           CloneStrings(s.ServiceGroups),
+		State:                   s.State,
+		StateType:               s.StateType,
+		Attempt:                 s.Attempt,
+		MaxAttempts:             s.MaxAttempts,
+		BusinessImpact:          s.BusinessImpact,
+		EffectiveBusinessImpact: s.EffectiveBusinessImpact,
+		Acknowledged:            s.Acknowledged,
+		InDowntime:              s.InDowntime,
+		Flapping:                s.Flapping,
+		ActiveChecksEnabled:     s.ActiveChecksEnabled,
+		NotificationsEnabled:    s.NotificationsEnabled,
+		IsProblem:               s.IsProblem,
+		IsImpact:                s.IsImpact,
+		BPRule:                  s.BPRule,
+		LastCheck:               CloneTimePtr(s.LastCheck),
+		LastStateChange:         CloneTimePtr(s.LastStateChange),
+		Output:                  s.Output,
+	}
+}

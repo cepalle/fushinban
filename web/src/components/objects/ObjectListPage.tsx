@@ -23,7 +23,7 @@ import { useFilterValues } from '../../hooks/useFilterValues';
 import { useUrlSyncedFilters } from '../../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../../hooks/useVirtualList';
 import { phrase, t } from '../../i18n/i18n';
-import { downloadCsvFile } from '../../utils/bulkActions';
+import { downloadBlobFile } from '../../utils/bulkActions';
 import type { ListSort } from '../../utils/listSort';
 import { formatCount } from '../../utils/numberFormat';
 import { listLinkState, objectPath } from '../../utils/objectLink';
@@ -36,6 +36,7 @@ import { FilterCombobox } from '../FilterCombobox';
 import { inspectObject, sameTarget } from '../inspector/inspectTarget';
 import { useInspector } from '../inspector/useInspector';
 import { ListCardControls } from '../ListCardControls';
+import { ModalDialog } from '../ModalDialog';
 import { PaginationBar } from '../PaginationBar';
 import { useTriageKeyboard } from '../problems/useTriageKeyboard';
 import { QueryStateGuard } from '../QueryStateGuard';
@@ -52,15 +53,15 @@ import { StateAge, Timestamp } from '../Timestamp';
 import { ToastBanner, type ToastNotice } from '../ToastBanner';
 import {
   INVENTORY_DENSITY_STORAGE_KEY,
-  MAX_CSV_EXPORT_ROWS,
   classifyInventoryRowTone,
-  collectExportPages,
-  hasActiveObjectListFilters,
+  countActiveObjectListFilters,
   inventoryRowAccentClass,
   isAbortError,
   parseInventoryDensity,
+  raceAbort,
   type InventoryDensity,
   type ObjectListDefinition,
+  type StateTypeFilterValue,
 } from './objectList';
 
 const PAGE_SIZE = 100;
@@ -87,6 +88,7 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
 }: Props<T>) {
   const { page, text } = definition;
   const hasBpFilter = Boolean(definition.hasBpFilter);
+  const hasServiceGroupFilter = Boolean(definition.hasServiceGroupFilter);
   const qc = useQueryClient();
   const { search } = useLocation();
   const { target: inspectedTarget, inspect } = useInspector();
@@ -110,24 +112,54 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
 
   const q = useDebouncedValue(filters.q, TYPING_DELAY_MS);
   const realm = useDebouncedValue(filters.realm.trim(), TYPING_DELAY_MS);
-  const group = useDebouncedValue(filters.group.trim(), TYPING_DELAY_MS);
+  const hostgroup = useDebouncedValue(filters.hostgroup.trim(), TYPING_DELAY_MS);
+  const servicegroup = useDebouncedValue(filters.servicegroup.trim(), TYPING_DELAY_MS);
   const baseQuery = useMemo(
     () => ({
       q: q || undefined,
       state: filters.state || undefined,
       realm: realm || undefined,
-      group: group || undefined,
+      hostgroup: hostgroup || undefined,
+      servicegroup: hasServiceGroupFilter ? servicegroup || undefined : undefined,
       problem: filters.problem || undefined,
       unhandled: filters.unhandled || undefined,
       bpOnly: hasBpFilter && filters.bp ? true : undefined,
+      flapping: filters.flapping || undefined,
+      in_downtime: filters.in_downtime || undefined,
+      acknowledged: filters.acknowledged || undefined,
+      state_type: filters.state_type || undefined,
+      checks_disabled: filters.checks_disabled || undefined,
+      notifications_disabled: filters.notifications_disabled || undefined,
       sort: filters.sort,
     }),
-    [q, filters.state, realm, group, filters.problem, filters.unhandled, hasBpFilter, filters.bp, filters.sort],
+    [
+      q,
+      filters.state,
+      realm,
+      hostgroup,
+      hasServiceGroupFilter,
+      servicegroup,
+      filters.problem,
+      filters.unhandled,
+      hasBpFilter,
+      filters.bp,
+      filters.flapping,
+      filters.in_downtime,
+      filters.acknowledged,
+      filters.state_type,
+      filters.checks_disabled,
+      filters.notifications_disabled,
+      filters.sort,
+    ],
   );
   const query = useMemo(() => ({ ...baseQuery, limit: PAGE_SIZE }), [baseQuery]);
   // Another query is another list: back to its first page, with nothing selected.
   const resetKey = JSON.stringify(query);
-  const hasActiveFilters = hasActiveObjectListFilters(filters, hasBpFilter);
+  const activeFilterCount = countActiveObjectListFilters(filters, {
+    hasBpFilter,
+    hasServiceGroupFilter,
+  });
+  const hasActiveFilters = activeFilterCount > 0;
 
   const {
     data,
@@ -209,11 +241,8 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
   const exportCsvMutation = useMutation({
     mutationFn: async (controller: AbortController) => {
       try {
-        return await collectExportPages(
-          definition.fetchPage,
-          baseQuery,
-          definition.getKey,
-          MAX_CSV_EXPORT_ROWS,
+        return await raceAbort(
+          definition.exportCsv(baseQuery, controller.signal),
           controller.signal,
         );
       } finally {
@@ -222,22 +251,23 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
         }
       }
     },
-    onSuccess: ({ items: exported, capped }, controller) => {
+    onSuccess: ({ blob, truncated, rowCount }, controller) => {
       if (controller.signal.aborted) return;
-      downloadCsvFile(`fushinban-${page}.csv`, definition.toCsv(exported));
-      setNotice({
-        kind: 'success',
-        message: capped
-          ? phrase('Exported {count} {objectLabel} to CSV (capped at {limit}).', {
-              count: formatCount(exported.length),
-              objectLabel: phrase(text.plural),
-              limit: formatCount(MAX_CSV_EXPORT_ROWS),
-            })
-          : phrase('Exported {count} {objectLabel} to CSV.', {
-              count: formatCount(exported.length),
-              objectLabel: phrase(text.plural),
-            }),
-      });
+      downloadBlobFile(`fushinban-${page}.csv`, blob);
+      if (truncated) {
+        setNotice({
+          kind: 'warning',
+          message: phrase('Export capped at 50,000 rows — narrow your filters to export the rest.'),
+        });
+      } else {
+        setNotice({
+          kind: 'success',
+          message: phrase('Exported {count} {objectLabel} to CSV.', {
+            count: formatCount(rowCount),
+            objectLabel: phrase(text.plural),
+          }),
+        });
+      }
     },
     onError: (err, controller) => {
       if (controller.signal.aborted || isAbortError(err)) return;
@@ -314,10 +344,17 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
       q: '',
       state: '',
       realm: '',
-      group: '',
+      hostgroup: '',
+      servicegroup: '',
       problem: false,
       unhandled: false,
       bp: false,
+      flapping: false,
+      in_downtime: false,
+      acknowledged: false,
+      state_type: '',
+      checks_disabled: false,
+      notifications_disabled: false,
     });
 
   const cellPadding = density === 'compact' ? 'px-3 py-1.5' : 'px-4 py-3';
@@ -408,13 +445,23 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
             className="w-36"
           />
           <FilterCombobox
-            label={t(text.filterGroup)}
-            placeholder={t(text.groupPlaceholder)}
-            value={filters.group}
-            options={definition.groupNames(filterValues)}
-            onChange={(value) => setFilter('group', value)}
-            className="w-44"
+            label={t(text.filterHostGroup)}
+            placeholder={t('Hostgroup…')}
+            value={filters.hostgroup}
+            options={filterValues.hostGroups}
+            onChange={(value) => setFilter('hostgroup', value)}
+            className="w-40"
           />
+          {hasServiceGroupFilter && text.filterServiceGroup && (
+            <FilterCombobox
+              label={t(text.filterServiceGroup)}
+              placeholder={t('Servicegroup…')}
+              value={filters.servicegroup}
+              options={filterValues.serviceGroups}
+              onChange={(value) => setFilter('servicegroup', value)}
+              className="w-40"
+            />
+          )}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -445,18 +492,86 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
                 {t('BP Rules only')}
               </button>
             )}
+            <span
+              className="hidden h-4 w-px bg-slate-200 dark:bg-slate-700 sm:inline-block"
+              aria-hidden="true"
+            />
+            <button
+              type="button"
+              aria-pressed={filters.flapping}
+              onClick={() => setFilter('flapping', !filters.flapping)}
+              className={chipClass(filters.flapping)}
+            >
+              {t('Flapping')}
+            </button>
+            <button
+              type="button"
+              aria-pressed={filters.in_downtime}
+              onClick={() => setFilter('in_downtime', !filters.in_downtime)}
+              className={chipClass(filters.in_downtime)}
+            >
+              {t('In Downtime')}
+            </button>
+            <button
+              type="button"
+              aria-pressed={filters.acknowledged}
+              onClick={() => setFilter('acknowledged', !filters.acknowledged)}
+              className={chipClass(filters.acknowledged)}
+            >
+              {t('Acknowledged')}
+            </button>
+            <button
+              type="button"
+              aria-pressed={filters.checks_disabled}
+              onClick={() => setFilter('checks_disabled', !filters.checks_disabled)}
+              className={chipClass(filters.checks_disabled)}
+            >
+              {t('Checks Off')}
+            </button>
+            <button
+              type="button"
+              aria-pressed={filters.notifications_disabled}
+              onClick={() => setFilter('notifications_disabled', !filters.notifications_disabled)}
+              className={chipClass(filters.notifications_disabled)}
+            >
+              {t('Alerts Off')}
+            </button>
+            <span
+              className="hidden h-4 w-px bg-slate-200 dark:bg-slate-700 sm:inline-block"
+              aria-hidden="true"
+            />
+            <SegmentedControl<StateTypeFilterValue>
+              label={t('State type')}
+              value={filters.state_type}
+              onChange={(value) => setFilter('state_type', value)}
+              segments={[
+                { value: '', label: t('All') },
+                { value: 'hard', label: 'HARD' },
+                { value: 'soft', label: 'SOFT' },
+              ]}
+            />
             {hasActiveFilters && (
-              <button
-                type="button"
-                onClick={clearAllFilters}
-                className="inline-flex h-8 items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 text-xs font-medium text-rose-800 hover:bg-rose-500/20 dark:text-rose-300"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-                {t('Clear filters')}
-              </button>
+              <>
+                <span
+                  data-testid="active-filters-count"
+                  className="inline-flex h-8 items-center rounded-lg border border-sky-500/30 bg-sky-500/10 px-2 font-mono text-[11px] font-semibold text-sky-800 dark:text-sky-200"
+                >
+                  {activeFilterCount === 1
+                    ? t('1 filter active')
+                    : t('{count} filters active', { count: activeFilterCount })}
+                </span>
+                <button
+                  type="button"
+                  onClick={clearAllFilters}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 text-xs font-medium text-rose-800 hover:bg-rose-500/20 dark:text-rose-300"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  {t('Reset filters')}
+                </button>
+              </>
             )}
           </div>
-          <span className="hidden font-mono text-[11px] text-slate-500 xl:inline">
+          <span className="hidden font-mono text-[11px] text-slate-500 2xl:inline">
             {canOperate
               ? t('j/k navigate · Space select · Enter inspect · a ack · d downtime · r recheck')
               : t('j/k navigate · Enter inspect')}
@@ -474,6 +589,7 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
           onRecheck={() => void commands.recheck()}
           onAck={() => commands.setModal('ack')}
           onDowntime={() => commands.setModal('downtime')}
+          onToggle={(action) => commands.requestToggle(action)}
           onClear={selection.clear}
         />
       )}
@@ -705,6 +821,8 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
                           acknowledged={item.acknowledged}
                           inDowntime={item.in_downtime}
                           flapping={item.flapping}
+                          checksDisabled={!item.active_checks_enabled}
+                          notificationsDisabled={!item.notifications_enabled}
                         />
                       </div>
                     ),
@@ -760,6 +878,56 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
         onSubmitAck={(params) => void commands.acknowledge(params)}
         onSubmitDowntime={(params) => void commands.scheduleDowntime(params)}
       />
+
+      <ModalDialog
+        open={commands.confirmToggle !== null}
+        busy={commands.busy}
+        onClose={() => commands.setConfirmToggle(null)}
+        title={
+          commands.confirmToggle === 'disable_notifications'
+            ? t('Confirm Bulk Disable Alerts')
+            : t('Confirm Bulk Disable Checks')
+        }
+        titleClassName="text-rose-700 dark:text-rose-300"
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-slate-700 dark:text-slate-300">
+            {commands.confirmToggle === 'disable_notifications'
+              ? t(
+                  'Disable notifications on {count} selected {objectLabel}? Alerts will stay suppressed until re-enabled.',
+                  { count: selection.selectedCount, objectLabel: t(text.counted) },
+                )
+              : t(
+                  'Disable active checks on {count} selected {objectLabel}? Active monitoring checks will pause until re-enabled.',
+                  { count: selection.selectedCount, objectLabel: t(text.counted) },
+                )}
+          </p>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              disabled={commands.busy}
+              onClick={() => commands.setConfirmToggle(null)}
+              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              {t('Cancel')}
+            </button>
+            <button
+              type="button"
+              disabled={commands.busy || selection.selectedCount === 0}
+              onClick={() => {
+                if (commands.confirmToggle) void commands.toggle(commands.confirmToggle);
+              }}
+              className="rounded-lg bg-rose-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-50"
+            >
+              {commands.busy
+                ? t('Applying…')
+                : commands.confirmToggle === 'disable_notifications'
+                  ? t('Disable alerts on {count}', { count: selection.selectedCount })
+                  : t('Disable checks on {count}', { count: selection.selectedCount })}
+            </button>
+          </div>
+        </div>
+      </ModalDialog>
     </div>
   );
 }

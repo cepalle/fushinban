@@ -2277,9 +2277,6 @@ export const fr = {
   // Cycle 4 Track A+B: FilterCombobox, ObjectListPage, BP Logic Tree & Downtimes Timeline
   'Clear {label}': 'Effacer {label}',
   'No matches': 'Aucune correspondance',
-  'Exported {count} {objectLabel} to CSV (capped at {limit}).':
-    '{count} {objectLabel} exporté(s) en CSV (limité à {limit}).',
-  'Exported {count} {objectLabel} to CSV.': '{count} {objectLabel} exporté(s) en CSV.',
   'CSV export failed': 'Échec de l’export CSV',
   'Only problem objects can be acknowledged.':
     'Seuls les objets en problème peuvent être acquittés.',
@@ -2572,4 +2569,37 @@ export const fr = {
   'Filters current page only': 'Filtre la page actuelle uniquement',
   'Page {page} · {shown} of {total} rows': 'Page {page} · {shown} sur {total} lignes',
   'No matching entries on this page.': 'Aucune entrée correspondante sur cette page.',
+
+  // Cycle 5 Track B: Inventory facets, universal bulk commands & streaming CSV export
+  'Filter services by hostgroup': 'Filtrer les services par groupe d’hôtes',
+  'Checks Off': 'Contrôles désactivés',
+  'Alerts Off': 'Alertes désactivées',
+  'State type': 'Type d’état',
+  '1 filter active': '1 filtre actif',
+  '{count} filters active': '{count} filtres actifs',
+  'Reset filters': 'Réinitialiser les filtres',
+  'Exported {count} {objectLabel} to CSV.': '{count} {objectLabel} exporté(s) en CSV.',
+  'Export capped at 50,000 rows — narrow your filters to export the rest.':
+    'Export plafonné à 50 000 lignes — affinez vos filtres pour exporter le reste.',
+  'Disable Alerts': 'Désactiver alertes',
+  'Enable Alerts': 'Activer alertes',
+  'Disable Checks': 'Désactiver contrôles',
+  'Enable Checks': 'Activer contrôles',
+  'Bulk disable alerts': 'Désactivation groupée des alertes',
+  'Bulk enable alerts': 'Activation groupée des alertes',
+  'Bulk disable checks': 'Désactivation groupée des contrôles',
+  'Bulk enable checks': 'Activation groupée des contrôles',
+  'Bulk command failed': 'Échec de la commande groupée',
+  '{action}: {succeeded} succeeded, {denied} denied{sample}':
+    '{action} : {succeeded} réussi(s), {denied} refusé(s){sample}',
+  '{action}: {succeeded} succeeded, {failed} failed, {denied} denied{sample}':
+    '{action} : {succeeded} réussi(s), {failed} en échec, {denied} refusé(s){sample}',
+  'Confirm Bulk Disable Alerts': 'Confirmer la désactivation groupée des alertes',
+  'Confirm Bulk Disable Checks': 'Confirmer la désactivation groupée des contrôles',
+  'Disable notifications on {count} selected {objectLabel}? Alerts will stay suppressed until re-enabled.':
+    'Désactiver les notifications sur {count} {objectLabel} sélectionné(s) ? Les alertes resteront suspendues jusqu’à réactivation.',
+  'Disable active checks on {count} selected {objectLabel}? Active monitoring checks will pause until re-enabled.':
+    'Désactiver les contrôles actifs sur {count} {objectLabel} sélectionné(s) ? La supervision active sera mise en pause jusqu’à réactivation.',
+  'Disable alerts on {count}': 'Désactiver les alertes ({count})',
+  'Disable checks on {count}': 'Désactiver les contrôles ({count})',
 } as const satisfies Catalog;

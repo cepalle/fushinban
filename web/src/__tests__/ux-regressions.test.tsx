@@ -289,7 +289,14 @@ describe('Hosts', () => {
       total: 3,
       limit: 100,
     });
-    const acknowledge = vi.spyOn(api, 'acknowledge').mockResolvedValue({ ok: true });
+    const bulk = vi.spyOn(api, 'bulkCommand').mockResolvedValue({
+      action: 'acknowledge',
+      requested: 1,
+      succeeded: 1,
+      failed: 0,
+      denied: 0,
+      results: [{ host_name: 'broken', status: 'ok' }],
+    });
     renderAt(<HostsPage user={admin} />, '/hosts');
 
     fireEvent.click(await screen.findByLabelText('Select host healthy'));
@@ -304,8 +311,13 @@ describe('Hosts', () => {
       fireEvent.click(within(dialog).getByRole('button', { name: 'Apply to 1' }));
       await Promise.resolve();
     });
-    await waitFor(() => expect(acknowledge).toHaveBeenCalledTimes(1));
-    expect(acknowledge).toHaveBeenCalledWith(expect.objectContaining({ host_name: 'broken' }));
+    await waitFor(() => expect(bulk).toHaveBeenCalledTimes(1));
+    expect(bulk).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'acknowledge',
+        targets: [{ host_name: 'broken' }],
+      }),
+    );
   });
 
   it('leaves the hosts already acknowledged alone unless told otherwise', async () => {
@@ -314,7 +326,14 @@ describe('Hosts', () => {
       total: 2,
       limit: 100,
     });
-    const acknowledge = vi.spyOn(api, 'acknowledge').mockResolvedValue({ ok: true });
+    const bulk = vi.spyOn(api, 'bulkCommand').mockResolvedValue({
+      action: 'acknowledge',
+      requested: 1,
+      succeeded: 1,
+      failed: 0,
+      denied: 0,
+      results: [{ host_name: 'new', status: 'ok' }],
+    });
     renderAt(<HostsPage user={admin} />, '/hosts');
 
     fireEvent.click(await screen.findByLabelText('Select host known'));
@@ -332,8 +351,13 @@ describe('Hosts', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Apply to 1' }));
       await Promise.resolve();
     });
-    await waitFor(() => expect(acknowledge).toHaveBeenCalledTimes(1));
-    expect(acknowledge).toHaveBeenCalledWith(expect.objectContaining({ host_name: 'new' }));
+    await waitFor(() => expect(bulk).toHaveBeenCalledTimes(1));
+    expect(bulk).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'acknowledge',
+        targets: [{ host_name: 'new' }],
+      }),
+    );
   });
 });
 

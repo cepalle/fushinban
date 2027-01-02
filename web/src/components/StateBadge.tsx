@@ -88,9 +88,20 @@ export const ObjectFlagPills: React.FC<{
   acknowledged?: boolean;
   inDowntime?: boolean;
   flapping?: boolean;
+  checksDisabled?: boolean;
+  notificationsDisabled?: boolean;
   downtimeLabel?: 'DT' | 'DOWNTIME';
-}> = ({ acknowledged, inDowntime, flapping, downtimeLabel = 'DT' }) => {
-  if (!acknowledged && !inDowntime && !flapping) return null;
+}> = ({
+  acknowledged,
+  inDowntime,
+  flapping,
+  checksDisabled,
+  notificationsDisabled,
+  downtimeLabel = 'DT',
+}) => {
+  if (!acknowledged && !inDowntime && !flapping && !checksDisabled && !notificationsDisabled) {
+    return null;
+  }
   return (
     <>
       {acknowledged && (
@@ -106,6 +117,22 @@ export const ObjectFlagPills: React.FC<{
       {flapping && (
         <span className="rounded bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-orange-800 dark:text-orange-300">
           FLAP
+        </span>
+      )}
+      {checksDisabled && (
+        <span
+          title={t('Checks Disabled')}
+          className="rounded bg-slate-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-300"
+        >
+          CHK OFF
+        </span>
+      )}
+      {notificationsDisabled && (
+        <span
+          title={t('Notifications Disabled')}
+          className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300"
+        >
+          MUTED
         </span>
       )}
     </>

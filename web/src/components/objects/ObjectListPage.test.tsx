@@ -124,14 +124,26 @@ describe('ObjectListPage', () => {
 
   it('sends the commands on services with the host and the service', async () => {
     vi.spyOn(api, 'servicesPage').mockResolvedValue({ items: [service], total: 1, limit: 100 });
-    const check = vi.spyOn(api, 'forceCheck').mockResolvedValue({ ok: true });
+    const bulk = vi.spyOn(api, 'bulkCommand').mockResolvedValue({
+      action: 'force_check',
+      requested: 1,
+      succeeded: 1,
+      failed: 0,
+      denied: 0,
+      results: [{ host_name: 'web-01', service_desc: 'HTTP /health', status: 'ok' }],
+    });
     open('/services', <ServicesPage user={operator} />);
     fireEvent.click(await screen.findByRole('checkbox', { name: 'Select all visible services' }));
     fireEvent.click(screen.getByRole('button', { name: /recheck/i }));
-    await waitFor(() => expect(check).toHaveBeenCalledWith('service', 'web-01', 'HTTP /health'));
+    await waitFor(() =>
+      expect(bulk).toHaveBeenCalledWith({
+        action: 'force_check',
+        targets: [{ host_name: 'web-01', service_desc: 'HTTP /health' }],
+      }),
+    );
   });
 
-  it('exposes URL-synced quick-filter facet chips (Problems, Unhandled, BP Rules) and Clear filters', async () => {
+  it('exposes URL-synced quick-filter facet chips (Problems, Unhandled, BP Rules) and Reset filters', async () => {
     const services = vi.spyOn(api, 'servicesPage').mockResolvedValue(EMPTY);
     open('/services', <ServicesPage />);
     await waitFor(() => expect(services).toHaveBeenCalled());
@@ -148,10 +160,11 @@ describe('ObjectListPage', () => {
     expect(screen.getByTestId('where').textContent).toContain('problem=true');
     expect(screen.getByTestId('where').textContent).toContain('unhandled=true');
     expect(screen.getByTestId('where').textContent).toContain('bp=true');
+    expect(screen.getByTestId('active-filters-count')).toHaveTextContent('3 filters active');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Reset filters' }));
     await waitFor(() => {
-      expect(screen.queryByRole('button', { name: 'Clear filters' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Reset filters' })).not.toBeInTheDocument();
     });
   });
 
@@ -206,27 +219,22 @@ describe('ObjectListPage', () => {
     expect(screen.getByRole('dialog')).toHaveTextContent('Schedule Downtime');
   });
 
-  it('exports all matching pages via cursor pagination on Export CSV and reports exported count', async () => {
+  it('streams server-side CSV on Export CSV with active filters and triggers download', async () => {
     const createObjectURL = vi.fn(() => 'blob:test');
     const revokeObjectURL = vi.fn();
     Object.defineProperty(URL, 'createObjectURL', { value: createObjectURL, configurable: true });
     Object.defineProperty(URL, 'revokeObjectURL', { value: revokeObjectURL, configurable: true });
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
 
-    const hostsSpy = vi.spyOn(api, 'hostsPage').mockImplementation((params) => {
-      if (params?.cursor === 'page-2') {
-        return Promise.resolve({
-          items: [{ ...downHost, name: 'db-02' }],
-          total: 2,
-          limit: params.limit ?? 100,
-        });
-      }
-      return Promise.resolve({
-        items: [downHost],
-        total: 2,
-        limit: params?.limit ?? 100,
-        next_cursor: 'page-2',
-      });
+    vi.spyOn(api, 'hostsPage').mockResolvedValue({
+      items: [downHost],
+      total: 2,
+      limit: 100,
+    });
+    const exportSpy = vi.spyOn(api, 'exportHostsCSV').mockResolvedValue({
+      blob: new Blob(['name,state\r\ndb-01,DOWN\r\n'], { type: 'text/csv;charset=utf-8' }),
+      truncated: false,
+      rowCount: 1,
     });
 
     open('/hosts?problem=true', <HostsPage />);
@@ -235,11 +243,11 @@ describe('ObjectListPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
 
     await waitFor(() => {
-      expect(screen.getByRole('status')).toHaveTextContent('Exported 2 hosts to CSV.');
+      expect(screen.getByRole('status')).toHaveTextContent('Exported 1 hosts to CSV.');
     });
-    expect(hostsSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ cursor: 'page-2', problem: true }),
-      expect.anything(),
+    expect(exportSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ problem: true }),
+      expect.any(AbortSignal),
     );
     expect(clickSpy).toHaveBeenCalled();
   });
@@ -319,13 +327,11 @@ describe('ObjectListPage', () => {
     let capturedSignal: AbortSignal | undefined;
     let exportCalls = 0;
 
-    vi.spyOn(api, 'hostsPage').mockImplementation((params, options) => {
-      if (params?.limit === 500) {
-        exportCalls += 1;
-        capturedSignal = options?.signal;
-        return new Promise(() => undefined); // stays pending until aborted
-      }
-      return Promise.resolve({ items: [downHost], total: 1, limit: 100 });
+    vi.spyOn(api, 'hostsPage').mockResolvedValue({ items: [downHost], total: 1, limit: 100 });
+    vi.spyOn(api, 'exportHostsCSV').mockImplementation((_params, signal) => {
+      exportCalls += 1;
+      capturedSignal = signal;
+      return new Promise(() => undefined); // stays pending until aborted
     });
 
     const { unmount } = open('/hosts', <HostsPage />);

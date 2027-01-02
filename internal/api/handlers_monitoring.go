@@ -185,16 +185,10 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 	scope := scopeOf(r)
 	q := r.URL.Query()
 	includeLong := q.Get("include_long_output") == "true" || q.Get("include_long_output") == "1"
-	filter := store.HostFilter{
-		State:          q.Get("state"),
-		Realm:          q.Get("realm"),
-		HostGroup:      q.Get("hostgroup"),
-		Problem:        q.Get("problem") == "true" || q.Get("problem") == "1",
-		Unhandled:      q.Get("unhandled") == "true" || q.Get("unhandled") == "1",
-		Query:          q.Get("q"),
-		Sort:           q.Get("sort"),
-		AllowedHosts:   scope.Hosts(),
-		OmitLongOutput: !includeLong,
+	filter, err := parseHostListFilter(q, scope, !includeLong)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", err.Error())
+		return
 	}
 	servePagedList(s, w, r, "list hosts failed",
 		func(ctx context.Context, limit int, cursor string, skipCount bool) ([]domain.HostStatus, string, int, error) {
@@ -269,19 +263,10 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 	scope := scopeOf(r)
 	q := r.URL.Query()
 	includeLong := q.Get("include_long_output") == "true" || q.Get("include_long_output") == "1"
-	filter := store.ServiceFilter{
-		State:           q.Get("state"),
-		HostName:        q.Get("host"),
-		Realm:           q.Get("realm"),
-		ServiceGroup:    q.Get("servicegroup"),
-		BPOnly:          q.Get("bp_only") == "true" || q.Get("bp_only") == "1",
-		Problem:         q.Get("problem") == "true" || q.Get("problem") == "1",
-		Unhandled:       q.Get("unhandled") == "true" || q.Get("unhandled") == "1",
-		Query:           q.Get("q"),
-		Sort:            q.Get("sort"),
-		AllowedHosts:    scope.Hosts(),
-		AllowedServices: scope.Services(),
-		OmitLongOutput:  !includeLong,
+	filter, err := parseServiceListFilter(q, scope, !includeLong)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", err.Error())
+		return
 	}
 	servePagedList(s, w, r, "list services failed",
 		func(ctx context.Context, limit int, cursor string, skipCount bool) ([]domain.ServiceStatus, string, int, error) {

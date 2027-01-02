@@ -15,6 +15,8 @@ const LONG_READS: readonly string[] = [
   '/api/v1/perfdata',
   '/api/v1/config',
   '/api/v1/admin/',
+  '/api/v1/hosts/export.csv',
+  '/api/v1/services/export.csv',
 ];
 
 export interface RequestTimeout {

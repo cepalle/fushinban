@@ -439,6 +439,39 @@ func (s *Store) UpsertHostStatus(ctx context.Context, h domain.HostStatus) error
 	return store.ErrLongOutputDesync
 }
 
+func boolCondSQL(col string, want bool) string {
+	if want {
+		return col + " = TRUE"
+	}
+	return col + " = FALSE"
+}
+
+func appendFacetConds(conds []string, prefix, stateType string, flapping, inDowntime, acknowledged, checksDisabled, notificationsDisabled *bool, arg func(any) string) []string {
+	if flapping != nil {
+		conds = append(conds, boolCondSQL(prefix+"flapping", *flapping))
+	}
+	if inDowntime != nil {
+		conds = append(conds, boolCondSQL(prefix+"in_downtime", *inDowntime))
+	}
+	if acknowledged != nil {
+		conds = append(conds, boolCondSQL(prefix+"acknowledged", *acknowledged))
+	}
+	if stRaw := strings.TrimSpace(stateType); stRaw != "" {
+		if want, ok := store.ParseStateTypeFilter(stRaw); ok {
+			conds = append(conds, prefix+"state_type = "+arg(int(want)))
+		} else {
+			conds = append(conds, "FALSE")
+		}
+	}
+	if checksDisabled != nil {
+		conds = append(conds, boolCondSQL(prefix+"active_checks_enabled", !*checksDisabled))
+	}
+	if notificationsDisabled != nil {
+		conds = append(conds, boolCondSQL(prefix+"notifications_enabled", !*notificationsDisabled))
+	}
+	return conds
+}
+
 func buildHostFilterWhere(f store.HostFilter) (string, []any, bool) {
 	var conds []string
 	var args []any
@@ -477,6 +510,7 @@ func buildHostFilterWhere(f store.HostFilter) (string, []any, bool) {
 	if f.Unhandled {
 		conds = append(conds, "hs.is_problem = TRUE AND hs.state IN (1, 2) AND hs.acknowledged = FALSE AND hs.in_downtime = FALSE")
 	}
+	conds = appendFacetConds(conds, "hs.", f.StateType, f.Flapping, f.InDowntime, f.Acknowledged, f.ChecksDisabled, f.NotificationsDisabled, arg)
 	if f.Query != "" {
 		p := arg(escapeLikePattern(pg(f.Query)))
 		// Split metadata trigram search from hot output search via UNION so PostgreSQL uses
@@ -518,8 +552,17 @@ func hostOrderSQL(sortBy string) string {
 	}
 }
 
+func identityHydrateHosts(_ context.Context, _ rowQuerier, _ *outputcodec.Codec, rows []domain.HostStatus) ([]domain.HostStatus, error) {
+	return rows, nil
+}
+
 func (s *Store) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
 	where, args, _ := buildHostFilterWhere(f)
+	if f.CompactExport {
+		sql, args := appendLimit("SELECT "+hostCompactExportCols+hostFromSQL+where+hostOrderSQL(f.Sort), args, f.Limit, f.Offset)
+		out, err := queryRows(ctx, s.pool, scanHostCompactExport(), sql, args...)
+		return out, mapPGError(err)
+	}
 	if f.StatesOnly {
 		sql, args := appendLimit("SELECT "+hostSummaryCols+hostFromSQL+where+hostOrderSQL(f.Sort), args, f.Limit, f.Offset)
 		out, err := queryRows(ctx, s.pool, scanHostSummary(), sql, args...)
@@ -537,10 +580,39 @@ func hostCountSQL(where string, needsMeta bool) string {
 	return "SELECT COUNT(*)::INT FROM host_states hs" + where
 }
 
+func buildHostHasMoreSQL(where string, needsMeta bool, args []any, maxRows int) (string, []any) {
+	outArgs := append([]any(nil), args...)
+	outArgs = append(outArgs, max(maxRows, 0))
+	from := " FROM host_states hs"
+	if needsMeta {
+		from = hostFromSQL
+	}
+	return fmt.Sprintf("SELECT EXISTS (SELECT 1%s%s LIMIT 1 OFFSET $%d)", from, where, len(outArgs)), outArgs
+}
+
+var _ store.ExportTruncatedProber = (*Store)(nil)
+
+// HasMoreHostsThan implements store.ExportTruncatedProber via a bounded LIMIT 1 OFFSET maxRows
+// existence probe instead of an unbounded COUNT(*).
+func (s *Store) HasMoreHostsThan(ctx context.Context, f store.HostFilter, maxRows int) (bool, error) {
+	where, whereArgs, needsMeta := buildHostFilterWhere(f)
+	sql, args := buildHostHasMoreSQL(where, needsMeta, whereArgs, maxRows)
+	var exists bool
+	if err := s.pool.QueryRow(ctx, sql, args...).Scan(&exists); err != nil {
+		return false, mapPGError(err)
+	}
+	return exists, nil
+}
+
 // ListHostsPage reads a page and the exact total in the same snapshot.
 func (s *Store) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, int, error) {
 	where, whereArgs, needsMeta := buildHostFilterWhere(f)
-	q := pageQuery{countSQL: hostCountSQL(where, needsMeta), countArgs: whereArgs, offset: max(f.Offset, 0), codec: s.outputCodec}
+	q := pageQuery{countSQL: hostCountSQL(where, needsMeta), countArgs: whereArgs, offset: max(f.Offset, 0)}
+	if f.CompactExport {
+		q.sql, q.args = appendLimit("SELECT "+hostCompactExportCols+hostFromSQL+where+hostOrderSQL(f.Sort), whereArgs, f.Limit, f.Offset)
+		return readPage(ctx, s, q, scanHostCompactExport(), identityHydrateHosts)
+	}
+	q.codec = s.outputCodec
 	q.sql, q.args = appendLimit("SELECT "+hostCols(f.OmitLongOutput)+hostFromSQL+where+hostOrderSQL(f.Sort), whereArgs, f.Limit, f.Offset)
 	return readPage(ctx, s, q, scanHostRawWithBox(s.crypto), hydrateHostsLongOutputs)
 }
@@ -555,6 +627,9 @@ func appendWhereCond(baseWhere, extra string) string {
 func buildHostKeysetSQL(f store.HostFilter, sortKey, baseWhere string, baseArgs []any, hasCursor bool, cur store.HostCursor) (string, []any) {
 	args := append([]any(nil), baseArgs...)
 	cols := hostCols(f.OmitLongOutput)
+	if f.CompactExport {
+		cols = hostCompactExportCols
+	}
 
 	if !hasCursor || sortKey == "name" {
 		pageWhere := baseWhere
@@ -626,10 +701,19 @@ func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]doma
 	if !f.SkipCount {
 		q.countSQL, q.countArgs = hostCountSQL(where, needsMeta), whereArgs
 	}
-	if !f.OmitLongOutput {
-		q.codec = s.outputCodec
+	var (
+		out   []domain.HostStatus
+		total int
+		err   error
+	)
+	if f.CompactExport {
+		out, total, err = readPage(ctx, s, q, scanHostCompactExport(), identityHydrateHosts)
+	} else {
+		if !f.OmitLongOutput {
+			q.codec = s.outputCodec
+		}
+		out, total, err = readPage(ctx, s, q, scanHostRawWithBox(s.crypto), hydrateHostsLongOutputs)
 	}
-	out, total, err := readPage(ctx, s, q, scanHostRawWithBox(s.crypto), hydrateHostsLongOutputs)
 	if err != nil {
 		return nil, "", 0, err
 	}

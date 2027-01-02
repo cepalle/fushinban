@@ -3,6 +3,7 @@
 import { z } from 'zod';
 import { formatMessage, show, type DisplayText, type Phrase } from '../i18n/i18n';
 import { assertNever } from '../utils/assertNever';
+import { countCsvDataRows } from '../utils/csvRows';
 import {
   AcknowledgementListSchema,
   AlertSummaryReportSchema,
@@ -10,6 +11,7 @@ import {
   AuthUserListSchema,
   AuthUserSchema,
   AvailabilityReportSchema,
+  BulkCommandResponseSchema,
   CommandOkResponseSchema,
   CommentListSchema,
   ConfigFileEntrySchema,
@@ -60,6 +62,8 @@ import type {
   AlertSummaryReport,
   AuthUser,
   AvailabilityReport,
+  BulkCommandRequest,
+  BulkCommandResponse,
   CommandOkResponse,
   Comment,
   ConfigFileEntry,
@@ -69,6 +73,7 @@ import type {
   ConfigRevision,
   ContactDowntime,
   CreateUserRequest,
+  CsvExportResult,
   DiscoveryRun,
   DiscoveryScanRequest,
   Downtime,
@@ -107,6 +112,7 @@ import type {
   ServiceDetailResponse,
   ServiceStatus,
   SessionResponse,
+  StateTypeFilter,
   StreamTicketResponse,
   TopologySnapshot,
   UpdateUserRequest,
@@ -220,6 +226,12 @@ export interface HostQueryParams {
   hostgroup?: string;
   problem?: boolean;
   unhandled?: boolean;
+  flapping?: boolean;
+  in_downtime?: boolean;
+  acknowledged?: boolean;
+  state_type?: StateTypeFilter;
+  checks_disabled?: boolean;
+  notifications_disabled?: boolean;
   sort?: string;
   limit?: number;
   cursor?: string;
@@ -230,14 +242,24 @@ export interface ServiceQueryParams {
   state?: string;
   host?: string;
   realm?: string;
+  hostgroup?: string;
   servicegroup?: string;
   bp_only?: boolean;
   problem?: boolean;
   unhandled?: boolean;
+  flapping?: boolean;
+  in_downtime?: boolean;
+  acknowledged?: boolean;
+  state_type?: StateTypeFilter;
+  checks_disabled?: boolean;
+  notifications_disabled?: boolean;
   sort?: string;
   limit?: number;
   cursor?: string;
 }
+
+export type HostExportParams = Omit<HostQueryParams, 'limit' | 'cursor'>;
+export type ServiceExportParams = Omit<ServiceQueryParams, 'limit' | 'cursor'>;
 
 export interface PaginationParams {
   limit?: number;
@@ -421,6 +443,68 @@ export function buildQuery(
   return qs.toString();
 }
 
+function optionalBoolParam(value: boolean | undefined): string | undefined {
+  return value === undefined ? undefined : String(value);
+}
+
+function hostFilterQueryEntries(params: HostExportParams) {
+  return {
+    q: params.q,
+    state: params.state,
+    realm: params.realm,
+    hostgroup: params.hostgroup,
+    problem: params.problem,
+    unhandled: params.unhandled,
+    flapping: optionalBoolParam(params.flapping),
+    in_downtime: optionalBoolParam(params.in_downtime),
+    acknowledged: optionalBoolParam(params.acknowledged),
+    state_type: params.state_type,
+    checks_disabled: optionalBoolParam(params.checks_disabled),
+    notifications_disabled: optionalBoolParam(params.notifications_disabled),
+    sort: params.sort,
+  };
+}
+
+function serviceFilterQueryEntries(params: ServiceExportParams) {
+  return {
+    q: params.q,
+    state: params.state,
+    host: params.host,
+    realm: params.realm,
+    hostgroup: params.hostgroup,
+    servicegroup: params.servicegroup,
+    bp_only: params.bp_only,
+    problem: params.problem,
+    unhandled: params.unhandled,
+    flapping: optionalBoolParam(params.flapping),
+    in_downtime: optionalBoolParam(params.in_downtime),
+    acknowledged: optionalBoolParam(params.acknowledged),
+    state_type: params.state_type,
+    checks_disabled: optionalBoolParam(params.checks_disabled),
+    notifications_disabled: optionalBoolParam(params.notifications_disabled),
+    sort: params.sort,
+  };
+}
+
+async function requestCsvExport(path: string, signal?: AbortSignal): Promise<CsvExportResult> {
+  return performFetch(
+    path,
+    {
+      headers: { Accept: 'text/csv' },
+      ...(signal ? { signal } : {}),
+    },
+    async (resp) => {
+      const text = await resp.text();
+      const contentType = resp.headers.get('Content-Type') ?? 'text/csv; charset=utf-8';
+      return {
+        blob: new Blob([text], { type: contentType }),
+        truncated: resp.headers.get('X-Export-Truncated')?.toLowerCase() === 'true',
+        rowCount: countCsvDataRows(text),
+      };
+    },
+  );
+}
+
 function historyEntrySchemaFor(type: 'state' | 'notification' | 'audit'): z.ZodType<HistoryEntry> {
   switch (type) {
     case 'state':
@@ -484,12 +568,7 @@ export const api = {
     options?: { readonly signal?: AbortSignal },
   ): Promise<PaginatedResponse<HostStatus>> => {
     const qs = buildQuery({
-      q: params.q,
-      state: params.state,
-      realm: params.realm,
-      hostgroup: params.hostgroup,
-      problem: params.problem,
-      unhandled: params.unhandled,
+      ...hostFilterQueryEntries(params),
       sort: params.sort ?? 'impact',
       limit: params.limit ?? 100,
       cursor: params.cursor,
@@ -501,6 +580,13 @@ export const api = {
       options?.signal ? { signal: options.signal } : {},
     );
   },
+  exportHostsCSV: (
+    params: HostExportParams = {},
+    signal?: AbortSignal,
+  ): Promise<CsvExportResult> => {
+    const qs = buildQuery(hostFilterQueryEntries(params));
+    return requestCsvExport(`/api/v1/hosts/export.csv${qs ? `?${qs}` : ''}`, signal);
+  },
   hostDetail: (name: string): Promise<HostDetailResponse> =>
     requestValidated(`/api/v1/hosts/${encodeURIComponent(name)}`, HostDetailResponseSchema),
   services: (params = ''): Promise<ServiceStatus[]> =>
@@ -510,14 +596,7 @@ export const api = {
     options?: { readonly signal?: AbortSignal },
   ): Promise<PaginatedResponse<ServiceStatus>> => {
     const qs = buildQuery({
-      q: params.q,
-      state: params.state,
-      host: params.host,
-      realm: params.realm,
-      servicegroup: params.servicegroup,
-      bp_only: params.bp_only,
-      problem: params.problem,
-      unhandled: params.unhandled,
+      ...serviceFilterQueryEntries(params),
       sort: params.sort ?? 'impact',
       limit: params.limit ?? 100,
       cursor: params.cursor,
@@ -528,6 +607,13 @@ export const api = {
       PaginatedServicesResponseSchema,
       options?.signal ? { signal: options.signal } : {},
     );
+  },
+  exportServicesCSV: (
+    params: ServiceExportParams = {},
+    signal?: AbortSignal,
+  ): Promise<CsvExportResult> => {
+    const qs = buildQuery(serviceFilterQueryEntries(params));
+    return requestCsvExport(`/api/v1/services/export.csv${qs ? `?${qs}` : ''}`, signal);
   },
   serviceDetail: (host: string, desc: string): Promise<ServiceDetailResponse> =>
     requestValidated(
@@ -678,6 +764,11 @@ export const api = {
     requestValidated('/api/v1/commands/force-check', CommandOkResponseSchema, {
       method: 'POST',
       body: JSON.stringify({ object_type, host_name, service_desc }),
+    }),
+  bulkCommand: (req: BulkCommandRequest): Promise<BulkCommandResponse> =>
+    requestValidated('/api/v1/commands/bulk', BulkCommandResponseSchema, {
+      method: 'POST',
+      body: JSON.stringify(req),
     }),
   acknowledge: (payload: {
     object_type: ObjectType;

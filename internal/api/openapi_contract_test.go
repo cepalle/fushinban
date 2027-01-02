@@ -270,6 +270,22 @@ func TestOpenAPI_CoversAllRouterEndpoints(t *testing.T) {
 		}
 	}
 
+	facetParams := []string{"flapping", "in_downtime", "acknowledged", "state_type", "checks_disabled", "notifications_disabled"}
+	for _, route := range []string{"GET /api/v1/hosts", "GET /api/v1/hosts/export.csv", "GET /api/v1/services", "GET /api/v1/services/export.csv"} {
+		params := resolveOpParams(route)
+		for _, want := range facetParams {
+			if params[want] != "query" {
+				t.Errorf("%s: missing facet query parameter %q", route, want)
+			}
+		}
+	}
+	for _, svcRoute := range []string{"GET /api/v1/services", "GET /api/v1/services/export.csv"} {
+		params := resolveOpParams(svcRoute)
+		if params["hostgroup"] != "query" {
+			t.Errorf("%s: missing query parameter %q", svcRoute, "hostgroup")
+		}
+	}
+
 	impactParams := resolveOpParams("GET /api/v1/impact-graph")
 	for _, want := range []string{"root", "radius", "max_nodes"} {
 		if impactParams[want] != "query" {
@@ -336,6 +352,10 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 	assertSchemaMatchesStruct("ProblemGroup", ProblemGroup{})
 	assertSchemaMatchesStruct("ProblemCommandRequest", ProblemCommandRequest{})
 	assertSchemaMatchesStruct("ProblemCommandResponse", ProblemCommandResponse{})
+	assertSchemaMatchesStruct("BulkCommandTarget", BulkCommandTarget{})
+	assertSchemaMatchesStruct("BulkCommandRequest", BulkCommandRequest{})
+	assertSchemaMatchesStruct("BulkCommandResult", BulkCommandResult{})
+	assertSchemaMatchesStruct("BulkCommandResponse", BulkCommandResponse{})
 	assertSchemaMatchesStruct("ProblemGroupsResponse", ProblemGroupsResponse{})
 	assertSchemaMatchesStruct("Diagnosis", Diagnosis{})
 	assertSchemaMatchesStruct("DiagnosisTarget", DiagnosisTarget{})
@@ -431,6 +451,8 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 		"WeatherResponse":          {"group_by", "generated_at", "tiles"},
 		"SLATrendResponse":         {"from", "to", "window", "points"},
 		"ApplyConfigDraftResponse": {"ok", "draft", "applied_paths"},
+		"BulkCommandRequest":       {"action", "targets", "comment", "sticky", "notify", "persistent", "expire_time", "start_time", "end_time", "duration_sec", "duration", "fixed"},
+		"BulkCommandResponse":      {"action", "requested", "succeeded", "failed", "denied", "results"},
 	} {
 		schemaObj, _ := schemas[schemaName].(map[string]any)
 		props, _ := schemaObj["properties"].(map[string]any)

@@ -58,16 +58,25 @@ type User struct {
 
 // HostFilter filters host listings.
 type HostFilter struct {
-	State          string
-	Realm          string
-	HostGroup      string
-	AllowedHosts   []string // nil = no visibility restriction; non-nil = restrict to these hosts
-	Problem        bool
-	Unhandled      bool
-	OmitLongOutput bool
+	State                 string
+	Realm                 string
+	HostGroup             string
+	AllowedHosts          []string // nil = no visibility restriction; non-nil = restrict to these hosts
+	Problem               bool
+	Unhandled             bool
+	Flapping              *bool
+	InDowntime            *bool
+	Acknowledged          *bool
+	StateType             string // optional case-insensitive "soft" | "hard"
+	ChecksDisabled        *bool  // true = !active_checks_enabled; false = active_checks_enabled
+	NotificationsDisabled *bool  // true = !notifications_enabled; false = notifications_enabled
+	OmitLongOutput        bool
 	// StatesOnly reads what StateSummary keeps, and nothing else. ListHosts and ListServices honour
 	// it; the pages, which are short, do not need it. The lists read must not be modified.
 	StatesOnly bool
+	// CompactExport projects only the 21 fields emitted by host CSV export (skipping unused JSONB
+	// columns, long_output blobs, and ack_comment decryption). Returned slices must not be modified.
+	CompactExport bool
 	// SkipCount skips the exact total COUNT(*) query in keyset pagination, returning total = -1.
 	SkipCount bool
 	Query     string
@@ -79,18 +88,28 @@ type HostFilter struct {
 
 // ServiceFilter filters service listings.
 type ServiceFilter struct {
-	State           string
-	HostName        string
-	Realm           string
-	ServiceGroup    string
-	AllowedHosts    []string            // nil = no restriction (unless AllowedServices non-nil)
-	AllowedServices []domain.ServiceKey // nil = no restriction (unless AllowedHosts non-nil)
-	BPOnly          bool
-	Problem         bool
-	Unhandled       bool
-	OmitLongOutput  bool
+	State                 string
+	HostName              string
+	Realm                 string
+	HostGroup             string
+	ServiceGroup          string
+	AllowedHosts          []string            // nil = no restriction (unless AllowedServices non-nil)
+	AllowedServices       []domain.ServiceKey // nil = no restriction (unless AllowedHosts non-nil)
+	BPOnly                bool
+	Problem               bool
+	Unhandled             bool
+	Flapping              *bool
+	InDowntime            *bool
+	Acknowledged          *bool
+	StateType             string // optional case-insensitive "soft" | "hard"
+	ChecksDisabled        *bool  // true = !active_checks_enabled; false = active_checks_enabled
+	NotificationsDisabled *bool  // true = !notifications_enabled; false = notifications_enabled
+	OmitLongOutput        bool
 	// StatesOnly does for services what it does in HostFilter.
 	StatesOnly bool
+	// CompactExport projects only the 22 fields emitted by service CSV export (skipping unused JSONB
+	// columns, long_output blobs, and ack_comment decryption). Returned slices must not be modified.
+	CompactExport bool
 	// SkipCount skips the exact total COUNT(*) query in keyset pagination, returning total = -1.
 	SkipCount bool
 	Query     string
@@ -446,6 +465,26 @@ type HostKeysetStore interface {
 // When f.SkipCount is true, the total count query is skipped and total is returned as -1.
 type ServiceKeysetStore interface {
 	ListServicesKeyset(ctx context.Context, f ServiceFilter) (items []domain.ServiceStatus, nextCursor string, total int, err error)
+}
+
+// ExportStreamStore is optionally implemented by in-memory / mirrored stores (memory.Store,
+// docstore.Store) to stream up to maxRows matching compact rows from a single snapshot pass
+// without repeated full-table rescans or holding state locks across sorting or network I/O.
+//
+// Implementations compute truncated once from the snapshot, invoke onHeader(truncated) before
+// streaming rows, and then invoke onBatch(chunk) for each chunk of up to batchSize compact rows
+// with no store locks held. Returning an error from either callback stops streaming immediately.
+type ExportStreamStore interface {
+	StreamHostsExport(ctx context.Context, f HostFilter, batchSize, maxRows int, onHeader func(truncated bool) error, onBatch func([]domain.HostStatus) error) error
+	StreamServicesExport(ctx context.Context, f ServiceFilter, batchSize, maxRows int, onHeader func(truncated bool) error, onBatch func([]domain.ServiceStatus) error) error
+}
+
+// ExportTruncatedProber is optionally implemented by SQL stores (postgres.Store) to check
+// whether more than maxRows matching rows exist via a bounded LIMIT 1 OFFSET maxRows probe
+// instead of an unbounded COUNT(*).
+type ExportTruncatedProber interface {
+	HasMoreHostsThan(ctx context.Context, f HostFilter, maxRows int) (bool, error)
+	HasMoreServicesThan(ctx context.Context, f ServiceFilter, maxRows int) (bool, error)
 }
 
 // HistoryKeysetStore provides O(limit) cursor-based keyset pagination for history, notification, and audit logs.

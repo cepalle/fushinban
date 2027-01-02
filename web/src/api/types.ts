@@ -34,6 +34,61 @@ export type StreamTicketResponse = Schemas['StreamTicketResponse'];
 
 export type CommandOkResponse = Schemas['OkResponse'];
 
+export type StateTypeFilter = 'soft' | 'hard';
+
+export type BulkCommandAction =
+  | 'acknowledge'
+  | 'downtime'
+  | 'force_check'
+  | 'enable_notifications'
+  | 'disable_notifications'
+  | 'enable_checks'
+  | 'disable_checks';
+
+export type BulkCommandResultStatus = 'ok' | 'failed' | 'denied';
+
+export interface BulkCommandTarget {
+  host_name: string;
+  service_desc?: string;
+}
+
+export interface BulkCommandRequest {
+  action: BulkCommandAction;
+  targets: BulkCommandTarget[];
+  comment?: string;
+  sticky?: boolean;
+  notify?: boolean;
+  persistent?: boolean;
+  expire_time?: string | null;
+  start_time?: string | null;
+  end_time?: string | null;
+  duration_sec?: number | null;
+  duration?: number;
+  fixed?: boolean | null;
+}
+
+export interface BulkCommandResult {
+  host_name: string;
+  service_desc?: string;
+  status: BulkCommandResultStatus;
+  error?: string;
+}
+
+export interface BulkCommandResponse {
+  action: BulkCommandAction;
+  requested: number;
+  succeeded: number;
+  failed: number;
+  denied: number;
+  results: BulkCommandResult[];
+}
+
+export interface CsvExportResult {
+  blob: Blob;
+  truncated: boolean;
+  rowCount: number;
+}
+
 export type PaginatedResponse<T> = Omit<Schemas['PaginatedResponse'], 'items'> & {
   items: T[];
 };

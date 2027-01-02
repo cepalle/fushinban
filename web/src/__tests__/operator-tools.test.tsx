@@ -202,8 +202,27 @@ describe('HostsPage & ServicesPage filters and bulk actions', () => {
       total: 2,
       limit: 100,
     });
-    const forceSpy = vi.spyOn(api, 'forceCheck').mockResolvedValue({ ok: true });
-    const ackSpy = vi.spyOn(api, 'acknowledge').mockResolvedValue({ ok: true });
+    const bulkSpy = vi
+      .spyOn(api, 'bulkCommand')
+      .mockResolvedValueOnce({
+        action: 'force_check',
+        requested: 2,
+        succeeded: 2,
+        failed: 0,
+        denied: 0,
+        results: [
+          { host_name: 'web-01', status: 'ok' },
+          { host_name: 'web-02', status: 'ok' },
+        ],
+      })
+      .mockResolvedValueOnce({
+        action: 'acknowledge',
+        requested: 1,
+        succeeded: 1,
+        failed: 0,
+        denied: 0,
+        results: [{ host_name: 'web-01', status: 'ok' }],
+      });
 
     renderWithProviders(<HostsPage user={adminUser} />);
     await waitFor(() => {
@@ -222,30 +241,35 @@ describe('HostsPage & ServicesPage filters and bulk actions', () => {
       );
     });
 
-    // Select all and bulk recheck
+    // Select all and single-call bulk recheck
     fireEvent.click(await screen.findByLabelText('Select all visible hosts'));
     expect(screen.getByText('2 host(s) selected')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Bulk Recheck/i }));
     await waitFor(() => {
-      expect(forceSpy).toHaveBeenCalledTimes(2);
+      expect(bulkSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(bulkSpy).toHaveBeenCalledWith({
+      action: 'force_check',
+      targets: [{ host_name: 'web-01' }, { host_name: 'web-02' }],
     });
     expect(screen.getByRole('status')).toHaveTextContent('Bulk recheck: 2 host(s) updated.');
 
-    // Select one and bulk ack
+    // Select one and single-call bulk ack
     fireEvent.click(screen.getByLabelText('Select host web-01'));
     fireEvent.click(screen.getByRole('button', { name: /Bulk Ack/i }));
     const dialog = screen.getByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText('Note'), { target: { value: 'INC-42' } });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Apply to 1' }));
     await waitFor(() => {
-      expect(ackSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          object_type: 'host',
-          host_name: 'web-01',
-          comment: 'INC-42',
-        }),
-      );
+      expect(bulkSpy).toHaveBeenCalledTimes(2);
     });
+    expect(bulkSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        action: 'acknowledge',
+        targets: [{ host_name: 'web-01' }],
+        comment: 'INC-42',
+      }),
+    );
   });
 
   it('hides bulk checkboxes for viewers and passes servicegroup/realm filters on ServicesPage', async () => {
