@@ -59,14 +59,24 @@ var loadedAt = time.Now()
 // CommandExecutor handles MK-Livestatus `COMMAND [<ts>] <NAME>;<args>` lines.
 type CommandExecutor func(ctx context.Context, rawCommandLine string, role string) error
 
+// StateSnapshotReader optionally supplies read-only cached StateSummary slices
+// (e.g. from the API server's stateSnapshotCache) so summary-only Livestatus
+// queries avoid redundant full-table DB reads. Callers must never mutate the
+// returned slices or elements.
+type StateSnapshotReader interface {
+	StateSnapshot(ctx context.Context) (hosts []domain.HostStatus, services []domain.ServiceStatus, err error)
+}
+
 // ExecuteOptions configures per-caller execution policies (such as role-based redaction,
-// AuthUser contact visibility, optional COMMAND execution, and log row limit).
+// AuthUser contact visibility, optional COMMAND execution, log row limit, and optional
+// summary snapshot caching).
 type ExecuteOptions struct {
 	Role string
 	// AuthUser limits the caller to what this contact may see. A query cannot name another one.
 	AuthUser        string
 	MaxLogRows      int
 	CommandExecutor CommandExecutor
+	SnapshotReader  StateSnapshotReader
 }
 
 // QueryStore defines the narrow store sub-interfaces required by Livestatus.
@@ -143,6 +153,8 @@ type recordCollector struct {
 	statsDefault    *statsGroupAcc
 	scope           *catalog.Scope
 	catalog         func() (*catalog.Catalog, error)
+	hasSnapshot     bool
+	snapshot        func() ([]domain.HostStatus, []domain.ServiceStatus, error)
 	maxLogRows      int
 	maxRows         int
 }
@@ -214,6 +226,63 @@ func (c *recordCollector) append(rec map[string]any) (stop bool, err error) {
 	}
 	c.filtered = append(c.filtered, rec)
 	return c.earlyLimit > 0 && len(c.filtered) >= c.earlyLimit, nil
+}
+
+// observeStatsReader evaluates Stats: / StatsGroupBy: aggregations directly against
+// a typed fieldReader without allocating a 50-key map[string]any per row. When
+// allowLargeScan is true (summary-column Stats: queries), scanning >maxRows input
+// objects is permitted while unique StatsGroupBy groups remain capped at maxRows.
+func (c *recordCollector) observeStatsReader(r fieldReader, allowLargeScan bool) error {
+	c.scanned++
+	if !allowLargeScan || c.scanned&1023 == 1 {
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if !allowLargeScan && c.scanned > c.maxRows {
+		return errTooManyRows(c.maxRows)
+	}
+	if !c.rootFilter.matchReader(r) {
+		return nil
+	}
+	if len(c.statsGroupBy) == 0 {
+		if c.statsDefault == nil {
+			c.statsDefault = newStatsGroupAcc(len(c.statsSpecs))
+		}
+		c.statsDefault.observeReader(c.statsSpecs, r)
+		return nil
+	}
+	vals := make([]any, len(c.statsGroupBy))
+	keyParts := make([]string, len(c.statsGroupBy))
+	for i, colName := range c.statsGroupBy {
+		v := r.field(colName)
+		vals[i] = v
+		keyParts[i] = toStringFast(v)
+	}
+	gk := strings.Join(keyParts, "\x00")
+	acc, ok := c.statsGroups[gk]
+	if !ok {
+		if len(c.statsGroups) >= c.maxRows {
+			return errTooManyRows(c.maxRows)
+		}
+		acc = newStatsGroupAcc(len(c.statsSpecs))
+		c.statsGroups[gk] = acc
+		c.statsGroupKeys[gk] = vals
+		c.statsGroupOrder = append(c.statsGroupOrder, gk)
+	}
+	acc.observeReader(c.statsSpecs, r)
+	return nil
+}
+
+func (c *recordCollector) checkScanBudget() error {
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+	c.scanned++
+	if c.scanned > c.maxRows {
+		return errTooManyRows(c.maxRows)
+	}
+	return nil
 }
 
 func (c *recordCollector) collectAll(records []map[string]any, redact bool) error {
@@ -293,15 +362,31 @@ func queryHostsTable(ctx context.Context, st QueryStore, q parsedQuery, redactVi
 		"acknowledged", "in_downtime", "business_impact", "effective_business_impact",
 		"is_problem", "is_impact", "realm",
 	}
-	hf, exactPushdown := pushdownHostFilter(q.filters)
-	hf.OmitLongOutput = !queryNeedsLongOutput(q)
-	if col.earlyLimit > 0 && exactPushdown {
-		hf.Limit = col.earlyLimit
-	} else if hf.Limit == 0 {
-		hf.Limit = col.maxRows + 1
+	needsFull := queryNeedsFullRow(q)
+	isStats := len(col.statsSpecs) > 0
+	var (
+		hosts        []domain.HostStatus
+		fromSnapshot bool
+		err          error
+	)
+	if !needsFull && col.hasSnapshot {
+		hosts, _, err = col.snapshot()
+		fromSnapshot = true
+	} else {
+		hf, exactPushdown := pushdownHostFilter(q.filters)
+		hf.OmitLongOutput = !queryNeedsLongOutput(q)
+		hf.StatesOnly = !needsFull
+		switch {
+		case isStats && !needsFull:
+			hf.Limit = 0
+		case col.earlyLimit > 0 && exactPushdown:
+			hf.Limit = col.earlyLimit
+		case hf.Limit == 0:
+			hf.Limit = col.maxRows + 1
+		}
+		hf.AllowedHosts = col.scope.Hosts()
+		hosts, err = st.ListHosts(ctx, hf)
 	}
-	hf.AllowedHosts = col.scope.Hosts()
-	hosts, err := st.ListHosts(ctx, hf)
 	if err != nil {
 		return nil, err
 	}
@@ -310,24 +395,66 @@ func queryHostsTable(ctx context.Context, st QueryStore, q parsedQuery, redactVi
 		return nil, err
 	}
 	includeCustomVars := queryNeedsCustomVars(q)
-	if len(col.statsSpecs) == 0 {
-		capHint := len(hosts)
-		if col.earlyLimit > 0 && col.earlyLimit < capHint {
-			capHint = col.earlyLimit
-		}
-		col.filtered = make([]map[string]any, 0, capHint)
+	unrestricted := col.scope.Unrestricted()
+	view := hostRowView{
+		includeCustomVars: includeCustomVars,
+		redactViewer:      redactViewer,
+		contacts:          contacts,
 	}
-	for _, h := range hosts {
-		rec := hostRecord(h, includeCustomVars)
-		contacts.addHost(rec, h.Name)
+	if isStats {
+		for i := range hosts {
+			if fromSnapshot && !unrestricted && !col.scope.AllowsHost(hosts[i].Name) {
+				continue
+			}
+			view.reset(&hosts[i])
+			if scanErr := col.observeStatsReader(&view, !needsFull); scanErr != nil {
+				return nil, scanErr
+			}
+		}
+		return defaultCols, nil
+	}
+
+	capHint := len(hosts)
+	if col.earlyLimit > 0 && col.earlyLimit < capHint {
+		capHint = col.earlyLimit
+	}
+	if len(col.rootFilter.nodes) > 0 && capHint > 1024 {
+		capHint = 1024
+	}
+	col.filtered = make([]map[string]any, 0, capHint)
+	for i := range hosts {
+		if fromSnapshot {
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			if !unrestricted && !col.scope.AllowsHost(hosts[i].Name) {
+				continue
+			}
+			view.reset(&hosts[i])
+			if !col.rootFilter.matchReader(&view) {
+				continue
+			}
+			if scanErr := col.checkScanBudget(); scanErr != nil {
+				return nil, scanErr
+			}
+		} else {
+			if scanErr := col.checkScanBudget(); scanErr != nil {
+				return nil, scanErr
+			}
+			view.reset(&hosts[i])
+			if !col.rootFilter.matchReader(&view) {
+				continue
+			}
+		}
+		rec := hostRecord(hosts[i], includeCustomVars)
+		contacts.addHost(rec, hosts[i].Name)
 		if redactViewer {
 			redactRecordSecrets(rec)
 		}
-		stop, scanErr := col.append(rec)
-		if scanErr != nil {
-			return nil, scanErr
-		}
-		if stop {
+		col.filtered = append(col.filtered, rec)
+		if col.earlyLimit > 0 && len(col.filtered) >= col.earlyLimit {
 			break
 		}
 	}
@@ -340,15 +467,31 @@ func queryServicesTable(ctx context.Context, st QueryStore, q parsedQuery, redac
 		"acknowledged", "in_downtime", "bp_rule", "business_impact",
 		"effective_business_impact", "is_problem", "is_impact", "realm",
 	}
-	sf, exactPushdown := pushdownServiceFilter(q.filters)
-	sf.OmitLongOutput = !queryNeedsLongOutput(q)
-	if col.earlyLimit > 0 && exactPushdown {
-		sf.Limit = col.earlyLimit
-	} else if sf.Limit == 0 {
-		sf.Limit = col.maxRows + 1
+	needsFull := queryNeedsFullRow(q)
+	isStats := len(col.statsSpecs) > 0
+	var (
+		svcs         []domain.ServiceStatus
+		fromSnapshot bool
+		err          error
+	)
+	if !needsFull && col.hasSnapshot {
+		_, svcs, err = col.snapshot()
+		fromSnapshot = true
+	} else {
+		sf, exactPushdown := pushdownServiceFilter(q.filters)
+		sf.OmitLongOutput = !queryNeedsLongOutput(q)
+		sf.StatesOnly = !needsFull
+		switch {
+		case isStats && !needsFull:
+			sf.Limit = 0
+		case col.earlyLimit > 0 && exactPushdown:
+			sf.Limit = col.earlyLimit
+		case sf.Limit == 0:
+			sf.Limit = col.maxRows + 1
+		}
+		sf.AllowedHosts, sf.AllowedServices = col.scope.Hosts(), col.scope.Services()
+		svcs, err = st.ListServices(ctx, sf)
 	}
-	sf.AllowedHosts, sf.AllowedServices = col.scope.Hosts(), col.scope.Services()
-	svcs, err := st.ListServices(ctx, sf)
 	if err != nil {
 		return nil, err
 	}
@@ -357,28 +500,96 @@ func queryServicesTable(ctx context.Context, st QueryStore, q parsedQuery, redac
 		return nil, err
 	}
 	includeCustomVars := queryNeedsCustomVars(q)
-	if len(col.statsSpecs) == 0 {
-		capHint := len(svcs)
-		if col.earlyLimit > 0 && col.earlyLimit < capHint {
-			capHint = col.earlyLimit
-		}
-		col.filtered = make([]map[string]any, 0, capHint)
+	unrestricted := col.scope.Unrestricted()
+	view := serviceRowView{
+		includeCustomVars: includeCustomVars,
+		redactViewer:      redactViewer,
+		contacts:          contacts,
 	}
-	for _, svc := range svcs {
-		rec := serviceRecord(svc, includeCustomVars)
-		contacts.addService(rec, svc.HostName, svc.Description)
+	if isStats {
+		for i := range svcs {
+			if fromSnapshot && !unrestricted && !col.scope.AllowsService(svcs[i].HostName, svcs[i].Description) {
+				continue
+			}
+			view.reset(&svcs[i])
+			if scanErr := col.observeStatsReader(&view, !needsFull); scanErr != nil {
+				return nil, scanErr
+			}
+		}
+		return defaultCols, nil
+	}
+
+	capHint := len(svcs)
+	if col.earlyLimit > 0 && col.earlyLimit < capHint {
+		capHint = col.earlyLimit
+	}
+	if len(col.rootFilter.nodes) > 0 && capHint > 1024 {
+		capHint = 1024
+	}
+	col.filtered = make([]map[string]any, 0, capHint)
+	for i := range svcs {
+		if fromSnapshot {
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			if !unrestricted && !col.scope.AllowsService(svcs[i].HostName, svcs[i].Description) {
+				continue
+			}
+			view.reset(&svcs[i])
+			if !col.rootFilter.matchReader(&view) {
+				continue
+			}
+			if scanErr := col.checkScanBudget(); scanErr != nil {
+				return nil, scanErr
+			}
+		} else {
+			if scanErr := col.checkScanBudget(); scanErr != nil {
+				return nil, scanErr
+			}
+			view.reset(&svcs[i])
+			if !col.rootFilter.matchReader(&view) {
+				continue
+			}
+		}
+		rec := serviceRecord(svcs[i], includeCustomVars)
+		contacts.addService(rec, svcs[i].HostName, svcs[i].Description)
 		if redactViewer {
 			redactRecordSecrets(rec)
 		}
-		stop, scanErr := col.append(rec)
-		if scanErr != nil {
-			return nil, scanErr
-		}
-		if stop {
+		col.filtered = append(col.filtered, rec)
+		if col.earlyLimit > 0 && len(col.filtered) >= col.earlyLimit {
 			break
 		}
 	}
 	return defaultCols, nil
+}
+
+func filterScopedHosts(hosts []domain.HostStatus, scope *catalog.Scope) []domain.HostStatus {
+	if scope.Unrestricted() {
+		return hosts
+	}
+	out := make([]domain.HostStatus, 0, len(hosts))
+	for i := range hosts {
+		if scope.AllowsHost(hosts[i].Name) {
+			out = append(out, hosts[i])
+		}
+	}
+	return out
+}
+
+func filterScopedServices(svcs []domain.ServiceStatus, scope *catalog.Scope) []domain.ServiceStatus {
+	if scope.Unrestricted() {
+		return svcs
+	}
+	out := make([]domain.ServiceStatus, 0, len(svcs))
+	for i := range svcs {
+		if scope.AllowsService(svcs[i].HostName, svcs[i].Description) {
+			out = append(out, svcs[i])
+		}
+	}
+	return out
 }
 
 func queryHostGroupsTable(ctx context.Context, st QueryStore, q parsedQuery, col *recordCollector) ([]string, error) {
@@ -387,23 +598,47 @@ func queryHostGroupsTable(ctx context.Context, st QueryStore, q parsedQuery, col
 		"num_hosts_up", "num_hosts_down", "num_hosts_unreach", "num_hosts_pending",
 		"worst_host_state",
 	}
-	hosts, err := st.ListHosts(ctx, store.HostFilter{AllowedHosts: col.scope.Hosts(), Limit: col.maxRows + 1, OmitLongOutput: true})
-	if err != nil {
-		return nil, err
-	}
-	if len(hosts) > col.maxRows {
-		return nil, errTooManyRows(col.maxRows)
-	}
-	var svcs []domain.ServiceStatus
-	if hostgroupNeedsServices(q) {
-		svcs, err = st.ListServices(ctx, store.ServiceFilter{
-			AllowedHosts: col.scope.Hosts(), AllowedServices: col.scope.Services(), Limit: col.maxRows + 1, OmitLongOutput: true,
+	var (
+		hosts []domain.HostStatus
+		svcs  []domain.ServiceStatus
+		err   error
+	)
+	if col.hasSnapshot {
+		snapHosts, snapSvcs, snapErr := col.snapshot()
+		if snapErr != nil {
+			return nil, snapErr
+		}
+		hosts = filterScopedHosts(snapHosts, col.scope)
+		if hostgroupNeedsServices(q) {
+			svcs = filterScopedServices(snapSvcs, col.scope)
+		}
+	} else {
+		hosts, err = st.ListHosts(ctx, store.HostFilter{
+			AllowedHosts:   col.scope.Hosts(),
+			Limit:          col.maxRows + 1,
+			OmitLongOutput: true,
+			StatesOnly:     true,
 		})
 		if err != nil {
 			return nil, err
 		}
-		if len(svcs) > col.maxRows {
+		if len(hosts) > col.maxRows {
 			return nil, errTooManyRows(col.maxRows)
+		}
+		if hostgroupNeedsServices(q) {
+			svcs, err = st.ListServices(ctx, store.ServiceFilter{
+				AllowedHosts:    col.scope.Hosts(),
+				AllowedServices: col.scope.Services(),
+				Limit:           col.maxRows + 1,
+				OmitLongOutput:  true,
+				StatesOnly:      true,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if len(svcs) > col.maxRows {
+				return nil, errTooManyRows(col.maxRows)
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -418,14 +653,30 @@ func queryServiceGroupsTable(ctx context.Context, st QueryStore, col *recordColl
 		"num_services_ok", "num_services_warn", "num_services_crit",
 		"num_services_unknown", "num_services_pending", "worst_service_state",
 	}
-	svcs, err := st.ListServices(ctx, store.ServiceFilter{
-		AllowedHosts: col.scope.Hosts(), AllowedServices: col.scope.Services(), Limit: col.maxRows + 1, OmitLongOutput: true,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if len(svcs) > col.maxRows {
-		return nil, errTooManyRows(col.maxRows)
+	var (
+		svcs []domain.ServiceStatus
+		err  error
+	)
+	if col.hasSnapshot {
+		_, snapSvcs, snapErr := col.snapshot()
+		if snapErr != nil {
+			return nil, snapErr
+		}
+		svcs = filterScopedServices(snapSvcs, col.scope)
+	} else {
+		svcs, err = st.ListServices(ctx, store.ServiceFilter{
+			AllowedHosts:    col.scope.Hosts(),
+			AllowedServices: col.scope.Services(),
+			Limit:           col.maxRows + 1,
+			OmitLongOutput:  true,
+			StatesOnly:      true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(svcs) > col.maxRows {
+			return nil, errTooManyRows(col.maxRows)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -438,7 +689,10 @@ func queryDowntimesTable(ctx context.Context, st QueryStore, redactViewer bool, 
 		"id", "host_name", "service_desc", "author", "comment",
 		"active", "cancelled", "start_time", "end_time",
 	}
-	dts, err := st.ListDowntimes(ctx, "", "", false)
+	dts, err := st.ListDowntimesFiltered(ctx, store.DowntimeFilter{
+		AllowedHosts:    col.scope.Hosts(),
+		AllowedServices: col.scope.Services(),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -469,7 +723,10 @@ func queryDowntimesTable(ctx context.Context, st QueryStore, redactViewer bool, 
 
 func queryCommentsTable(ctx context.Context, st QueryStore, redactViewer bool, col *recordCollector) ([]string, error) {
 	defaultCols := []string{"id", "host_name", "service_desc", "author", "content", "persistent", "created_at"}
-	cs, err := st.ListComments(ctx, "", "")
+	cs, err := st.ListCommentsFiltered(ctx, store.CommentFilter{
+		AllowedHosts:    col.scope.Hosts(),
+		AllowedServices: col.scope.Services(),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -506,36 +763,57 @@ func queryStatusTable(ctx context.Context, st QueryStore, col *recordCollector) 
 		return nil, err
 	}
 	if !col.scope.Unrestricted() {
-		hosts, hErr := st.ListHosts(ctx, store.HostFilter{
-			AllowedHosts:   col.scope.Hosts(),
-			Limit:          col.maxRows + 1,
-			OmitLongOutput: true,
-		})
-		if hErr != nil {
-			return nil, hErr
+		var (
+			hosts        []domain.HostStatus
+			svcs         []domain.ServiceStatus
+			fromSnapshot bool
+		)
+		if col.hasSnapshot {
+			snapHosts, snapSvcs, snapErr := col.snapshot()
+			if snapErr != nil {
+				return nil, snapErr
+			}
+			hosts, svcs, fromSnapshot = snapHosts, snapSvcs, true
+		} else {
+			var hErr, sErr error
+			hosts, hErr = st.ListHosts(ctx, store.HostFilter{
+				AllowedHosts:   col.scope.Hosts(),
+				Limit:          col.maxRows + 1,
+				OmitLongOutput: true,
+				StatesOnly:     true,
+			})
+			if hErr != nil {
+				return nil, hErr
+			}
+			if len(hosts) > col.maxRows {
+				return nil, errTooManyRows(col.maxRows)
+			}
+			svcs, sErr = st.ListServices(ctx, store.ServiceFilter{
+				AllowedHosts:    col.scope.Hosts(),
+				AllowedServices: col.scope.Services(),
+				Limit:           col.maxRows + 1,
+				OmitLongOutput:  true,
+				StatesOnly:      true,
+			})
+			if sErr != nil {
+				return nil, sErr
+			}
+			if len(svcs) > col.maxRows {
+				return nil, errTooManyRows(col.maxRows)
+			}
 		}
-		if len(hosts) > col.maxRows {
-			return nil, errTooManyRows(col.maxRows)
-		}
-		svcs, sErr := st.ListServices(ctx, store.ServiceFilter{
-			AllowedHosts:    col.scope.Hosts(),
-			AllowedServices: col.scope.Services(),
-			Limit:           col.maxRows + 1,
-			OmitLongOutput:  true,
-		})
-		if sErr != nil {
-			return nil, sErr
-		}
-		if len(svcs) > col.maxRows {
-			return nil, errTooManyRows(col.maxRows)
-		}
-		ov.TotalHosts = len(hosts)
-		ov.TotalServices = len(svcs)
+		ov.TotalHosts = 0
+		ov.TotalServices = 0
 		ov.RootProblems = 0
 		ov.ImpactedNodes = 0
 		ov.UnhandledProblems = 0
 		ov.BPRuleServices = 0
-		for _, h := range hosts {
+		for i := range hosts {
+			h := &hosts[i]
+			if fromSnapshot && !col.scope.AllowsHost(h.Name) {
+				continue
+			}
+			ov.TotalHosts++
 			if h.IsProblem {
 				ov.RootProblems++
 				if !h.Acknowledged && !h.InDowntime {
@@ -546,7 +824,12 @@ func queryStatusTable(ctx context.Context, st QueryStore, col *recordCollector) 
 				ov.ImpactedNodes++
 			}
 		}
-		for _, svc := range svcs {
+		for i := range svcs {
+			svc := &svcs[i]
+			if fromSnapshot && !col.scope.AllowsService(svc.HostName, svc.Description) {
+				continue
+			}
+			ov.TotalServices++
 			if svc.BPRule != "" {
 				ov.BPRuleServices++
 			}
@@ -726,7 +1009,12 @@ func authorizeLivestatusCommand(ctx context.Context, st QueryStore, scope *catal
 	if st != nil {
 		switch cmd.Kind {
 		case domain.CmdDeleteComment:
-			comments, err := st.ListComments(ctx, cmd.HostName, cmd.ServiceDesc)
+			comments, err := st.ListCommentsFiltered(ctx, store.CommentFilter{
+				HostName:        cmd.HostName,
+				ServiceDesc:     cmd.ServiceDesc,
+				AllowedHosts:    scope.Hosts(),
+				AllowedServices: scope.Services(),
+			})
 			if err != nil {
 				return err
 			}
@@ -738,7 +1026,13 @@ func authorizeLivestatusCommand(ctx context.Context, st QueryStore, scope *catal
 			}
 			cmd.ObjectType, cmd.HostName, cmd.ServiceDesc = comments[i].ObjectType, comments[i].HostName, comments[i].ServiceDesc
 		case domain.CmdCancelDowntime:
-			downtimes, err := st.ListDowntimes(ctx, cmd.HostName, cmd.ServiceDesc, false)
+			downtimes, err := st.ListDowntimesFiltered(ctx, store.DowntimeFilter{
+				HostName:        cmd.HostName,
+				ServiceDesc:     cmd.ServiceDesc,
+				ActiveOnly:      false,
+				AllowedHosts:    scope.Hosts(),
+				AllowedServices: scope.Services(),
+			})
 			if err != nil {
 				return err
 			}
@@ -858,6 +1152,23 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 	if maxLogs <= 0 {
 		maxLogs = maxLogFetchRows()
 	}
+	type snapshotPair struct {
+		hosts    []domain.HostStatus
+		services []domain.ServiceStatus
+	}
+	// WaitCondition queries must always return fresh post-wait state, never a cached snapshot.
+	useSnapshot := opts.SnapshotReader != nil && !q.hasWait
+	var loadSnap func() ([]domain.HostStatus, []domain.ServiceStatus, error)
+	if useSnapshot {
+		onceSnap := sync.OnceValues(func() (snapshotPair, error) {
+			h, s, sErr := opts.SnapshotReader.StateSnapshot(ctx)
+			return snapshotPair{hosts: h, services: s}, sErr
+		})
+		loadSnap = func() ([]domain.HostStatus, []domain.ServiceStatus, error) {
+			p, sErr := onceSnap()
+			return p.hosts, p.services, sErr
+		}
+	}
 	col := &recordCollector{
 		ctx:            ctx,
 		rootFilter:     compoundFilter{op: "and", nodes: q.filters},
@@ -870,6 +1181,8 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 		maxRows:        maxScanRows(),
 		scope:          scope,
 		catalog:        loadCatalog,
+		hasSnapshot:    useSnapshot,
+		snapshot:       loadSnap,
 	}
 
 	if q.hasWait {

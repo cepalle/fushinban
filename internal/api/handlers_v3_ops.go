@@ -440,6 +440,26 @@ func (s *Server) handleRawExternalCommand(w http.ResponseWriter, r *http.Request
 
 // --- Storage Retention & Maintenance ---
 
+func (s *Server) effectiveRetentionPolicy() store.RetentionPolicy {
+	policy := s.retentionPolicy
+	if policy == (store.RetentionPolicy{}) {
+		policy = store.DefaultRetentionPolicy()
+	}
+	return policy
+}
+
+func toDomainEffectiveRetentionPolicy(p store.RetentionPolicy) *domain.EffectiveRetentionPolicy {
+	return &domain.EffectiveRetentionPolicy{
+		PerfdataDays:     p.PerfdataDays,
+		HourlyRollupDays: p.HourlyRollupDays,
+		HistoryDays:      p.HistoryDays,
+		NotificationDays: p.NotificationDays,
+		AuditDays:        p.AuditDays,
+		CommentsDays:     p.CommentsDays,
+		OutputDictDays:   p.OutputDictDays,
+	}
+}
+
 func (s *Server) handleMaintenanceStats(w http.ResponseWriter, r *http.Request) {
 	if s.maintStore == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
@@ -450,6 +470,7 @@ func (s *Server) handleMaintenanceStats(w http.ResponseWriter, r *http.Request) 
 		s.writeInternalError(w, r, "get retention stats failed", err)
 		return
 	}
+	stats.EffectivePolicy = toDomainEffectiveRetentionPolicy(s.effectiveRetentionPolicy())
 	writeJSON(w, http.StatusOK, stats)
 }
 
@@ -473,10 +494,8 @@ func (s *Server) handleMaintenancePrune(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	policy := s.retentionPolicy
-	if policy == (store.RetentionPolicy{}) {
-		policy = store.DefaultRetentionPolicy()
-	}
+	basePolicy := s.effectiveRetentionPolicy()
+	policy := basePolicy
 	overrides := []struct {
 		name string
 		val  int
@@ -504,6 +523,7 @@ func (s *Server) handleMaintenancePrune(w http.ResponseWriter, r *http.Request) 
 		s.writeInternalError(w, r, "run retention maintenance failed", err)
 		return
 	}
+	stats.EffectivePolicy = toDomainEffectiveRetentionPolicy(basePolicy)
 	s.audit(r.Context(), currentActor(r), "RUN_RETENTION_MAINTENANCE", "store", mustJSON(map[string]any{
 		"policy":             policy,
 		"pruned_last_run":    stats.PrunedLastRun,

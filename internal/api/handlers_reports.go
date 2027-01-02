@@ -146,12 +146,27 @@ func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, 
 	)
 	g, gCtx := errgroup.WithContext(ctx)
 	if !how.hostOnly {
-		g.Go(func() (err error) {
-			services, err = s.stateStore.ListServices(gCtx, store.ServiceFilter{
-				HostName: target.host, AllowedHosts: scope.Hosts(), AllowedServices: scope.Services(), OmitLongOutput: true,
+		svcFilter := store.ServiceFilter{
+			HostName:        target.host,
+			AllowedHosts:    scope.Hosts(),
+			AllowedServices: scope.Services(),
+			StatesOnly:      true,
+		}
+		loadServices := true
+		if target.host != "" && target.service != "" {
+			if !scope.AllowsService(target.host, target.service) {
+				loadServices = false
+			} else {
+				svcFilter.AllowedHosts = []string{}
+				svcFilter.AllowedServices = []domain.ServiceKey{{HostName: target.host, Description: target.service}}
+			}
+		}
+		if loadServices {
+			g.Go(func() (err error) {
+				services, err = s.stateStore.ListServices(gCtx, svcFilter)
+				return err
 			})
-			return err
-		})
+		}
 	}
 	if target.service == "" && (target.host == "" || scope.AllowsHost(target.host)) {
 		allowed := scope.Hosts()
@@ -159,7 +174,7 @@ func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, 
 			allowed = []string{target.host}
 		}
 		g.Go(func() (err error) {
-			hosts, err = s.stateStore.ListHosts(gCtx, store.HostFilter{AllowedHosts: allowed, OmitLongOutput: true})
+			hosts, err = s.stateStore.ListHosts(gCtx, store.HostFilter{AllowedHosts: allowed, StatesOnly: true})
 			return err
 		})
 	}
@@ -168,7 +183,13 @@ func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, 
 		if how.ofHosts {
 			service = ""
 		}
-		downtimes, err = s.opStore.ListDowntimes(gCtx, target.host, service, false)
+		downtimes, err = s.opStore.ListDowntimesFiltered(gCtx, store.DowntimeFilter{
+			HostName:        target.host,
+			ServiceDesc:     service,
+			ActiveOnly:      false,
+			AllowedHosts:    scope.Hosts(),
+			AllowedServices: scope.Services(),
+		})
 		return err
 	})
 	g.Go(func() (err error) {

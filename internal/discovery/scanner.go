@@ -478,6 +478,8 @@ enqueue:
 		return discovered[i].result.Hostname < discovered[j].result.Hostname
 	})
 
+	generatedCfg := renderNagiosCfg(req.Targets, discovered, req.OmitDefaults)
+
 	results := make([]domain.DiscoveryHostResult, len(discovered))
 	for i, d := range discovered {
 		results[i] = d.result
@@ -493,7 +495,7 @@ enqueue:
 		CompletedAt:  completed,
 		HostsFound:   len(results),
 		Results:      results,
-		GeneratedCfg: renderNagiosCfg(req.Targets, discovered, req.OmitDefaults),
+		GeneratedCfg: generatedCfg,
 	}, nil
 }
 
@@ -774,7 +776,8 @@ func renderNagiosCfg(targets string, hosts []discoveredHost, omitDefaults bool) 
 	}
 
 	prepared := make([]preparedHost, 0, len(hosts))
-	for _, item := range hosts {
+	for i := range hosts {
+		item := &hosts[i]
 		h := item.result
 		tpl := sanitizeCfgValue(h.HostTemplate, 80)
 		if tpl == "" {
@@ -806,6 +809,7 @@ func renderNagiosCfg(targets string, hosts []discoveredHost, omitDefaults bool) 
 			}
 		}
 		usedHostNames[hostName] = true
+		item.result.ConfigHostName = hostName
 		alias := sanitizeCfgValue(h.HTTPTitle, 120)
 		if alias == "" {
 			alias = fmt.Sprintf("Discovered host %s", h.Address)

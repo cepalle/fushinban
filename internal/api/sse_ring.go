@@ -223,6 +223,13 @@ func compactOversizedSSEEvent(ev domain.StreamEvent) (domain.StreamEvent, []byte
 }
 
 func marshalBoundedSSEEvent(ev domain.StreamEvent) (domain.StreamEvent, []byte, error) {
+	bounded, raw, _, err := prepareSSEEvent(ev)
+	return bounded, raw, err
+}
+
+// prepareSSEEvent bounds ev and extracts contact-scope routing metadata once
+// BEFORE JSON marshaling so sseHub fan-out never runs per-client json.Unmarshal.
+func prepareSSEEvent(ev domain.StreamEvent) (domain.StreamEvent, []byte, sseEventTarget, error) {
 	if ev.Type == string(domain.BrokInitialSync) {
 		compactEv := domain.StreamEvent{
 			Type:      string(domain.BrokInitialSync),
@@ -231,19 +238,22 @@ func marshalBoundedSSEEvent(ev domain.StreamEvent) (domain.StreamEvent, []byte, 
 			Data:      compactInitialSyncData,
 		}
 		raw, err := json.Marshal(compactEv)
-		return compactEv, raw, err
+		return compactEv, raw, sseEventTarget{unscoped: true}, err
 	}
 	if len(ev.Data) > maxSSEEventBytes {
-		return compactOversizedSSEEvent(ev)
+		compactEv, raw, err := compactOversizedSSEEvent(ev)
+		return compactEv, raw, sseEventTarget{unscoped: true}, err
 	}
+	target := extractSSEEventTarget(ev)
 	raw, err := json.Marshal(ev)
 	if err != nil {
-		return domain.StreamEvent{}, nil, err
+		return domain.StreamEvent{}, nil, sseEventTarget{}, err
 	}
 	if len(raw) > maxSSEEventBytes {
-		return compactOversizedSSEEvent(ev)
+		compactEv, compactRaw, cErr := compactOversizedSSEEvent(ev)
+		return compactEv, compactRaw, sseEventTarget{unscoped: true}, cErr
 	}
-	return ev, raw, nil
+	return ev, raw, target, nil
 }
 
 func extraRedactedBytes(raw, redacted []byte) int {

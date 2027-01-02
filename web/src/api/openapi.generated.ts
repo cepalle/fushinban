@@ -2552,6 +2552,15 @@ export interface components {
             config_hash?: string;
             message?: string;
         };
+        EffectiveRetentionPolicy: {
+            perfdata_days: number;
+            hourly_rollup_days: number;
+            history_days: number;
+            notification_days: number;
+            audit_days: number;
+            comments_days: number;
+            output_dict_days: number;
+        };
         RetentionStats: {
             /** Format: int64 */
             perfdata_rows: number;
@@ -2571,6 +2580,7 @@ export interface components {
             rolled_up_last_run: number;
             /** Format: date-time */
             last_run_at?: string | null;
+            effective_policy?: components["schemas"]["EffectiveRetentionPolicy"];
         };
         MaintenancePruneRequest: {
             perfdata_days?: number;
@@ -2792,6 +2802,7 @@ export interface components {
         DiscoveryHostResult: {
             address: string;
             hostname: string;
+            config_host_name?: string;
             open_ports: number[];
             http_title?: string;
             matched_rules?: string[];
@@ -3390,6 +3401,9 @@ export interface components {
             state: string;
             explanation: string;
             dependencies: components["schemas"]["BPRuleDependency"][];
+            resolved_refs?: {
+                [key: string]: components["schemas"]["BPRuleDependency"][];
+            };
             generated_cfg: string;
         };
         DiscoveryRule: {

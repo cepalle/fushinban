@@ -246,8 +246,9 @@ func PlanWindowRollups(
 // ExecuteRollupPlan evaluates a precomputed WindowPlan by invoking measureSegment on
 // each missing backfill day, lead prefix, interior gap, and trailing live segment,
 // returning the merged Availability plus any newly computed backfill daily rollups.
-// If measureSegment returns (nil, nil) for a backfill day, the object has no state yet
-// and ExecuteRollupPlan stops early with (nil, backfilled, nil).
+// If measureSegment returns (nil, nil) for any planned segment (meaning the object
+// has no state or the segment was not measured), ExecuteRollupPlan stops early with
+// (nil, backfilled, nil) so partial windows never produce skewed SLA percentages.
 func ExecuteRollupPlan(
 	obj Object,
 	timePeriod string,
@@ -277,9 +278,10 @@ func ExecuteRollupPlan(
 		if err != nil {
 			return nil, backfilled, err
 		}
-		if lead != nil {
-			days = append(days, RollupFromAvailability(plan.LeadSegment.From, timePeriod, *lead))
+		if lead == nil {
+			return nil, backfilled, nil
 		}
+		days = append(days, RollupFromAvailability(plan.LeadSegment.From, timePeriod, *lead))
 	}
 
 	days = append(days, plan.CoveredRollups...)
@@ -289,9 +291,10 @@ func ExecuteRollupPlan(
 		if err != nil {
 			return nil, backfilled, err
 		}
-		if g != nil {
-			days = append(days, RollupFromAvailability(gap.From, timePeriod, *g))
+		if g == nil {
+			return nil, backfilled, nil
 		}
+		days = append(days, RollupFromAvailability(gap.From, timePeriod, *g))
 	}
 
 	var live *Availability
@@ -300,6 +303,9 @@ func ExecuteRollupPlan(
 		live, err = measureSegment(*plan.LiveSegment)
 		if err != nil {
 			return nil, backfilled, err
+		}
+		if live == nil {
+			return nil, backfilled, nil
 		}
 	}
 

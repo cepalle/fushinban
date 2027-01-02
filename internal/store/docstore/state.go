@@ -210,6 +210,9 @@ func (s *Store) ListRootProblemsPage(ctx context.Context, f store.ProblemFilter)
 	return page, total, err
 }
 
+// StorageBackend implements store.StorageBackendProvider.
+func (s *Store) StorageBackend() string { return s.eng.Name() }
+
 // GetOverview implements store.StateStore.
 func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 	return query(ctx, s, func(m *memory.Store) (store.OverviewStats, error) {
@@ -228,7 +231,7 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 				overview.DaemonsHealthy++
 			}
 		}
-		overview.StorageBackend = s.eng.Name()
+		overview.StorageBackend = s.StorageBackend()
 		return overview, nil
 	})
 }
@@ -307,6 +310,13 @@ func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string,
 	})
 }
 
+// ListDowntimesFiltered implements store.OperationStore.
+func (s *Store) ListDowntimesFiltered(ctx context.Context, f store.DowntimeFilter) ([]domain.Downtime, error) {
+	return query(ctx, s, func(m *memory.Store) ([]domain.Downtime, error) {
+		return m.ListDowntimesFiltered(ctx, f)
+	})
+}
+
 // UpsertAcknowledgement implements store.OperationStore.
 func (s *Store) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error {
 	return s.apply(ctx, func(m *memory.Store) error { return m.UpsertAcknowledgement(ctx, a) })
@@ -316,6 +326,13 @@ func (s *Store) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgem
 func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Acknowledgement, error) {
 	return query(ctx, s, func(m *memory.Store) ([]domain.Acknowledgement, error) {
 		return m.ListAcknowledgements(ctx, hostName, serviceDesc, activeOnly)
+	})
+}
+
+// ListAcknowledgementsFiltered implements store.OperationStore.
+func (s *Store) ListAcknowledgementsFiltered(ctx context.Context, f store.AckFilter) ([]domain.Acknowledgement, error) {
+	return query(ctx, s, func(m *memory.Store) ([]domain.Acknowledgement, error) {
+		return m.ListAcknowledgementsFiltered(ctx, f)
 	})
 }
 
@@ -332,6 +349,11 @@ func (s *Store) DeleteComment(ctx context.Context, id string) error {
 // ListComments implements store.OperationStore.
 func (s *Store) ListComments(ctx context.Context, hostName, serviceDesc string) ([]domain.Comment, error) {
 	return query(ctx, s, func(m *memory.Store) ([]domain.Comment, error) { return m.ListComments(ctx, hostName, serviceDesc) })
+}
+
+// ListCommentsFiltered implements store.OperationStore.
+func (s *Store) ListCommentsFiltered(ctx context.Context, f store.CommentFilter) ([]domain.Comment, error) {
+	return query(ctx, s, func(m *memory.Store) ([]domain.Comment, error) { return m.ListCommentsFiltered(ctx, f) })
 }
 
 // UpsertContactDowntime implements store.ContactDowntimeStore.

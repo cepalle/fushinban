@@ -38,14 +38,18 @@ func newStatsGroupAcc(n int) *statsGroupAcc {
 }
 
 func (a *statsGroupAcc) observe(specs []statsAggSpec, rec map[string]any) {
+	a.observeReader(specs, mapRow(rec))
+}
+
+func (a *statsGroupAcc) observeReader(specs []statsAggSpec, r fieldReader) {
 	for i, sp := range specs {
 		if sp.fn == "" {
-			if sp.filter != nil && sp.filter.match(rec) {
+			if sp.filter != nil && sp.filter.matchReader(r) {
 				a.counts[i]++
 			}
 			continue
 		}
-		v, ok := numericValue(rec[sp.column])
+		v, ok := numericValue(r.field(sp.column))
 		if !ok {
 			continue
 		}

@@ -18,7 +18,7 @@ const (
 	hs.name, COALESCE(hm.display_name, ''), COALESCE(hm.alias, ''), COALESCE(hm.address, ''), hs.realm,
 	COALESCE(hm.host_groups, '[]'::jsonb), COALESCE(hm.parents, '[]'::jsonb),
 	hs.state, hs.state_type, hs.last_hard_state, hs.output,
-	hs.last_check, hs.last_state_change, hs.problem_started_at,
+	hs.last_check, hs.last_state_change, hs.last_hard_state_change, hs.problem_started_at,
 	hs.flapping, hs.acknowledged, hs.in_downtime,
 	hs.business_impact, hs.effective_business_impact,
 	hs.is_problem, hs.is_impact, hs.source_problems, hs.impacts
@@ -27,7 +27,7 @@ const (
 	ss.host_name, ss.description, COALESCE(sm.display_name, ''), ss.realm,
 	COALESCE(sm.service_groups, '[]'::jsonb),
 	ss.state, ss.state_type, ss.last_hard_state, ss.output,
-	ss.last_check, ss.last_state_change, ss.problem_started_at,
+	ss.last_check, ss.last_state_change, ss.last_hard_state_change, ss.problem_started_at,
 	ss.flapping, ss.acknowledged, ss.in_downtime,
 	ss.business_impact, ss.effective_business_impact,
 	ss.is_problem, ss.is_impact, ss.source_problems, ss.impacts,
@@ -86,7 +86,7 @@ func scanHostSummary() func(pgx.Row) (domain.HostStatus, error) {
 		err := row.Scan(
 			&h.Name, &h.DisplayName, &h.Alias, &h.Address, &h.Realm, &groups, &parents,
 			&state, &stateType, &lastHard, &h.Output,
-			&h.LastCheck, &h.LastStateChange, &h.ProblemStartedAt,
+			&h.LastCheck, &h.LastStateChange, &h.LastHardStateChange, &h.ProblemStartedAt,
 			&h.Flapping, &h.Acknowledged, &h.InDowntime, &bi, &effBI,
 			&h.IsProblem, &h.IsImpact, &sources, &impacts,
 		)
@@ -117,7 +117,7 @@ func scanServiceSummary() func(pgx.Row) (domain.ServiceStatus, error) {
 		err := row.Scan(
 			&s.HostName, &s.Description, &s.DisplayName, &s.Realm, &groups,
 			&state, &stateType, &lastHard, &s.Output,
-			&s.LastCheck, &s.LastStateChange, &s.ProblemStartedAt,
+			&s.LastCheck, &s.LastStateChange, &s.LastHardStateChange, &s.ProblemStartedAt,
 			&s.Flapping, &s.Acknowledged, &s.InDowntime, &bi, &effBI,
 			&s.IsProblem, &s.IsImpact, &sources, &impacts, &s.BPRule,
 		)

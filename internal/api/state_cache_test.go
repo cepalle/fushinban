@@ -335,9 +335,61 @@ func TestStateSnapshotCache_ForgetPreventsStaleInFlightOverwriteAndStampsComplet
 
 type scopedReadCounterStore struct {
 	*memory.Store
-	uncachedHostReads atomic.Int32
-	uncachedSvcReads  atomic.Int32
-	snapshotHostReads atomic.Int32
+	uncachedHostReads  atomic.Int32
+	uncachedSvcReads   atomic.Int32
+	snapshotHostReads  atomic.Int32
+	overviewCalls      atomic.Int32
+	daemonCalls        atomic.Int32
+	filteredDTCalls    atomic.Int32
+	filteredCmtCalls   atomic.Int32
+	filteredAckCalls   atomic.Int32
+	unfilteredOpsCalls atomic.Int32
+}
+
+func (c *scopedReadCounterStore) GetOverview(ctx context.Context) (store.OverviewStats, error) {
+	c.overviewCalls.Add(1)
+	return c.Store.GetOverview(ctx)
+}
+
+func (c *scopedReadCounterStore) ListDaemons(ctx context.Context) ([]domain.DaemonInfo, error) {
+	c.daemonCalls.Add(1)
+	return c.Store.ListDaemons(ctx)
+}
+
+func (c *scopedReadCounterStore) ListDowntimes(ctx context.Context, h, s string, active bool) ([]domain.Downtime, error) {
+	c.unfilteredOpsCalls.Add(1)
+	return c.Store.ListDowntimes(ctx, h, s, active)
+}
+
+func (c *scopedReadCounterStore) ListDowntimesFiltered(ctx context.Context, f store.DowntimeFilter) ([]domain.Downtime, error) {
+	if f.AllowedHosts != nil || f.AllowedServices != nil {
+		c.filteredDTCalls.Add(1)
+	}
+	return c.Store.ListDowntimesFiltered(ctx, f)
+}
+
+func (c *scopedReadCounterStore) ListComments(ctx context.Context, h, s string) ([]domain.Comment, error) {
+	c.unfilteredOpsCalls.Add(1)
+	return c.Store.ListComments(ctx, h, s)
+}
+
+func (c *scopedReadCounterStore) ListCommentsFiltered(ctx context.Context, f store.CommentFilter) ([]domain.Comment, error) {
+	if f.AllowedHosts != nil || f.AllowedServices != nil {
+		c.filteredCmtCalls.Add(1)
+	}
+	return c.Store.ListCommentsFiltered(ctx, f)
+}
+
+func (c *scopedReadCounterStore) ListAcknowledgements(ctx context.Context, h, s string, active bool) ([]domain.Acknowledgement, error) {
+	c.unfilteredOpsCalls.Add(1)
+	return c.Store.ListAcknowledgements(ctx, h, s, active)
+}
+
+func (c *scopedReadCounterStore) ListAcknowledgementsFiltered(ctx context.Context, f store.AckFilter) ([]domain.Acknowledgement, error) {
+	if f.AllowedHosts != nil || f.AllowedServices != nil {
+		c.filteredAckCalls.Add(1)
+	}
+	return c.Store.ListAcknowledgementsFiltered(ctx, f)
 }
 
 func (c *scopedReadCounterStore) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
@@ -382,6 +434,8 @@ func TestScopedOverviewAndImpactGraph_UseStateCache(t *testing.T) {
 	_ = mem.UpsertServiceStatus(ctx, domain.ServiceStatus{
 		HostName: "host-b", Description: "DB", State: domain.ServiceCritical, StateType: domain.StateHard, IsProblem: true, UpdatedAt: now,
 	})
+	_ = mem.UpsertDaemon(ctx, domain.DaemonInfo{Name: "broker-1", Role: domain.RoleBroker, Active: true, Healthy: true, LastHeartbeat: now})
+	_ = mem.UpsertDaemon(ctx, domain.DaemonInfo{Name: "poller-1", Role: domain.RolePoller, Active: true, Healthy: false, LastHeartbeat: now})
 
 	alice, err := mem.CreateUser(ctx, store.User{Username: "alice_v", Role: "viewer", ContactName: "alice"})
 	if err != nil {
@@ -404,20 +458,59 @@ func TestScopedOverviewAndImpactGraph_UseStateCache(t *testing.T) {
 		if ov.TotalHosts != 1 || ov.TotalServices != 1 || ov.RootProblems != 2 {
 			t.Fatalf("unexpected scoped overview: %+v", ov)
 		}
+		if ov.DaemonsTotal != 2 || ov.DaemonsHealthy != 1 || ov.StorageBackend != "In-Memory" {
+			t.Fatalf("unexpected scoped overview daemon/backend summary: total=%d healthy=%d backend=%q",
+				ov.DaemonsTotal, ov.DaemonsHealthy, ov.StorageBackend)
+		}
 
 		recIG := doAuthedJSON(t, srv, http.MethodGet, "/api/v1/impact-graph", tok, nil)
 		if recIG.Code != http.StatusOK {
 			t.Fatalf("impact-graph status=%d body=%s", recIG.Code, recIG.Body.String())
 		}
+
+		recLS := doAuthedJSON(t, srv, http.MethodPost, "/api/v1/livestatus", tok, map[string]string{
+			"query": "GET services\nStats: state = 2\n",
+		})
+		if recLS.Code != http.StatusOK {
+			t.Fatalf("livestatus status=%d body=%s", recLS.Code, recLS.Body.String())
+		}
+		var lsOut lsResult
+		if err := json.Unmarshal(recLS.Body.Bytes(), &lsOut); err != nil {
+			t.Fatal(err)
+		}
+		if lsOut.Count != 1 || lsOut.Rows[0][0].(float64) != 1 {
+			t.Fatalf("unexpected scoped livestatus stats result: %+v", lsOut)
+		}
 	}
 
 	if got := st.snapshotHostReads.Load(); got != 1 {
-		t.Errorf("expected 1 cached stateSnapshotCache load across 6 scoped calls, got %d", got)
+		t.Errorf("expected 1 cached stateSnapshotCache load across 9 scoped calls, got %d", got)
 	}
 	if got := st.uncachedHostReads.Load(); got != 0 {
 		t.Errorf("expected 0 uncached ListHosts calls, got %d", got)
 	}
 	if got := st.uncachedSvcReads.Load(); got != 0 {
 		t.Errorf("expected 0 uncached ListServices calls, got %d", got)
+	}
+	if got := st.overviewCalls.Load(); got != 0 {
+		t.Errorf("expected 0 full-fleet GetOverview calls for contact-scoped overview, got %d", got)
+	}
+	if got := st.daemonCalls.Load(); got != 1 {
+		t.Errorf("expected 1 cached ListDaemons call across 3 scoped overview requests, got %d", got)
+	}
+
+	// Verify /api/v1/downtimes, /comments, /acknowledgements push contact scope into Filtered store methods.
+	for _, ep := range []string{"/api/v1/downtimes", "/api/v1/comments", "/api/v1/acknowledgements"} {
+		rec := doAuthedJSON(t, srv, http.MethodGet, ep, tok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", ep, rec.Code, rec.Body.String())
+		}
+	}
+	if st.filteredDTCalls.Load() != 1 || st.filteredCmtCalls.Load() != 1 || st.filteredAckCalls.Load() != 1 {
+		t.Errorf("expected scoped filtered ops pushdown (1 each), got dt=%d cmt=%d ack=%d",
+			st.filteredDTCalls.Load(), st.filteredCmtCalls.Load(), st.filteredAckCalls.Load())
+	}
+	if st.unfilteredOpsCalls.Load() != 0 {
+		t.Errorf("expected 0 unfiltered ops list calls, got %d", st.unfilteredOpsCalls.Load())
 	}
 }

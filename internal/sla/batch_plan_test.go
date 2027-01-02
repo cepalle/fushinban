@@ -3,6 +3,7 @@
 package sla
 
 import (
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -156,5 +157,114 @@ func TestPlanBatchSegmentsAndAssemble(t *testing.T) {
 	}
 	if res.Items[1].HostName != "app-02" || res.Items[1].ActualPct != 100 || res.Items[1].Status != ComplianceMet {
 		t.Errorf("met item mismatch: %+v", res.Items[1])
+	}
+}
+
+func TestPlanBatchSegmentsWithBackfill_CoalescesMissingDaysAndReturnsRollups(t *testing.T) {
+	now := time.Date(2027, 3, 17, 12, 0, 0, 0, time.UTC)
+	t1 := ConfiguredTarget{ObjectType: domain.ObjectHost, HostName: "app-01", TargetPct: 99.0, Window: "5d"}
+	t2 := ConfiguredTarget{ObjectType: domain.ObjectHost, HostName: "app-02", TargetPct: 99.0, Window: "5d"}
+
+	plan := PlanComplianceBatchesWithOptions([]ConfiguredTarget{t1, t2}, Period{}, false, true, now)
+	if len(plan.Batches) != 1 || !plan.HasRollupQuery {
+		t.Fatalf("expected 1 batch with rollup query, got %+v", plan)
+	}
+	// Stored rollups for Mar 13, 15 -> Mar 14 (gap) and Mar 16 (yesterday) must be backfilled and coalesced!
+	stored := []DailyRollup{
+		rollupFor(t1.Object(), "", utcDay(2027, 3, 13)),
+		rollupFor(t1.Object(), "", utcDay(2027, 3, 15)),
+		rollupFor(t2.Object(), "", utcDay(2027, 3, 13)),
+		rollupFor(t2.Object(), "", utcDay(2027, 3, 15)),
+	}
+	exec := PlanBatchSegmentsWithBackfill(plan.Batches[0], now, stored, true)
+	// Shared tasks: Lead [Mar 12 12:00..Mar 13 00:00), Backfill Mar 14, Backfill Mar 16, Live [Mar 17 00:00..12:00)
+	if len(exec.Tasks) != 4 {
+		t.Fatalf("expected 4 coalesced tasks (lead, 2 missing days, live), got %d: %+v", len(exec.Tasks), exec.Tasks)
+	}
+	for _, task := range exec.Tasks {
+		if len(task.Objects) != 2 {
+			t.Errorf("expected both hosts coalesced in segment %v, got %+v", task.Segment, task.Objects)
+		}
+	}
+
+	makeHost := func(obj Object, secs, downSecs float64) Availability {
+		return Availability{
+			ObjectType:      obj.Type,
+			HostName:        obj.HostName,
+			TotalSeconds:    secs,
+			StateSeconds:    map[string]float64{"UP": secs - downSecs, "DOWN": downSecs},
+			AvailabilityPct: percent(secs-downSecs, secs),
+		}
+	}
+	measured := make(map[Period]map[Object]Availability, len(exec.Tasks))
+	for _, task := range exec.Tasks {
+		secs := task.Segment.To.Sub(task.Segment.From).Seconds()
+		measured[task.Segment] = map[Object]Availability{
+			t1.Object(): makeHost(t1.Object(), secs, 0),
+			t2.Object(): makeHost(t2.Object(), secs, 0),
+		}
+	}
+	// Put a full-day outage on app-01 on Mar 14.
+	mar14 := Period{From: utcDay(2027, 3, 14), To: utcDay(2027, 3, 15)}
+	measured[mar14][t1.Object()] = makeHost(t1.Object(), 86400, 86400)
+
+	res, backfilled := AssembleBatchComplianceWithRollups(plan.Batches[0], exec, measured, DefaultWarningMarginPct)
+	if len(backfilled) != 4 {
+		t.Fatalf("expected 4 backfilled daily rollups (2 hosts x 2 missing days), got %d", len(backfilled))
+	}
+	if res.Summary != (ComplianceSummary{Total: 2, Met: 1, Warning: 0, Breached: 1}) {
+		t.Fatalf("unexpected backfill summary: %+v", res.Summary)
+	}
+	if res.Items[0].HostName != "app-01" || res.Items[0].ActualPct != 80 {
+		t.Errorf("expected app-01 at 80%% availability, got %+v", res.Items[0])
+	}
+}
+
+func TestAssembleBatchComplianceWithFailures_SkipsAffectedTargetsOnly(t *testing.T) {
+	now := time.Date(2027, 3, 17, 12, 0, 0, 0, time.UTC)
+	win := Period{From: time.Date(2027, 3, 14, 12, 0, 0, 0, time.UTC), To: now}
+
+	t1 := ConfiguredTarget{ObjectType: domain.ObjectService, HostName: "app-01", ServiceDesc: "HTTP", TargetPct: 99.0}
+	t2 := ConfiguredTarget{ObjectType: domain.ObjectService, HostName: "app-02", ServiceDesc: "HTTP", TargetPct: 99.0}
+	batch := ComplianceBatch{Window: win, Targets: []ConfiguredTarget{t1, t2}}
+
+	// app-01 has rollups on Mar 15..16 (lead = Mar 14 12:00..Mar 15 00:00).
+	// app-02 has rollup only on Mar 16 (lead = Mar 14 12:00..Mar 16 00:00).
+	stored := []DailyRollup{
+		rollupFor(t1.Object(), "", utcDay(2027, 3, 15)),
+		rollupFor(t1.Object(), "", utcDay(2027, 3, 16)),
+		rollupFor(t2.Object(), "", utcDay(2027, 3, 16)),
+	}
+	exec := PlanBatchSegmentsWithBackfill(batch, now, stored, true)
+
+	lead1 := Period{From: win.From, To: utcDay(2027, 3, 15)}
+	lead2 := Period{From: win.From, To: utcDay(2027, 3, 16)}
+	live := Period{From: utcDay(2027, 3, 17), To: now}
+
+	makeSvc := func(obj Object, secs, downSecs float64) Availability {
+		return Availability{
+			ObjectType:      obj.Type,
+			HostName:        obj.HostName,
+			ServiceDesc:     obj.ServiceDesc,
+			TotalSeconds:    secs,
+			StateSeconds:    map[string]float64{"OK": secs - downSecs, "CRITICAL": downSecs},
+			AvailabilityPct: percent(secs-downSecs, secs),
+		}
+	}
+	measured := map[Period]map[Object]Availability{
+		lead2: {t2.Object(): makeSvc(t2.Object(), 129600, 0)},
+		live: {
+			// Give app-01 a 2h outage in live that would breach if lead1 were omitted.
+			t1.Object(): makeSvc(t1.Object(), 43200, 7200),
+			t2.Object(): makeSvc(t2.Object(), 43200, 0),
+		},
+	}
+	failed := map[Period]error{
+		lead1: errors.New("transient store timeout"),
+	}
+
+	res, _ := AssembleBatchComplianceWithFailures(batch, exec, measured, failed, DefaultWarningMarginPct)
+	if len(res.Items) != 1 || res.Items[0].HostName != "app-02" || res.Items[0].Status != ComplianceMet {
+		t.Fatalf("expected app-01 skipped on failed lead1 and app-02 evaluated as Met, got %+v", res.Items)
 	}
 }

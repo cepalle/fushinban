@@ -39,11 +39,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		ov := memoized(&snap.results, resultKey(r, "overview", role), func() store.OverviewStats {
 			return computeScopedOverview(view, role)
 		})
-		if baseOv, bErr := s.getOverviewSingleflight(r.Context()); bErr == nil {
-			ov.DaemonsTotal = baseOv.DaemonsTotal
-			ov.DaemonsHealthy = baseOv.DaemonsHealthy
-			ov.StorageBackend = baseOv.StorageBackend
-		}
+		ov.DaemonsTotal, ov.DaemonsHealthy = s.cachedDaemonCounts(r.Context())
+		ov.StorageBackend = s.storageBackend
 		writeJSON(w, http.StatusOK, ov)
 		return
 	}
@@ -723,6 +720,9 @@ func (s *Server) handleLivestatus(w http.ResponseWriter, r *http.Request) {
 	scope := scopeOf(r)
 	role := strings.ToLower(strings.TrimSpace(currentRole(r)))
 	opts := livestatus.ExecuteOptions{Role: role}
+	if s.stateStore != nil {
+		opts.SnapshotReader = apiStateSnapshotReader{server: s}
+	}
 	if !scope.Unrestricted() {
 		if scope.Contact() == "" {
 			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "you have access to nothing")

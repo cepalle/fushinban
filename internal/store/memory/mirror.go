@@ -445,6 +445,116 @@ func (s *Store) ObjectsByHost(keep func(host, desc string) bool) map[string]map[
 	return out
 }
 
+// MatchingObjectsByHost returns the live hosts and services selected by f and its visibility
+// filter, using O(K) map lookups when f targets specific objects or a scoped service list
+// instead of walking all 250k services.
+func (s *Store) MatchingObjectsByHost(f store.HistoryFilter) map[string]map[string]bool {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	visible := store.VisibilityOf(f.AllowedHosts, f.AllowedServices)
+	out := make(map[string]map[string]bool)
+	add := func(host, desc string) {
+		if !f.Concerns(host, desc) || !visible.Allows(host, desc) {
+			return
+		}
+		if out[host] == nil {
+			out[host] = make(map[string]bool)
+		}
+		out[host][desc] = true
+	}
+
+	if f.HostName != "" && f.ServiceDesc != "" {
+		if !f.HostsOnly {
+			k := domain.ServiceKey{HostName: f.HostName, Description: f.ServiceDesc}
+			if _, ok := s.services[k]; ok {
+				add(k.HostName, k.Description)
+			}
+		}
+		return out
+	}
+	if f.HostName != "" && f.HostsOnly {
+		if _, ok := s.hosts[f.HostName]; ok {
+			add(f.HostName, "")
+		}
+		return out
+	}
+
+	restricted := f.AllowedHosts != nil || f.AllowedServices != nil
+	if restricted {
+		if f.ServiceDesc == "" {
+			if f.HostName != "" {
+				if _, ok := s.hosts[f.HostName]; ok {
+					add(f.HostName, "")
+				}
+			} else {
+				for _, h := range f.AllowedHosts {
+					if _, ok := s.hosts[h]; ok {
+						add(h, "")
+					}
+				}
+				for _, k := range f.AllowedServices {
+					if k.Description == "" {
+						if _, ok := s.hosts[k.HostName]; ok {
+							add(k.HostName, "")
+						}
+					}
+				}
+			}
+		}
+		if f.HostsOnly {
+			return out
+		}
+		if len(f.AllowedHosts) == 0 {
+			for _, k := range f.AllowedServices {
+				if k.Description != "" {
+					if _, ok := s.services[k]; ok {
+						add(k.HostName, k.Description)
+					}
+				}
+			}
+			return out
+		}
+		if f.ServiceDesc != "" {
+			for _, h := range f.AllowedHosts {
+				k := domain.ServiceKey{HostName: h, Description: f.ServiceDesc}
+				if _, ok := s.services[k]; ok {
+					add(k.HostName, k.Description)
+				}
+			}
+			for _, k := range f.AllowedServices {
+				if k.Description == f.ServiceDesc {
+					if _, ok := s.services[k]; ok {
+						add(k.HostName, k.Description)
+					}
+				}
+			}
+			return out
+		}
+		for k := range s.services {
+			add(k.HostName, k.Description)
+		}
+		return out
+	}
+
+	if f.ServiceDesc == "" {
+		if f.HostName != "" {
+			if _, ok := s.hosts[f.HostName]; ok {
+				add(f.HostName, "")
+			}
+		} else {
+			for h := range s.hosts {
+				add(h, "")
+			}
+		}
+	}
+	if !f.HostsOnly {
+		for k := range s.services {
+			add(k.HostName, k.Description)
+		}
+	}
+	return out
+}
+
 // HourlyPoint sums up the points of one metric during one hour. Its value is their average.
 type HourlyPoint struct {
 	domain.PerfdataPoint

@@ -113,8 +113,13 @@ func AnalyzeInventoryAt(req AnalyzeRequest, runID string, now time.Time) (domain
 	}
 
 	sort.Slice(discovered, func(i, j int) bool {
-		return discovered[i].result.Hostname < discovered[j].result.Hostname
+		if discovered[i].result.Hostname != discovered[j].result.Hostname {
+			return discovered[i].result.Hostname < discovered[j].result.Hostname
+		}
+		return discovered[i].result.Address < discovered[j].result.Address
 	})
+
+	generatedCfg := renderNagiosCfg("inventory-api", discovered, req.OmitDefaults)
 
 	results := make([]domain.DiscoveryHostResult, 0, len(discovered))
 	for _, dh := range discovered {
@@ -135,7 +140,7 @@ func AnalyzeInventoryAt(req AnalyzeRequest, runID string, now time.Time) (domain
 		CompletedAt:  now,
 		HostsFound:   len(results),
 		Results:      results,
-		GeneratedCfg: renderNagiosCfg("inventory-api", discovered, req.OmitDefaults),
+		GeneratedCfg: generatedCfg,
 	}, nil
 }
 

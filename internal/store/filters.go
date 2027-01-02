@@ -136,3 +136,12 @@ func ClampHistoryLimit(limit int) int {
 	}
 	return min(limit, 500)
 }
+
+// ClampOperationalListLimit bounds operational list queries (downtimes, comments,
+// acknowledgements) to DefaultMaxOperationalListRows.
+func ClampOperationalListLimit(limit int) int {
+	if limit <= 0 {
+		return DefaultMaxOperationalListRows
+	}
+	return min(limit, DefaultMaxOperationalListRows)
+}

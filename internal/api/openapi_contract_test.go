@@ -355,7 +355,10 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 	assertSchemaMatchesStruct("ConfigRevision", domain.ConfigRevision{})
 	assertSchemaMatchesStruct("User", store.User{})
 	assertSchemaMatchesStruct("StreamEvent", domain.StreamEvent{})
+	assertSchemaMatchesStruct("EffectiveRetentionPolicy", domain.EffectiveRetentionPolicy{})
 	assertSchemaMatchesStruct("RetentionStats", domain.RetentionStats{})
+	assertSchemaMatchesStruct("BPRuleDependency", bpRuleDepDTO{})
+	assertSchemaMatchesStruct("BPRulePreview", bpRulePreviewResponse{})
 	assertSchemaMatchesStruct("DiscoveryRun", domain.DiscoveryRun{})
 	assertSchemaMatchesStruct("DiscoveryHostResult", domain.DiscoveryHostResult{})
 	assertSchemaMatchesStruct("PackManifest", domain.PackManifest{})
@@ -416,7 +419,7 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 		"CreateUserRequest":        {"username", "password", "role", "display_name", "contact_name", "can_manage_config"},
 		"UpdateUserRequest":        {"role", "display_name", "contact_name", "can_manage_config", "password"},
 		"PerfdataBatchResponse":    {"from", "to", "series"},
-		"BPRulePreview":            {"normalized", "state", "explanation", "dependencies", "generated_cfg"},
+		"BPRulePreview":            {"normalized", "state", "explanation", "dependencies", "resolved_refs", "generated_cfg"},
 		"EventConsoleResponse":     {"total", "open_problems_count", "next_cursor", "events"},
 		"WeatherResponse":          {"group_by", "generated_at", "tiles"},
 		"SLATrendResponse":         {"from", "to", "window", "points"},

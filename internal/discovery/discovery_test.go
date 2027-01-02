@@ -157,6 +157,9 @@ func TestScan_RealSocketsHTTPTitleRulesAndValidCfg(t *testing.T) {
 	if res.Address != "127.0.0.1" {
 		t.Fatalf("expected address 127.0.0.1, got %q", res.Address)
 	}
+	if res.ConfigHostName == "" {
+		t.Fatalf("expected ConfigHostName populated on DiscoveryHostResult, got empty")
+	}
 
 	// OpenPorts should contain tcpPort & httpPort (sorted) and NOT closedPort.
 	wantPorts := []int{tcpPort, httpPort}
@@ -607,5 +610,56 @@ func TestApplyRules_Banner(t *testing.T) {
 		if res.HostTemplate != "generic-host" || len(res.SuggestedService) != 1 {
 			t.Errorf("pattern %q: got template %q and services %v", tc.pattern, res.HostTemplate, res.SuggestedService)
 		}
+	}
+}
+
+func TestDiscovery_DuplicateHostnamesPopulateConfigHostName(t *testing.T) {
+	// 1. Direct renderNagiosCfg populates exact deduplicated ConfigHostName on each discoveredHost.
+	hosts := []discoveredHost{
+		{result: domain.DiscoveryHostResult{Address: "10.0.0.1", Hostname: "web", OpenPorts: []int{80}, HostTemplate: "generic-host", SuggestedService: []string{"HTTP"}}},
+		{result: domain.DiscoveryHostResult{Address: "10.0.0.2", Hostname: "web", OpenPorts: []int{443}, HostTemplate: "generic-host", SuggestedService: []string{"HTTPS"}}},
+		{result: domain.DiscoveryHostResult{Address: "10.0.0.2", Hostname: "web", OpenPorts: []int{22}, HostTemplate: "generic-host", SuggestedService: []string{"SSH"}}},
+	}
+	cfg := renderNagiosCfg("10.0.0.0/24", hosts, true)
+	wantNames := []string{"web", "web-10-0-0-2", "web-10-0-0-2-2"}
+	for i, want := range wantNames {
+		if hosts[i].result.ConfigHostName != want {
+			t.Fatalf("hosts[%d].ConfigHostName = %q, want %q", i, hosts[i].result.ConfigHostName, want)
+		}
+	}
+	parsed, err := config.ParseText("dup.cfg", cfg)
+	if err != nil {
+		t.Fatalf("ParseText(dup.cfg): %v\n%s", err, cfg)
+	}
+	var gotHostNames []string
+	for _, blk := range parsed.Blocks {
+		if blk.Type == "host" && blk.Directives["register"].Value != "0" {
+			gotHostNames = append(gotHostNames, blk.Directives["host_name"].Value)
+		}
+	}
+	if !reflect.DeepEqual(gotHostNames, wantNames) {
+		t.Fatalf("generated host_name blocks = %v, want %v", gotHostNames, wantNames)
+	}
+
+	// 2. AnalyzeInventory populates ConfigHostName matching GeneratedCfg for duplicate hostnames.
+	run, err := AnalyzeInventory(AnalyzeRequest{
+		TriggeredBy:  "admin",
+		OmitDefaults: true,
+		Assets: []InventoryAsset{
+			{Address: "10.0.0.1", HostName: "web", OpenPorts: []int{80}},
+			{Address: "10.0.0.2", HostName: "web", OpenPorts: []int{443}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeInventory: %v", err)
+	}
+	if len(run.Results) != 2 {
+		t.Fatalf("expected 2 results, got %d", len(run.Results))
+	}
+	if run.Results[0].ConfigHostName != "web" || run.Results[1].ConfigHostName != "web-10-0-0-2" {
+		t.Fatalf("unexpected AnalyzeInventory ConfigHostName: [%q, %q]", run.Results[0].ConfigHostName, run.Results[1].ConfigHostName)
+	}
+	if !strings.Contains(run.GeneratedCfg, "host_name       web\n") || !strings.Contains(run.GeneratedCfg, "host_name       web-10-0-0-2\n") {
+		t.Fatalf("GeneratedCfg missing expected host_name blocks:\n%s", run.GeneratedCfg)
 	}
 }

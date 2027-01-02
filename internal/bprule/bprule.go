@@ -66,7 +66,7 @@ func (a AndNode) nodeMarker() {}
 func (a AndNode) String() string {
 	parts := make([]string, len(a.Items))
 	for i, it := range a.Items {
-		parts[i] = it.String()
+		parts[i] = formatOperand(it)
 	}
 	return "(" + strings.Join(parts, " & ") + ")"
 }
@@ -77,9 +77,16 @@ func (o OrNode) nodeMarker() {}
 func (o OrNode) String() string {
 	parts := make([]string, len(o.Items))
 	for i, it := range o.Items {
-		parts[i] = it.String()
+		parts[i] = formatOperand(it)
 	}
 	return "(" + strings.Join(parts, " | ") + ")"
+}
+
+func formatOperand(it Node) string {
+	if _, ok := it.(ThresholdNode); ok {
+		return "(" + it.String() + ")"
+	}
+	return it.String()
 }
 
 // StateLookup resolves references (including glob wildcards) against live cluster state.

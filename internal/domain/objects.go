@@ -478,6 +478,7 @@ type CollectorSource struct {
 type DiscoveryHostResult struct {
 	Address          string   `json:"address"`
 	Hostname         string   `json:"hostname"`
+	ConfigHostName   string   `json:"config_host_name,omitempty"`
 	OpenPorts        []int    `json:"open_ports"`
 	HTTPTitle        string   `json:"http_title,omitempty"`
 	MatchedRules     []string `json:"matched_rules,omitempty"`

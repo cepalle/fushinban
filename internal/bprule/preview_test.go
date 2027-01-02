@@ -179,3 +179,72 @@ func TestRenderServiceConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveReferences_AllSelectorsAndGlobs(t *testing.T) {
+	hosts := []domain.Host{
+		{Name: "web-1", HostGroups: []string{"web"}, Labels: []string{"tier=front"}, Templates: []string{"linux-host"}},
+		{Name: "web-2", HostGroups: []string{"web"}, Labels: []string{"tier=front"}, Templates: []string{"linux-host"}},
+		{Name: "web-3", HostGroups: []string{"canary"}, Labels: []string{"tier=canary"}},
+		{Name: "app*1", HostGroups: []string{"special"}},
+		{Name: "biz"},
+	}
+	services := []domain.Service{
+		{HostName: "web-1", Description: "HTTP", ServiceGroups: []string{"frontend"}, Labels: []string{"role=edge"}},
+		{HostName: "web-2", Description: "HTTP", ServiceGroups: []string{"frontend"}, Labels: []string{"role=edge"}},
+		{HostName: "web-3", Description: "HTTP"},
+		{HostName: "app*1", Description: "API"},
+		{HostName: "biz", Description: "SelfCheck"},
+	}
+	hGroups := []domain.HostGroup{
+		{Name: "web", Members: []string{"web-1", "web-2"}},
+		{Name: "canary", Members: []string{"web-3"}},
+	}
+	sGroups := []domain.ServiceGroup{
+		{Name: "frontend", Members: []domain.ServiceKey{
+			{HostName: "web-1", Description: "HTTP"},
+			{HostName: "web-2", Description: "HTTP"},
+		}},
+	}
+	topo := BuildScopedTopology(hosts, services, hGroups, sGroups, nil, nil)
+
+	// Nil node returns non-nil empty map.
+	if empty := ResolveReferences("biz", nil, topo); empty == nil || len(empty) != 0 {
+		t.Fatalf("expected non-nil empty map for nil node, got %#v", empty)
+	}
+
+	expr := `g:web & g:frontend & h:canary & l:tier=front & t:linux-host & web-[1-2],HTTP & app\*1,API & web-1,HTTP & ,SelfCheck & g:missing`
+	node, err := Parse(expr)
+	if err != nil {
+		t.Fatalf("Parse(%q): %v", expr, err)
+	}
+	got := ResolveReferences("biz", node, topo)
+
+	want := map[string][]NodeID{
+		"g:web":          {{HostName: "web-1"}, {HostName: "web-2"}},
+		"g:frontend":     {{HostName: "web-1", ServiceDesc: "HTTP"}, {HostName: "web-2", ServiceDesc: "HTTP"}},
+		"h:canary":       {{HostName: "web-3"}},
+		"l:tier=front":   {{HostName: "web-1"}, {HostName: "web-2"}},
+		"t:linux-host":   {{HostName: "web-1"}, {HostName: "web-2"}},
+		"web-[1-2],HTTP": {{HostName: "web-1", ServiceDesc: "HTTP"}, {HostName: "web-2", ServiceDesc: "HTTP"}},
+		`app\*1,API`:     {{HostName: "app*1", ServiceDesc: "API"}},
+		"web-1,HTTP":     {{HostName: "web-1", ServiceDesc: "HTTP"}},
+		",SelfCheck":     {{HostName: "biz", ServiceDesc: "SelfCheck"}},
+		"g:missing":      {},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ResolveReferences keys = %d, want %d: %+v", len(got), len(want), got)
+	}
+	for k, wantIDs := range want {
+		gotIDs, ok := got[k]
+		if !ok {
+			t.Errorf("missing key %q in resolved refs", k)
+			continue
+		}
+		if gotIDs == nil {
+			t.Errorf("resolved_refs[%q] must be non-nil slice", k)
+		}
+		if !slices.Equal(gotIDs, wantIDs) {
+			t.Errorf("resolved_refs[%q] = %+v, want %+v", k, gotIDs, wantIDs)
+		}
+	}
+}

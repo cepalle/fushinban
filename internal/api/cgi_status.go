@@ -324,12 +324,23 @@ func (s *Server) cgiComments(r *cgiRequest) ([]nagfmt.Comment, error) {
 	}
 	host, description := r.get("hostname"), r.get("servicedescription")
 	var state domain.RetentionSnapshot
-	comments, err := s.opStore.ListComments(r.Context(), host, description)
+	comments, err := s.opStore.ListCommentsFiltered(r.Context(), store.CommentFilter{
+		HostName:        host,
+		ServiceDesc:     description,
+		AllowedHosts:    r.scope.Hosts(),
+		AllowedServices: r.scope.Services(),
+	})
 	if err != nil {
 		return nil, err
 	}
 	state.Comments = redactCommentsForRole(commentsInScope(r.scope, comments), r.role)
-	acks, err := s.opStore.ListAcknowledgements(r.Context(), host, description, true)
+	acks, err := s.opStore.ListAcknowledgementsFiltered(r.Context(), store.AckFilter{
+		HostName:        host,
+		ServiceDesc:     description,
+		ActiveOnly:      true,
+		AllowedHosts:    r.scope.Hosts(),
+		AllowedServices: r.scope.Services(),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -517,33 +528,82 @@ func (s *Server) cgiProgramStatus(r *cgiRequest) (nagjson.Object, error) {
 
 const programIdentityTTL = 5 * time.Second
 
-// programIdentity returns when the installation started, and its version,
-// cached briefly to avoid redundant ListDaemons queries on every CGI request.
-func (s *Server) programIdentity(ctx context.Context) (started time.Time, version string) {
+type cachedDaemonInfo struct {
+	started time.Time
+	version string
+	total   int
+	healthy int
+}
+
+// cachedDaemonSummary loads the small daemons table at most once per
+// programIdentityTTL (coalesced via singleflight) so CGI status and
+// contact-scoped /api/v1/overview never run fleet-wide GetOverview SQL.
+func (s *Server) cachedDaemonSummary(ctx context.Context) cachedDaemonInfo {
 	if s.store == nil {
-		return domain.ProgramIdentity(nil)
+		st, ver := domain.ProgramIdentity(nil)
+		return cachedDaemonInfo{started: st, version: ver}
 	}
 	now := s.nowTime()
 	s.programIDMu.RLock()
 	if now.Before(s.programIDExp) {
-		st, ver := s.programIDStarted, s.programIDVersion
+		info := cachedDaemonInfo{
+			started: s.programIDStarted,
+			version: s.programIDVersion,
+			total:   s.programIDTotal,
+			healthy: s.programIDHealthy,
+		}
 		s.programIDMu.RUnlock()
-		return st, ver
+		return info
 	}
 	s.programIDMu.RUnlock()
 
-	daemons, err := s.store.ListDaemons(ctx)
+	info, err := doSingleflight(ctx, &s.daemonSummarySF, "daemons", func(sfCtx context.Context) (cachedDaemonInfo, error) {
+		daemons, dErr := s.store.ListDaemons(sfCtx)
+		if dErr != nil {
+			return cachedDaemonInfo{}, dErr
+		}
+		started, version := domain.ProgramIdentity(daemons)
+		healthy := 0
+		for _, dm := range daemons {
+			if dm.Healthy {
+				healthy++
+			}
+		}
+		res := cachedDaemonInfo{
+			started: started,
+			version: version,
+			total:   len(daemons),
+			healthy: healthy,
+		}
+		s.programIDMu.Lock()
+		s.programIDStarted = res.started
+		s.programIDVersion = res.version
+		s.programIDTotal = res.total
+		s.programIDHealthy = res.healthy
+		s.programIDExp = s.nowTime().Add(programIdentityTTL)
+		s.programIDMu.Unlock()
+		return res, nil
+	})
 	if err != nil {
 		s.logger.Debug("list daemons failed", "err", err)
-		return domain.ProgramIdentity(nil)
+		st, ver := domain.ProgramIdentity(nil)
+		return cachedDaemonInfo{started: st, version: ver}
 	}
-	started, version = domain.ProgramIdentity(daemons)
-	s.programIDMu.Lock()
-	s.programIDStarted = started
-	s.programIDVersion = version
-	s.programIDExp = now.Add(programIdentityTTL)
-	s.programIDMu.Unlock()
-	return started, version
+	return info
+}
+
+// programIdentity returns when the installation started, and its version,
+// cached briefly to avoid redundant ListDaemons queries on every CGI request.
+func (s *Server) programIdentity(ctx context.Context) (started time.Time, version string) {
+	info := s.cachedDaemonSummary(ctx)
+	return info.started, info.version
+}
+
+// cachedDaemonCounts returns the cached total and healthy daemon counts for
+// contact-scoped overview requests without querying host_states/service_states.
+func (s *Server) cachedDaemonCounts(ctx context.Context) (total, healthy int) {
+	info := s.cachedDaemonSummary(ctx)
+	return info.total, info.healthy
 }
 
 // cgiPerformance tells how the checks within reach perform.

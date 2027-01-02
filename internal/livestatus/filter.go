@@ -14,8 +14,23 @@ import (
 	"time"
 )
 
+type fieldReader interface {
+	field(name string) any
+}
+
+// stringFieldReader is optionally implemented by typed row views so string
+// comparisons avoid boxing a 16-byte string header into an any interface per row.
+type stringFieldReader interface {
+	stringField(name string) (string, bool)
+}
+
+type mapRow map[string]any
+
+func (m mapRow) field(name string) any { return m[name] }
+
 type filterNode interface {
 	match(rec map[string]any) bool
+	matchReader(r fieldReader) bool
 	label() string
 }
 
@@ -34,6 +49,26 @@ func (f leafFilter) match(rec map[string]any) bool {
 	return matchLeafValue(rec[f.field], &f)
 }
 
+func (f leafFilter) matchReader(r fieldReader) bool {
+	if sr, ok := r.(stringFieldReader); ok && f.op != "<" && f.op != "<=" && f.op != ">" && f.op != ">=" {
+		if s, isStr := sr.stringField(f.field); isStr {
+			switch f.op {
+			case "=", "==", "=~":
+				return strings.EqualFold(s, f.value)
+			case "!=", "!=~":
+				return !strings.EqualFold(s, f.value)
+			case "~", "~~":
+				return f.re != nil && f.re.MatchString(s)
+			case "!~", "!~~":
+				return f.re != nil && !f.re.MatchString(s)
+			default:
+				return false
+			}
+		}
+	}
+	return matchLeafValue(r.field(f.field), &f)
+}
+
 func (f leafFilter) label() string {
 	return fmt.Sprintf("%s %s %s", f.field, f.op, f.value)
 }
@@ -44,19 +79,23 @@ type compoundFilter struct {
 }
 
 func (c compoundFilter) match(rec map[string]any) bool {
+	return c.matchReader(mapRow(rec))
+}
+
+func (c compoundFilter) matchReader(r fieldReader) bool {
 	if len(c.nodes) == 0 {
 		return true
 	}
 	if c.op == "or" {
 		for _, n := range c.nodes {
-			if n.match(rec) {
+			if n.matchReader(r) {
 				return true
 			}
 		}
 		return false
 	}
 	for _, n := range c.nodes {
-		if !n.match(rec) {
+		if !n.matchReader(r) {
 			return false
 		}
 	}
@@ -77,6 +116,10 @@ type notFilter struct {
 
 func (n notFilter) match(rec map[string]any) bool {
 	return !n.node.match(rec)
+}
+
+func (n notFilter) matchReader(r fieldReader) bool {
+	return !n.node.matchReader(r)
 }
 
 func (n notFilter) label() string {
