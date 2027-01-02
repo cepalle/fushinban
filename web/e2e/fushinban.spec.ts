@@ -142,7 +142,7 @@ test.describe('Error UX & Zero False-Green NOC Views', () => {
   }) => {
     await loginAs(page, 'admin', 'fushinban-admin');
 
-    await page.route('**/api/v1/problems*', (route) =>
+    await page.route('**/api/v1/problems/**', (route) =>
       route.fulfill({
         status: 500,
         contentType: 'application/problem+json',
@@ -162,7 +162,39 @@ test.describe('Error UX & Zero False-Green NOC Views', () => {
     await expect(page.getByText(/injected database outage/i)).toBeVisible();
     await expect(page.getByText(/Zero root problems detected/i)).toHaveCount(0);
 
-    await page.unroute('**/api/v1/problems*');
+    await page.unroute('**/api/v1/problems/**');
+  });
+});
+
+test.describe('From the whole installation to the cause, and dashboards', () => {
+  test('goes from the explorer to the cause of a problem in the details panel, and back', async ({ page }) => {
+    const { consoleErrors, pageErrors } = attachErrorCollector(page);
+    await loginAs(page, 'admin', 'fushinban-admin');
+
+    await page.getByRole('link', { name: 'Explorer', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Explorer' })).toBeVisible();
+    const details = page.getByTestId('inspector');
+    await page.getByRole('link', { name: 'What is wrong here?' }).click();
+    await expect(details.getByRole('heading', { name: 'Whole installation' })).toBeVisible();
+    await details.getByRole('link', { name: 'Its problems' }).click();
+    await expect(page).toHaveURL(/\/problems/);
+
+    await page.getByRole('button', { name: 'Host', exact: true }).click();
+    await page.getByRole('link', { name: /payment-gw-01/ }).first().click();
+    await expect(details.getByRole('heading', { name: 'payment-gw-01' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(details).toHaveCount(0);
+
+    // What only suffers from it leads to it.
+    await page.goto('/explore?inspect=' + encodeURIComponent('object?host=checkout-worker-01'));
+    await expect(details.getByRole('heading', { name: 'checkout-worker-01' })).toBeVisible();
+    await details.getByRole('link', { name: /payment-gw-01/ }).first().click();
+    await expect(details.getByRole('heading', { name: 'payment-gw-01' })).toBeVisible();
+    await page.goBack();
+    await expect(details.getByRole('heading', { name: 'checkout-worker-01' })).toBeVisible();
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
   });
 });
 
@@ -181,6 +213,8 @@ test.describe('Monitoring Views, Pagination & Canvas Impact Graph', () => {
     // Root Problems
     await page.getByRole('link', { name: 'Root Problems' }).click();
     await expect(page.getByRole('heading', { name: 'Root Problems' })).toBeVisible();
+    await expect(page.getByRole('link', { name: /payment-gw-01/ }).first()).toBeVisible();
+    await page.getByRole('button', { name: 'One by one' }).click();
     await expect(page.getByTestId('pagination-bar')).toBeVisible();
     await expect(page.getByRole('link', { name: /payment-gw-01/ }).first()).toBeVisible();
     await expect(page.getByText(/Suppressed Downstream Impacts/i).first()).toBeVisible();

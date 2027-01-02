@@ -7,6 +7,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ApiError, api } from '../api/client';
+import { exploreApi } from '../api/explore';
 import type { AuthUser, HostStatus, OverviewStats, SaveConfigFileResponse } from '../api/types';
 import { enterpriseApi, type SavedView } from '../api/enterprise';
 import { CommandModal } from '../components/CommandModals';
@@ -25,6 +26,7 @@ import { HostsPage } from '../pages/HostsPage';
 import { NotFoundPage } from '../pages/NotFoundPage';
 import { ProblemsPage } from '../pages/ProblemsPage';
 import { TacticalOverviewPage } from '../pages/TacticalOverviewPage';
+import { problemGroups } from './exploreFixtures';
 
 const admin: AuthUser = { id: 1, username: 'admin', role: 'admin', display_name: 'Admin' };
 
@@ -235,11 +237,11 @@ describe('Overview', () => {
 
 describe('ProblemsPage', () => {
   it('asks the server to filter and never announces zero problems for an empty search', async () => {
-    const page = vi.spyOn(api, 'problemsPage').mockResolvedValue({ items: [], total: 0, limit: 100 });
+    const page = vi.spyOn(exploreApi, 'problemGroups').mockResolvedValue(problemGroups([]));
     renderAt(<ProblemsPage user={admin} />, '/problems?q=nothing&realm=US');
     expect(await screen.findByText(/No root problem matches these filters/)).toBeInTheDocument();
     expect(screen.queryByText(/Zero root problems/)).not.toBeInTheDocument();
-    expect(page).toHaveBeenCalledWith(expect.objectContaining({ q: 'nothing', realm: 'US' }));
+    expect(page).toHaveBeenCalledWith(expect.objectContaining({ q: 'nothing', selection: { realm: 'US' } }));
 
     fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
     expect(await screen.findByText(/Zero root problems/)).toBeInTheDocument();
@@ -248,8 +250,8 @@ describe('ProblemsPage', () => {
 
 describe('Lost API', () => {
   it('says that the problems on screen are no longer up to date', async () => {
-    vi.spyOn(api, 'problemsPage')
-      .mockResolvedValueOnce({ items: [], total: 0, limit: 100 })
+    vi.spyOn(exploreApi, 'problemGroups')
+      .mockResolvedValueOnce(problemGroups([]))
       .mockRejectedValue(new TypeError('Failed to fetch'));
     renderAt(<ProblemsPage user={admin} />, '/problems');
     await screen.findByText(/Zero root problems/);
