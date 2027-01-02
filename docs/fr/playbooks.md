@@ -35,7 +35,7 @@ Lorsqu'une astreinte sonne ou que le compteur de problèmes non traités bondit,
 
 1. Après correction sur le serveur concerné, cliquez sur *Contrôler* (ou *Forcer un contrôle*) pour confirmer le retour à la normale sans attendre le prochain `check_interval`.
 2. Consultez *Historique et audit* pour vérifier que les alertes sont bien parties (et repérer d'éventuelles notifications non confirmées après une coupure réseau).
-3. Consultez *Rapports et SLA* → *Respect des SLA* pour évaluer la consommation restante du budget d'erreur du service touché.
+3. Consultez *Rapports et SLA* → *Respect des SLA* pour évaluer la consommation restante du budget d'erreur, la *Consommation* multi-fenêtres (`1h` / `6h` / `24h`) et la *Prévision* d'épuisement du service touché.
 
 ## Raccourcis clavier
 
@@ -180,7 +180,50 @@ define service {
 }
 ```
 
-Fushinban suit la disponibilité en continu, crée un contrôle `SLA` compagnon qui avertit lorsque le budget d'erreur s'épuise et trace la tendance quotidienne dans *Rapports et SLA* → *Respect des SLA*.
+Fushinban suit la disponibilité en continu, crée un contrôle `SLA` compagnon et calcule les taux de consommation multi-fenêtres du chapitre 5 du Google SRE Workbook sur les fenêtres actives :
+
+- **Consommation rapide** (`fast_burn` : `1h` et `6h` >= `14.4x`) ou **Budget épuisé** (`exhausted`) fait passer le contrôle `SLA` compagnon en `CRITICAL` pour une astreinte immédiate.
+- **Consommation lente** (`slow_burn` : `6h` et `24h` >= `6.0x`) fait passer le contrôle `SLA` compagnon en `WARNING` pour un traitement par ticket.
+- Les données de performance ajoutent `burn_rate_1h`, `burn_rate_6h` et `burn_rate_24h`, tandis que *Rapports et SLA* → *Respect des SLA* et l'élément *Respect des SLA* des tableaux de bord (`sla_summary`) remontent les cibles en consommation en tête avec leur prévision d'épuisement (*Épuisement dans …*).
 
 > [!TIP]
 > Vous pouvez simuler des objectifs SLA sur tout votre parc avant de modifier les fichiers `.cfg` en activant *Simuler un objectif par défaut pour les objets sans SLA* dans *Rapports et SLA* → *Respect des SLA*.
+
+## Diagnostiquer une alerte manquante et une dérive satellite
+
+Lorsqu'une alerte attendue n'est jamais partie — ou qu'une astreinte inattendue a sonné — tracez méthodiquement le routage et la synchronisation du cluster avant de modifier vos fichiers de configuration.
+
+### 1. Simuler le routage avec le Simulateur de routage des notifications
+
+1. Ouvrez la fiche de l'hôte ou du service et cliquez sur *Simuler les alertes* (ou ouvrez *Exploitation* → *Simulateur de routage des notifications et diagnostic d’envoi*).
+2. Choisissez l'*État simulé*, le *Type de notification*, le *N° de notification (escalade)* (par exemple `2` ou `3` pour tester les paliers d'escalade) et éventuellement *À la date/heure (facultatif — tester hors astreinte ou absence)* pour rejouer un incident de nuit ou une absence de contact, puis cliquez sur *Simuler le routage*.
+3. Lisez le bandeau de verdict et les *Filtres de suppression sur l’objet* : vérifiez si `notifications_disabled`, `in_downtime`, `acknowledged`, `flapping`, `is_impact`, `host_down`, `dependency_suppressed`, `outside_notification_period`, `first_notification_delay`, `state_option_not_enabled` ou `problems_held` a bloqué l'alerte.
+4. Consultez les *Escalades correspondantes :* et le tableau par contact (*Éligible* ou *Bloqué*) pour identifier le filtre de contact (`contact_downtime`, `outside_contact_period`, `min_business_impact`, `option_mismatch`, `minimum_importance`, `contact_notifications_disabled` ou `no_matching_notification_way`) qui a écarté un destinataire ainsi que les *Voies et commandes de notification* retenues.
+
+### 2. Vérifier l'envoi en direct en toute sécurité (admin)
+
+Dès qu'un contact ressort *Éligible*, un administrateur peut cliquer sur *Envoyer une alerte test* directement sur la ligne du contact (ou remplir le formulaire *Test d’envoi d’alerte en direct*) pour émettre une alerte synthétique `[FUSHINBAN TEST]` via le canal intégré compilé du contact (`notify_log`, `notify_webhook` ou `notify_smtp`, filtré par `netguard.SafeDialer`). Contrôlez le statut retourné, le canal, la latence et la sortie ou l'erreur nettoyée sans modifier l'état en direct ni exécuter de shell externe.
+
+### 3. Résorber immédiatement une dérive satellite (admin)
+
+Si une modification appliquée à l'Arbiter ne se reflète pas sur un Poller, Scheduler, Reactionner, Receiver ou Broker :
+
+1. Ouvrez *Topologie et graphe* → *6 démons* et repérez les badges ambre `DRIFT`, les compteurs *essai sync* (`needs_config_streak`) et tout encadré *Dernière erreur de diffusion de configuration :* (`last_push_error`).
+2. Corrigez la cause réseau ou système (certificat TLS, règle pare-feu ou processus satellite arrêté).
+3. Cliquez sur *Resynchroniser* sur la carte du satellite en écart pour contourner les délais de backoff de l'Arbiter et diffuser immédiatement sa tranche de configuration (pour un satellite DMZ passif, la synchronisation est mise en file pour le prochain tirage).
+
+```bash
+# Simuler le routage d'un service à une heure précise hors astreinte
+curl -s -X POST http://localhost:8090/api/v1/notifications/simulate \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"host_name":"web-01","service_desc":"HTTP Latency","state":"CRITICAL","notification_type":"PROBLEM","notification_number":1,"timestamp":"2026-04-15T02:30:00Z"}'
+
+# Envoyer une alerte de test synthétique vers un contact éligible (admin)
+curl -s -X POST http://localhost:8090/api/v1/admin/notifications/test \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"contact_name":"oncall-sre","channel":"notify_webhook","message":"On-call delivery check"}'
+
+# Forcer une diffusion ciblée immédiate vers un satellite désynchronisé (admin)
+curl -s -X POST http://localhost:8090/api/v1/topology/daemons/poller-eu-01/resync \
+  -H "Authorization: Bearer $TOKEN"
+```

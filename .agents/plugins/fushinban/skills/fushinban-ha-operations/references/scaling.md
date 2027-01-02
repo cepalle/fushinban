@@ -98,13 +98,16 @@ With several Schedulers, each on its own machine, the duration is multiplied by 
 
 ## 250k-scale query and scoping fast paths
 
-Five read, streaming, and background evaluation fast paths keep the API, Web Console, Livestatus, and SLA engine bounded when a cluster holds up to 250,000 services:
+Eight read, streaming, command, and telemetry fast paths keep the API, Web Console, Livestatus, and SLA engine bounded when a cluster holds up to 250,000 services:
 
 - **PostgreSQL `LastStateChanges` pushdown**: pushes object identity (`HostName`, `ServiceDesc`, `HostsOnly`) and contact-scope visibility predicates into both the `host_states` and `service_states` arms *before* `CROSS JOIN LATERAL` so targeted or contact-scoped availability and SLA queries probe only matching objects via the `(host_name, service_desc, occurred_at)` index instead of scanning the whole fleet.
 - **Broker SLA batched evaluation & config-hash caching**: caches extracted `fushinban_sla_*` targets and compiled `timeperiod` evaluators keyed by `config_hash` (avoiding re-parsing 250,000 objects every 60 seconds while config is unchanged). Each lease-protected run rotates deterministically through targets in bounded 200-object chunks with coalesced history segments and scoped downtime queries, skipping any target whose segment load fails so transient store errors never emit false SLA breaches.
 - **Zero-unmarshal SSE contact scoping**: extracts object and contact routing metadata (`sseEventTarget`) once when an event enters the SSE ring buffer, allowing per-client fan-out and replay to enforce contact scope in O(1) without running `json.Unmarshal` for every connected browser (failing closed on unknown or malformed events).
 - **Livestatus `StatesOnly` and snapshot fast paths**: summary-safe queries on `hosts`, `services`, `*bygroup`, `hostgroups`, `servicegroups`, and `status` reuse the cached fleet `StateSummary` snapshot or lightweight `StatesOnly` reads (skipping long-output hydration) and evaluate `Filter:` and `Stats:` predicates directly against typed structs without per-row map allocations. Queries using `WaitCondition` bypass the snapshot cache so post-wait states are always fresh.
 - **DB-level contact-scope pushdown on downtimes, comments, and acknowledgements**: `ListDowntimesFiltered`, `ListCommentsFiltered`, and `ListAcknowledgementsFiltered` push `AllowedHosts` and `AllowedServices` predicates into the store *before* `LIMIT` clamping, ensuring busy clusters never drop a scoped contact's annotations behind fleet-wide row caps.
+- **6-DB rich inventory facet pushdown & streaming 50k CSV export**: all six runtime facets (`flapping`, `in_downtime`, `acknowledged`, `state_type`, `checks_disabled`, `notifications_disabled`) plus `hostgroup` on services execute natively across PostgreSQL and the shared `docstore` store. `GET /api/v1/hosts/export.csv` and `GET /api/v1/services/export.csv` stream up to **50,000** rows directly in 1,000-row keyset chunks with bounded memory, role-based secret redaction, CWE-1236 formula neutralization, and `X-Export-Truncated` header signaling.
+- **Single-call bulk operator commands**: `POST /api/v1/commands/bulk` executes up to **500** deduplicated targets in one rate-limited HTTP call with bounded worker concurrency (8 workers), per-target contact-scope enforcement, and a single `BULK_COMMAND` audit entry.
+- **Zero-allocation sliding-window daemon telemetry**: Pollers and Schedulers record 1m/5m execution p95 (`exec_p95_ms`, `exec_p95_5m_ms`), scheduling lag p95 (`latency_p95_ms`, `latency_p95_5m_ms`), 1-minute timeouts (`timeouts_1m`), and overdue counts (`overdue_checks`) in lock-free sliding histograms (`WindowStats`) with zero heap allocations per check.
 
 ## Known limits
 
@@ -123,7 +126,7 @@ Two defaults do not follow the machine, because they protect others: the connect
 
 A check is late when the last one is older than its interval. Then:
 
-1. compare `fushinban_checks_running` with the [limits of the Pollers](#checks-run-at-the-same-time). If it reaches one of them, add Pollers, or raise `--max-plugins`;
+1. inspect `fushinban_check_latency_p95_ms`, `fushinban_check_latency_p95_5m_ms`, and `fushinban_overdue_checks` on the Schedulers (and compare `fushinban_checks_running` against `fushinban_poller_max_slots` alongside `fushinban_check_exec_p95_ms`, `fushinban_check_exec_p95_5m_ms`, and `fushinban_check_timeouts_1m` on the Pollers — also visible on *Topology & Graph* → *6 Daemons*). If Poller slots approach their [limits](#checks-run-at-the-same-time), add Pollers or raise `--max-plugins`;
 2. replace the external plugins with [built-in checks](https://cepalle.github.io/fushinban/docs/checks/);
 3. check the processor of the Pollers, and add one if it is full;
 4. look at `fushinban_ingest_lag_seconds`. If it grows, the database is too slow: that is usually its disk.

@@ -130,6 +130,8 @@ Trace jusqu'à 16 cibles via `POST /api/v1/perfdata/batch`, en regroupant les s�
 
 ### `sla_summary` — Respect des SLA
 
+Sur les fenêtres SLA en cours, l'élément *Respect des SLA* (`SLASummaryWidget`) affiche un bandeau d'alerte dès qu'une cible est en état `exhausted`, `fast_burn` ou `slow_burn`, place les SLO en consommation en haut de liste et affiche des badges compacts *Épuisé* / *Consommation rapide* / *Consommation lente* accompagnés de la prévision *Épuisement dans …*.
+
 | Clé | Valeurs | Par défaut |
 | --- | --- | --- |
 | `window` | `""` (`fushinban_sla_window` de chaque objet), ou `24h`, `7d`, `30d`, `90d` | `""` |

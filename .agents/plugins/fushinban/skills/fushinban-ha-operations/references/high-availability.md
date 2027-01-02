@@ -111,7 +111,7 @@ The Helm chart and `docker compose --profile cluster` do all this for you. See [
 - One Broker at a time stores the results of a Scheduler. Another one takes over if it stops.
 - A Scheduler records an alert in the database before handing it over, and only the owner of the host can do so.
 
-The *Topology & Graph* page of the Web Console and `GET /api/v1/topology` show who is active. All the daemons must have the same `config_hash`.
+The *Topology & Graph* page of the Web Console and `GET /api/v1/topology` show who is active. All the daemons must have the same `config_hash`. When a satellite drifts or fails to sync, *Topology & Graph* highlights `DRIFT`, *sync retry* (`needs_config_streak`), and *Last config push error:* (`last_push_error`), and administrators can click *Resync Config* (`POST /api/v1/topology/daemons/{name}/resync`) to bypass Arbiter backoff timers and push the active configuration immediately.
 
 ## Test it
 
@@ -134,6 +134,11 @@ Something else must warn you if Fushinban itself stops. Each daemon serves `/met
 | `fushinban_database_up` | It is 0 |
 | `fushinban_daemons_healthy` | It is below `fushinban_daemons_total` |
 | `fushinban_events_emitted_total` | It grows faster than `fushinban_events_stored_total`: [measurements are being lost](./scaling.md#known-limits) |
+| `fushinban_check_exec_p95_ms`, `fushinban_check_exec_p95_5m_ms` | Poller 1m/5m check execution p95 stays above `1000` ms (or spikes above `5000` ms): plugins are slow or hanging |
+| `fushinban_check_timeouts_1m` | Poller check timeouts over the last minute are above `0` (also aggregated on API `/metrics` as `fushinban_daemon_timeouts_1m`) |
+| `fushinban_poller_max_slots` | `fushinban_checks_running` stays above 75–90% of `fushinban_poller_max_slots`: add Pollers or raise `--max-plugins` |
+| `fushinban_check_latency_p95_ms`, `fushinban_check_latency_p95_5m_ms` | Scheduler 1m/5m check scheduling lag p95 stays above `1000` ms: checks are queued behind capacity limits |
+| `fushinban_overdue_checks` | Scheduler active checks past their scheduled execution time stay above `0` (also aggregated on API `/metrics` as `fushinban_daemon_overdue_checks`) |
 
 `/healthz` and `/readyz` answer `200` when a daemon is alive and ready. A late Web Console stays ready: old data is better than none.
 

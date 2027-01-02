@@ -130,6 +130,8 @@ Plots up to 16 targets via `POST /api/v1/perfdata/batch`, grouping series by uni
 
 ### `sla_summary` — Service levels
 
+On live SLA windows, the *SLA Compliance* widget (`SLASummaryWidget`) surfaces a burning-SLO header banner whenever any target is in `exhausted`, `fast_burn`, or `slow_burn` state, floats burning SLOs to the top, and renders compact *Exhausted* / *Fast Burn* / *Slow Burn* badges alongside the *Exhausts in …* error-budget forecast.
+
 | Key | Values | Default |
 | --- | --- | --- |
 | `window` | `""` (each object's `fushinban_sla_window`), or `24h`, `7d`, `30d`, `90d` | `""` |

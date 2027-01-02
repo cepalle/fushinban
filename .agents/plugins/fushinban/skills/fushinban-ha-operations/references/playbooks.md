@@ -37,7 +37,7 @@ When a pager fires or the unhandled counter spikes, follow this repeatable seque
 
 1. After applying a fix on the affected server, click *Check now* (or *Force Check*) to verify recovery without waiting for the next `check_interval`.
 2. Review *History & Audit* to confirm all alerts were delivered (and check for any unconfirmed notifications after a network blip).
-3. Check *Reports & SLA* → *SLA Compliance* to see the remaining error budget burn-down for the impacted service.
+3. Check *Reports & SLA* → *SLA Compliance* to inspect the remaining error budget burn-down, multi-window *Burn Rate* (`1h` / `6h` / `24h`), and exhaustion *Forecast* for the impacted service.
 
 ## Keyboard shortcuts
 
@@ -182,7 +182,50 @@ define service {
 }
 ```
 
-Fushinban tracks availability continuously, generates a companion `SLA` check that warns as the error budget approaches depletion, and plots daily burn-down trends in *Reports & SLA* → *SLA Compliance*.
+Fushinban tracks availability continuously, generates a companion `SLA` check, and evaluates Google SRE Workbook Chapter 5 multi-window burn rates on live windows:
+
+- **Fast Burn** (`fast_burn`: `1h` and `6h` >= `14.4x`) or **Budget Exhausted** (`exhausted`) escalates the companion `SLA` check to `CRITICAL` for immediate paging.
+- **Slow Burn** (`slow_burn`: `6h` and `24h` >= `6.0x`) escalates the companion `SLA` check to `WARNING` for ticket-driven remediation.
+- Performance data appends `burn_rate_1h`, `burn_rate_6h`, and `burn_rate_24h`, while *Reports & SLA* → *SLA Compliance* and the dashboard *SLA Compliance* widget (`sla_summary`) sort burning targets to the top with live exhaustion forecasts (*Exhausts in …*).
 
 > [!TIP]
 > You can test prospective SLA targets across your whole estate before editing `.cfg` files by enabling *Simulate default target for unconfigured objects* on the *Reports & SLA* → *SLA Compliance* tab.
+
+## Troubleshooting missing alerts and satellite drift
+
+When an expected alert never arrived — or an unexpected page woke someone — trace routing and cluster sync systematically before editing configuration files.
+
+### 1. Dry-run routing with the Notification Routing Simulator
+
+1. Open the host or service detail page and click *Simulate Alerts* (or open *Operations* → *Notification Routing Simulator & Live Delivery Diagnostics*).
+2. Choose the *Simulated State*, *Notification Type*, *Notification # (Escalation)* (for example `2` or `3` to test escalation bands), and optionally set *At Time (optional — test off-hours or contact downtime)* to replay an off-hours incident or contact silence, then click *Simulate Routing*.
+3. Inspect the verdict banner and *Object Suppression Gates*: check whether `notifications_disabled`, `in_downtime`, `acknowledged`, `flapping`, `is_impact`, `host_down`, `dependency_suppressed`, `outside_notification_period`, `first_notification_delay`, `state_option_not_enabled`, or `problems_held` blocked the alert.
+4. Inspect *Matched Escalations:* and the per-contact table (*Eligible* vs *Blocked*) to see which contact-level gate (`contact_downtime`, `outside_contact_period`, `min_business_impact`, `option_mismatch`, `minimum_importance`, `contact_notifications_disabled`, or `no_matching_notification_way`) filtered a recipient and which *Notification Ways & Commands* matched.
+
+### 2. Verify live delivery safely (admin)
+
+Once a contact resolves as *Eligible*, administrators can click *Send Test Alert* directly on that contact's row (or fill the *Live Test-Alert Delivery* form) to send a synthetic `[FUSHINBAN TEST]` alert through the contact's compiled built-in notifier channel (`notify_log`, `notify_webhook`, or `notify_smtp`, protected by `netguard.SafeDialer`). Inspect the returned status, channel, latency, and redacted output or error without mutating live object state or risking shell execution.
+
+### 3. Clear satellite config drift immediately (admin)
+
+If changes applied to the Arbiter are not reflected on a Poller, Scheduler, Reactionner, Receiver, or Broker:
+
+1. Open *Topology & Graph* → *6 Daemons* and look for amber `DRIFT` badges, *sync retry* counters (`needs_config_streak`), and any *Last config push error:* box (`last_push_error`).
+2. Resolve the underlying cause (TLS certificate mismatch, firewall rule, or dead peer process).
+3. Click *Resync Config* on the drifted satellite card to bypass Arbiter backoff timers and push the current configuration slice immediately (for passive DMZ satellites, the push is queued for the satellite's next pull).
+
+```bash
+# Simulate routing for a service at a specific off-hours timestamp
+curl -s -X POST http://localhost:8090/api/v1/notifications/simulate \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"host_name":"web-01","service_desc":"HTTP Latency","state":"CRITICAL","notification_type":"PROBLEM","notification_number":1,"timestamp":"2026-04-15T02:30:00Z"}'
+
+# Dispatch a safe synthetic test alert to an eligible contact (admin)
+curl -s -X POST http://localhost:8090/api/v1/admin/notifications/test \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"contact_name":"oncall-sre","channel":"notify_webhook","message":"On-call delivery check"}'
+
+# Force an immediate targeted config push to a drifted satellite (admin)
+curl -s -X POST http://localhost:8090/api/v1/topology/daemons/poller-eu-01/resync \
+  -H "Authorization: Bearer $TOKEN"
+```
