@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
@@ -124,7 +125,15 @@ func (s *Store) ListDowntimesFiltered(ctx context.Context, f store.DowntimeFilte
 		out = append(out, d)
 	}
 	sort.Slice(out, func(i, j int) bool {
+		aPending := !out[i].Cancelled && out[i].ExpiresAt().After(now)
+		bPending := !out[j].Cancelled && out[j].ExpiresAt().After(now)
+		if aPending != bPending {
+			return aPending
+		}
 		if !out[i].StartTime.Equal(out[j].StartTime) {
+			if aPending {
+				return out[i].StartTime.Before(out[j].StartTime)
+			}
 			return out[i].StartTime.After(out[j].StartTime)
 		}
 		return out[i].ID < out[j].ID
@@ -132,6 +141,48 @@ func (s *Store) ListDowntimesFiltered(ctx context.Context, f store.DowntimeFilte
 	if len(out) > limit {
 		out = out[:limit]
 	}
+	return copySlice(out), nil
+}
+
+func (s *Store) GetDowntimesByIDs(ctx context.Context, ids []string) (map[string]domain.Downtime, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	out := make(map[string]domain.Downtime)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
+	for _, id := range ids {
+		if d, ok := s.downtimes[id]; ok {
+			out[id] = d
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) ListDowntimesByIDPrefix(ctx context.Context, prefix string) ([]domain.Downtime, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	if prefix == "" {
+		return nil, nil
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
+	var out []domain.Downtime
+	for _, d := range s.downtimes {
+		if strings.HasPrefix(d.ID, prefix) {
+			out = append(out, d)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].StartTime.Equal(out[j].StartTime) {
+			return out[i].StartTime.Before(out[j].StartTime)
+		}
+		return out[i].ID < out[j].ID
+	})
 	return copySlice(out), nil
 }
 

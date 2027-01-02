@@ -54,6 +54,7 @@ import type {
   DiscoveryRule,
   DiscoveryRun,
   Downtime,
+  GroupDowntimeResponse,
   HistogramBucket,
   HistogramReport,
   HistoryEntry,
@@ -84,6 +85,9 @@ import type {
   ProblemDetails,
   ProblemSummary,
   RawCommandResponse,
+  RecurringDowntime,
+  RecurringDowntimeOccurrence,
+  RecurringDowntimePreviewResponse,
   ReloadResponse,
   ResyncDaemonResponse,
   RetentionStats,
@@ -485,6 +489,60 @@ export const DowntimeSchema = z.looseObject({
   active: z.boolean(),
   cancelled: z.boolean(),
   created_at: z.string().optional(),
+});
+
+export const GroupDowntimeTargetTypeSchema = z.enum(['hostgroup', 'servicegroup', 'realm']);
+
+export const RecurringDowntimeTargetTypeSchema = z.enum([
+  'host',
+  'service',
+  'hostgroup',
+  'servicegroup',
+  'realm',
+]);
+
+export const RecurringScheduleKindSchema = z.enum(['daily', 'weekly', 'monthly']);
+
+export const GroupDowntimeResponseSchema = z.looseObject({
+  target_type: z.string(),
+  target_name: z.string(),
+  scheduled: z.number(),
+  failed: z.number(),
+  denied: z.number(),
+});
+
+export const RecurringDowntimeSchema = z.looseObject({
+  id: z.string(),
+  name: z.string(),
+  target_type: RecurringDowntimeTargetTypeSchema,
+  host_name: nullishToUndefined(z.string()),
+  service_desc: nullishToUndefined(z.string()),
+  target_name: nullishToUndefined(z.string()),
+  include_services: nullishToUndefined(z.boolean()),
+  schedule_kind: RecurringScheduleKindSchema,
+  weekdays: nullishToUndefined(z.array(z.number().int())),
+  day_of_month: nullishToUndefined(z.number().int()),
+  start_hour: z.number().int(),
+  start_minute: z.number().int(),
+  duration_minutes: z.number().int(),
+  timezone: z.string(),
+  fixed: z.boolean(),
+  comment: z.string(),
+  author: z.string(),
+  enabled: z.boolean(),
+  next_occurrences: nullishToUndefined(z.array(z.string())),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
+export const RecurringDowntimeOccurrenceSchema = z.looseObject({
+  start_time: z.string(),
+  end_time: z.string(),
+});
+
+export const RecurringDowntimePreviewResponseSchema = z.looseObject({
+  timezone: z.string(),
+  occurrences: nullishArray(RecurringDowntimeOccurrenceSchema),
 });
 
 export const ContactDowntimeSchema = z.looseObject({
@@ -1343,6 +1401,7 @@ export const DiscoveryRunListSchema = z.array(DiscoveryRunSchema);
 export const HostStatusListSchema = z.array(HostStatusSchema);
 export const ServiceStatusListSchema = z.array(ServiceStatusSchema);
 export const DowntimeListSchema = z.array(DowntimeSchema);
+export const RecurringDowntimeListSchema = z.array(RecurringDowntimeSchema);
 export const CommentListSchema = z.array(CommentSchema);
 export const AcknowledgementListSchema = z.array(AcknowledgementSchema);
 export const ContactDowntimeListSchema = z.array(ContactDowntimeSchema);
@@ -1944,6 +2003,13 @@ type _SchemaTypeAlignment = [
     PaginatedResponse<ProblemSummary>
   >,
   _AssertAssignable<z.output<typeof DowntimeSchema>, Downtime>,
+  _AssertAssignable<z.output<typeof GroupDowntimeResponseSchema>, GroupDowntimeResponse>,
+  _AssertAssignable<z.output<typeof RecurringDowntimeSchema>, RecurringDowntime>,
+  _AssertAssignable<z.output<typeof RecurringDowntimeOccurrenceSchema>, RecurringDowntimeOccurrence>,
+  _AssertAssignable<
+    z.output<typeof RecurringDowntimePreviewResponseSchema>,
+    RecurringDowntimePreviewResponse
+  >,
   _AssertAssignable<z.output<typeof ContactDowntimeSchema>, ContactDowntime>,
   _AssertAssignable<z.output<typeof AcknowledgementSchema>, Acknowledgement>,
   _AssertAssignable<z.output<typeof CommentSchema>, Comment>,

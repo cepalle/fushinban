@@ -259,6 +259,7 @@ type Store struct {
 	opsMu                sync.RWMutex
 	downtimes            map[string]domain.Downtime
 	contactDowntimes     map[string]domain.ContactDowntime
+	recurringDowntimes   map[string]domain.RecurringDowntime
 	overrides            map[domain.OverrideKey]domain.RuntimeOverride
 	acks                 map[string]domain.Acknowledgement
 	comments             map[string]domain.Comment
@@ -310,6 +311,7 @@ var (
 	_ store.OutputCodecProvider       = (*Store)(nil)
 	_ store.CompactRetentionStore     = (*Store)(nil)
 	_ store.SavedViewStore            = (*Store)(nil)
+	_ store.RecurringDowntimeStore    = (*Store)(nil)
 	_ store.UserDelegationStore       = (*Store)(nil)
 	_ store.CanonicalConfigBatchStore = (*Store)(nil)
 	_ store.ScheduleQueueStatsStore   = (*Store)(nil)
@@ -430,50 +432,51 @@ func NewWithOptions(opts Options) *Store {
 		trainCh = make(chan outputTrainJob, outputTrainQueueCap)
 	}
 	s := &Store{
-		opts:             opts,
-		hosts:            make(map[string]domain.HostStatus),
-		hostFences:       make(map[string]fenceMark),
-		hostLongOutputs:  make(map[string]storedLongOutput),
-		hostLongHashes:   make(map[string]string),
-		hostOutputs:      make(map[string]outputcodec.CompactText),
-		services:         make(map[domain.ServiceKey]domain.ServiceStatus),
-		serviceFences:    make(map[domain.ServiceKey]fenceMark),
-		svcLongOutputs:   make(map[domain.ServiceKey]storedLongOutput),
-		svcLongHashes:    make(map[domain.ServiceKey]string),
-		svcOutputs:       make(map[domain.ServiceKey]outputcodec.CompactText),
-		outputDicts:      make(map[int32]outputcodec.Dictionary),
-		outputCodec:      codec,
-		trainCh:          trainCh,
-		trainCancel:      trainCancel,
-		historyIdemp:     make(map[brokIdempKey]time.Time),
-		perfSeries:       make(map[domain.ServiceKey]map[string][]storedPerfPoint),
-		perfIdemp:        make(map[perfIdempKey]struct{}),
-		metricCatalog:    make(map[domain.ServiceKey]map[string]time.Time),
-		perfdataHourly:   make(map[domain.ServiceKey]map[string]map[time.Time]hourlyBucket),
-		downtimes:        make(map[string]domain.Downtime),
-		contactDowntimes: make(map[string]domain.ContactDowntime),
-		overrides:        make(map[domain.OverrideKey]domain.RuntimeOverride),
-		acks:             make(map[string]domain.Acknowledgement),
-		comments:         make(map[string]domain.Comment),
-		notifIdemp:       make(map[brokIdempKey]time.Time),
-		daemons:          make(map[string]domain.DaemonInfo),
-		users:            make(map[string]store.User),
-		savedViews:       make(map[string]store.SavedView),
-		slaRollups:       make(map[slaRollupKey]store.SLADailyRollup),
-		configDrafts:     make(map[string]store.ConfigDraft),
-		leases:           make(map[string]store.Lease),
-		brokCursors:      make(map[string]store.BrokCursor),
-		canonicalConfigs: make(map[string]store.CanonicalConfigFile),
-		canonicalEpochs:  make(map[string]int64),
-		oidcStates:       make(map[string]store.OIDCState),
-		sseTickets:       make(map[string]store.SSETicket),
-		outbox:           make(map[string]store.OutboxEntry),
-		outboxByIdemp:    make(map[string]string),
-		outboxDispatch:   make(map[string]outboxDispatch),
-		alertOwners:      make(map[string]domain.AlertOwner),
-		alertTerms:       make(map[string]int64),
-		alertLatestState: make(map[domain.ServiceKey]alertLatestRecord),
-		eventSubs:        make(map[uint64]*eventSub),
+		opts:               opts,
+		hosts:              make(map[string]domain.HostStatus),
+		hostFences:         make(map[string]fenceMark),
+		hostLongOutputs:    make(map[string]storedLongOutput),
+		hostLongHashes:     make(map[string]string),
+		hostOutputs:        make(map[string]outputcodec.CompactText),
+		services:           make(map[domain.ServiceKey]domain.ServiceStatus),
+		serviceFences:      make(map[domain.ServiceKey]fenceMark),
+		svcLongOutputs:     make(map[domain.ServiceKey]storedLongOutput),
+		svcLongHashes:      make(map[domain.ServiceKey]string),
+		svcOutputs:         make(map[domain.ServiceKey]outputcodec.CompactText),
+		outputDicts:        make(map[int32]outputcodec.Dictionary),
+		outputCodec:        codec,
+		trainCh:            trainCh,
+		trainCancel:        trainCancel,
+		historyIdemp:       make(map[brokIdempKey]time.Time),
+		perfSeries:         make(map[domain.ServiceKey]map[string][]storedPerfPoint),
+		perfIdemp:          make(map[perfIdempKey]struct{}),
+		metricCatalog:      make(map[domain.ServiceKey]map[string]time.Time),
+		perfdataHourly:     make(map[domain.ServiceKey]map[string]map[time.Time]hourlyBucket),
+		downtimes:          make(map[string]domain.Downtime),
+		contactDowntimes:   make(map[string]domain.ContactDowntime),
+		recurringDowntimes: make(map[string]domain.RecurringDowntime),
+		overrides:          make(map[domain.OverrideKey]domain.RuntimeOverride),
+		acks:               make(map[string]domain.Acknowledgement),
+		comments:           make(map[string]domain.Comment),
+		notifIdemp:         make(map[brokIdempKey]time.Time),
+		daemons:            make(map[string]domain.DaemonInfo),
+		users:              make(map[string]store.User),
+		savedViews:         make(map[string]store.SavedView),
+		slaRollups:         make(map[slaRollupKey]store.SLADailyRollup),
+		configDrafts:       make(map[string]store.ConfigDraft),
+		leases:             make(map[string]store.Lease),
+		brokCursors:        make(map[string]store.BrokCursor),
+		canonicalConfigs:   make(map[string]store.CanonicalConfigFile),
+		canonicalEpochs:    make(map[string]int64),
+		oidcStates:         make(map[string]store.OIDCState),
+		sseTickets:         make(map[string]store.SSETicket),
+		outbox:             make(map[string]store.OutboxEntry),
+		outboxByIdemp:      make(map[string]string),
+		outboxDispatch:     make(map[string]outboxDispatch),
+		alertOwners:        make(map[string]domain.AlertOwner),
+		alertTerms:         make(map[string]int64),
+		alertLatestState:   make(map[domain.ServiceKey]alertLatestRecord),
+		eventSubs:          make(map[uint64]*eventSub),
 	}
 	if s.outputCodec != nil {
 		if opts.OutputCodec == nil {

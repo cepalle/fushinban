@@ -37,7 +37,13 @@ func buildDowntimesQuery(f store.DowntimeFilter) (string, []any, bool) {
 	if len(conds) > 0 {
 		sql += " WHERE " + strings.Join(conds, " AND ")
 	}
-	sql += " ORDER BY start_time DESC, id ASC LIMIT " + arg(store.ClampOperationalListLimit(f.Limit))
+	if f.ActiveOnly {
+		sql += " ORDER BY start_time ASC, id ASC LIMIT " + arg(store.ClampOperationalListLimit(f.Limit))
+	} else {
+		sql += " ORDER BY CASE WHEN " + downtimePendingSQL + " THEN 0 ELSE 1 END ASC, " +
+			"CASE WHEN " + downtimePendingSQL + " THEN start_time END ASC, " +
+			"start_time DESC, id ASC LIMIT " + arg(store.ClampOperationalListLimit(f.Limit))
+	}
 	return sql, args, false
 }
 

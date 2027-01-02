@@ -28,32 +28,33 @@ type CopyOptions struct {
 
 // CopyReport summarizes the number of records copied by Copy.
 type CopyReport struct {
-	Dictionaries     int      `json:"dictionaries"`
-	Users            int      `json:"users"`
-	UsersSkipped     int      `json:"users_skipped,omitempty"`
-	ConfigSnapshots  int      `json:"config_snapshots"`
-	ConfigFiles      int      `json:"config_files"`
-	ConfigRevisions  int      `json:"config_revisions"`
-	Hosts            int      `json:"hosts"`
-	Services         int      `json:"services"`
-	Downtimes        int      `json:"downtimes"`
-	ContactDowntimes int      `json:"contact_downtimes"`
-	Acknowledgements int      `json:"acknowledgements"`
-	Comments         int      `json:"comments"`
-	Overrides        int      `json:"overrides"`
-	StateHistory     int      `json:"state_history"`
-	Notifications    int      `json:"notifications"`
-	AuditEntries     int      `json:"audit_entries"`
-	PerfdataPoints   int      `json:"perfdata_points"`
-	HourlyRollups    int      `json:"hourly_rollups,omitempty"`
-	DiscoveryRuns    int      `json:"discovery_runs"`
-	SavedViews       int      `json:"saved_views"`
-	SLADailyRollups  int      `json:"sla_daily_rollups"`
-	ConfigDrafts     int      `json:"config_drafts"`
-	CollectorRuns    int      `json:"collector_runs"`
-	LeaderEpoch      int64    `json:"leader_epoch,omitempty"`
-	SchedulerEpoch   int64    `json:"scheduler_epoch,omitempty"`
-	Warnings         []string `json:"warnings,omitempty"`
+	Dictionaries       int      `json:"dictionaries"`
+	Users              int      `json:"users"`
+	UsersSkipped       int      `json:"users_skipped,omitempty"`
+	ConfigSnapshots    int      `json:"config_snapshots"`
+	ConfigFiles        int      `json:"config_files"`
+	ConfigRevisions    int      `json:"config_revisions"`
+	Hosts              int      `json:"hosts"`
+	Services           int      `json:"services"`
+	Downtimes          int      `json:"downtimes"`
+	ContactDowntimes   int      `json:"contact_downtimes"`
+	RecurringDowntimes int      `json:"recurring_downtimes,omitempty"`
+	Acknowledgements   int      `json:"acknowledgements"`
+	Comments           int      `json:"comments"`
+	Overrides          int      `json:"overrides"`
+	StateHistory       int      `json:"state_history"`
+	Notifications      int      `json:"notifications"`
+	AuditEntries       int      `json:"audit_entries"`
+	PerfdataPoints     int      `json:"perfdata_points"`
+	HourlyRollups      int      `json:"hourly_rollups,omitempty"`
+	DiscoveryRuns      int      `json:"discovery_runs"`
+	SavedViews         int      `json:"saved_views"`
+	SLADailyRollups    int      `json:"sla_daily_rollups"`
+	ConfigDrafts       int      `json:"config_drafts"`
+	CollectorRuns      int      `json:"collector_runs"`
+	LeaderEpoch        int64    `json:"leader_epoch,omitempty"`
+	SchedulerEpoch     int64    `json:"scheduler_epoch,omitempty"`
+	Warnings           []string `json:"warnings,omitempty"`
 }
 
 const (
@@ -610,6 +611,16 @@ func copyEnterpriseLots(ctx context.Context, src, dst Store, rep *CopyReport) er
 			return err
 		}
 		rep.CollectorRuns++
+	}
+	recSchedules, err := src.ListRecurringDowntimes(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range recSchedules {
+		if err := dst.UpsertRecurringDowntime(ctx, r); err != nil {
+			return err
+		}
+		rep.RecurringDowntimes++
 	}
 	return nil
 }

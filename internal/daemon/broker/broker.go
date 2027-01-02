@@ -151,7 +151,10 @@ type Daemon struct {
 	catalog        catalogCache
 	sfGroup        singleflight.Group
 
-	schedCh chan struct{}
+	schedCh          chan struct{}
+	recurringMu      sync.Mutex
+	recurringCh      chan struct{}
+	recurringSettled map[recurringWindowKey]recurringScheduleSig
 
 	subMu           sync.RWMutex
 	subscribers     map[chan StreamEvent]struct{}
@@ -249,6 +252,8 @@ func New(opts Options) (*Daemon, error) {
 		schedState:       make(map[string]schedIngestState),
 		schedLocks:       make(map[string]*sync.Mutex),
 		schedCh:          make(chan struct{}, 1),
+		recurringCh:      make(chan struct{}, 1),
+		recurringSettled: make(map[recurringWindowKey]recurringScheduleSig),
 		subscribers:      make(map[chan StreamEvent]struct{}),
 		busQueue:         make(chan StreamEvent, memlimit.Scale(eventBusQueueCap)),
 		modCtx:           modCtx,
@@ -453,6 +458,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		})
 		wg.Go(func() {
 			d.runCollectorScheduler(ctx)
+		})
+		wg.Go(func() {
+			d.runRecurringDowntimeReconciler(ctx)
 		})
 	}
 

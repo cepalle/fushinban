@@ -50,6 +50,7 @@ var encryptedColumns = []encryptedColumn{
 	{table: "acknowledgements", column: "comment", key: "id", textKey: true, aad: boundToKey("acknowledgements", "comment")},
 	{table: "downtimes", column: "comment", key: "id", textKey: true, aad: boundToKey("downtimes", "comment")},
 	{table: "contact_downtimes", column: "comment", key: "id", textKey: true, aad: boundToKey("contact_downtimes", "comment")},
+	{table: "recurring_downtimes", column: "comment", key: "id", textKey: true, aad: boundToKey("recurring_downtimes", "comment")},
 	{table: "host_states", column: "ack_comment", key: "name", textKey: true, aad: boundToKey("host_states", "ack_comment")},
 	{table: "service_states", column: "ack_comment", key: "host_name", key2: "description", textKey: true, aad: boundToCompositeKey("service_states", "ack_comment")},
 	{table: "oidc_states", column: "code_verifier", key: "state", textKey: true, aad: boundToKey("oidc_states", "code_verifier")},

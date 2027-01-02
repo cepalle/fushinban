@@ -26,6 +26,7 @@ export const queryKeys = {
   topology: ['topology'] as const,
   impactGraph: ['impact-graph'] as const,
   downtimes: ['downtimes'] as const,
+  recurringDowntimes: ['recurring-downtimes'] as const,
   comments: ['comments'] as const,
   acknowledgements: ['acknowledgements'] as const,
   config: ['config'] as const,

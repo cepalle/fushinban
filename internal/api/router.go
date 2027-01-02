@@ -48,58 +48,60 @@ const (
 
 // Options configures the public HTTP API Server.
 type Options struct {
-	Broker               BrokerBackend
-	ConfigFiles          ConfigFileBroker
-	BulkConfigFiles      BulkConfigFileBroker
-	DeleteConfigFileReq  DeleteConfigFileRequestBroker
-	SHAConfigFiles       SHAProtectedConfigFileBroker
-	DiscoveryRules       DiscoveryRuleProvider
-	ResyncDaemon         DaemonResyncBroker
-	TestNotifier         plugins.Notifier
-	Readiness            BrokerReadiness
-	DropMetrics          BrokerDropMetrics
-	Store                store.Store
-	AuthStore            store.AuthStore
-	Packs                *packs.Registry
-	RetentionPolicy      store.RetentionPolicy
-	JWTSecret            string
-	PreviousJWTSecret    string
-	CORSOrigins          []string
-	TrustedProxies       []netip.Prefix
-	MetricsToken         string
-	ProtectMetrics       bool
-	AllowInsecureCookies bool
-	MaxSSEPerUser        int
-	MaxSSEGlobal         int
-	MaxConcurrentScans   int
-	DiscoveryPolicy      *netguard.Policy
-	NotifierPolicy       *netguard.Policy
-	DiscoveryScanner     *discovery.Scanner
-	Logger               *slog.Logger
-	LoginRateLimit       *RateLimiter
-	OIDC                 *OIDCConfig
-	HTPasswdFile         string
-	HTPasswdDefaultRole  string
+	Broker                BrokerBackend
+	ConfigFiles           ConfigFileBroker
+	BulkConfigFiles       BulkConfigFileBroker
+	DeleteConfigFileReq   DeleteConfigFileRequestBroker
+	SHAConfigFiles        SHAProtectedConfigFileBroker
+	DiscoveryRules        DiscoveryRuleProvider
+	ResyncDaemon          DaemonResyncBroker
+	TestNotifier          plugins.Notifier
+	Readiness             BrokerReadiness
+	DropMetrics           BrokerDropMetrics
+	RecurringMaterializer RecurringDowntimeMaterializer
+	Store                 store.Store
+	AuthStore             store.AuthStore
+	Packs                 *packs.Registry
+	RetentionPolicy       store.RetentionPolicy
+	JWTSecret             string
+	PreviousJWTSecret     string
+	CORSOrigins           []string
+	TrustedProxies        []netip.Prefix
+	MetricsToken          string
+	ProtectMetrics        bool
+	AllowInsecureCookies  bool
+	MaxSSEPerUser         int
+	MaxSSEGlobal          int
+	MaxConcurrentScans    int
+	DiscoveryPolicy       *netguard.Policy
+	NotifierPolicy        *netguard.Policy
+	DiscoveryScanner      *discovery.Scanner
+	Logger                *slog.Logger
+	LoginRateLimit        *RateLimiter
+	OIDC                  *OIDCConfig
+	HTPasswdFile          string
+	HTPasswdDefaultRole   string
 	// CGIConfigFile is the cgi.cfg that the pages of Nagios follow, "" without one.
 	CGIConfigFile string
 }
 
 // Server serves the REST API, SSE event stream, Livestatus endpoint, health checks, and Prometheus metrics.
 type Server struct {
-	commands            CommandRouter
-	topology            TopologyBroker
-	config              ConfigBroker
-	configFiles         ConfigFileBroker
-	bulkConfigFiles     BulkConfigFileBroker
-	deleteConfigFileReq DeleteConfigFileRequestBroker
-	shaConfigFiles      SHAProtectedConfigFileBroker
-	discoveryRules      DiscoveryRuleProvider
-	daemonResync        DaemonResyncBroker
-	testNotifier        plugins.Notifier
-	ownsTestNotifier    bool
-	events              EventSubscriber
-	readyChecker        BrokerReadiness
-	dropMetrics         BrokerDropMetrics
+	commands              CommandRouter
+	topology              TopologyBroker
+	config                ConfigBroker
+	configFiles           ConfigFileBroker
+	bulkConfigFiles       BulkConfigFileBroker
+	deleteConfigFileReq   DeleteConfigFileRequestBroker
+	shaConfigFiles        SHAProtectedConfigFileBroker
+	discoveryRules        DiscoveryRuleProvider
+	daemonResync          DaemonResyncBroker
+	testNotifier          plugins.Notifier
+	ownsTestNotifier      bool
+	events                EventSubscriber
+	readyChecker          BrokerReadiness
+	dropMetrics           BrokerDropMetrics
+	recurringMaterializer RecurringDowntimeMaterializer
 
 	store                store.Store
 	authStore            store.AuthStore
@@ -112,6 +114,7 @@ type Server struct {
 	opStore              store.OperationStore
 	discoveryStore       store.DiscoveryStore
 	contactDTStore       store.ContactDowntimeStore
+	recurringDTStore     store.RecurringDowntimeStore
 	configRevStore       store.ConfigRevisionStore
 	maintStore           store.MaintenanceStore
 	savedViewStore       store.SavedViewStore
@@ -448,6 +451,7 @@ func NewServer(opts Options) *Server {
 		s.opStore = st
 		s.discoveryStore = st
 		s.contactDTStore = st
+		s.recurringDTStore = st
 		s.configRevStore = st
 		s.maintStore = st
 		s.dictStore = st
@@ -497,6 +501,9 @@ func NewServer(opts Options) *Server {
 		if dm, ok := opts.Broker.(BrokerDropMetrics); ok {
 			s.dropMetrics = dm
 		}
+		if rm, ok := opts.Broker.(RecurringDowntimeMaterializer); ok {
+			s.recurringMaterializer = rm
+		}
 	}
 	if !isNilInterface(opts.ConfigFiles) {
 		s.configFiles = opts.ConfigFiles
@@ -512,6 +519,9 @@ func NewServer(opts Options) *Server {
 	}
 	if !isNilInterface(opts.DropMetrics) {
 		s.dropMetrics = opts.DropMetrics
+	}
+	if !isNilInterface(opts.RecurringMaterializer) {
+		s.recurringMaterializer = opts.RecurringMaterializer
 	}
 	if s.configFiles != nil {
 		if delReq, ok := s.configFiles.(DeleteConfigFileRequestBroker); ok {
@@ -612,6 +622,12 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/v1/perfdata/batch", s.configReadLimiter.Middleware(s.scoped(s.handlePerfdataBatch)))
 	m.HandleFunc("GET /api/v1/history", s.configReadLimiter.Middleware(s.scoped(s.handleHistory)))
 	m.HandleFunc("GET /api/v1/downtimes", s.scoped(s.handleListDowntimes))
+	m.HandleFunc("POST /api/v1/downtimes/group", s.commandLimiter.Middleware(s.scopedRole([]string{"operator", "admin"}, s.handleGroupDowntime)))
+	m.HandleFunc("GET /api/v1/recurring-downtimes", s.scoped(s.handleListRecurringDowntimes))
+	m.HandleFunc("POST /api/v1/recurring-downtimes", s.configLimiter.Middleware(s.scopedRole([]string{"operator", "admin"}, s.handleCreateRecurringDowntime)))
+	m.HandleFunc("PUT /api/v1/recurring-downtimes/{id}", s.configLimiter.Middleware(s.scopedRole([]string{"operator", "admin"}, s.handleUpdateRecurringDowntime)))
+	m.HandleFunc("DELETE /api/v1/recurring-downtimes/{id}", s.configLimiter.Middleware(s.scopedRole([]string{"operator", "admin"}, s.handleDeleteRecurringDowntime)))
+	m.HandleFunc("POST /api/v1/recurring-downtimes/preview", s.configReadLimiter.Middleware(s.scoped(s.handlePreviewRecurringDowntime)))
 	m.HandleFunc("GET /api/v1/comments", s.scoped(s.handleListComments))
 	m.HandleFunc("GET /api/v1/acknowledgements", s.scoped(s.handleListAcknowledgements))
 	m.HandleFunc("GET /api/v1/contact-downtimes", s.scoped(s.handleListContactDowntimes))

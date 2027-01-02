@@ -415,17 +415,16 @@ func testScopedOperationalLists(t *testing.T, st FullStore) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	pg := domain.ServiceKey{HostName: "db-1", Description: "PG"}
 
-	// Seed older entries for tenant A (web-1 host, web-1/HTTP service, db-1/PG service)
-	// and newer entries for tenant B (db-1 host, db-1/Disk service, tenant-b hosts) so
-	// an unfiltered LIMIT 3 would return only tenant B and silently drop tenant A.
+	// Seed tenant B with earlier StartTime than tenant A so an unfiltered soonest-first
+	// LIMIT 3 would return only tenant B and silently drop tenant A if visibility pushdown broke.
 	dts := []domain.Downtime{
-		{ID: "scope-dt-a-host", ObjectType: domain.ObjectHost, HostName: "web-1", Author: "alice", StartTime: now.Add(-10 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
-		{ID: "scope-dt-a-svc", ObjectType: domain.ObjectService, HostName: "web-1", ServiceDesc: "HTTP", Author: "alice", StartTime: now.Add(-9 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
-		{ID: "scope-dt-a-pg", ObjectType: domain.ObjectService, HostName: "db-1", ServiceDesc: "PG", Author: "alice", StartTime: now.Add(-8 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
-		{ID: "scope-dt-b-host", ObjectType: domain.ObjectHost, HostName: "db-1", Author: "bob", StartTime: now.Add(-4 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
-		{ID: "scope-dt-b-disk", ObjectType: domain.ObjectService, HostName: "db-1", ServiceDesc: "Disk", Author: "bob", StartTime: now.Add(-3 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
-		{ID: "scope-dt-b-1", ObjectType: domain.ObjectHost, HostName: "other-1", Author: "bob", StartTime: now.Add(-2 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
-		{ID: "scope-dt-b-2", ObjectType: domain.ObjectHost, HostName: "other-2", Author: "bob", StartTime: now.Add(-1 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+		{ID: "scope-dt-a-host", ObjectType: domain.ObjectHost, HostName: "web-1", Author: "alice", StartTime: now.Add(-4 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+		{ID: "scope-dt-a-svc", ObjectType: domain.ObjectService, HostName: "web-1", ServiceDesc: "HTTP", Author: "alice", StartTime: now.Add(-3 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+		{ID: "scope-dt-a-pg", ObjectType: domain.ObjectService, HostName: "db-1", ServiceDesc: "PG", Author: "alice", StartTime: now.Add(-2 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+		{ID: "scope-dt-b-host", ObjectType: domain.ObjectHost, HostName: "db-1", Author: "bob", StartTime: now.Add(-14 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+		{ID: "scope-dt-b-disk", ObjectType: domain.ObjectService, HostName: "db-1", ServiceDesc: "Disk", Author: "bob", StartTime: now.Add(-13 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+		{ID: "scope-dt-b-1", ObjectType: domain.ObjectHost, HostName: "other-1", Author: "bob", StartTime: now.Add(-12 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+		{ID: "scope-dt-b-2", ObjectType: domain.ObjectHost, HostName: "other-2", Author: "bob", StartTime: now.Add(-11 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
 	}
 	for _, d := range dts {
 		if err := st.UpsertDowntime(ctx, d); err != nil {

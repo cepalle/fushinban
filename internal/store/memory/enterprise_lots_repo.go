@@ -227,3 +227,66 @@ func (s *Store) ListCollectorRuns(ctx context.Context, sourceName string, limit 
 	}
 	return out, nil
 }
+
+func (s *Store) UpsertRecurringDowntime(ctx context.Context, r domain.RecurringDowntime) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	prepared, err := store.PrepareRecurringDowntime(r, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
+	if existing, ok := s.recurringDowntimes[prepared.ID]; ok {
+		prepared.CreatedAt = existing.CreatedAt
+		if existing.Author != "" {
+			prepared.Author = existing.Author
+		}
+	}
+	s.recurringDowntimes[prepared.ID] = prepared.Clone()
+	return nil
+}
+
+func (s *Store) GetRecurringDowntime(ctx context.Context, id string) (*domain.RecurringDowntime, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
+	r, ok := s.recurringDowntimes[id]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	cp := r.Clone()
+	return &cp, nil
+}
+
+func (s *Store) ListRecurringDowntimes(ctx context.Context) ([]domain.RecurringDowntime, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
+	out := make([]domain.RecurringDowntime, 0, len(s.recurringDowntimes))
+	for _, r := range s.recurringDowntimes {
+		out = append(out, r.Clone())
+	}
+	slices.SortFunc(out, func(a, b domain.RecurringDowntime) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+	})
+	return out, nil
+}
+
+func (s *Store) DeleteRecurringDowntime(ctx context.Context, id string) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
+	if _, ok := s.recurringDowntimes[id]; !ok {
+		return store.ErrNotFound
+	}
+	delete(s.recurringDowntimes, id)
+	return nil
+}

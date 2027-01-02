@@ -25,11 +25,26 @@ func TestBuildOperationalQueries_PushContactScopeBeforeLimit(t *testing.T) {
 	if !strings.Contains(dtSQL, "host_name = ANY(") || !strings.Contains(dtSQL, "unnest(") {
 		t.Errorf("expected visibility predicate pushed into downtimes SQL: %s", dtSQL)
 	}
-	if !strings.Contains(dtSQL, "ORDER BY start_time DESC, id ASC LIMIT $4") {
-		t.Errorf("expected LIMIT applied after visibility WHERE: %s", dtSQL)
+	if !strings.Contains(dtSQL, "ORDER BY start_time ASC, id ASC LIMIT $4") {
+		t.Errorf("expected soonest-first ASC ordering with LIMIT applied after visibility WHERE: %s", dtSQL)
 	}
 	if got := dtArgs[len(dtArgs)-1]; got != 25 {
 		t.Errorf("expected limit arg 25, got %v", got)
+	}
+
+	allDTSQL, allDTArgs, allDTEmpty := buildDowntimesQuery(store.DowntimeFilter{
+		ActiveOnly: false,
+		Limit:      50,
+	})
+	if allDTEmpty {
+		t.Fatal("expected non-empty all-downtimes query")
+	}
+	if !strings.Contains(allDTSQL, "CASE WHEN "+downtimePendingSQL+" THEN 0 ELSE 1 END ASC") ||
+		!strings.Contains(allDTSQL, "CASE WHEN "+downtimePendingSQL+" THEN start_time END ASC, start_time DESC, id ASC LIMIT $1") {
+		t.Errorf("expected pending-first soonest ASC then historical DESC ordering: %s", allDTSQL)
+	}
+	if got := allDTArgs[len(allDTArgs)-1]; got != 50 {
+		t.Errorf("expected limit arg 50, got %v", got)
 	}
 
 	ackSQL, ackArgs, ackEmpty := buildAcknowledgementsQuery(store.AckFilter{

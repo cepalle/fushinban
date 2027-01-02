@@ -23,6 +23,7 @@ import {
   DiscoveryRunListSchema,
   DiscoveryRunSchema,
   DowntimeListSchema,
+  GroupDowntimeResponseSchema,
   HistogramReportSchema,
   HostDetailResponseSchema,
   HostStatusListSchema,
@@ -41,6 +42,9 @@ import {
   PaginatedServicesResponseSchema,
   PerfdataResponseSchema,
   RawCommandResponseSchema,
+  RecurringDowntimeListSchema,
+  RecurringDowntimePreviewResponseSchema,
+  RecurringDowntimeSchema,
   ReloadResponseSchema,
   ResyncDaemonResponseSchema,
   RetentionStatsSchema,
@@ -77,6 +81,8 @@ import type {
   DiscoveryRun,
   DiscoveryScanRequest,
   Downtime,
+  GroupDowntimeRequest,
+  GroupDowntimeResponse,
   HistogramReport,
   HistoryEntry,
   HostDetailResponse,
@@ -101,6 +107,10 @@ import type {
   PerfdataResponse,
   ProblemDetails,
   RawCommandResponse,
+  RecurringDowntime,
+  RecurringDowntimePreviewRequest,
+  RecurringDowntimePreviewResponse,
+  RecurringDowntimeRequest,
   ReloadResponse,
   ResyncDaemonResponse,
   RetentionPruneRequest,
@@ -805,6 +815,47 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  scheduleGroupDowntime: (payload: GroupDowntimeRequest): Promise<GroupDowntimeResponse> =>
+    requestValidated('/api/v1/downtimes/group', GroupDowntimeResponseSchema, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listRecurringDowntimes: (): Promise<RecurringDowntime[]> =>
+    requestValidated('/api/v1/recurring-downtimes', RecurringDowntimeListSchema),
+  createRecurringDowntime: (payload: RecurringDowntimeRequest): Promise<RecurringDowntime> =>
+    requestValidated('/api/v1/recurring-downtimes', RecurringDowntimeSchema, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateRecurringDowntime: (
+    id: string,
+    payload: RecurringDowntimeRequest,
+  ): Promise<RecurringDowntime> =>
+    requestValidated(
+      `/api/v1/recurring-downtimes/${encodeURIComponent(id)}`,
+      RecurringDowntimeSchema,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteRecurringDowntime: (id: string): Promise<void> =>
+    requestVoid(`/api/v1/recurring-downtimes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  previewRecurringDowntime: (
+    payload: RecurringDowntimePreviewRequest,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<RecurringDowntimePreviewResponse> =>
+    requestValidated(
+      '/api/v1/recurring-downtimes/preview',
+      RecurringDowntimePreviewResponseSchema,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        ...(options?.signal ? { signal: options.signal } : {}),
+      },
+    ),
   cancelDowntime: (id: string, host: string): Promise<CommandOkResponse> =>
     requestValidated(
       `/api/v1/commands/downtime/${encodeURIComponent(id)}?host=${encodeURIComponent(host)}`,

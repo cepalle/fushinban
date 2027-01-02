@@ -46,6 +46,11 @@ func TestPostgresStore_KeyRotation(t *testing.T) {
 	must(err)
 	must(st.UpsertComment(ctx, domain.Comment{ID: "c1", ObjectType: domain.ObjectHost, HostName: "h", Content: "secret", CreatedAt: now}))
 	must(st.UpsertDowntime(ctx, domain.Downtime{ID: "d1", ObjectType: domain.ObjectHost, HostName: "h", Comment: "secret", StartTime: now, EndTime: now.Add(time.Hour), CreatedAt: now}))
+	must(st.UpsertRecurringDowntime(ctx, domain.RecurringDowntime{
+		ID: "rd1", Name: "Nightly", TargetType: domain.RecurringTargetHost, HostName: "h",
+		ScheduleKind: domain.ScheduleKindDaily, StartHour: 2, StartMinute: 0, DurationMinutes: 60,
+		Timezone: "UTC", Fixed: true, Comment: "secret-recurring", Author: "op", Enabled: true,
+	}))
 	must(st.UpsertHostStatus(ctx, domain.HostStatus{Name: "h", State: domain.HostDown, AckComment: "secret-host-ack", UpdatedAt: now}))
 	must(st.UpsertServiceStatus(ctx, domain.ServiceStatus{HostName: "h", Description: "HTTP", State: domain.ServiceCritical, AckComment: "secret-svc-ack", UpdatedAt: now}))
 	must(st.SaveOIDCState(ctx, "oidc-rot-1", store.OIDCState{CodeVerifier: "secret-verifier", Nonce: "n1", CookieBinding: "cb1", ExpiresAt: now.Add(time.Hour)}))
@@ -137,6 +142,11 @@ func TestPostgresStore_KeyRotation(t *testing.T) {
 	must(err)
 	if len(runs) != 1 || runs[0].GeneratedCfg != "secret" || len(runs[0].Results) != 1 {
 		t.Errorf("discovery run lost: %+v", runs)
+	}
+	recAfter, err := after.GetRecurringDowntime(ctx, "rd1")
+	must(err)
+	if recAfter.Comment != "secret-recurring" {
+		t.Errorf("recurring downtime comment lost: %q", recAfter.Comment)
 	}
 
 	// A value written by someone else in the meantime wins.

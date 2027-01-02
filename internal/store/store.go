@@ -278,6 +278,12 @@ type OperationStore interface {
 	UpsertDowntime(ctx context.Context, d domain.Downtime) error
 	ListDowntimes(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Downtime, error)
 	ListDowntimesFiltered(ctx context.Context, f DowntimeFilter) ([]domain.Downtime, error)
+	// GetDowntimesByIDs fetches downtimes by exact ID without a row cap, including
+	// cancelled or ended rows, so recurring materializers never resurrect cancelled occurrences.
+	GetDowntimesByIDs(ctx context.Context, ids []string) (map[string]domain.Downtime, error)
+	// ListDowntimesByIDPrefix returns all downtimes whose ID starts with prefix without a row cap,
+	// ordered by start_time ASC, id ASC (empty prefix returns nil).
+	ListDowntimesByIDPrefix(ctx context.Context, prefix string) ([]domain.Downtime, error)
 	UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error
 	ListAcknowledgements(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Acknowledgement, error)
 	ListAcknowledgementsFiltered(ctx context.Context, f AckFilter) ([]domain.Acknowledgement, error)
@@ -830,6 +836,7 @@ type BrokerStore interface {
 	RetentionStore
 	CompactRetentionStore
 	ContactDowntimeStore
+	RecurringDowntimeStore
 	RuntimeOverrideStore
 	ConfigRevisionStore
 	MaintenanceStore
@@ -864,6 +871,7 @@ type APIStore interface {
 	CollectorRunStore
 	DiscoveryStore
 	ContactDowntimeStore
+	RecurringDowntimeStore
 	RuntimeOverrideStore
 	ConfigRevisionStore
 	MaintenanceStore
@@ -891,6 +899,7 @@ type Store interface {
 	RetentionStore
 	CompactRetentionStore
 	ContactDowntimeStore
+	RecurringDowntimeStore
 	RuntimeOverrideStore
 	ConfigRevisionStore
 	MaintenanceStore

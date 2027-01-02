@@ -81,6 +81,14 @@ type CollectorRunStore interface {
 	ListCollectorRuns(ctx context.Context, sourceName string, limit int) ([]CollectorRun, error)
 }
 
+// RecurringDowntimeStore persists first-class recurring maintenance schedules across all databases.
+type RecurringDowntimeStore interface {
+	UpsertRecurringDowntime(ctx context.Context, r domain.RecurringDowntime) error
+	GetRecurringDowntime(ctx context.Context, id string) (*domain.RecurringDowntime, error)
+	ListRecurringDowntimes(ctx context.Context) ([]domain.RecurringDowntime, error)
+	DeleteRecurringDowntime(ctx context.Context, id string) error
+}
+
 // Reencrypter is implemented by database stores that support in-place key rotation
 // / initial encryption of stored secret columns (`fushinban db-encrypt`).
 type Reencrypter interface {

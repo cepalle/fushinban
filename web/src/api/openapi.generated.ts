@@ -509,6 +509,88 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/downtimes/group": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Schedule maintenance downtime for all in-scope objects in a hostgroup, servicegroup, or realm (operator+)
+         * @description Resolves matching visible in-scope hosts and services (bounded at 5,000 objects), optionally including services of matching hosts and propagating across host parent->child links within contact scope. Unrestricted callers receive 404 when the target group or realm does not exist; contact-scoped callers always receive 403 when zero visible in-scope objects match (without distinguishing nonexistent from out-of-scope targets or counting hidden members in denied).
+         */
+        post: operations["scheduleGroupDowntime"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/recurring-downtimes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List first-class recurring maintenance schedules (viewer+, contact-scoped) */
+        get: operations["listRecurringDowntimes"];
+        put?: never;
+        /**
+         * Create a first-class recurring maintenance schedule (operator+)
+         * @description Persists a recurring maintenance schedule with strict contact-scope validation and 5,000-target ceiling enforcement, audits CREATE_RECURRING_DOWNTIME, and wakes the Broker's background materializer asynchronously for upcoming windows within the 48-hour horizon.
+         */
+        post: operations["createRecurringDowntime"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/recurring-downtimes/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview the next upcoming occurrences of a recurring maintenance schedule (viewer+) */
+        post: operations["previewRecurringDowntime"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/recurring-downtimes/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Update a recurring maintenance schedule (operator+)
+         * @description Enforces strict contact-scope validation on both the existing target and the updated target plus the 5,000-target ceiling, audits UPDATE_RECURRING_DOWNTIME, cancels obsolete active/future materialized windows (all of them when paused), and wakes the background materializer when enabled.
+         */
+        put: operations["updateRecurringDowntime"];
+        post?: never;
+        /**
+         * Delete a recurring maintenance schedule (operator+)
+         * @description Enforces strict contact-scope validation on the schedule target, removes the schedule, audits DELETE_RECURRING_DOWNTIME, and cancels all active/future materialized maintenance windows previously created by this schedule.
+         */
+        delete: operations["deleteRecurringDowntime"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/comments": {
         parameters: {
             query?: never;
@@ -2244,6 +2326,33 @@ export interface components {
             /** Format: date-time */
             created_at: string;
         };
+        RecurringDowntime: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            target_type: "host" | "service" | "hostgroup" | "servicegroup" | "realm";
+            host_name?: string;
+            service_desc?: string;
+            target_name?: string;
+            include_services?: boolean;
+            /** @enum {string} */
+            schedule_kind: "daily" | "weekly" | "monthly";
+            weekdays?: number[];
+            day_of_month?: number;
+            start_hour: number;
+            start_minute: number;
+            duration_minutes: number;
+            timezone: string;
+            fixed: boolean;
+            comment: string;
+            author: string;
+            enabled: boolean;
+            next_occurrences?: string[];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
         Acknowledgement: {
             id: string;
             object_type?: components["schemas"]["ObjectType"];
@@ -2855,6 +2964,73 @@ export interface components {
             start_time?: string | null;
             /** Format: date-time */
             end_time?: string | null;
+        };
+        GroupDowntimeRequest: {
+            /** @enum {string} */
+            target_type: "hostgroup" | "servicegroup" | "realm";
+            target_name: string;
+            include_services?: boolean;
+            /** Format: date-time */
+            start_time?: string | null;
+            /** Format: date-time */
+            end_time?: string | null;
+            fixed?: boolean | null;
+            /**
+             * Format: int64
+             * @description Flexible downtime duration in seconds (used when fixed is false)
+             */
+            duration?: number;
+            comment: string;
+            /** @description Propagate host downtime to in-scope child hosts via parent topology */
+            propagate?: boolean;
+        };
+        GroupDowntimeResponse: {
+            target_type: string;
+            target_name: string;
+            scheduled: number;
+            failed: number;
+            denied: number;
+        };
+        RecurringDowntimeRequest: {
+            name: string;
+            /** @enum {string} */
+            target_type: "host" | "service" | "hostgroup" | "servicegroup" | "realm";
+            host_name?: string;
+            service_desc?: string;
+            target_name?: string;
+            include_services?: boolean;
+            /** @enum {string} */
+            schedule_kind: "daily" | "weekly" | "monthly";
+            weekdays?: number[];
+            day_of_month?: number;
+            start_hour: number;
+            start_minute: number;
+            duration_minutes: number;
+            timezone?: string;
+            fixed?: boolean | null;
+            comment?: string;
+            enabled?: boolean | null;
+        };
+        RecurringDowntimePreviewRequest: {
+            /** @enum {string} */
+            schedule_kind: "daily" | "weekly" | "monthly";
+            weekdays?: number[];
+            day_of_month?: number;
+            start_hour: number;
+            start_minute: number;
+            duration_minutes: number;
+            timezone?: string;
+            count?: number;
+        };
+        RecurringDowntimeOccurrence: {
+            /** Format: date-time */
+            start_time: string;
+            /** Format: date-time */
+            end_time: string;
+        };
+        RecurringDowntimePreviewResponse: {
+            timezone: string;
+            occurrences: components["schemas"]["RecurringDowntimeOccurrence"][];
         };
         AddCommentRequest: {
             object_type?: components["schemas"]["ObjectType"];
@@ -5057,6 +5233,180 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    scheduleGroupDowntime: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GroupDowntimeRequest"];
+            };
+        };
+        responses: {
+            /** @description Group downtime scheduling outcome */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupDowntimeResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    listRecurringDowntimes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Contact-scoped recurring maintenance schedules with upcoming occurrences */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecurringDowntime"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    createRecurringDowntime: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecurringDowntimeRequest"];
+            };
+        };
+        responses: {
+            /** @description Created recurring maintenance schedule */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecurringDowntime"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    previewRecurringDowntime: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecurringDowntimePreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Computed upcoming maintenance windows (defaults to next 5 occurrences) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecurringDowntimePreviewResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+        };
+    };
+    updateRecurringDowntime: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecurringDowntimeRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated recurring maintenance schedule */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecurringDowntime"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    deleteRecurringDowntime: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recurring maintenance schedule deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["ServiceUnavailable"];
         };
