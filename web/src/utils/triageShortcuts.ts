@@ -211,3 +211,21 @@ export function buildSnoozeAckPayload(
     expire_time: new Date(nowMs + preset.durationMs).toISOString(),
   };
 }
+
+/** Pure builder for problem-group quick-snooze downtime commands (`30m` / `2h` / `8h`). */
+export function buildSnoozeDowntimePayload(
+  preset: SnoozePreset,
+  nowMs: number,
+): {
+  readonly action: 'downtime';
+  readonly comment: string;
+  readonly start_time: string;
+  readonly end_time: string;
+} {
+  return {
+    action: 'downtime',
+    comment: `Snoozed for ${preset.label} via quick-snooze`,
+    start_time: new Date(nowMs).toISOString(),
+    end_time: new Date(nowMs + preset.durationMs).toISOString(),
+  };
+}

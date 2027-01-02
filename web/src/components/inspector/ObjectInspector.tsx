@@ -3,12 +3,12 @@
 import type React from 'react';
 import { useState } from 'react';
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Clock, Maximize2, RefreshCw } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { BellRing, Check, Clock, Maximize2, MessageSquare, RefreshCw, XCircle } from 'lucide-react';
+import { Link, useLocation } from 'react-router-dom';
 import { api, errorText } from '../../api/client';
 import { exploreApi } from '../../api/explore';
 import { AGGREGATE_REFRESH_MS, invalidateObject, queryKeys } from '../../api/queryKeys';
-import type { AuthUser } from '../../api/types';
+import type { AuthUser, HostDetailResponse, ServiceDetailResponse } from '../../api/types';
 import { explorePath } from '../../explore/selection';
 import { phrase, t } from '../../i18n/i18n';
 import { objectLabel, objectPath } from '../../utils/objectLink';
@@ -20,10 +20,12 @@ import {
   Findings,
   RelatedObjects,
 } from '../diagnosis/DiagnosisPanel';
-import { CopyDiagnosisButton } from '../diagnosis/CopyDiagnosisButton';
+import { buildDeepLinkUrl, type ObjectBriefAnnotations } from '../diagnosis/incidentBrief';
+import { IncidentBriefMenu } from '../diagnosis/IncidentBriefMenu';
 import { useDiagnosis } from '../diagnosis/useDiagnosis';
 import { ObjectRow } from '../explore/ObjectRow';
 import { ExtInfoCard } from '../ExtInfoCard';
+import { buildNotifySimulatorLink } from '../operations/notifyDiagPure';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { SnoozeMenu } from '../SnoozeMenu';
 import { BusinessImpactBar, ImpactTag, ObjectFlagPills, StateBadge, StateTypePill } from '../StateBadge';
@@ -76,7 +78,8 @@ export const ObjectInspector: React.FC<{
   user: AuthUser;
 }> = ({ host, service, metric, user }) => {
   const qc = useQueryClient();
-  const [modal, setModal] = useState<'ack' | 'downtime' | null>(null);
+  const location = useLocation();
+  const [modal, setModal] = useState<'ack' | 'downtime' | 'comment' | null>(null);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
   const diagnosis = useDiagnosis(host, service);
   const canOperate = user.role === 'admin' || user.role === 'operator';
@@ -84,6 +87,8 @@ export const ObjectInspector: React.FC<{
 
   const refresh = () => {
     void invalidateObject(qc, objectType, host, service);
+    void qc.invalidateQueries({ queryKey: queryKeys.comments });
+    void qc.invalidateQueries({ queryKey: queryKeys.acknowledgements });
   };
   const recheck = useMutation({
     mutationFn: () => api.forceCheck(objectType, host, service),
@@ -93,9 +98,33 @@ export const ObjectInspector: React.FC<{
     },
     onError: (err) => setNotice({ kind: 'error', message: errorText(err, phrase('Force check failed')) }),
   });
+  const removeAck = useMutation({
+    mutationFn: () => api.removeAck(objectType, host, service),
+    onSuccess: () => {
+      setNotice({ kind: 'success', message: phrase('Acknowledgement removed.') });
+      refresh();
+    },
+    onError: (err) =>
+      setNotice({ kind: 'error', message: errorText(err, phrase('Failed to remove acknowledgement')) }),
+  });
 
   const data = diagnosis.data;
   const target = data?.target;
+  const cachedDetail = service
+    ? qc.getQueryData<ServiceDetailResponse>(queryKeys.service(host, service))
+    : qc.getQueryData<HostDetailResponse>(queryKeys.host(host));
+  const cachedAnnotations: ObjectBriefAnnotations | undefined = cachedDetail
+    ? {
+        acknowledgements: cachedDetail.acknowledgements,
+        downtimes: cachedDetail.downtimes,
+        comments: cachedDetail.comments,
+      }
+    : undefined;
+  const deepLinkUrl = buildDeepLinkUrl(
+    window.location.origin,
+    location,
+    `${window.location.origin}${objectPath(host, service)}`,
+  );
   const crumbs: Crumb[] = [
     ...(target?.realm ? [{ label: target.realm, target: { kind: 'group', selection: { realm: target.realm } } } as const] : []),
     ...(target?.host_groups.slice(0, 3) ?? []).map((hostgroup): Crumb => ({ label: hostgroup, target: { kind: 'group', selection: { hostgroup } } })),
@@ -182,13 +211,39 @@ export const ObjectInspector: React.FC<{
                       />
                     </>
                   )}
+                  {target.acknowledged && (
+                    <button
+                      type="button"
+                      disabled={removeAck.isPending}
+                      onClick={() => removeAck.mutate()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-800 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50 dark:text-rose-300"
+                    >
+                      <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                      {removeAck.isPending ? t('Removing…') : t('Remove Ack')}
+                    </button>
+                  )}
                   <button type="button" onClick={() => setModal('downtime')} className={PANEL_BUTTON}>
                     <Clock className="h-3.5 w-3.5" aria-hidden="true" />
                     {t('Downtime')}
                   </button>
+                  <button type="button" onClick={() => setModal('comment')} className={PANEL_BUTTON}>
+                    <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                    {t('Add Comment')}
+                  </button>
                 </>
               )}
-              <CopyDiagnosisButton diagnosis={data} />
+              <IncidentBriefMenu
+                input={{
+                  kind: 'object',
+                  diagnosis: data,
+                  url: deepLinkUrl,
+                  annotations: cachedAnnotations,
+                }}
+              />
+              <Link to={buildNotifySimulatorLink(host, service)} className={PANEL_BUTTON}>
+                <BellRing className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+                {t('Simulate Alerts')}
+              </Link>
               <Link to={objectPath(host, service)} className={PANEL_BUTTON}>
                 <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
                 {t('Full page')}

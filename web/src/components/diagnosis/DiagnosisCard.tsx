@@ -1,20 +1,47 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Stethoscope } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
+import { queryKeys } from '../../api/queryKeys';
+import type { HostDetailResponse, ServiceDetailResponse } from '../../api/types';
 import { explorePath } from '../../explore/selection';
 import { t } from '../../i18n/i18n';
+import { objectPath } from '../../utils/objectLink';
 import { SymptomLink } from '../inspector/SymptomLink';
 import { QueryStateGuard } from '../QueryStateGuard';
-import { CopyDiagnosisButton } from './CopyDiagnosisButton';
 import { CauseChain, DiagnosisSection, EventTimeline, Findings, RelatedObjects } from './DiagnosisPanel';
+import { buildDeepLinkUrl, type ObjectBriefAnnotations } from './incidentBrief';
+import { IncidentBriefMenu } from './IncidentBriefMenu';
 import { useDiagnosis } from './useDiagnosis';
 
 /** Why an object is in trouble, on its own page. An object that is well takes no room for it. */
-export const DiagnosisCard: React.FC<{ host: string; service?: string }> = ({ host, service }) => {
+export const DiagnosisCard: React.FC<{
+  host: string;
+  service?: string;
+  annotations?: ObjectBriefAnnotations;
+}> = ({ host, service, annotations }) => {
+  const qc = useQueryClient();
+  const location = useLocation();
   const { data, isLoading, isError, error, refetch } = useDiagnosis(host, service);
   if (data?.healthy && data.findings.length === 0) return null;
+  const cachedDetail = annotations
+    ? undefined
+    : service
+      ? qc.getQueryData<ServiceDetailResponse>(queryKeys.service(host, service))
+      : qc.getQueryData<HostDetailResponse>(queryKeys.host(host));
+  const resolvedAnnotations: ObjectBriefAnnotations | undefined =
+    annotations ??
+    (cachedDetail
+      ? {
+          acknowledgements: cachedDetail.acknowledgements,
+          downtimes: cachedDetail.downtimes,
+          comments: cachedDetail.comments,
+        }
+      : undefined);
+  const fallbackUrl = `${window.location.origin}${objectPath(host, service)}`;
+  const deepLinkUrl = buildDeepLinkUrl(window.location.origin, location, fallbackUrl);
   return (
     <section
       aria-label={t('Diagnosis')}
@@ -25,7 +52,16 @@ export const DiagnosisCard: React.FC<{ host: string; service?: string }> = ({ ho
           <Stethoscope className="h-4 w-4 text-sky-600 dark:text-sky-400" aria-hidden="true" />
           {data?.healthy ? t('Good to know') : t('Where it comes from')}
         </h2>
-        {data && <CopyDiagnosisButton diagnosis={data} />}
+        {data && (
+          <IncidentBriefMenu
+            input={{
+              kind: 'object',
+              diagnosis: data,
+              url: deepLinkUrl,
+              annotations: resolvedAnnotations,
+            }}
+          />
+        )}
       </div>
       <QueryStateGuard
         compact
