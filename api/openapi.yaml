@@ -594,6 +594,12 @@ paths:
           in: query
           schema:
             type: boolean
+        - $ref: "#/components/parameters/FlappingParam"
+        - $ref: "#/components/parameters/InDowntimeParam"
+        - $ref: "#/components/parameters/AcknowledgedParam"
+        - $ref: "#/components/parameters/StateTypeParam"
+        - $ref: "#/components/parameters/ChecksDisabledParam"
+        - $ref: "#/components/parameters/NotificationsDisabledParam"
         - name: q
           in: query
           description: Free-text search filter across host name, alias, address, and output
@@ -641,6 +647,85 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalError"
+
+  /api/v1/hosts/export.csv:
+    get:
+      tags:
+        - Monitoring
+      summary: Stream filtered monitored hosts as RFC 4180 formula-safe CSV
+      description: >-
+        Streams up to 50,000 monitored hosts in paginated keyset chunks, honoring all host list
+        filters, caller contact scope, role-based secret redaction, and CWE-1236 spreadsheet
+        formula neutralization.
+      operationId: exportHostsCSV
+      parameters:
+        - name: state
+          in: query
+          schema:
+            type: string
+            enum:
+              - UP
+              - DOWN
+              - UNREACHABLE
+              - PENDING
+        - name: realm
+          in: query
+          schema:
+            type: string
+        - name: hostgroup
+          in: query
+          schema:
+            type: string
+        - name: problem
+          in: query
+          schema:
+            type: boolean
+        - name: unhandled
+          in: query
+          schema:
+            type: boolean
+        - $ref: "#/components/parameters/FlappingParam"
+        - $ref: "#/components/parameters/InDowntimeParam"
+        - $ref: "#/components/parameters/AcknowledgedParam"
+        - $ref: "#/components/parameters/StateTypeParam"
+        - $ref: "#/components/parameters/ChecksDisabledParam"
+        - $ref: "#/components/parameters/NotificationsDisabledParam"
+        - name: q
+          in: query
+          description: Free-text search filter across host name, alias, address, and output
+          schema:
+            type: string
+        - name: sort
+          in: query
+          description: >-
+            Order of exported rows: `impact` (highest effective business impact first), `state`
+            (worst state first) or `name` (A to Z).
+          schema:
+            type: string
+            enum: [name, state, impact]
+            default: name
+      responses:
+        "200":
+          description: RFC 4180 formula-safe CSV stream of matching hosts
+          headers:
+            Content-Disposition:
+              $ref: "#/components/headers/ContentDisposition"
+            X-Export-Truncated:
+              $ref: "#/components/headers/XExportTruncated"
+          content:
+            text/csv:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/hosts/{name}:
     get:
@@ -699,6 +784,11 @@ paths:
           in: query
           schema:
             type: string
+        - name: hostgroup
+          in: query
+          description: Filter services belonging to hosts that are members of this hostgroup
+          schema:
+            type: string
         - name: servicegroup
           in: query
           schema:
@@ -715,6 +805,12 @@ paths:
           in: query
           schema:
             type: boolean
+        - $ref: "#/components/parameters/FlappingParam"
+        - $ref: "#/components/parameters/InDowntimeParam"
+        - $ref: "#/components/parameters/AcknowledgedParam"
+        - $ref: "#/components/parameters/StateTypeParam"
+        - $ref: "#/components/parameters/ChecksDisabledParam"
+        - $ref: "#/components/parameters/NotificationsDisabledParam"
         - name: q
           in: query
           description: Free-text search filter across host, description, and output
@@ -762,6 +858,99 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalError"
+
+  /api/v1/services/export.csv:
+    get:
+      tags:
+        - Monitoring
+      summary: Stream filtered monitored services as RFC 4180 formula-safe CSV
+      description: >-
+        Streams up to 50,000 monitored services in paginated keyset chunks, honoring all service
+        list filters (including hostgroup and runtime facets), caller contact scope, role-based
+        secret redaction, and CWE-1236 spreadsheet formula neutralization.
+      operationId: exportServicesCSV
+      parameters:
+        - name: state
+          in: query
+          schema:
+            type: string
+            enum:
+              - OK
+              - WARNING
+              - CRITICAL
+              - UNKNOWN
+              - PENDING
+        - name: host
+          in: query
+          schema:
+            type: string
+        - name: realm
+          in: query
+          schema:
+            type: string
+        - name: hostgroup
+          in: query
+          description: Filter services belonging to hosts that are members of this hostgroup
+          schema:
+            type: string
+        - name: servicegroup
+          in: query
+          schema:
+            type: string
+        - name: bp_only
+          in: query
+          schema:
+            type: boolean
+        - name: problem
+          in: query
+          schema:
+            type: boolean
+        - name: unhandled
+          in: query
+          schema:
+            type: boolean
+        - $ref: "#/components/parameters/FlappingParam"
+        - $ref: "#/components/parameters/InDowntimeParam"
+        - $ref: "#/components/parameters/AcknowledgedParam"
+        - $ref: "#/components/parameters/StateTypeParam"
+        - $ref: "#/components/parameters/ChecksDisabledParam"
+        - $ref: "#/components/parameters/NotificationsDisabledParam"
+        - name: q
+          in: query
+          description: Free-text search filter across host, description, and output
+          schema:
+            type: string
+        - name: sort
+          in: query
+          description: >-
+            Order of exported rows: `impact` (highest effective business impact first), `state`
+            (worst state first) or `name` (A to Z).
+          schema:
+            type: string
+            enum: [name, state, impact]
+            default: name
+      responses:
+        "200":
+          description: RFC 4180 formula-safe CSV stream of matching services
+          headers:
+            Content-Disposition:
+              $ref: "#/components/headers/ContentDisposition"
+            X-Export-Truncated:
+              $ref: "#/components/headers/XExportTruncated"
+          content:
+            text/csv:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/services/{host}/{service}:
     get:
@@ -3041,6 +3230,42 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /api/v1/commands/bulk:
+    post:
+      tags:
+        - Commands
+      summary: Execute a single operator command across up to 500 hosts/services in one batch (operator+)
+      description: >-
+        Deduplicates targets, strictly enforces caller contact scope per target, rate-limits once
+        per batch, dispatches through the broker command pipeline, and records a single concise
+        `BULK_COMMAND` audit event. Returns 403 when every target is outside the caller's scope.
+      operationId: executeBulkCommands
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BulkCommandRequest"
+      responses:
+        "200":
+          description: Batch execution summary and ordered per-target outcomes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkCommandResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
   /api/v1/commands/remove-ack:
     post:
       tags:
@@ -3900,6 +4125,45 @@ components:
       schema:
         type: boolean
         default: false
+    FlappingParam:
+      name: flapping
+      in: query
+      description: Optional tri-state filter matching flapping (`true`) or non-flapping (`false`) objects
+      schema:
+        type: boolean
+    InDowntimeParam:
+      name: in_downtime
+      in: query
+      description: Optional tri-state filter matching objects currently in downtime (`true`) or not (`false`)
+      schema:
+        type: boolean
+    AcknowledgedParam:
+      name: acknowledged
+      in: query
+      description: Optional tri-state filter matching acknowledged (`true`) or unacknowledged (`false`) objects
+      schema:
+        type: boolean
+    StateTypeParam:
+      name: state_type
+      in: query
+      description: Optional state type filter (`soft` or `hard`, case-insensitive)
+      schema:
+        type: string
+        enum:
+          - soft
+          - hard
+    ChecksDisabledParam:
+      name: checks_disabled
+      in: query
+      description: Optional tri-state filter matching objects with active checks disabled (`true`) or enabled (`false`)
+      schema:
+        type: boolean
+    NotificationsDisabledParam:
+      name: notifications_disabled
+      in: query
+      description: Optional tri-state filter matching objects with notifications disabled (`true`) or enabled (`false`)
+      schema:
+        type: boolean
     ImpactRootParam:
       name: root
       in: query
@@ -3970,6 +4234,14 @@ components:
         type: integer
     XNextCursor:
       description: Opaque pagination cursor for the next page, omitted on the final page
+      schema:
+        type: string
+    XExportTruncated:
+      description: Whether the CSV export was truncated at the 50,000-row safety cap
+      schema:
+        type: boolean
+    ContentDisposition:
+      description: Attachment download filename header for streamed exports
       schema:
         type: string
     ETag:
@@ -6339,6 +6611,130 @@ components:
           description: The first failures, at most 20
           items:
             type: string
+
+    BulkCommandTarget:
+      type: object
+      required:
+        - host_name
+      properties:
+        host_name:
+          type: string
+        service_desc:
+          type: string
+
+    BulkCommandRequest:
+      type: object
+      required:
+        - action
+        - targets
+      properties:
+        action:
+          type: string
+          enum:
+            - acknowledge
+            - downtime
+            - force_check
+            - enable_notifications
+            - disable_notifications
+            - enable_checks
+            - disable_checks
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/BulkCommandTarget"
+        comment:
+          type: string
+        sticky:
+          type: boolean
+        notify:
+          type: boolean
+        persistent:
+          type: boolean
+        expire_time:
+          type:
+            - string
+            - "null"
+          format: date-time
+        start_time:
+          type:
+            - string
+            - "null"
+          format: date-time
+        end_time:
+          type:
+            - string
+            - "null"
+          format: date-time
+        duration_sec:
+          type:
+            - integer
+            - "null"
+          format: int64
+          minimum: 0
+          description: Optional flexible downtime duration in seconds (preferred over duration when both are set).
+        duration:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Optional flexible downtime duration in seconds (legacy alias for duration_sec).
+        fixed:
+          type:
+            - boolean
+            - "null"
+
+    BulkCommandResult:
+      type: object
+      required:
+        - host_name
+        - status
+      properties:
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        status:
+          type: string
+          enum:
+            - ok
+            - failed
+            - denied
+        error:
+          type: string
+
+    BulkCommandResponse:
+      type: object
+      required:
+        - action
+        - requested
+        - succeeded
+        - failed
+        - denied
+        - results
+      properties:
+        action:
+          type: string
+          enum:
+            - acknowledge
+            - downtime
+            - force_check
+            - enable_notifications
+            - disable_notifications
+            - enable_checks
+            - disable_checks
+        requested:
+          type: integer
+        succeeded:
+          type: integer
+        failed:
+          type: integer
+        denied:
+          type: integer
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkCommandResult"
 
     ScheduleDowntimeRequest:
       type: object

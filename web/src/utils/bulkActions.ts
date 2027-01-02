@@ -6,6 +6,8 @@ import {
   serviceStateName,
   type AuditEntry,
   type AvailabilityEntry,
+  type BulkCommandResponse,
+  type BulkCommandResult,
   type HistoryEntry,
   type HostStatus,
   type NotificationLogEntry,
@@ -342,15 +344,110 @@ export function formatBulkNotice(
   };
 }
 
+function firstBulkProblemSample(results: readonly BulkCommandResult[]): string {
+  const issue = results.find((r) => r.status !== 'ok');
+  if (!issue) return '';
+  const target = issue.service_desc
+    ? `${issue.host_name}/${issue.service_desc}`
+    : issue.host_name;
+  const detail = issue.error?.trim();
+  return detail ? ` (${target}: ${detail})` : ` (${target}: ${issue.status})`;
+}
+
 /**
- * Triggers a browser download of a UTF-8 text payload with deferred Blob URL revocation.
+ * Formats a standardized toast notice for a single-call `POST /api/v1/commands/bulk` response,
+ * reporting exact succeeded, failed, and denied counts cleanly.
  */
-export function downloadTextFile(
-  filename: string,
-  content: string,
-  mimeType = 'text/plain;charset=utf-8',
-): void {
-  const blob = new Blob([content], { type: mimeType });
+export function formatBulkCommandNotice(
+  action: DisplayText,
+  objectLabel: DisplayText,
+  res: BulkCommandResponse,
+): ToastNotice {
+  if (res.failed === 0 && res.denied === 0) {
+    return {
+      kind: 'success',
+      message: phrase('{action}: {count} {objectLabel} updated.', {
+        action,
+        count: res.succeeded,
+        objectLabel,
+      }),
+    };
+  }
+  const sample = firstBulkProblemSample(res.results);
+  if (res.failed > 0 && res.denied > 0) {
+    return {
+      kind: 'error',
+      message: phrase('{action}: {succeeded} succeeded, {failed} failed, {denied} denied{sample}', {
+        action,
+        succeeded: res.succeeded,
+        failed: res.failed,
+        denied: res.denied,
+        sample,
+      }),
+    };
+  }
+  if (res.denied > 0) {
+    return {
+      kind: 'error',
+      message: phrase('{action}: {succeeded} succeeded, {denied} denied{sample}', {
+        action,
+        succeeded: res.succeeded,
+        denied: res.denied,
+        sample,
+      }),
+    };
+  }
+  return {
+    kind: 'error',
+    message: phrase('{action}: {succeeded} succeeded, {failed} failed{sample}', {
+      action,
+      succeeded: res.succeeded,
+      failed: res.failed,
+      sample,
+    }),
+  };
+}
+
+/**
+ * Formats a partial-success + error toast when a multi-chunk bulk command (> 500 targets)
+ * fails on a later chunk after one or more earlier chunks already completed.
+ */
+export function formatBulkCommandChunkFailureNotice(
+  action: DisplayText,
+  res: BulkCommandResponse,
+  abortedTargets: number,
+  chunkError: unknown,
+): ToastNotice {
+  const totalFailed = res.failed + abortedTargets;
+  const detail = getErrorMessage(chunkError, t('Bulk command failed'));
+  const sample = detail ? ` (${detail})` : '';
+  if (res.denied > 0) {
+    return {
+      kind: 'error',
+      message: phrase('{action}: {succeeded} succeeded, {failed} failed, {denied} denied{sample}', {
+        action,
+        succeeded: res.succeeded,
+        failed: totalFailed,
+        denied: res.denied,
+        sample,
+      }),
+    };
+  }
+  return {
+    kind: 'error',
+    message: phrase('{action}: {succeeded} succeeded, {failed} failed{sample}', {
+      action,
+      succeeded: res.succeeded,
+      failed: totalFailed,
+      sample,
+    }),
+  };
+}
+
+/**
+ * Triggers a browser download of a Blob with deferred Blob URL revocation.
+ */
+export function downloadBlobFile(filename: string, blob: Blob): void {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -360,6 +457,17 @@ export function downloadTextFile(
   link.click();
   document.body.removeChild(link);
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Triggers a browser download of a UTF-8 text payload with deferred Blob URL revocation.
+ */
+export function downloadTextFile(
+  filename: string,
+  content: string,
+  mimeType = 'text/plain;charset=utf-8',
+): void {
+  downloadBlobFile(filename, new Blob([content], { type: mimeType }));
 }
 
 /**

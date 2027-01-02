@@ -40,6 +40,8 @@ import type {
   AuthUser,
   AvailabilityEntry,
   AvailabilityReport,
+  BulkCommandResponse,
+  BulkCommandResult,
   CommandOkResponse,
   Comment,
   ConfigFileEntry,
@@ -246,6 +248,34 @@ export const StreamTicketResponseSchema = z.looseObject({
 
 export const CommandOkResponseSchema = z.looseObject({
   ok: z.boolean(),
+});
+
+export const BulkCommandActionSchema = z.enum([
+  'acknowledge',
+  'downtime',
+  'force_check',
+  'enable_notifications',
+  'disable_notifications',
+  'enable_checks',
+  'disable_checks',
+]);
+
+export const BulkCommandResultStatusSchema = z.enum(['ok', 'failed', 'denied']);
+
+export const BulkCommandResultSchema = z.looseObject({
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  status: BulkCommandResultStatusSchema,
+  error: z.string().optional(),
+});
+
+export const BulkCommandResponseSchema = z.looseObject({
+  action: BulkCommandActionSchema,
+  requested: z.number(),
+  succeeded: z.number(),
+  failed: z.number(),
+  denied: z.number(),
+  results: z.array(BulkCommandResultSchema),
 });
 
 export const RawCommandResponseSchema = z.looseObject({
@@ -1874,6 +1904,8 @@ type _SchemaTypeAlignment = [
   _AssertAssignable<z.output<typeof OIDCConfigResponseSchema>, OIDCConfigResponse>,
   _AssertAssignable<z.output<typeof StreamTicketResponseSchema>, StreamTicketResponse>,
   _AssertAssignable<z.output<typeof CommandOkResponseSchema>, CommandOkResponse>,
+  _AssertAssignable<z.output<typeof BulkCommandResultSchema>, BulkCommandResult>,
+  _AssertAssignable<z.output<typeof BulkCommandResponseSchema>, BulkCommandResponse>,
   _AssertAssignable<z.output<typeof RawCommandResponseSchema>, RawCommandResponse>,
   _AssertAssignable<z.output<typeof ReloadResponseSchema>, ReloadResponse>,
   _AssertAssignable<z.output<typeof StreamEventSchema>, StreamEvent>,

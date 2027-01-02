@@ -180,27 +180,32 @@ type hostSortStub struct {
 	sev    int
 }
 
-func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCursor bool, cur store.HostCursor) (out []domain.HostStatus, total int, hasMore bool) {
-	q := strings.ToLower(f.Query)
-	sortKey := store.NormalizeSort(f.Sort)
-	var filterState domain.HostState
-	hasStateFilter := false
-	if f.State != "" {
-		if st, ok := domain.ParseHostState(f.State); ok {
-			filterState = st
-			hasStateFilter = true
+func sortHostStubs(stubs []hostSortStub, sortKey string) {
+	sort.Slice(stubs, func(i, j int) bool {
+		switch sortKey {
+		case "impact":
+			if stubs[i].impact != stubs[j].impact {
+				return stubs[i].impact > stubs[j].impact
+			}
+			if stubs[i].state != stubs[j].state {
+				return stubs[i].state > stubs[j].state
+			}
+		case "state":
+			if stubs[i].sev != stubs[j].sev {
+				return stubs[i].sev > stubs[j].sev
+			}
+			if stubs[i].impact != stubs[j].impact {
+				return stubs[i].impact > stubs[j].impact
+			}
 		}
-	}
+		return stubs[i].name < stubs[j].name
+	})
+}
 
-	var allowedHosts map[string]struct{}
-	if f.AllowedHosts != nil {
-		allowedHosts = make(map[string]struct{}, len(f.AllowedHosts))
-		for _, hn := range f.AllowedHosts {
-			allowedHosts[hn] = struct{}{}
-		}
-	}
+var _ store.ExportStreamStore = (*Store)(nil)
 
-	s.stateMu.RLock()
+func (s *Store) collectHostStubsLocked(f store.HostFilter, facets store.FacetMatcher, q, sortKey string, hasStateFilter bool, filterState domain.HostState, allowedHosts map[string]struct{}, hasCursor bool, cur store.HostCursor) ([]hostSortStub, int) {
+	total := 0
 	stubs := make([]hostSortStub, 0, min(len(s.hosts), 1024))
 	for name, h := range s.hosts {
 		if allowedHosts != nil {
@@ -221,6 +226,9 @@ func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCurs
 			continue
 		}
 		if f.Unhandled && (!h.IsProblem || !h.State.IsProblem() || h.Acknowledged || h.InDowntime) {
+			continue
+		}
+		if !facets.Matches(h.StateType, h.Flapping, h.InDowntime, h.Acknowledged, h.ActiveChecksEnabled, h.NotificationsEnabled) {
 			continue
 		}
 		if q != "" {
@@ -253,6 +261,39 @@ func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCurs
 			sev:    hostStateSeverity(h.State),
 		})
 	}
+	return stubs, total
+}
+
+func prepareHostFilterInputs(f store.HostFilter) (facets store.FacetMatcher, q, sortKey string, hasStateFilter bool, filterState domain.HostState, allowedHosts map[string]struct{}) {
+	facets = f.FacetMatcher()
+	q = strings.ToLower(f.Query)
+	sortKey = store.NormalizeSort(f.Sort)
+	if f.State != "" {
+		if st, ok := domain.ParseHostState(f.State); ok {
+			filterState = st
+			hasStateFilter = true
+		}
+	}
+	if f.AllowedHosts != nil {
+		allowedHosts = make(map[string]struct{}, len(f.AllowedHosts))
+		for _, hn := range f.AllowedHosts {
+			allowedHosts[hn] = struct{}{}
+		}
+	}
+	return facets, q, sortKey, hasStateFilter, filterState, allowedHosts
+}
+
+func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCursor bool, cur store.HostCursor) (out []domain.HostStatus, total int, hasMore bool) {
+	facets, q, sortKey, hasStateFilter, filterState, allowedHosts := prepareHostFilterInputs(f)
+	if !facets.Valid() {
+		if f.SkipCount {
+			return nil, -1, false
+		}
+		return nil, 0, false
+	}
+
+	s.stateMu.RLock()
+	stubs, total := s.collectHostStubsLocked(f, facets, q, sortKey, hasStateFilter, filterState, allowedHosts, hasCursor, cur)
 	if f.SkipCount {
 		total = -1
 	}
@@ -260,25 +301,7 @@ func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCurs
 		s.stateMu.RUnlock()
 		return nil, total, false
 	}
-	sort.Slice(stubs, func(i, j int) bool {
-		switch sortKey {
-		case "impact":
-			if stubs[i].impact != stubs[j].impact {
-				return stubs[i].impact > stubs[j].impact
-			}
-			if stubs[i].state != stubs[j].state {
-				return stubs[i].state > stubs[j].state
-			}
-		case "state":
-			if stubs[i].sev != stubs[j].sev {
-				return stubs[i].sev > stubs[j].sev
-			}
-			if stubs[i].impact != stubs[j].impact {
-				return stubs[i].impact > stubs[j].impact
-			}
-		}
-		return stubs[i].name < stubs[j].name
-	})
+	sortHostStubs(stubs, sortKey)
 
 	start := max(f.Offset, 0)
 	if hasCursor {
@@ -296,7 +319,7 @@ func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCurs
 	selected := stubs[start:end]
 	out = make([]domain.HostStatus, 0, len(selected))
 	var pendingLong []storedLongOutput
-	if !f.OmitLongOutput && !f.StatesOnly {
+	if !f.OmitLongOutput && !f.StatesOnly && !f.CompactExport {
 		pendingLong = make([]storedLongOutput, len(selected))
 	}
 	for _, st := range selected {
@@ -305,13 +328,16 @@ func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCurs
 			continue
 		}
 		var cp domain.HostStatus
-		if f.StatesOnly {
+		switch {
+		case f.CompactExport:
+			cp = h.CompactExport()
+		case f.StatesOnly:
 			cp = h.StateSummary()
-		} else {
+		default:
 			cp = *h.Clone()
 		}
 		cp.Output = s.materializeHostOutputLocked(st.name, h.Output)
-		if f.OmitLongOutput || f.StatesOnly {
+		if f.OmitLongOutput || f.StatesOnly || f.CompactExport {
 			cp.LongOutput = ""
 		} else if sl, ok := s.hostLongOutputs[st.name]; ok && sl.isStored() {
 			pendingLong[len(out)] = sl
@@ -326,6 +352,72 @@ func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCurs
 		}
 	}
 	return out, total, hasMore
+}
+
+// StreamHostsExport implements store.ExportStreamStore via a single-pass snapshot scan under a
+// brief RLock, off-lock sorting and exact truncation detection, and brief chunked RLock copies
+// so CSV exports never rescan the table per chunk or stall writers during sort/network I/O.
+func (s *Store) StreamHostsExport(
+	ctx context.Context,
+	f store.HostFilter,
+	batchSize, maxRows int,
+	onHeader func(truncated bool) error,
+	onBatch func([]domain.HostStatus) error,
+) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	if batchSize <= 0 {
+		batchSize = 1000
+	}
+	if maxRows <= 0 {
+		return onHeader(false)
+	}
+	facets, q, sortKey, hasStateFilter, filterState, allowedHosts := prepareHostFilterInputs(f)
+	if !facets.Valid() {
+		return onHeader(false)
+	}
+
+	f.SkipCount = true
+	s.stateMu.RLock()
+	stubs, _ := s.collectHostStubsLocked(f, facets, q, sortKey, hasStateFilter, filterState, allowedHosts, false, store.HostCursor{})
+	s.stateMu.RUnlock()
+
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	truncated := len(stubs) > maxRows
+	sortHostStubs(stubs, sortKey)
+	if len(stubs) > maxRows {
+		stubs = stubs[:maxRows]
+	}
+	if err := onHeader(truncated); err != nil {
+		return err
+	}
+	for start := 0; start < len(stubs); start += batchSize {
+		if err := checkCtx(ctx); err != nil {
+			return err
+		}
+		end := min(start+batchSize, len(stubs))
+		chunk := make([]domain.HostStatus, 0, end-start)
+		s.stateMu.RLock()
+		for _, st := range stubs[start:end] {
+			h, ok := s.hosts[st.name]
+			if !ok {
+				continue
+			}
+			cp := h.CompactExport()
+			cp.Output = s.materializeHostOutputLocked(st.name, h.Output)
+			chunk = append(chunk, cp)
+		}
+		s.stateMu.RUnlock()
+		if len(chunk) > 0 {
+			if err := onBatch(chunk); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {

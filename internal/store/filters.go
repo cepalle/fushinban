@@ -145,3 +145,80 @@ func ClampOperationalListLimit(limit int) int {
 	}
 	return min(limit, DefaultMaxOperationalListRows)
 }
+
+// FacetMatcher evaluates the optional tri-state boolean and state-type runtime facets
+// shared by HostFilter and ServiceFilter.
+type FacetMatcher struct {
+	valid                 bool
+	hasStateType          bool
+	stateType             domain.StateType
+	flapping              *bool
+	inDowntime            *bool
+	acknowledged          *bool
+	checksDisabled        *bool
+	notificationsDisabled *bool
+}
+
+// NewFacetMatcher pre-parses facet filters once per query. Valid reports false when a
+// non-empty stateType is unrecognized (meaning no row can match).
+func NewFacetMatcher(stateType string, flapping, inDowntime, acknowledged, checksDisabled, notificationsDisabled *bool) FacetMatcher {
+	m := FacetMatcher{
+		valid:                 true,
+		flapping:              flapping,
+		inDowntime:            inDowntime,
+		acknowledged:          acknowledged,
+		checksDisabled:        checksDisabled,
+		notificationsDisabled: notificationsDisabled,
+	}
+	if raw := strings.TrimSpace(stateType); raw != "" {
+		st, ok := ParseStateTypeFilter(raw)
+		if !ok {
+			m.valid = false
+			return m
+		}
+		m.hasStateType = true
+		m.stateType = st
+	}
+	return m
+}
+
+// FacetMatcher compiles the runtime facet filters of HostFilter.
+func (f HostFilter) FacetMatcher() FacetMatcher {
+	return NewFacetMatcher(f.StateType, f.Flapping, f.InDowntime, f.Acknowledged, f.ChecksDisabled, f.NotificationsDisabled)
+}
+
+// FacetMatcher compiles the runtime facet filters of ServiceFilter.
+func (f ServiceFilter) FacetMatcher() FacetMatcher {
+	return NewFacetMatcher(f.StateType, f.Flapping, f.InDowntime, f.Acknowledged, f.ChecksDisabled, f.NotificationsDisabled)
+}
+
+// Valid reports whether the compiled facet matcher can possibly match any object.
+func (m FacetMatcher) Valid() bool {
+	return m.valid
+}
+
+// Matches reports whether an object's runtime flags satisfy every configured facet filter.
+func (m FacetMatcher) Matches(stateType domain.StateType, flapping, inDowntime, acknowledged, activeChecksEnabled, notificationsEnabled bool) bool {
+	if !m.valid {
+		return false
+	}
+	if m.hasStateType && stateType != m.stateType {
+		return false
+	}
+	if m.flapping != nil && flapping != *m.flapping {
+		return false
+	}
+	if m.inDowntime != nil && inDowntime != *m.inDowntime {
+		return false
+	}
+	if m.acknowledged != nil && acknowledged != *m.acknowledged {
+		return false
+	}
+	if m.checksDisabled != nil && activeChecksEnabled == *m.checksDisabled {
+		return false
+	}
+	if m.notificationsDisabled != nil && notificationsEnabled == *m.notificationsDisabled {
+		return false
+	}
+	return true
+}

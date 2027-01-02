@@ -12,18 +12,19 @@ import {
 import { type ObjectListDefinition, objectListFilters } from '../components/objects/objectList';
 import { ObjectListPage } from '../components/objects/ObjectListPage';
 import { msg, t } from '../i18n/i18n';
-import { buildServicesCsv } from '../utils/bulkActions';
 
 const SERVICES: ObjectListDefinition<ServiceStatus> = {
   page: 'services',
   queryKey: queryKeys.services,
-  fetchPage: ({ group, bpOnly, ...query }, options) =>
+  fetchPage: ({ bpOnly, ...query }, options) =>
     options?.signal
-      ? api.servicesPage({ ...query, servicegroup: group, bp_only: bpOnly }, options)
-      : api.servicesPage({ ...query, servicegroup: group, bp_only: bpOnly }),
-  filters: objectListFilters('servicegroup'),
+      ? api.servicesPage({ ...query, bp_only: bpOnly }, options)
+      : api.servicesPage({ ...query, bp_only: bpOnly }),
+  exportCsv: ({ bpOnly, ...query }, signal) =>
+    api.exportServicesCSV({ ...query, bp_only: bpOnly }, signal),
+  filters: objectListFilters(),
   hasBpFilter: true,
-  groupNames: (values) => values.serviceGroups,
+  hasServiceGroupFilter: true,
   states: ['OK', 'WARNING', 'CRITICAL', 'UNKNOWN'],
   text: {
     title: msg('Services'),
@@ -38,14 +39,13 @@ const SERVICES: ObjectListDefinition<ServiceStatus> = {
     searchPlaceholder: msg('Filter by host, service, output…'),
     filterState: msg('Filter services by state'),
     filterRealm: msg('Filter services by realm'),
-    filterGroup: msg('Filter services by servicegroup'),
-    groupPlaceholder: msg('Servicegroup…'),
+    filterHostGroup: msg('Filter services by hostgroup'),
+    filterServiceGroup: msg('Filter services by servicegroup'),
     bulkActions: msg('Bulk service actions'),
     selectAll: msg('Select all visible services'),
     nameColumn: msg('Host / Service'),
     flagsColumn: msg('Tags'),
   },
-  toCsv: buildServicesCsv,
 
   getKey: (s) => `${s.host_name}/${s.description}`,
   target: (s) => ({

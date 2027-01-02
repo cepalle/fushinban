@@ -334,21 +334,59 @@ type serviceSortStub struct {
 	sev    int
 }
 
-func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, hasCursor bool, cur store.ServiceCursor) (out []domain.ServiceStatus, total int, hasMore bool) {
-	q := strings.ToLower(f.Query)
-	sortKey := store.NormalizeSort(f.Sort)
-	var filterState domain.ServiceState
-	hasStateFilter := false
+func sortServiceStubs(stubs []serviceSortStub, sortKey string) {
+	sort.Slice(stubs, func(i, j int) bool {
+		switch sortKey {
+		case "impact":
+			if stubs[i].impact != stubs[j].impact {
+				return stubs[i].impact > stubs[j].impact
+			}
+			if stubs[i].state != stubs[j].state {
+				return stubs[i].state > stubs[j].state
+			}
+		case "state":
+			if stubs[i].sev != stubs[j].sev {
+				return stubs[i].sev > stubs[j].sev
+			}
+			if stubs[i].impact != stubs[j].impact {
+				return stubs[i].impact > stubs[j].impact
+			}
+		}
+		if stubs[i].key.HostName != stubs[j].key.HostName {
+			return stubs[i].key.HostName < stubs[j].key.HostName
+		}
+		return stubs[i].key.Description < stubs[j].key.Description
+	})
+}
+
+func prepareServiceFilterInputs(f store.ServiceFilter) (facets store.FacetMatcher, q, sortKey string, hasStateFilter bool, filterState domain.ServiceState, visible store.Visibility) {
+	facets = f.FacetMatcher()
+	q = strings.ToLower(f.Query)
+	sortKey = store.NormalizeSort(f.Sort)
 	if f.State != "" {
 		if st, ok := domain.ParseServiceState(f.State); ok {
 			filterState = st
 			hasStateFilter = true
 		}
 	}
+	visible = store.VisibilityOf(f.AllowedHosts, f.AllowedServices)
+	return facets, q, sortKey, hasStateFilter, filterState, visible
+}
 
-	visible := store.VisibilityOf(f.AllowedHosts, f.AllowedServices)
-
-	s.stateMu.RLock()
+func (s *Store) collectServiceStubsLocked(f store.ServiceFilter, facets store.FacetMatcher, q, sortKey string, hasStateFilter bool, filterState domain.ServiceState, visible store.Visibility, hasCursor bool, cur store.ServiceCursor) ([]serviceSortStub, int) {
+	var hostGroupHosts map[string]struct{}
+	if f.HostGroup != "" {
+		hostGroupHosts = make(map[string]struct{})
+		for name, h := range s.hosts {
+			if slices.Contains(h.HostGroups, f.HostGroup) {
+				hostGroupHosts[name] = struct{}{}
+			}
+		}
+		if len(hostGroupHosts) == 0 {
+			return nil, 0
+		}
+	}
+	total := 0
 	stubs := make([]serviceSortStub, 0, min(len(s.services), 1024))
 	for k, svc := range s.services {
 		if !visible.Allows(k.HostName, k.Description) {
@@ -363,6 +401,11 @@ func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, h
 		if f.Realm != "" && svc.Realm != f.Realm {
 			continue
 		}
+		if hostGroupHosts != nil {
+			if _, ok := hostGroupHosts[svc.HostName]; !ok {
+				continue
+			}
+		}
 		if f.ServiceGroup != "" && !slices.Contains(svc.ServiceGroups, f.ServiceGroup) {
 			continue
 		}
@@ -373,6 +416,9 @@ func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, h
 			continue
 		}
 		if f.Unhandled && (!svc.IsProblem || !svc.State.IsProblem() || svc.Acknowledged || svc.InDowntime) {
+			continue
+		}
+		if !facets.Matches(svc.StateType, svc.Flapping, svc.InDowntime, svc.Acknowledged, svc.ActiveChecksEnabled, svc.NotificationsEnabled) {
 			continue
 		}
 		if q != "" {
@@ -405,6 +451,20 @@ func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, h
 			sev:    serviceStateSeverity(svc.State),
 		})
 	}
+	return stubs, total
+}
+
+func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, hasCursor bool, cur store.ServiceCursor) (out []domain.ServiceStatus, total int, hasMore bool) {
+	facets, q, sortKey, hasStateFilter, filterState, visible := prepareServiceFilterInputs(f)
+	if !facets.Valid() {
+		if f.SkipCount {
+			return nil, -1, false
+		}
+		return nil, 0, false
+	}
+
+	s.stateMu.RLock()
+	stubs, total := s.collectServiceStubsLocked(f, facets, q, sortKey, hasStateFilter, filterState, visible, hasCursor, cur)
 	if f.SkipCount {
 		total = -1
 	}
@@ -412,28 +472,7 @@ func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, h
 		s.stateMu.RUnlock()
 		return nil, total, false
 	}
-	sort.Slice(stubs, func(i, j int) bool {
-		switch sortKey {
-		case "impact":
-			if stubs[i].impact != stubs[j].impact {
-				return stubs[i].impact > stubs[j].impact
-			}
-			if stubs[i].state != stubs[j].state {
-				return stubs[i].state > stubs[j].state
-			}
-		case "state":
-			if stubs[i].sev != stubs[j].sev {
-				return stubs[i].sev > stubs[j].sev
-			}
-			if stubs[i].impact != stubs[j].impact {
-				return stubs[i].impact > stubs[j].impact
-			}
-		}
-		if stubs[i].key.HostName != stubs[j].key.HostName {
-			return stubs[i].key.HostName < stubs[j].key.HostName
-		}
-		return stubs[i].key.Description < stubs[j].key.Description
-	})
+	sortServiceStubs(stubs, sortKey)
 
 	start := max(f.Offset, 0)
 	if hasCursor {
@@ -451,7 +490,7 @@ func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, h
 	selected := stubs[start:end]
 	out = make([]domain.ServiceStatus, 0, len(selected))
 	var pendingLong []storedLongOutput
-	if !f.OmitLongOutput && !f.StatesOnly {
+	if !f.OmitLongOutput && !f.StatesOnly && !f.CompactExport {
 		pendingLong = make([]storedLongOutput, len(selected))
 	}
 	for _, st := range selected {
@@ -460,13 +499,16 @@ func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, h
 			continue
 		}
 		var cp domain.ServiceStatus
-		if f.StatesOnly {
+		switch {
+		case f.CompactExport:
+			cp = svc.CompactExport()
+		case f.StatesOnly:
 			cp = svc.StateSummary()
-		} else {
+		default:
 			cp = *svc.Clone()
 		}
 		cp.Output = s.materializeServiceOutputLocked(st.key, svc.Output)
-		if f.OmitLongOutput || f.StatesOnly {
+		if f.OmitLongOutput || f.StatesOnly || f.CompactExport {
 			cp.LongOutput = ""
 		} else if sl, ok := s.svcLongOutputs[st.key]; ok && sl.isStored() {
 			pendingLong[len(out)] = sl
@@ -481,6 +523,72 @@ func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, h
 		}
 	}
 	return out, total, hasMore
+}
+
+// StreamServicesExport implements store.ExportStreamStore via a single-pass snapshot scan under a
+// brief RLock, off-lock sorting and exact truncation detection, and brief chunked RLock copies
+// so CSV exports never rescan the table per chunk or stall writers during sort/network I/O.
+func (s *Store) StreamServicesExport(
+	ctx context.Context,
+	f store.ServiceFilter,
+	batchSize, maxRows int,
+	onHeader func(truncated bool) error,
+	onBatch func([]domain.ServiceStatus) error,
+) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	if batchSize <= 0 {
+		batchSize = 1000
+	}
+	if maxRows <= 0 {
+		return onHeader(false)
+	}
+	facets, q, sortKey, hasStateFilter, filterState, visible := prepareServiceFilterInputs(f)
+	if !facets.Valid() {
+		return onHeader(false)
+	}
+
+	f.SkipCount = true
+	s.stateMu.RLock()
+	stubs, _ := s.collectServiceStubsLocked(f, facets, q, sortKey, hasStateFilter, filterState, visible, false, store.ServiceCursor{})
+	s.stateMu.RUnlock()
+
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	truncated := len(stubs) > maxRows
+	sortServiceStubs(stubs, sortKey)
+	if len(stubs) > maxRows {
+		stubs = stubs[:maxRows]
+	}
+	if err := onHeader(truncated); err != nil {
+		return err
+	}
+	for start := 0; start < len(stubs); start += batchSize {
+		if err := checkCtx(ctx); err != nil {
+			return err
+		}
+		end := min(start+batchSize, len(stubs))
+		chunk := make([]domain.ServiceStatus, 0, end-start)
+		s.stateMu.RLock()
+		for _, st := range stubs[start:end] {
+			svc, ok := s.services[st.key]
+			if !ok {
+				continue
+			}
+			cp := svc.CompactExport()
+			cp.Output = s.materializeServiceOutputLocked(st.key, svc.Output)
+			chunk = append(chunk, cp)
+		}
+		s.stateMu.RUnlock()
+		if len(chunk) > 0 {
+			if err := onBatch(chunk); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) ListServices(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {

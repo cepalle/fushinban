@@ -7,18 +7,17 @@ import { hostHasProblem, hostStateName, type AuthUser, type HostStatus } from '.
 import { type ObjectListDefinition, objectListFilters } from '../components/objects/objectList';
 import { ObjectListPage } from '../components/objects/ObjectListPage';
 import { msg, t } from '../i18n/i18n';
-import { buildHostsCsv } from '../utils/bulkActions';
 
 const HOSTS: ObjectListDefinition<HostStatus> = {
   page: 'hosts',
   queryKey: queryKeys.hosts,
-  fetchPage: ({ group, bpOnly: _bpOnly, ...query }, options) =>
-    options?.signal
-      ? api.hostsPage({ ...query, hostgroup: group }, options)
-      : api.hostsPage({ ...query, hostgroup: group }),
-  filters: objectListFilters('hostgroup'),
+  fetchPage: ({ servicegroup: _servicegroup, bpOnly: _bpOnly, ...query }, options) =>
+    options?.signal ? api.hostsPage(query, options) : api.hostsPage(query),
+  exportCsv: ({ servicegroup: _servicegroup, bpOnly: _bpOnly, ...query }, signal) =>
+    api.exportHostsCSV(query, signal),
+  filters: objectListFilters(),
   hasBpFilter: false,
-  groupNames: (values) => values.hostGroups,
+  hasServiceGroupFilter: false,
   states: ['UP', 'DOWN', 'UNREACHABLE'],
   text: {
     title: msg('Hosts'),
@@ -33,14 +32,12 @@ const HOSTS: ObjectListDefinition<HostStatus> = {
     searchPlaceholder: msg('Filter by host, alias, IP, output…'),
     filterState: msg('Filter hosts by state'),
     filterRealm: msg('Filter hosts by realm'),
-    filterGroup: msg('Filter hosts by hostgroup'),
-    groupPlaceholder: msg('Hostgroup…'),
+    filterHostGroup: msg('Filter hosts by hostgroup'),
     bulkActions: msg('Bulk host actions'),
     selectAll: msg('Select all visible hosts'),
     nameColumn: msg('Host'),
     flagsColumn: msg('Flags'),
   },
-  toCsv: buildHostsCsv,
 
   getKey: (h) => h.name,
   target: (h) => ({ object_type: 'host', host_name: h.name }),

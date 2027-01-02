@@ -794,6 +794,9 @@ func buildServiceFilterWhere(f store.ServiceFilter) (string, []any, bool) {
 	if f.Realm != "" {
 		conds = append(conds, "ss.realm = "+arg(pg(f.Realm)))
 	}
+	if f.HostGroup != "" {
+		conds = append(conds, "ss.host_name IN (SELECT hm_hg.name FROM host_metadata hm_hg WHERE hm_hg.host_groups @> "+arg(mustJSON([]string{pg(f.HostGroup)}, "[]"))+"::jsonb)")
+	}
 	if f.ServiceGroup != "" {
 		needsMeta = true
 		conds = append(conds, "sm.service_groups @> "+arg(mustJSON([]string{pg(f.ServiceGroup)}, "[]"))+"::jsonb")
@@ -810,6 +813,7 @@ func buildServiceFilterWhere(f store.ServiceFilter) (string, []any, bool) {
 	if f.Unhandled {
 		conds = append(conds, "ss.is_problem = TRUE AND ss.state IN (1, 2, 3) AND ss.acknowledged = FALSE AND ss.in_downtime = FALSE")
 	}
+	conds = appendFacetConds(conds, "ss.", f.StateType, f.Flapping, f.InDowntime, f.Acknowledged, f.ChecksDisabled, f.NotificationsDisabled, arg)
 	if f.Query != "" {
 		p := arg(escapeLikePattern(pg(f.Query)))
 		// Split metadata trigram search from hot output search via UNION so PostgreSQL uses
@@ -853,8 +857,17 @@ func serviceOrderSQL(sortBy string) string {
 	}
 }
 
+func identityHydrateServices(_ context.Context, _ rowQuerier, _ *outputcodec.Codec, rows []domain.ServiceStatus) ([]domain.ServiceStatus, error) {
+	return rows, nil
+}
+
 func (s *Store) ListServices(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
 	where, args, _ := buildServiceFilterWhere(f)
+	if f.CompactExport {
+		sql, args := appendLimit("SELECT "+serviceCompactExportCols+serviceFromSQL+where+serviceOrderSQL(f.Sort), args, f.Limit, f.Offset)
+		out, err := queryRows(ctx, s.pool, scanServiceCompactExport(), sql, args...)
+		return out, mapPGError(err)
+	}
 	if f.StatesOnly {
 		sql, args := appendLimit("SELECT "+serviceSummaryCols+serviceFromSQL+where+serviceOrderSQL(f.Sort), args, f.Limit, f.Offset)
 		out, err := queryRows(ctx, s.pool, scanServiceSummary(), sql, args...)
@@ -872,10 +885,37 @@ func serviceCountSQL(where string, needsMeta bool) string {
 	return "SELECT COUNT(*)::INT FROM service_states ss" + where
 }
 
+func buildServiceHasMoreSQL(where string, needsMeta bool, args []any, maxRows int) (string, []any) {
+	outArgs := append([]any(nil), args...)
+	outArgs = append(outArgs, max(maxRows, 0))
+	from := " FROM service_states ss"
+	if needsMeta {
+		from = serviceFromSQL
+	}
+	return fmt.Sprintf("SELECT EXISTS (SELECT 1%s%s LIMIT 1 OFFSET $%d)", from, where, len(outArgs)), outArgs
+}
+
+// HasMoreServicesThan implements store.ExportTruncatedProber via a bounded LIMIT 1 OFFSET maxRows
+// existence probe instead of an unbounded COUNT(*).
+func (s *Store) HasMoreServicesThan(ctx context.Context, f store.ServiceFilter, maxRows int) (bool, error) {
+	where, whereArgs, needsMeta := buildServiceFilterWhere(f)
+	sql, args := buildServiceHasMoreSQL(where, needsMeta, whereArgs, maxRows)
+	var exists bool
+	if err := s.pool.QueryRow(ctx, sql, args...).Scan(&exists); err != nil {
+		return false, mapPGError(err)
+	}
+	return exists, nil
+}
+
 // ListServicesPage reads a page and the exact total in the same snapshot.
 func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, int, error) {
 	where, whereArgs, needsMeta := buildServiceFilterWhere(f)
-	q := pageQuery{countSQL: serviceCountSQL(where, needsMeta), countArgs: whereArgs, offset: max(f.Offset, 0), codec: s.outputCodec}
+	q := pageQuery{countSQL: serviceCountSQL(where, needsMeta), countArgs: whereArgs, offset: max(f.Offset, 0)}
+	if f.CompactExport {
+		q.sql, q.args = appendLimit("SELECT "+serviceCompactExportCols+serviceFromSQL+where+serviceOrderSQL(f.Sort), whereArgs, f.Limit, f.Offset)
+		return readPage(ctx, s, q, scanServiceCompactExport(), identityHydrateServices)
+	}
+	q.codec = s.outputCodec
 	q.sql, q.args = appendLimit("SELECT "+serviceCols(f.OmitLongOutput)+serviceFromSQL+where+serviceOrderSQL(f.Sort), whereArgs, f.Limit, f.Offset)
 	return readPage(ctx, s, q, scanServiceRawWithBox(s.crypto), hydrateServicesLongOutputs)
 }
@@ -883,6 +923,9 @@ func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]
 func buildServiceKeysetSQL(f store.ServiceFilter, sortKey, baseWhere string, baseArgs []any, hasCursor bool, cur store.ServiceCursor) (string, []any) {
 	args := append([]any(nil), baseArgs...)
 	cols := serviceCols(f.OmitLongOutput)
+	if f.CompactExport {
+		cols = serviceCompactExportCols
+	}
 
 	if !hasCursor || sortKey == "name" {
 		pageWhere := baseWhere
@@ -957,10 +1000,19 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 	if !f.SkipCount {
 		q.countSQL, q.countArgs = serviceCountSQL(where, needsMeta), whereArgs
 	}
-	if !f.OmitLongOutput {
-		q.codec = s.outputCodec
+	var (
+		out   []domain.ServiceStatus
+		total int
+		err   error
+	)
+	if f.CompactExport {
+		out, total, err = readPage(ctx, s, q, scanServiceCompactExport(), identityHydrateServices)
+	} else {
+		if !f.OmitLongOutput {
+			q.codec = s.outputCodec
+		}
+		out, total, err = readPage(ctx, s, q, scanServiceRawWithBox(s.crypto), hydrateServicesLongOutputs)
 	}
-	out, total, err := readPage(ctx, s, q, scanServiceRawWithBox(s.crypto), hydrateServicesLongOutputs)
 	if err != nil {
 		return nil, "", 0, err
 	}

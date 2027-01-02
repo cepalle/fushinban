@@ -285,6 +285,38 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 	return p.items, p.next, p.total, err
 }
 
+var _ store.ExportStreamStore = (*Store)(nil)
+
+// StreamHostsExport implements store.ExportStreamStore via a single mirror sync and lock-free snapshot stream.
+func (s *Store) StreamHostsExport(
+	ctx context.Context,
+	f store.HostFilter,
+	batchSize, maxRows int,
+	onHeader func(truncated bool) error,
+	onBatch func([]domain.HostStatus) error,
+) error {
+	mem, err := s.state(ctx)
+	if err != nil {
+		return err
+	}
+	return mem.StreamHostsExport(ctx, f, batchSize, maxRows, onHeader, onBatch)
+}
+
+// StreamServicesExport implements store.ExportStreamStore via a single mirror sync and lock-free snapshot stream.
+func (s *Store) StreamServicesExport(
+	ctx context.Context,
+	f store.ServiceFilter,
+	batchSize, maxRows int,
+	onHeader func(truncated bool) error,
+	onBatch func([]domain.ServiceStatus) error,
+) error {
+	mem, err := s.state(ctx)
+	if err != nil {
+		return err
+	}
+	return mem.StreamServicesExport(ctx, f, batchSize, maxRows, onHeader, onBatch)
+}
+
 // ListImpactSubgraph implements store.ImpactSubgraphStore.
 func (s *Store) ListImpactSubgraph(ctx context.Context, root string, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
 	type graph struct {

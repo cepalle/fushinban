@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { Check, Clock, RefreshCw } from 'lucide-react';
+import { Bell, BellOff, Check, Clock, PauseCircle, PlayCircle, RefreshCw } from 'lucide-react';
 import { t } from '../i18n/i18n';
+
+export type BulkToggleAction =
+  | 'disable_notifications'
+  | 'enable_notifications'
+  | 'disable_checks'
+  | 'enable_checks';
 
 interface BulkActionBarProps {
   ariaLabel: string;
@@ -14,6 +20,7 @@ interface BulkActionBarProps {
   onRecheck: () => void;
   onAck: () => void;
   onDowntime: () => void;
+  onToggle?: (action: BulkToggleAction) => void;
   onClear: () => void;
 }
 
@@ -26,6 +33,7 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
   onRecheck,
   onAck,
   onDowntime,
+  onToggle,
   onClear,
 }) => {
   if (count <= 0) return null;
@@ -65,6 +73,46 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
         >
           <Clock className="h-3 w-3" aria-hidden="true" />{' '}{t('Bulk Downtime')}
         </button>
+        {onToggle && (
+          <>
+            <span
+              className="hidden h-4 w-px bg-sky-500/30 sm:inline-block"
+              aria-hidden="true"
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onToggle('disable_notifications')}
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-white dark:bg-slate-900 px-2.5 py-1 font-medium text-rose-800 dark:text-rose-300 hover:bg-rose-500/10 disabled:opacity-50"
+            >
+              <BellOff className="h-3 w-3" aria-hidden="true" />{' '}{t('Disable Alerts')}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onToggle('enable_notifications')}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-white dark:bg-slate-900 px-2.5 py-1 font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-50"
+            >
+              <Bell className="h-3 w-3" aria-hidden="true" />{' '}{t('Enable Alerts')}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onToggle('disable_checks')}
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-white dark:bg-slate-900 px-2.5 py-1 font-medium text-rose-800 dark:text-rose-300 hover:bg-rose-500/10 disabled:opacity-50"
+            >
+              <PauseCircle className="h-3 w-3" aria-hidden="true" />{' '}{t('Disable Checks')}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onToggle('enable_checks')}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-white dark:bg-slate-900 px-2.5 py-1 font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-50"
+            >
+              <PlayCircle className="h-3 w-3" aria-hidden="true" />{' '}{t('Enable Checks')}
+            </button>
+          </>
+        )}
         <button
           type="button"
           disabled={busy}

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { CheckCircle2, X, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, X, XCircle } from 'lucide-react';
 import { type DisplayText, show, t } from '../i18n/i18n';
 
 export interface ToastNotice {
-  kind: 'success' | 'error';
+  kind: 'success' | 'warning' | 'error';
   message: DisplayText;
 }
 
@@ -16,22 +16,26 @@ interface Props {
 
 export const ToastBanner: React.FC<Props> = ({ notice, onDismiss }) => {
   if (!notice) return null;
-  const isSuccess = notice.kind === 'success';
+  const isError = notice.kind === 'error';
+  const isWarning = notice.kind === 'warning';
   const text = show(notice.message);
+  const toneClass = isError
+    ? 'border-rose-500/45 bg-rose-500/10 text-rose-800 dark:text-rose-300'
+    : isWarning
+      ? 'border-amber-500/45 bg-amber-500/10 text-amber-900 dark:text-amber-300'
+      : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300';
   return (
     <div
-      role={isSuccess ? 'status' : 'alert'}
-      className={`flex items-start justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs ${
-        isSuccess
-          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
-          : 'border-rose-500/45 bg-rose-500/10 text-rose-800 dark:text-rose-300'
-      }`}
+      role={isError ? 'alert' : 'status'}
+      className={`flex items-start justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs ${toneClass}`}
     >
       <div className="flex min-w-0 items-start gap-2">
-        {isSuccess ? (
-          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-        ) : (
+        {isError ? (
           <XCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+        ) : isWarning ? (
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+        ) : (
+          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
         )}
         <span title={text} className="break-words line-clamp-2 font-medium leading-relaxed">
           {text}
