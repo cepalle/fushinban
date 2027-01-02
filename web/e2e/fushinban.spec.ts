@@ -196,6 +196,40 @@ test.describe('From the whole installation to the cause, and dashboards', () => 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  test('makes a dashboard from a template, changes how fine an element is, and deletes it', async ({ page }) => {
+    const { consoleErrors, pageErrors } = attachErrorCollector(page);
+    const name = `E2E dashboard ${Date.now()}`;
+    await loginAs(page, 'admin', 'fushinban-admin');
+
+    await page.getByRole('link', { name: 'Dashboards' }).click();
+    await page.getByRole('button', { name: 'New dashboard' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('radio', { name: /Control room/ }).check();
+    await dialog.getByLabel('Name').fill(name);
+    await dialog.getByRole('button', { name: 'Create the dashboard' }).click();
+    await expect(page.getByRole('heading', { name })).toBeVisible();
+
+    // Each figure leads to what it counts.
+    await expect(page.getByRole('link', { name: /^\d+\s*To handle/ })).toHaveAttribute('href', /^\/problems\?/);
+
+    // A new one opens ready to be changed.
+    await page.getByRole('button', { name: /^Settings of/ }).first().click();
+    await page.getByRole('button', { name: 'Lines' }).click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Edit', exact: true })).toBeVisible();
+    await page.reload();
+    await expect(page.getByRole('heading', { name })).toBeVisible();
+    await expect(page.getByRole('table').first()).toBeVisible();
+
+    await page.getByRole('button', { name: `Delete ${name}` }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click();
+    await expect(page.getByText(`"${name}" is deleted.`)).toBeVisible();
+    await expect(page.getByRole('link', { name })).toHaveCount(0);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });
 
 test.describe('Monitoring Views, Pagination & Canvas Impact Graph', () => {

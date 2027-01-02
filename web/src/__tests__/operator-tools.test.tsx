@@ -7,6 +7,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ApiError, api } from '../api/client';
 import { enterpriseApi } from '../api/enterprise';
+import { exploreApi } from '../api/explore';
 import type { AuthUser, ConfigObjectsResponse, DiscoveryRun } from '../api/types';
 import { ObjectBrowser } from '../components/config/ObjectBrowser';
 import { HostsPage } from '../pages/HostsPage';
@@ -20,6 +21,7 @@ import { TacticalOverviewPage } from '../pages/TacticalOverviewPage';
 import { ProblemsPage } from '../pages/ProblemsPage';
 import { DiscoveryPage } from '../pages/DiscoveryPage';
 import { buildPerfdataCsv, csvEscapeCell, runBounded, sanitizeCommandField } from '../utils/bulkActions';
+import { exploreResponse, problemGroups } from './exploreFixtures';
 
 const adminUser: AuthUser = {
   id: 1,
@@ -621,7 +623,8 @@ describe('Layout GlobalSearchModal & Wall Mode', () => {
       daemons_total: 6,
       top_impacts: [],
     });
-    vi.spyOn(api, 'problemsPage').mockResolvedValue({ items: [], total: 0, limit: 100 });
+    vi.spyOn(exploreApi, 'problemGroups').mockResolvedValue(problemGroups([]));
+    vi.spyOn(exploreApi, 'explore').mockImplementation(({ groupBy }) => Promise.resolve(exploreResponse(groupBy, [])));
 
     const { unmount } = renderWithProviders(<TacticalOverviewPage />);
     fireEvent.click(screen.getByRole('button', { name: 'Wall Mode' }));

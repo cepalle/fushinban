@@ -34,10 +34,8 @@ import {
   OverviewStatsSchema,
   PackManifestListSchema,
   PaginatedHostsResponseSchema,
-  PaginatedProblemsResponseSchema,
   PaginatedServicesResponseSchema,
   PerfdataResponseSchema,
-  ProblemSummaryListSchema,
   RawCommandResponseSchema,
   ReloadResponseSchema,
   RetentionStatsSchema,
@@ -90,7 +88,6 @@ import type {
   PassiveCheckRequest,
   PerfdataResponse,
   ProblemDetails,
-  ProblemSummary,
   RawCommandResponse,
   ReloadResponse,
   RetentionPruneRequest,
@@ -237,11 +234,6 @@ export interface ServiceQueryParams {
 export interface PaginationParams {
   limit?: number;
   cursor?: string;
-}
-
-export interface ProblemQueryParams extends PaginationParams {
-  q?: string;
-  realm?: string;
 }
 
 export interface ImpactGraphParams {
@@ -502,18 +494,6 @@ export const api = {
       `/api/v1/services/${encodeURIComponent(host)}/${encodeURIComponent(desc)}`,
       ServiceDetailResponseSchema,
     ),
-  problems: (): Promise<ProblemSummary[]> =>
-    requestValidated('/api/v1/problems', ProblemSummaryListSchema),
-  problemsPage: (params: ProblemQueryParams = {}): Promise<PaginatedResponse<ProblemSummary>> => {
-    const qs = buildQuery({
-      q: params.q,
-      realm: params.realm,
-      limit: params.limit ?? 100,
-      cursor: params.cursor,
-      envelope: 'true',
-    });
-    return requestValidated(`/api/v1/problems?${qs}`, PaginatedProblemsResponseSchema);
-  },
   perfdata: (
     host: string,
     service: string,

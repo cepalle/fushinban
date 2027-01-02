@@ -394,7 +394,6 @@ export function patchHostDetailServices(
 export const ENTERPRISE_TRANSITION_KEYS: readonly (readonly string[])[] = [
   ...AGGREGATE_QUERY_KEYS,
   queryKeys.eventConsole,
-  queryKeys.portalWeather,
   queryKeys.portalProblems,
   queryKeys.portalEvents,
   queryKeys.portalSla,
@@ -539,7 +538,6 @@ export function computeInvalidationKeys(
         [...queryKeys.topology],
         [...queryKeys.impactGraph],
         ...AGGREGATE_QUERY_KEYS.map((k) => [...k]),
-        [...queryKeys.portalWeather],
       ];
 
     case 'initial_sync':

@@ -325,7 +325,6 @@ describe('computeInvalidationKeys', () => {
       [...queryKeys.explore],
       [...queryKeys.problemGroups],
       [...queryKeys.diagnosis],
-      [...queryKeys.portalWeather],
     ]);
 
     expect(computeInvalidationKeys(mk('contact_downtime'))).toEqual([

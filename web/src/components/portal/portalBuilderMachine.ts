@@ -1,239 +1,225 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type { PortalWidgetConfig, PortalWidgetType, SavedView } from '../../api/enterprise';
+import type { SavedView } from '../../api/enterprise';
+import type { Selection } from '../../explore/selection';
+import { isEmptySelection } from '../../explore/selection';
 import { assertNever } from '../../utils/assertNever';
-import { extractWidgets, getWidgetCatalogEntry } from './portalWidgets';
+import {
+  WIDGET_CATALOG,
+  clampHeight,
+  clampWidth,
+  nextWidgetId,
+  readLayout,
+  type DashboardLayout,
+  type DashboardWidget,
+  type TimeRange,
+  type WidgetType,
+} from './portalWidgets';
+
+/** What the side of the editor shows. */
+export type EditorPanel =
+  | { readonly kind: 'gallery' }
+  | { readonly kind: 'widget'; readonly id: string }
+  | { readonly kind: 'text' };
 
 export interface PortalBuilderModel {
   readonly viewId: string;
   readonly syncedUpdatedAt: string;
-  readonly widgets: readonly PortalWidgetConfig[];
+  /** What the server holds, which Cancel goes back to. */
+  readonly saved: DashboardLayout;
+  /** What is on screen: the same object as `saved` until something changes. */
+  readonly draft: DashboardLayout;
   readonly editing: boolean;
-  readonly dirty: boolean;
-  readonly dragIndex: number | null;
-  readonly newWidgetType: PortalWidgetType;
-  readonly nextWidgetSeq: number;
+  readonly panel: EditorPanel;
+  /** The element being dragged, and the one whose place it would take. */
+  readonly dragId: string | null;
+  readonly dropId: string | null;
   readonly saveError: string | null;
+}
+
+export interface WidgetPatch {
+  readonly title?: string;
+  readonly width?: number;
+  readonly height?: number;
+  readonly scope?: Selection;
 }
 
 export type PortalBuilderMsg =
   | { readonly type: 'sync_from_server'; readonly view: SavedView }
-  | { readonly type: 'toggle_editing' }
-  | { readonly type: 'set_new_widget_type'; readonly widgetType: PortalWidgetType }
-  | { readonly type: 'add_widget' }
+  | { readonly type: 'start_editing' }
+  | { readonly type: 'cancel_editing' }
+  | { readonly type: 'open_panel'; readonly panel: EditorPanel }
+  | { readonly type: 'set_scope'; readonly scope: Selection }
+  | { readonly type: 'set_range'; readonly range: TimeRange }
+  | { readonly type: 'replace_layout'; readonly layout: DashboardLayout }
+  | { readonly type: 'add_widget'; readonly widgetType: WidgetType }
+  | { readonly type: 'duplicate_widget'; readonly id: string }
   | { readonly type: 'remove_widget'; readonly id: string }
-  | { readonly type: 'update_widget_title'; readonly id: string; readonly title: string }
-  | { readonly type: 'toggle_widget_span'; readonly id: string }
+  | { readonly type: 'update_widget'; readonly id: string; readonly patch: WidgetPatch }
   | {
       readonly type: 'update_widget_config';
       readonly id: string;
       readonly patch: Readonly<Record<string, unknown>>;
     }
-  | { readonly type: 'move_widget'; readonly from: number; readonly to: number }
-  | { readonly type: 'drag_start'; readonly index: number }
+  | { readonly type: 'move_widget'; readonly id: string; readonly by: -1 | 1 }
+  | { readonly type: 'drag_start'; readonly id: string }
+  | { readonly type: 'drag_over'; readonly id: string }
+  | { readonly type: 'drop' }
   | { readonly type: 'drag_end' }
-  | { readonly type: 'drop_on'; readonly targetIndex: number }
   | { readonly type: 'save_started' }
   | { readonly type: 'save_succeeded' }
   | { readonly type: 'save_failed'; readonly message: string }
   | { readonly type: 'dismiss_save_error' };
 
-function computeNextWidgetSeq(widgets: readonly PortalWidgetConfig[]): number {
-  let seq = widgets.length + 1;
-  for (const w of widgets) {
-    const match = /^w-(\d+)$/.exec(w.id);
-    if (match?.[1]) {
-      const n = Number(match[1]);
-      if (Number.isSafeInteger(n) && n >= seq) {
-        seq = n + 1;
-      }
-    }
-  }
-  return seq;
+const AT_REST = { dragId: null, dropId: null } as const;
+
+/** Whether there is something to save: a change that was undone by hand is none. */
+export function isDirty({ draft, saved }: PortalBuilderModel): boolean {
+  return draft !== saved && JSON.stringify(draft) !== JSON.stringify(saved);
 }
 
 export function createInitialPortalBuilderModel(view: SavedView): PortalBuilderModel {
-  const widgets = extractWidgets(view);
+  const layout = readLayout(view);
   return {
     viewId: view.id,
     syncedUpdatedAt: view.updated_at,
-    widgets,
+    saved: layout,
+    draft: layout,
     editing: false,
-    dirty: false,
-    dragIndex: null,
-    newWidgetType: 'multi_perfdata',
-    nextWidgetSeq: computeNextWidgetSeq(widgets),
+    panel: { kind: 'gallery' },
+    ...AT_REST,
     saveError: null,
   };
 }
 
-function reorderWidgets(
-  widgets: readonly PortalWidgetConfig[],
-  from: number,
-  to: number,
-): readonly PortalWidgetConfig[] | null {
-  if (from < 0 || from >= widgets.length || to < 0 || to >= widgets.length || from === to) {
-    return null;
-  }
-  const next = [...widgets];
-  const [moved] = next.splice(from, 1);
-  if (!moved) return null;
-  next.splice(to, 0, moved);
-  return next;
+function withWidgets(model: PortalBuilderModel, widgets: readonly DashboardWidget[]): PortalBuilderModel {
+  return { ...model, draft: { ...model.draft, widgets } };
 }
 
-export function updatePortalBuilder(
+function changeWidget(
   model: PortalBuilderModel,
-  msg: PortalBuilderMsg,
+  id: string,
+  change: (widget: DashboardWidget) => DashboardWidget,
 ): PortalBuilderModel {
+  const { widgets } = model.draft;
+  if (!widgets.some((w) => w.id === id)) return model;
+  return withWidgets(model, widgets.map((w) => (w.id === id ? change(w) : w)));
+}
+
+function moveTo(model: PortalBuilderModel, id: string, to: number): PortalBuilderModel {
+  const { widgets } = model.draft;
+  const from = widgets.findIndex((w) => w.id === id);
+  const moved = widgets[from];
+  if (!moved || to === from || to < 0 || to >= widgets.length) return model;
+  const others = widgets.filter((w) => w.id !== id);
+  return withWidgets(model, [...others.slice(0, to), moved, ...others.slice(to)]);
+}
+
+function patchWidget(widget: DashboardWidget, patch: WidgetPatch): DashboardWidget {
+  const { scope, ...rest } = widget;
+  const nextScope = patch.scope ?? scope;
+  return {
+    ...rest,
+    title: patch.title ?? widget.title,
+    width: clampWidth(patch.width ?? widget.width),
+    height: clampHeight(patch.height ?? widget.height),
+    ...(nextScope && !isEmptySelection(nextScope) ? { scope: nextScope } : {}),
+  };
+}
+
+export function updatePortalBuilder(model: PortalBuilderModel, msg: PortalBuilderMsg): PortalBuilderModel {
   switch (msg.type) {
     case 'sync_from_server': {
-      if (msg.view.id !== model.viewId) {
-        return createInitialPortalBuilderModel(msg.view);
-      }
-      if (msg.view.updated_at === model.syncedUpdatedAt) {
-        return model;
-      }
-      if (model.dirty) {
-        return model;
-      }
-      const nextWidgets = extractWidgets(msg.view);
+      if (msg.view.id !== model.viewId) return createInitialPortalBuilderModel(msg.view);
+      // What is being changed is never replaced under the hands of its author.
+      if (msg.view.updated_at === model.syncedUpdatedAt || isDirty(model)) return model;
+      const layout = readLayout(msg.view);
+      return { ...model, syncedUpdatedAt: msg.view.updated_at, saved: layout, draft: layout, ...AT_REST };
+    }
+
+    case 'start_editing':
+      return { ...model, editing: true, panel: { kind: 'gallery' }, saveError: null };
+
+    case 'cancel_editing':
+      return { ...model, draft: model.saved, editing: false, ...AT_REST, saveError: null };
+
+    case 'open_panel':
+      return { ...model, panel: msg.panel };
+
+    case 'set_scope':
+      return { ...model, draft: { ...model.draft, scope: msg.scope } };
+
+    case 'set_range':
+      return { ...model, draft: { ...model.draft, range: msg.range } };
+
+    case 'replace_layout':
+      return { ...model, draft: msg.layout, ...AT_REST };
+
+    case 'add_widget': {
+      const { width, config } = WIDGET_CATALOG[msg.widgetType];
+      const id = nextWidgetId(model.draft.widgets);
+      const widget: DashboardWidget = { id, type: msg.widgetType, title: '', width, height: 0, config };
       return {
-        ...model,
-        syncedUpdatedAt: msg.view.updated_at,
-        widgets: nextWidgets,
-        nextWidgetSeq: Math.max(model.nextWidgetSeq, computeNextWidgetSeq(nextWidgets)),
-        dragIndex: null,
+        ...withWidgets(model, [...model.draft.widgets, widget]),
+        panel: { kind: 'widget', id },
       };
     }
 
-    case 'toggle_editing':
+    case 'duplicate_widget': {
+      const { widgets } = model.draft;
+      const at = widgets.findIndex((w) => w.id === msg.id);
+      const original = widgets[at];
+      if (!original) return model;
+      const id = nextWidgetId(widgets);
       return {
-        ...model,
-        editing: !model.editing,
-        dragIndex: null,
-        saveError: null,
-      };
-
-    case 'set_new_widget_type':
-      return {
-        ...model,
-        newWidgetType: msg.widgetType,
-      };
-
-    case 'add_widget': {
-      const spec = getWidgetCatalogEntry(model.newWidgetType);
-      const nextWidget: PortalWidgetConfig = {
-        id: `w-${model.nextWidgetSeq}`,
-        type: spec.type,
-        title: spec.defaultTitle,
-        span: spec.defaultSpan,
-        config: { ...spec.defaultConfig },
-      };
-      return {
-        ...model,
-        widgets: [...model.widgets, nextWidget],
-        nextWidgetSeq: model.nextWidgetSeq + 1,
-        dirty: true,
+        ...withWidgets(model, [...widgets.slice(0, at + 1), { ...original, id }, ...widgets.slice(at + 1)]),
+        panel: { kind: 'widget', id },
       };
     }
 
     case 'remove_widget': {
-      const filtered = model.widgets.filter((w) => w.id !== msg.id);
-      if (filtered.length === model.widgets.length) {
-        return model;
-      }
+      const widgets = model.draft.widgets.filter((w) => w.id !== msg.id);
+      if (widgets.length === model.draft.widgets.length) return model;
+      const isShown = model.panel.kind === 'widget' && model.panel.id === msg.id;
       return {
-        ...model,
-        widgets: filtered,
-        dirty: true,
-        dragIndex: null,
+        ...withWidgets(model, widgets),
+        panel: isShown ? { kind: 'gallery' } : model.panel,
+        ...AT_REST,
       };
     }
 
-    case 'update_widget_title': {
-      if (!model.widgets.some((w) => w.id === msg.id)) return model;
-      return {
-        ...model,
-        widgets: model.widgets.map((w) => (w.id === msg.id ? { ...w, title: msg.title } : w)),
-        dirty: true,
-      };
-    }
+    case 'update_widget':
+      return changeWidget(model, msg.id, (w) => patchWidget(w, msg.patch));
 
-    case 'toggle_widget_span': {
-      if (!model.widgets.some((w) => w.id === msg.id)) return model;
-      return {
-        ...model,
-        widgets: model.widgets.map((w) => {
-          if (w.id !== msg.id) return w;
-          const nextSpan: 1 | 2 = w.span === 2 ? 1 : 2;
-          return { ...w, span: nextSpan };
-        }),
-        dirty: true,
-      };
-    }
+    case 'update_widget_config':
+      return changeWidget(model, msg.id, (w) => ({ ...w, config: { ...w.config, ...msg.patch } }));
 
-    case 'update_widget_config': {
-      if (!model.widgets.some((w) => w.id === msg.id)) return model;
-      return {
-        ...model,
-        widgets: model.widgets.map((w) =>
-          w.id === msg.id ? { ...w, config: { ...w.config, ...msg.patch } } : w,
-        ),
-        dirty: true,
-      };
-    }
+    case 'move_widget':
+      return moveTo(model, msg.id, model.draft.widgets.findIndex((w) => w.id === msg.id) + msg.by);
 
-    case 'move_widget': {
-      const reordered = reorderWidgets(model.widgets, msg.from, msg.to);
-      if (reordered === null) return model;
-      return {
-        ...model,
-        widgets: reordered,
-        dirty: true,
-        dragIndex: null,
-      };
-    }
+    case 'drag_start':
+      return { ...model, dragId: msg.id };
 
-    case 'drag_start': {
-      if (msg.index < 0 || msg.index >= model.widgets.length) return model;
-      return { ...model, dragIndex: msg.index };
+    case 'drag_over':
+      return model.dragId === null || model.dropId === msg.id ? model : { ...model, dropId: msg.id };
+
+    case 'drop': {
+      if (model.dragId === null || model.dropId === null) return { ...model, ...AT_REST };
+      const to = model.draft.widgets.findIndex((w) => w.id === model.dropId);
+      return { ...moveTo(model, model.dragId, to), ...AT_REST };
     }
 
     case 'drag_end':
-      return model.dragIndex === null ? model : { ...model, dragIndex: null };
-
-    case 'drop_on': {
-      if (model.dragIndex === null) return model;
-      const reordered = reorderWidgets(model.widgets, model.dragIndex, msg.targetIndex);
-      if (reordered === null) {
-        return { ...model, dragIndex: null };
-      }
-      return {
-        ...model,
-        widgets: reordered,
-        dirty: true,
-        dragIndex: null,
-      };
-    }
+      return model.dragId === null ? model : { ...model, ...AT_REST };
 
     case 'save_started':
       return { ...model, saveError: null };
 
     case 'save_succeeded':
-      return {
-        ...model,
-        editing: false,
-        dirty: false,
-        dragIndex: null,
-        saveError: null,
-      };
+      return { ...model, saved: model.draft, editing: false, ...AT_REST, saveError: null };
 
     case 'save_failed':
-      return {
-        ...model,
-        saveError: msg.message,
-      };
+      return { ...model, saveError: msg.message };
 
     case 'dismiss_save_error':
       return { ...model, saveError: null };

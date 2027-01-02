@@ -56,7 +56,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     id: 'analyze',
     label: msg('Analyze'),
     items: [
-      { to: '/portals', label: msg('Portals & Views'), icon: LayoutGrid },
+      { to: '/portals', label: msg('Dashboards'), icon: LayoutGrid },
       { to: '/weather', label: msg('Service Weather'), icon: CloudSun },
       { to: '/business-indicators', label: msg('Business Indicators'), icon: Layers },
       { to: '/topology', label: msg('Topology & Graph'), icon: Network },

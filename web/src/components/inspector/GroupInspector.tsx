@@ -15,12 +15,14 @@ import {
   problemsPath,
   type Selection,
 } from '../../explore/selection';
+import type { AuthUser } from '../../api/types';
 import { t } from '../../i18n/i18n';
 import { formatCount, hostCount, serviceCount } from '../../utils/numberFormat';
 import { DiagnosisSection } from '../diagnosis/DiagnosisPanel';
 import { NodeRow } from '../explore/NodeRow';
 import { ProblemGroupRow } from '../explore/ProblemGroupRow';
 import { StateBar } from '../explore/StateBar';
+import { AddToDashboard } from '../portal/AddToDashboard';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { selectionCrumbs } from './crumbs';
 import { Figure, InspectorHeader, PANEL_BUTTON } from './InspectorHeader';
@@ -29,7 +31,7 @@ const MEMBERS = 12;
 const SYMPTOMS = 8;
 
 /** A part of the installation: how it is doing, what is wrong in it, and where. */
-export const GroupInspector: React.FC<{ selection: Selection }> = ({ selection }) => {
+export const GroupInspector: React.FC<{ selection: Selection; user: AuthUser }> = ({ selection, user }) => {
   const last = deepestField(selection);
   const level = last ? levelBelow(last, selection) : 'realm';
   const members = useQuery({
@@ -62,6 +64,11 @@ export const GroupInspector: React.FC<{ selection: Selection }> = ({ selection }
             <TriangleAlert className="h-3.5 w-3.5" aria-hidden="true" />
             {t('Its problems')}
           </Link>
+          <AddToDashboard
+            user={user}
+            widget={{ type: 'status', title: '', width: 6, height: 0, scope: selection, config: { detail: 'tiles', level: 'auto' } }}
+            className={PANEL_BUTTON}
+          />
         </div>
       </InspectorHeader>
 

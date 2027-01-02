@@ -1,53 +1,85 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { enterpriseApi } from '../../../api/enterprise';
 import { queryKeys } from '../../../api/queryKeys';
 import { useFallbackRefetchInterval } from '../../../api/sse';
+import { useNow } from '../../../hooks/useNow';
+import { t } from '../../../i18n/i18n';
+import { formatNagiosDate, useDateFormat } from '../../../utils/dateFormat';
+import { objectLabel } from '../../../utils/objectLink';
+import { relativeTimeLabel } from '../../../utils/relativeTime';
+import { InspectLink } from '../../inspector/InspectLink';
+import { inspectObject } from '../../inspector/inspectTarget';
 import { QueryStateGuard } from '../../QueryStateGuard';
 import { StateBadge } from '../../StateBadge';
-import { t } from '../../../i18n/i18n';
+import { eventsConfig } from '../portalWidgets';
+import type { WidgetProps } from './widgetProps';
 
-export const EventsWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
-  const limit = typeof config.limit === 'number' && config.limit > 0 ? config.limit : 10;
-  const unhandled = Boolean(config.unhandled);
-  const kind = typeof config.kind === 'string' ? config.kind : undefined;
+/** What happened lately, each line opening the object it is about. */
+export const EventsWidget: React.FC<WidgetProps> = ({ config, selection }) => {
+  const { kind, state, q, unhandled, limit } = eventsConfig(config);
+  const now = useNow();
+  const [dateFormat] = useDateFormat();
   const refetchInterval = useFallbackRefetchInterval(15_000);
-  const q = useQuery({
-    queryKey: [...queryKeys.portalEvents, limit, unhandled, kind ?? ''],
-    queryFn: () =>
-      enterpriseApi.events({ limit, unhandled: unhandled || undefined, kind: kind || undefined }),
+  const params = {
+    limit,
+    selection,
+    unhandled: unhandled || undefined,
+    kind: kind || undefined,
+    state: state || undefined,
+    q: q || undefined,
+  };
+  const query = useQuery({
+    queryKey: [...queryKeys.portalEvents, params],
+    queryFn: () => enterpriseApi.events(params),
+    placeholderData: keepPreviousData,
     refetchInterval,
   });
-  const events = q.data?.events ?? [];
+  // The console puts every open problem first, however old: here, only time counts.
+  const events = [...(query.data?.events ?? [])]
+    .sort((a, b) => Date.parse(b.occurred_at) - Date.parse(a.occurred_at))
+    .slice(0, limit);
 
   return (
     <QueryStateGuard
       compact
-      isLoading={q.isLoading}
-      isError={q.isError}
-      error={q.error}
-      hasData={q.data !== undefined}
+      isLoading={query.isLoading}
+      isError={query.isError}
+      error={query.error}
+      hasData={query.data !== undefined}
       loadingLabel={t('Loading events…')}
       title={t('Unable to load recent events')}
-      onRetry={() => void q.refetch()}
+      onRetry={() => void query.refetch()}
     >
       {events.length === 0 ? (
-        <div className="text-xs text-slate-600 dark:text-slate-400">{t('No recent events.')}</div>
+        <p className="text-xs text-slate-600 dark:text-slate-400">{t('No recent events.')}</p>
       ) : (
-        <ul className="space-y-1.5 text-xs">
-          {events.slice(0, limit).map((ev) => (
-            <li
-              key={ev.id}
-              className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800/70 pb-1 last:border-0"
-            >
-              <div className="min-w-0 truncate font-mono">
-                <span className="font-semibold">{ev.host_name}</span>
-                {ev.service_desc ? <span className="text-slate-600 dark:text-slate-400">/{ev.service_desc}</span> : null}
-                <span className="ml-2 font-sans text-slate-600 dark:text-slate-400">{ev.message}</span>
-              </div>
-              <StateBadge state={ev.state} />
+        <ul className="-mx-2">
+          {events.map((event) => (
+            <li key={event.id}>
+              <InspectLink
+                target={inspectObject(event.host_name, event.service_desc)}
+                className="group flex items-center gap-2.5 rounded-lg px-2 py-1.5 hover:bg-slate-100 aria-[current]:bg-sky-500/10 dark:hover:bg-slate-800/70"
+              >
+                <StateBadge state={event.state} className="w-[5.75rem] shrink-0 justify-center" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-mono text-xs font-semibold text-sky-700 group-hover:underline dark:text-sky-400">
+                    {objectLabel(event.host_name, event.service_desc)}
+                  </span>
+                  <span className="block truncate text-[11px] text-slate-600 dark:text-slate-400" title={event.message}>
+                    {event.message}
+                  </span>
+                </span>
+                <time
+                  dateTime={event.occurred_at}
+                  title={formatNagiosDate(event.occurred_at, dateFormat)}
+                  className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-400"
+                >
+                  {relativeTimeLabel(event.occurred_at, now)}
+                </time>
+              </InspectLink>
             </li>
           ))}
         </ul>

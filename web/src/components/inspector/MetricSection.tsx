@@ -6,12 +6,15 @@ import { useQuery } from '@tanstack/react-query';
 import { api } from '../../api/client';
 import type { DiagnosisMeasure } from '../../api/explore';
 import { queryKeys } from '../../api/queryKeys';
+import type { AuthUser } from '../../api/types';
 import { useFallbackRefetchInterval } from '../../api/sse';
 import { DiagnosisSection, MeasureRow } from '../diagnosis/DiagnosisPanel';
 import { PerfdataChart } from '../PerfdataChart';
+import { AddToDashboard } from '../portal/AddToDashboard';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { t } from '../../i18n/i18n';
 import { inspectObject } from './inspectTarget';
+import { PANEL_BUTTON } from './InspectorHeader';
 
 const RANGES = ['1h', '6h', '24h', '7d', '30d'] as const;
 
@@ -21,7 +24,8 @@ export const MetricSection: React.FC<{
   service?: string;
   metric?: string;
   measures: readonly DiagnosisMeasure[];
-}> = ({ host, service = '', metric, measures }) => {
+  user: AuthUser;
+}> = ({ host, service = '', metric, measures, user }) => {
   const [range, setRange] = useState<(typeof RANGES)[number]>('6h');
   const shown = metric ?? measures[0]?.label ?? '';
   const refetchInterval = useFallbackRefetchInterval(15_000, 60_000);
@@ -76,6 +80,17 @@ export const MetricSection: React.FC<{
       >
         <PerfdataChart points={query.data?.points ?? []} metric={shown} height={180} />
       </QueryStateGuard>
+      <AddToDashboard
+        user={user}
+        widget={{
+          type: 'multi_perfdata',
+          title: '',
+          width: 6,
+          height: 0,
+          config: { display: 'chart', targets: [{ host, ...(service ? { service } : {}), metric: shown }] },
+        }}
+        className={PANEL_BUTTON}
+      />
     </DiagnosisSection>
   );
 };

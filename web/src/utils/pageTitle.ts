@@ -7,7 +7,7 @@ const APP_NAME = 'Fushinban';
 const PAGE_TITLES: Readonly<Record<string, Message>> = {
   '': msg('Overview'),
   login: msg('Sign in'),
-  portals: msg('Portals & Views'),
+  portals: msg('Dashboards'),
   explore: msg('Explorer'),
   weather: msg('Service Weather'),
   events: msg('Event Console'),

@@ -17,7 +17,7 @@ import { useInspector } from './useInspector';
 function renderTarget(target: InspectTarget, user: AuthUser): React.ReactNode {
   switch (target.kind) {
     case 'group':
-      return <GroupInspector selection={target.selection} />;
+      return <GroupInspector selection={target.selection} user={user} />;
     case 'symptom':
       return (
         <SymptomInspector

@@ -16,6 +16,7 @@ import { StateBar } from '../components/explore/StateBar';
 import { InspectLink } from '../components/inspector/InspectLink';
 import { Figure } from '../components/inspector/InspectorHeader';
 import { PaginationBar } from '../components/PaginationBar';
+import { AddToDashboard } from '../components/portal/AddToDashboard';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { SavedFiltersMenu } from '../components/SavedFiltersMenu';
 import { SegmentedControl } from '../components/SegmentedControl';
@@ -123,6 +124,10 @@ export const ExplorerPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <SavedFiltersMenu page="explore" user={user} />
+          <AddToDashboard
+            user={user}
+            widget={{ type: 'status', title: '', width: 6, height: 0, scope: selection, config: { detail: view, level, show, sort } }}
+          />
           <WallModeButton />
         </div>
       </div>

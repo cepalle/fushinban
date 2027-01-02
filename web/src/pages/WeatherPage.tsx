@@ -9,6 +9,7 @@ import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
+import { explorePath, narrowSelection } from '../explore/selection';
 import { assertNever } from '../utils/assertNever';
 import { type Message, msg, t } from '../i18n/i18n';
 
@@ -92,21 +93,6 @@ function weatherMeta(weather: WeatherTile['weather']) {
   }
 }
 
-function tileTargetLink(tile: WeatherTile): string {
-  switch (tile.group_by) {
-    case 'realm':
-      return `/hosts?realm=${encodeURIComponent(tile.key)}`;
-    case 'hostgroup':
-      return `/hosts?hostgroup=${encodeURIComponent(tile.key)}`;
-    case 'servicegroup':
-      return `/services?servicegroup=${encodeURIComponent(tile.key)}`;
-    case 'business_impact':
-      return '/problems';
-    default:
-      return assertNever(tile.group_by, 'WeatherTile.group_by');
-  }
-}
-
 export const WeatherPage: React.FC = () => {
   const { filters, setFilter } = useUrlSyncedFilters(WEATHER_FILTER_SCHEMA);
   const { groupBy } = filters;
@@ -187,7 +173,7 @@ export const WeatherPage: React.FC = () => {
               return (
                 <Link
                   key={`${tile.group_by}:${tile.key}`}
-                  to={tileTargetLink(tile)}
+                  to={explorePath(narrowSelection({}, tile.group_by, tile.key))}
                   className={`block rounded-2xl border p-5 transition-transform hover:-translate-y-0.5 ${meta.border}`}
                 >
                   <div className="flex items-start justify-between gap-3">

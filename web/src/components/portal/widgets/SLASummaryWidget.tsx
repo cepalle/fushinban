@@ -2,63 +2,80 @@
 
 import type React from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { enterpriseApi } from '../../../api/enterprise';
+import { enterpriseApi, type SLAComplianceStatus } from '../../../api/enterprise';
 import { queryKeys } from '../../../api/queryKeys';
 import { useFallbackRefetchInterval } from '../../../api/sse';
+import { type Message, msg, t } from '../../../i18n/i18n';
+import { formatHealth } from '../../../utils/numberFormat';
+import { objectLabel } from '../../../utils/objectLink';
+import { InspectLink } from '../../inspector/InspectLink';
+import { inspectObject } from '../../inspector/inspectTarget';
 import { QueryStateGuard } from '../../QueryStateGuard';
-import { t } from '../../../i18n/i18n';
+import { slaConfig } from '../portalWidgets';
+import type { WidgetProps } from './widgetProps';
 
-export const SLASummaryWidget: React.FC<{ config: Record<string, unknown> }> = ({ config }) => {
-  const win = typeof config.window === 'string' ? config.window : '';
+/** The worst first, which is also the order of the figures. */
+const STATUSES: readonly SLAComplianceStatus[] = ['breached', 'warning', 'met'];
+
+const STATUS_VIEWS: Readonly<Record<SLAComplianceStatus, { readonly label: Message; readonly text: string }>> = {
+  breached: { label: msg('Breached'), text: 'text-rose-800 dark:text-rose-400' },
+  warning: { label: msg('At Risk'), text: 'text-amber-800 dark:text-amber-400' },
+  met: { label: msg('Met'), text: 'text-emerald-800 dark:text-emerald-400' },
+};
+
+/** Service levels: how many hold, and those that do not by name. */
+export const SLASummaryWidget: React.FC<WidgetProps> = ({ config }) => {
+  const { window: period, limit } = slaConfig(config);
   const refetchInterval = useFallbackRefetchInterval(60_000);
-  const q = useQuery({
-    queryKey: [...queryKeys.portalSla, win],
-    queryFn: () => enterpriseApi.slaCompliance({ window: win || undefined }),
+  const query = useQuery({
+    queryKey: [...queryKeys.portalSla, period],
+    queryFn: () => enterpriseApi.slaCompliance({ window: period || undefined }),
     refetchInterval,
   });
+  const { data } = query;
+  const items = STATUSES.flatMap((status) => (data?.items ?? []).filter((item) => item.status === status)).slice(0, limit);
 
   return (
     <QueryStateGuard
       compact
-      isLoading={q.isLoading}
-      isError={q.isError}
-      error={q.error}
-      hasData={q.data !== undefined}
+      isLoading={query.isLoading}
+      isError={query.isError}
+      error={query.error}
+      hasData={data !== undefined}
       loadingLabel={t('Evaluating SLAs…')}
       title={t('Unable to load SLA summary')}
-      onRetry={() => void q.refetch()}
+      onRetry={() => void query.refetch()}
     >
-      {q.data && (
-        <div className="space-y-2.5 text-xs">
-          <div className="grid grid-cols-3 gap-2 font-mono text-center">
-            <div className="rounded-lg bg-emerald-500/10 py-1.5 text-emerald-800 dark:text-emerald-400">
-              <div className="font-bold">{q.data.summary.met}</div>
-              <div className="text-[10px]">{t('Met')}</div>
-            </div>
-            <div className="rounded-lg bg-amber-500/10 py-1.5 text-amber-800 dark:text-amber-400">
-              <div className="font-bold">{q.data.summary.warning}</div>
-              <div className="text-[10px]">{t('At Risk')}</div>
-            </div>
-            <div className="rounded-lg bg-rose-500/10 py-1.5 text-rose-800 dark:text-rose-400">
-              <div className="font-bold">{q.data.summary.breached}</div>
-              <div className="text-[10px]">{t('Breached')}</div>
-            </div>
+      {data && (
+        <>
+          <div className="grid grid-cols-3 gap-2">
+            {STATUSES.map((status) => (
+              <div key={status}>
+                <div className={`text-2xl font-bold leading-none tabular-nums ${data.summary[status] > 0 ? STATUS_VIEWS[status].text : ''}`}>
+                  {data.summary[status]}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">{t(STATUS_VIEWS[status].label)}</div>
+              </div>
+            ))}
           </div>
-          {q.data.items.slice(0, 4).map((it) => (
-            <div
-              key={`${it.host_name}:${it.service_desc ?? ''}`}
-              className="flex items-center justify-between font-mono"
-            >
-              <span className="truncate">
-                {it.host_name}
-                {it.service_desc ? ` / ${it.service_desc}` : ''}
-              </span>
-              <span className={it.status === 'breached' ? 'text-rose-800 dark:text-rose-400 font-bold' : 'text-emerald-800 dark:text-emerald-400'}>
-                {it.actual_pct.toFixed(2)}% / {it.target_pct.toFixed(2)}%
-              </span>
-            </div>
-          ))}
-        </div>
+          <ul className="-mx-2">
+            {items.map((item) => (
+              <li key={`${item.host_name}:${item.service_desc ?? ''}`}>
+                <InspectLink
+                  target={inspectObject(item.host_name, item.service_desc)}
+                  className="group flex items-center justify-between gap-3 rounded-lg px-2 py-1 text-xs hover:bg-slate-100 dark:hover:bg-slate-800/70"
+                >
+                  <span className="truncate font-mono text-sky-700 group-hover:underline dark:text-sky-400">
+                    {objectLabel(item.host_name, item.service_desc)}
+                  </span>
+                  <span className={`shrink-0 font-semibold tabular-nums ${STATUS_VIEWS[item.status].text}`}>
+                    {t(STATUS_VIEWS[item.status].label)} · {formatHealth(item.actual_pct)} / {formatHealth(item.target_pct)}
+                  </span>
+                </InspectLink>
+              </li>
+            ))}
+          </ul>
+        </>
       )}
     </QueryStateGuard>
   );
