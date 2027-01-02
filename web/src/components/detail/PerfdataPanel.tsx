@@ -5,14 +5,15 @@ import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Download, Layers, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import { PerfdataChart } from '../PerfdataChart';
+import { AddToDashboard } from '../portal/AddToDashboard';
 import { SeriesChart } from '../portal/widgets/SeriesChart';
 import { byUnit, readSeries } from '../portal/measureSeries';
 import { api, getErrorMessage } from '../../api/client';
 import { enterpriseApi } from '../../api/enterprise';
 import { queryKeys } from '../../api/queryKeys';
-import type { PerfdataPoint } from '../../api/types';
-import { buildPerfdataCsv, downloadCsvFile } from '../../utils/bulkActions';
-import type { PerfdataTimeWindow } from '../../utils/chartGeometry';
+import type { AuthUser, PerfdataPoint } from '../../api/types';
+import { buildMultiMetricPerfdataCsv, buildPerfdataCsv, downloadCsvFile } from '../../utils/bulkActions';
+import type { PerfdataStateMarker, PerfdataTimeWindow } from '../../utils/chartGeometry';
 import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
 import { Trans } from '../../i18n/Trans';
 import { msg, t } from '../../i18n/i18n';
@@ -32,6 +33,8 @@ interface Props {
   onRetry: () => void;
   host?: string;
   service?: string;
+  user?: AuthUser;
+  stateMarkers?: readonly PerfdataStateMarker[];
 }
 
 export const PerfdataPanel: React.FC<Props> = ({
@@ -46,6 +49,8 @@ export const PerfdataPanel: React.FC<Props> = ({
   onRetry,
   host,
   service,
+  user,
+  stateMarkers,
 }) => {
   const [dateFormat] = useDateFormat();
   const [customRange, setCustomRange] = useState<PerfdataTimeWindow | null>(null);
@@ -174,13 +179,34 @@ export const PerfdataPanel: React.FC<Props> = ({
     setOverlayExtras((prev) => prev.filter((m) => m !== metricName));
   };
 
+  const rawBatchSeries = batchQuery.data?.series ?? [];
+  const hasMultiExportData = rawBatchSeries.some((s) => s.points.length > 0);
+  const canExportCsv = isMultiMetric ? hasMultiExportData : displayedPoints.length > 0;
+
   const handleExportCsv = () => {
+    const rangeTag = customRange ? 'zoom' : range;
+    if (isMultiMetric) {
+      if (!hasMultiExportData) return;
+      const csv = buildMultiMetricPerfdataCsv(rawBatchSeries);
+      const safeMetrics =
+        activeMetrics
+          .map((m) => m.replace(/[^a-zA-Z0-9._-]+/g, '_'))
+          .filter(Boolean)
+          .join('-') || 'metrics';
+      downloadCsvFile(`fushinban-perfdata-${safeMetrics}-${rangeTag}.csv`, csv);
+      return;
+    }
     if (displayedPoints.length === 0) return;
     const csv = buildPerfdataCsv(selectedMetric, displayedPoints);
     const safeMetric = selectedMetric.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'metric';
-    const rangeTag = customRange ? 'zoom' : range;
     downloadCsvFile(`fushinban-perfdata-${safeMetric}-${rangeTag}.csv`, csv);
   };
+
+  const dashboardTargets = activeMetrics.map((m) => ({
+    host: effectiveHost,
+    ...(effectiveService ? { service: effectiveService } : {}),
+    metric: m,
+  }));
 
   return (
     <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3">
@@ -192,12 +218,12 @@ export const PerfdataPanel: React.FC<Props> = ({
             return (
               <div
                 key={m}
-                className={`inline-flex items-center rounded-lg font-mono text-xs ${
+                className={`inline-flex items-center rounded-lg font-mono text-xs transition-colors ${
                   isPrimary
                     ? 'bg-sky-700 text-white'
                     : isActive
-                      ? 'bg-sky-600/20 text-sky-900 ring-1 ring-sky-500/40 dark:bg-sky-500/20 dark:text-sky-200'
-                      : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                      ? 'bg-sky-600/20 text-sky-900 ring-1 ring-sky-500/40 hover:bg-sky-600/30 dark:bg-sky-500/20 dark:text-sky-200 dark:hover:bg-sky-500/30'
+                      : 'bg-slate-200 text-slate-700 hover:bg-slate-300/80 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
                 }`}
               >
                 {canOverlay && (
@@ -286,10 +312,10 @@ export const PerfdataPanel: React.FC<Props> = ({
                 type="button"
                 aria-pressed={customRange === null && range === r}
                 onClick={() => handleSelectRangePreset(r)}
-                className={`rounded px-2 py-0.5 font-mono text-[11px] ${
+                className={`rounded px-2 py-0.5 font-mono text-[11px] transition-colors ${
                   customRange === null && range === r
                     ? 'bg-slate-700 text-white'
-                    : 'text-slate-600 dark:text-slate-400'
+                    : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
                 }`}
               >
                 {r}
@@ -298,14 +324,27 @@ export const PerfdataPanel: React.FC<Props> = ({
           </div>
           <button
             type="button"
-            disabled={displayedPoints.length === 0 || isMultiMetric}
+            disabled={!canExportCsv}
             onClick={handleExportCsv}
             aria-label={t('Export CSV of perfdata')}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-40"
           >
             <Download className="h-3 w-3" aria-hidden="true" />
             {t('Export CSV')}
           </button>
+          {user && effectiveHost && dashboardTargets.length > 0 && (
+            <AddToDashboard
+              user={user}
+              widget={{
+                type: 'multi_perfdata',
+                title: '',
+                width: 6,
+                height: 0,
+                config: { display: 'chart', targets: dashboardTargets },
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            />
+          )}
         </div>
       </div>
 
@@ -363,6 +402,7 @@ export const PerfdataPanel: React.FC<Props> = ({
           points={displayedPoints}
           metric={selectedMetric}
           onBrushZoom={effectiveHost ? setCustomRange : undefined}
+          stateMarkers={stateMarkers}
         />
       )}
     </div>

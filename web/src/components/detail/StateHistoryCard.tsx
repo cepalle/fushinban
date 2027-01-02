@@ -2,6 +2,8 @@
 
 import type React from 'react';
 import { useId, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { ExternalLink } from 'lucide-react';
 import type { StateHistoryEntry } from '../../api/types';
 import { useNow } from '../../hooks/useNow';
 import {
@@ -22,6 +24,7 @@ interface Props {
   /** Newest events of the object alone, for a host whose `history` also holds those of its services. */
   ownHistory?: StateHistoryEntry[];
   maxHeightClass?: string;
+  historyLinkTo?: string;
 }
 
 export const StateHistoryCard: React.FC<Props> = ({
@@ -30,6 +33,7 @@ export const StateHistoryCard: React.FC<Props> = ({
   history,
   ownHistory,
   maxHeightClass = 'max-h-64',
+  historyLinkTo,
 }) => {
   const drawn = ownHistory ?? history;
   const [dateFormat] = useDateFormat();
@@ -80,7 +84,18 @@ export const StateHistoryCard: React.FC<Props> = ({
 
   return (
     <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3">
-      <h2 className="text-base font-semibold">{title}</h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-base font-semibold">{title}</h2>
+        {historyLinkTo && (
+          <Link
+            to={historyLinkTo}
+            className="inline-flex items-center gap-1 text-xs font-medium text-sky-700 hover:underline dark:text-sky-400"
+          >
+            <span>{t('Full history')}</span>
+            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+          </Link>
+        )}
+      </div>
 
       {timeline.segments.length > 0 && (
         <div className="space-y-1.5" data-testid="state-history-timeline">

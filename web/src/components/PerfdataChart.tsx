@@ -7,12 +7,14 @@ import {
   DEFAULT_PERFDATA_PAD,
   DEFAULT_PERFDATA_WIDTH,
   computeBrushTimeRange,
+  computeChartStateMarkers,
   computePerfdataPlot,
   computeTooltipPosition,
   findNearestPointIndex,
   formatAdaptiveAxisTime,
   nextTimelineIndex,
   rectPath,
+  type PerfdataStateMarker,
   type PerfdataTimeWindow,
   type YScaleMode,
 } from '../utils/chartGeometry';
@@ -28,6 +30,7 @@ interface Props {
   yScaleMode?: YScaleMode;
   onYScaleModeChange?: (mode: YScaleMode) => void;
   onBrushZoom?: (range: PerfdataTimeWindow) => void;
+  stateMarkers?: readonly PerfdataStateMarker[];
 }
 
 const SCALE_MODES: ReadonlyArray<{ readonly value: YScaleMode; readonly label: Message }> = [
@@ -48,9 +51,12 @@ export const PerfdataChart: React.FC<Props> = ({
   yScaleMode: controlledScaleMode,
   onYScaleModeChange,
   onBrushZoom,
+  stateMarkers,
 }) => {
   const [dateFormat] = useDateFormat();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [hoveredMarkerIdx, setHoveredMarkerIdx] = useState<number | null>(null);
+  const [showStateMarkers, setShowStateMarkers] = useState(true);
   const [internalScaleMode, setInternalScaleMode] = useState<YScaleMode>('auto');
   const [brush, setBrush] = useState<BrushDrag | null>(null);
   const rawGradId = useId();
@@ -88,6 +94,19 @@ export const PerfdataChart: React.FC<Props> = ({
     const p = points[hoverIdx];
     return p ? formatNagiosDate(p.time, dateFormat) : '';
   }, [points, hoverIdx, dateFormat]);
+
+  const positionedMarkers = useMemo(() => {
+    if (!plot || !plot.hasValidTimestamps || !stateMarkers || stateMarkers.length === 0) {
+      return [];
+    }
+    return computeChartStateMarkers(
+      stateMarkers,
+      plot.minTs,
+      plot.maxTs,
+      plot.pad.left,
+      plot.plotW,
+    );
+  }, [plot, stateMarkers]);
 
   if (!plot || points.length === 0) {
     return (
@@ -195,6 +214,19 @@ export const PerfdataChart: React.FC<Props> = ({
       ? computeTooltipPosition(hoverX, hoverY, width, height)
       : null;
 
+  const visibleMarkers = showStateMarkers ? positionedMarkers : [];
+  const hoveredMarker =
+    hoveredMarkerIdx !== null && hoveredMarkerIdx < visibleMarkers.length
+      ? visibleMarkers[hoveredMarkerIdx] ?? null
+      : null;
+  const markerTooltipPos = hoveredMarker
+    ? computeTooltipPosition(hoveredMarker.x, pad.top, width, height)
+    : null;
+  const nearbyHoverMarker =
+    hoverX !== undefined && visibleMarkers.length > 0
+      ? visibleMarkers.find((m) => Math.abs(m.x - hoverX) <= 14) ?? null
+      : null;
+
   const brushRect =
     brush !== null && Math.abs(brush.currentX - brush.startX) >= 4
       ? {
@@ -215,6 +247,24 @@ export const PerfdataChart: React.FC<Props> = ({
             <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300">
               {t('hourly min/max band')}
             </span>
+          )}
+          {positionedMarkers.length > 0 && (
+            <button
+              type="button"
+              data-testid="perfdata-state-markers-toggle"
+              aria-pressed={showStateMarkers}
+              onClick={() => {
+                setShowStateMarkers((prev) => !prev);
+                setHoveredMarkerIdx(null);
+              }}
+              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors ${
+                showStateMarkers
+                  ? 'border-violet-500/40 bg-violet-500/10 text-violet-800 hover:bg-violet-500/20 dark:text-violet-300'
+                  : 'border-slate-300 bg-slate-100 text-slate-600 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400 dark:hover:bg-slate-700'
+              }`}
+            >
+              {t('{count} state transition(s)', { count: positionedMarkers.length })}
+            </button>
           )}
           {plot.offScaleThresholds.map((th) => (
             <button
@@ -450,6 +500,58 @@ export const PerfdataChart: React.FC<Props> = ({
             />
           )}
 
+          {visibleMarkers.map((m, idx) => {
+            const formattedAt = formatNagiosDate(m.at, dateFormat);
+            const stateSummary = m.stateType ? `${m.state} (${m.stateType})` : m.state;
+            const markerTitle = m.output
+              ? `${stateSummary} · ${formattedAt} · ${m.output}`
+              : `${stateSummary} · ${formattedAt}`;
+            const isMarkerActive = hoveredMarkerIdx === idx;
+            const capY = Math.max(6, pad.top - 7);
+            return (
+              <g
+                key={m.id}
+                data-testid="perfdata-state-marker"
+                data-state={m.state}
+                data-state-type={m.stateType}
+              >
+                <title>{markerTitle}</title>
+                <line
+                  x1={m.x}
+                  x2={m.x}
+                  y1={pad.top}
+                  y2={pad.top + plotH}
+                  stroke={m.color}
+                  strokeDasharray="3 3"
+                  strokeWidth={isMarkerActive ? 1.8 : 1.2}
+                  strokeOpacity={isMarkerActive ? 0.95 : 0.65}
+                  pointerEvents="none"
+                />
+                <circle
+                  cx={m.x}
+                  cy={capY}
+                  r={isMarkerActive ? 4.5 : 3.5}
+                  fill={m.color}
+                  strokeWidth={1.5}
+                  tabIndex={0}
+                  role="img"
+                  aria-label={markerTitle}
+                  onMouseEnter={() => {
+                    setHoverIdx(null);
+                    setHoveredMarkerIdx(idx);
+                  }}
+                  onMouseLeave={() => setHoveredMarkerIdx(null)}
+                  onFocus={() => {
+                    setHoverIdx(null);
+                    setHoveredMarkerIdx(idx);
+                  }}
+                  onBlur={() => setHoveredMarkerIdx(null)}
+                  className="cursor-pointer stroke-white dark:stroke-slate-900 focus:outline-none"
+                />
+              </g>
+            );
+          })}
+
           {hoverIdx !== null && hoverPoint && hoverX !== undefined && hoverY !== undefined && (
             <g pointerEvents="none">
               <line
@@ -578,6 +680,55 @@ export const PerfdataChart: React.FC<Props> = ({
                   max: hoverPoint.max.toFixed(2),
                   uom: plot.uom,
                 })}
+              </div>
+            )}
+            {nearbyHoverMarker && (
+              <div className="mt-1 border-t border-slate-200 pt-1 text-[10px] text-slate-700 dark:border-slate-700 dark:text-slate-300">
+                <span className="font-semibold" style={{ color: nearbyHoverMarker.color }}>
+                  {nearbyHoverMarker.state}
+                </span>
+                {nearbyHoverMarker.stateType && ` (${nearbyHoverMarker.stateType})`}
+              </div>
+            )}
+          </div>
+        )}
+
+        {hoveredMarker && markerTooltipPos && brush === null && (
+          <div
+            data-testid="perfdata-marker-tooltip"
+            data-flip={markerTooltipPos.flipLeft ? 'left' : 'right'}
+            style={
+              markerTooltipPos.flipLeft
+                ? {
+                    right: `calc(${(100 - markerTooltipPos.leftPct).toFixed(2)}% + 10px)`,
+                    top: `${markerTooltipPos.topPct.toFixed(2)}%`,
+                  }
+                : {
+                    left: `calc(${markerTooltipPos.leftPct.toFixed(2)}% + 10px)`,
+                    top: `${markerTooltipPos.topPct.toFixed(2)}%`,
+                  }
+            }
+            className="pointer-events-none absolute z-20 max-w-xs rounded-lg border border-slate-200 bg-white/95 px-2.5 py-1.5 text-[11px] font-mono text-slate-800 shadow-lg backdrop-blur-xs dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-100"
+          >
+            <div className="flex items-center gap-1.5 font-semibold">
+              <span
+                className="h-2 w-2 shrink-0 rounded-full"
+                style={{ backgroundColor: hoveredMarker.color }}
+                aria-hidden="true"
+              />
+              <span>{hoveredMarker.state}</span>
+              {hoveredMarker.stateType && (
+                <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                  ({hoveredMarker.stateType})
+                </span>
+              )}
+            </div>
+            <div className="text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
+              {formatNagiosDate(hoveredMarker.at, dateFormat)}
+            </div>
+            {hoveredMarker.output && (
+              <div className="mt-0.5 truncate text-[10px] text-slate-700 dark:text-slate-300">
+                {hoveredMarker.output}
               </div>
             )}
           </div>
