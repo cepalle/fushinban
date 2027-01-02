@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"time"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -12,8 +13,14 @@ import (
 // detached singleflightQueryTimeout so one cancelled caller cannot poison
 // sibling waiters, while still respecting each caller's own ctx cancellation.
 func doSingleflight[T any](ctx context.Context, g *singleflight.Group, key string, fn func(context.Context) (T, error)) (T, error) {
+	return doSingleflightWithTimeout(ctx, g, key, singleflightQueryTimeout, fn)
+}
+
+// doSingleflightWithTimeout behaves like doSingleflight with a caller-specified timeout
+// for long-running analytical reports (such as multi-target SLA compliance).
+func doSingleflightWithTimeout[T any](ctx context.Context, g *singleflight.Group, key string, timeout time.Duration, fn func(context.Context) (T, error)) (T, error) {
 	ch := g.DoChan(key, func() (any, error) {
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightQueryTimeout)
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()
 		return fn(sfCtx)
 	})

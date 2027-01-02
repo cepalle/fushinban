@@ -58,6 +58,8 @@ export const RESYNC_QUERY_KEYS: readonly (readonly string[])[] = [
   queryKeys.portalEvents,
   queryKeys.portalPerfdataBatch,
   queryKeys.portalSla,
+  queryKeys.globalSearchHosts,
+  queryKeys.globalSearchServices,
 ];
 
 export interface PendingUpdateNode {
@@ -990,14 +992,15 @@ function transition(model: SseModel, msg: SseMsg): SseTransition {
     }
 
     // What is computed from everything was read a moment ago: what an event has changed since shows
-    // once that is old enough to be read again. Each event arms the timer anew, so that it only
-    // fires after the last one.
+    // as soon as the earliest active aggregate is old enough to be read again, re-arming if younger
+    // active queries still remain.
     case 'aggregates_deferred':
       return {
         model,
-        effects: model.closed
-          ? []
-          : [{ type: 'schedule_timer', timer: 'aggregates', delayMs: msg.delayMs }],
+        effects:
+          model.closed || msg.delayMs <= 0
+            ? []
+            : [{ type: 'schedule_timer', timer: 'aggregates', delayMs: msg.delayMs }],
       };
 
     case 'aggregates_timer_fired':

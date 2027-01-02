@@ -3256,7 +3256,7 @@ export interface components {
         };
         DiagnosisFinding: {
             /** @enum {string} */
-            code: "caused_by" | "caused_by_hidden" | "host_down" | "parent_down" | "business_rule" | "shared_symptom" | "same_host" | "same_time" | "config_changed" | "check_failed" | "threshold" | "recurrent" | "flapping" | "not_confirmed" | "checks_off";
+            code: "caused_by" | "caused_by_hidden" | "host_down" | "parent_down" | "business_rule" | "shared_symptom" | "same_host" | "same_time" | "config_changed" | "downtime_ended" | "check_failed" | "threshold" | "recurrent" | "flapping" | "not_confirmed" | "checks_off";
             /** @enum {string} */
             level: "cause" | "clue" | "fact";
             object?: components["schemas"]["ExploreAddress"];
@@ -4434,6 +4434,8 @@ export interface operations {
                 q?: string;
                 /** @description Order of the elements */
                 sort?: "severity" | "problems" | "size" | "name";
+                /** @description When true, skips group allocation and sorting and returns only the selection summary */
+                summary_only?: boolean;
                 /** @description Maximum items per page (1..5000, default 1000) */
                 limit?: components["parameters"]["LimitParam"];
                 /** @description Opaque base64url pagination cursor returned by `X-Next-Cursor` or `next_cursor` */

@@ -90,7 +90,10 @@ export const StatusWidget: React.FC<WidgetProps> = ({ config: raw, selection }) 
   const config = statusConfig(raw);
   const { detail, show, sort, limit } = config;
   const level = useStatusLevel(config.level, selection);
-  const params = { groupBy: level, selection, show, sort, limit };
+  const summaryOnly = detail === 'number' || detail === 'bar';
+  const params = summaryOnly
+    ? { groupBy: level, selection, summaryOnly: true }
+    : { groupBy: level, selection, show, sort, limit };
   const query = useQuery({
     queryKey: [...queryKeys.explore, params],
     queryFn: () => exploreApi.explore(params),

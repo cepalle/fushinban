@@ -7,6 +7,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider, type InfiniteData } from '@tanstack/react-query';
 import { ApiError, api, clearSession } from '../api/client';
 import { exploreApi } from '../api/explore';
+import { cancelPendingCommandSettle } from '../api/queryKeys';
 import { computeBackoffMs, liveStreamStore, patchCacheFromStreamEvent } from '../api/sse';
 import type { AuthUser, HostStatus, ImpactGraphData, PaginatedResponse, ServiceStatus } from '../api/types';
 import { ErrorBoundary } from '../components/ErrorBoundary';
@@ -156,6 +157,7 @@ beforeEach(() => {
 
 afterEach(() => {
   liveStreamStore.resetForTests();
+  cancelPendingCommandSettle();
   vi.useRealTimers();
   vi.restoreAllMocks();
   clearSession();
@@ -476,6 +478,8 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
       await vi.advanceTimersByTimeAsync(450);
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['overview'], refetchType: 'active' });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['impact-graph'], refetchType: 'active' });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['global-search-hosts'], refetchType: 'active' });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['global-search-services'], refetchType: 'active' });
 
       // session_expired terminates cleanly and fires fushinban:unauthorized without reconnecting
       const unauthHandler = vi.fn();

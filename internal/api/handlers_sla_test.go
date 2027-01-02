@@ -342,3 +342,185 @@ func TestSLACompliance_InteriorMissingDayGapAndUnsortedRollups(t *testing.T) {
 		t.Errorf("Status = %q, want %q", got.Status, sla.ComplianceBreached)
 	}
 }
+
+type slaCountingStore struct {
+	store.Store
+	listRollupsCalls  int
+	listHostsCalls    int
+	listServicesCalls int
+	listDowntimes     int
+	lastChangesCalls  int
+	eachChangeCalls   int
+	mu                chan struct{}
+}
+
+func newSLACountingStore(base store.Store) *slaCountingStore {
+	return &slaCountingStore{Store: base, mu: make(chan struct{}, 1)}
+}
+
+func (c *slaCountingStore) lock()   { c.mu <- struct{}{} }
+func (c *slaCountingStore) unlock() { <-c.mu }
+
+func (c *slaCountingStore) ListSLADailyRollups(ctx context.Context, host, svc string, from, to time.Time) ([]store.SLADailyRollup, error) {
+	c.lock()
+	c.listRollupsCalls++
+	c.unlock()
+	return c.Store.ListSLADailyRollups(ctx, host, svc, from, to)
+}
+
+func (c *slaCountingStore) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
+	c.lock()
+	c.listHostsCalls++
+	c.unlock()
+	return c.Store.ListHosts(ctx, f)
+}
+
+func (c *slaCountingStore) ListServices(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
+	c.lock()
+	c.listServicesCalls++
+	c.unlock()
+	return c.Store.ListServices(ctx, f)
+}
+
+func (c *slaCountingStore) ListDowntimes(ctx context.Context, host, svc string, activeOnly bool) ([]domain.Downtime, error) {
+	c.lock()
+	c.listDowntimes++
+	c.unlock()
+	return c.Store.ListDowntimes(ctx, host, svc, activeOnly)
+}
+
+func (c *slaCountingStore) LastStateChanges(ctx context.Context, f store.HistoryFilter, before time.Time) ([]domain.StateHistoryEntry, error) {
+	c.lock()
+	c.lastChangesCalls++
+	c.unlock()
+	return c.Store.LastStateChanges(ctx, f, before)
+}
+
+func (c *slaCountingStore) EachStateChange(ctx context.Context, f store.HistoryFilter, fn func(*domain.StateHistoryEntry) error) error {
+	c.lock()
+	c.eachChangeCalls++
+	c.unlock()
+	return c.Store.EachStateChange(ctx, f, fn)
+}
+
+func TestSLACompliance_BatchesQueriesAcrossManyTargets(t *testing.T) {
+	ctx := context.Background()
+	base := memory.New()
+	defer base.Close()
+	st := newSLACountingStore(base)
+
+	now := time.Date(2027, 4, 10, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-10 * 24 * time.Hour)
+
+	const totalTargets = 40
+	var cfgHosts []domain.Host
+	var cfgServices []domain.Service
+
+	for i := range totalTargets {
+		host := "svc-host-" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+		win := "7d"
+		if i%2 == 1 {
+			win = "30d"
+		}
+		_ = base.UpsertHostStatus(ctx, domain.HostStatus{
+			Name: host, State: domain.HostUp, LastHardState: domain.HostUp,
+			StateType: domain.StateHard, LastHardStateChange: &started,
+		})
+		_ = base.UpsertServiceStatus(ctx, domain.ServiceStatus{
+			HostName: host, Description: "HTTP",
+			State: domain.ServiceOK, LastHardState: domain.ServiceOK,
+			StateType: domain.StateHard, LastHardStateChange: &started,
+		})
+		_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: host, ServiceDesc: "HTTP",
+			State: "OK", StateType: domain.StateHard, OccurredAt: started,
+		})
+		// Seed a 12h outage on the first service so we verify compliance math in batched mode.
+		if i == 0 {
+			downAt := now.Add(-10 * time.Hour)
+			_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+				ObjectType: domain.ObjectService, HostName: host, ServiceDesc: "HTTP",
+				State: "CRITICAL", StateType: domain.StateHard, OccurredAt: downAt,
+			})
+			_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+				ObjectType: domain.ObjectService, HostName: host, ServiceDesc: "HTTP",
+				State: "OK", StateType: domain.StateHard, OccurredAt: downAt.Add(6 * time.Hour),
+			})
+		}
+		// Seed rollups for Apr 8 and Apr 9 on all targets so lead + live segments coalesce across targets.
+		_ = base.UpsertSLADailyRollups(ctx, []store.SLADailyRollup{
+			{
+				Day: time.Date(2027, 4, 8, 0, 0, 0, 0, time.UTC), ObjectType: domain.ObjectService, HostName: host, ServiceDesc: "HTTP",
+				TotalSeconds: 86400, AvailableSeconds: 86400,
+			},
+			{
+				Day: time.Date(2027, 4, 9, 0, 0, 0, 0, time.UTC), ObjectType: domain.ObjectService, HostName: host, ServiceDesc: "HTTP",
+				TotalSeconds: 86400, AvailableSeconds: 86400,
+			},
+		})
+		cfgHosts = append(cfgHosts, domain.Host{Name: host})
+		cfgServices = append(cfgServices, domain.Service{
+			HostName: host, Description: "HTTP", SLATarget: 99.0, SLAWindow: win,
+		})
+	}
+
+	broker := &lot2BrokerStub{
+		objects: map[string]any{
+			"hash":     "sla-batch-40",
+			"hosts":    cfgHosts,
+			"services": cfgServices,
+		},
+	}
+
+	srv := NewServer(Options{
+		Broker:    broker,
+		Store:     st,
+		JWTSecret: "0123456789abcdef0123456789abcdef",
+	})
+	defer srv.Close()
+	srv.nowFunc = func() time.Time { return now }
+
+	adminUser, _ := base.CreateUser(ctx, store.User{Username: "admin", Role: "admin"})
+	tok, _, err := srv.Auth().IssueToken(adminUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/reports/sla-compliance", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sla-compliance status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var resp sla.ComplianceResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Summary.Total != totalTargets || resp.Summary.Breached != 1 || resp.Summary.Met != totalTargets-1 {
+		t.Fatalf("unexpected summary for %d targets: %+v", totalTargets, resp.Summary)
+	}
+	if resp.Items[0].HostName != "svc-host-aa" || resp.Items[0].Status != sla.ComplianceBreached {
+		t.Errorf("expected svc-host-aa/HTTP breached first, got %+v", resp.Items[0])
+	}
+
+	// Verify N+1 elimination: 40 targets across 2 windows (7d, 30d) must NOT trigger 40x queries.
+	if st.listRollupsCalls != 1 {
+		t.Errorf("ListSLADailyRollups called %d times for %d targets, want 1", st.listRollupsCalls, totalTargets)
+	}
+	if st.listHostsCalls != 0 {
+		t.Errorf("ListHosts called %d times for service-only SLA targets, want 0", st.listHostsCalls)
+	}
+	if st.listServicesCalls != 1 {
+		t.Errorf("ListServices called %d times for %d targets, want 1", st.listServicesCalls, totalTargets)
+	}
+	if st.listDowntimes != 1 {
+		t.Errorf("ListDowntimes called %d times for %d targets, want 1", st.listDowntimes, totalTargets)
+	}
+	// 2 window groups * (1 lead + 1 live segment) = 4 history scans instead of 80+.
+	if st.lastChangesCalls > 4 || st.eachChangeCalls > 4 {
+		t.Errorf("history queries not batched: lastChanges=%d eachChange=%d (want <= 4 for 40 targets across 2 windows)",
+			st.lastChangesCalls, st.eachChangeCalls)
+	}
+}

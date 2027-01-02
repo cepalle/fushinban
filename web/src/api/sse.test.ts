@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { QueryClient } from '@tanstack/react-query';
+import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { ApiError, api, clearSession } from './client';
-import { AGGREGATE_MIN_AGE_MS, AGGREGATE_QUERY_KEYS, COMMAND_SETTLES_MS, invalidateAfterCommand, invalidateAfterConfigChange, queryKeys } from './queryKeys';
+import {
+  AGGREGATE_MIN_AGE_MS,
+  AGGREGATE_QUERY_KEYS,
+  COMMAND_SETTLES_MS,
+  cancelPendingCommandSettle,
+  invalidateAfterCommand,
+  invalidateAfterConfigChange,
+  queryKeys,
+} from './queryKeys';
 import { liveStreamStore, patchCacheFromStreamEvent } from './sse';
 import { MAX_PENDING_UPDATES, RESYNC_QUERY_KEYS, SILENCE_TIMEOUT_MS } from './sseMachine';
 import type { HostStatus, ServiceStatus, StreamEvent } from './types';
@@ -75,6 +83,8 @@ describe('patchCacheFromStreamEvent refreshes the lists of the operators', () =>
         'portal-events',
         'portal-perfdata-batch',
         'portal-sla',
+        'global-search-hosts',
+        'global-search-services',
       ],
     ],
   ])('%s', (type, lists) => {
@@ -560,6 +570,8 @@ describe('LiveStreamStore effect interpreter', () => {
       ['portal-events'],
       ['portal-perfdata-batch'],
       ['portal-sla'],
+      ['global-search-hosts'],
+      ['global-search-services'],
     ]) {
       expect(RESYNC_QUERY_KEYS).toContainEqual(key);
       expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: key, refetchType: 'active' }));
@@ -622,7 +634,9 @@ describe('LiveStreamStore effect interpreter', () => {
   it('asks again for what is computed from everything only once what is on screen is some seconds old', async () => {
     vi.useFakeTimers();
     vi.spyOn(api, 'createStreamTicket').mockResolvedValue({ ticket: 'tkt-aggregates' });
-    const qc = new QueryClient();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+    });
     const isStale = (key: readonly unknown[]) => qc.getQueryState(key)?.isInvalidated;
     liveStreamStore.start(qc);
     await vi.advanceTimersByTimeAsync(0);
@@ -639,28 +653,120 @@ describe('LiveStreamStore effect interpreter', () => {
       );
 
     const aggregates = [queryKeys.explore, queryKeys.problemGroups, queryKeys.diagnosis];
-    for (const key of [...aggregates, queryKeys.problems]) qc.setQueryData(key, {});
-    change('1');
-    await vi.advanceTimersByTimeAsync(3000);
-    expect(isStale(queryKeys.problems)).toBe(true);
-    expect(aggregates.map(isStale)).toEqual([false, false, false]);
+    const unsubs: Array<() => void> = [];
+    try {
+      for (const key of [...aggregates, queryKeys.problems]) {
+        qc.setQueryData(key, {});
+        const observer = new QueryObserver(qc, {
+          queryKey: key,
+          queryFn: () => new Promise(() => {}),
+        });
+        unsubs.push(observer.subscribe(() => {}));
+      }
+      change('1');
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(isStale(queryKeys.problems)).toBe(true);
+      expect(aggregates.map(isStale)).toEqual([false, false, false]);
 
-    // Nothing else happens: the change is not lost for all that.
-    await vi.advanceTimersByTimeAsync(AGGREGATE_MIN_AGE_MS - 3000);
-    expect(aggregates.map(isStale)).toEqual([true, true, true]);
+      // Nothing else happens: the change is not lost for all that.
+      await vi.advanceTimersByTimeAsync(AGGREGATE_MIN_AGE_MS - 3000);
+      expect(aggregates.map(isStale)).toEqual([true, true, true]);
 
-    // Read again since, they wait for the next change.
-    for (const key of aggregates) qc.setQueryData(key, {});
-    await vi.advanceTimersByTimeAsync(3 * AGGREGATE_MIN_AGE_MS);
-    expect(aggregates.map(isStale)).toEqual([false, false, false]);
-    change('2');
-    await vi.advanceTimersByTimeAsync(3000);
-    expect(aggregates.map(isStale)).toEqual([true, true, true]);
+      // Read again since, they wait for the next change.
+      for (const key of aggregates) qc.setQueryData(key, {});
+      await vi.advanceTimersByTimeAsync(3 * AGGREGATE_MIN_AGE_MS);
+      expect(aggregates.map(isStale)).toEqual([false, false, false]);
+      change('2');
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(aggregates.map(isStale)).toEqual([true, true, true]);
+    } finally {
+      for (const unsub of unsubs) unsub();
+    }
+  });
+
+  it('schedules the earliest active aggregate without starvation, ignores inactive queries, and re-arms for younger active queries', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, 'createStreamTicket').mockResolvedValue({ ticket: 'tkt-earliest' });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+    });
+    const isStale = (key: readonly unknown[]) => qc.getQueryState(key)?.isInvalidated;
+    liveStreamStore.start(qc);
+    await vi.advanceTimersByTimeAsync(0);
+    const emitTransition = (id: string) =>
+      MockEventSource.instances[0]?.emit(
+        'update',
+        JSON.stringify({
+          type: 'host_status',
+          source: 'sched-1',
+          timestamp: '2027-01-01T10:00:00Z',
+          data: { name: 'web-01', state: 1, transitioned: true },
+        }),
+        id,
+      );
+
+    const unsubs: Array<() => void> = [];
+    const mountActive = (key: readonly unknown[]) => {
+      qc.setQueryData(key, {});
+      const observer = new QueryObserver(qc, {
+        queryKey: key,
+        queryFn: () => new Promise(() => {}),
+      });
+      unsubs.push(observer.subscribe(() => {}));
+    };
+
+    try {
+      // T+0ms: active explore query loaded.
+      mountActive(queryKeys.explore);
+
+      // T+3000ms: active diagnosis query loaded (3s younger than explore).
+      await vi.advanceTimersByTimeAsync(3000);
+      mountActive(queryKeys.diagnosis);
+
+      // T+4000ms: inactive weather query populated (no observer — must not delay active queries).
+      await vi.advanceTimersByTimeAsync(1000);
+      qc.setQueryData(queryKeys.weather, {});
+
+      // Transition arrives at T+4000ms -> debounces at T+4500ms.
+      // explore needs 500ms (eligible at T+5000ms); diagnosis needs 3500ms (eligible at T+8000ms).
+      emitTransition('1');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(isStale(queryKeys.explore)).toBe(false);
+      expect(isStale(queryKeys.diagnosis)).toBe(false);
+
+      // At T+5000ms (earliest active remaining wait = 500ms): explore invalidates without waiting for diagnosis.
+      await vi.advanceTimersByTimeAsync(500);
+      expect(isStale(queryKeys.explore)).toBe(true);
+      expect(isStale(queryKeys.diagnosis)).toBe(false);
+
+      // Simulate explore completing its refetch at T+5100ms (fresh post-event data).
+      await vi.advanceTimersByTimeAsync(100);
+      qc.setQueryData(queryKeys.explore, { refreshed: true });
+      expect(isStale(queryKeys.explore)).toBe(false);
+
+      // At T+8000ms (re-armed timer for diagnosis's remaining 3000ms): diagnosis invalidates,
+      // while already-refreshed explore stays fresh and does NOT trigger another timer cycle.
+      await vi.advanceTimersByTimeAsync(2900);
+      expect(isStale(queryKeys.diagnosis)).toBe(true);
+      expect(isStale(queryKeys.explore)).toBe(false);
+
+      // Advancing well past another AGGREGATE_MIN_AGE_MS must NOT re-invalidate explore.
+      await vi.advanceTimersByTimeAsync(AGGREGATE_MIN_AGE_MS * 2);
+      expect(isStale(queryKeys.explore)).toBe(false);
+    } finally {
+      for (const unsub of unsubs) unsub();
+    }
   });
 });
 
 describe('queryKeys centralized invalidation helpers', () => {
-  it('invalidates enterprise, weather, event console, and portal keys after commands', async () => {
+  afterEach(() => {
+    cancelPendingCommandSettle();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('invalidates enterprise, weather, event console, and portal keys after commands and coalesces settle timers', async () => {
     vi.useFakeTimers();
     const qc = new QueryClient();
     const spy = vi.spyOn(qc, 'invalidateQueries').mockResolvedValue(undefined);
@@ -685,10 +791,24 @@ describe('queryKeys centralized invalidation helpers', () => {
       expect(spy).toHaveBeenCalledWith({ queryKey: expectedKey });
     }
 
-    // What is computed from states only shows the command once it has reached them.
+    // Rapid second command coalesces the pending settle timer into a single delayed pass.
+    await vi.advanceTimersByTimeAsync(COMMAND_SETTLES_MS / 2);
+    await invalidateAfterCommand(qc);
     spy.mockClear();
-    await vi.advanceTimersByTimeAsync(COMMAND_SETTLES_MS);
+
+    await vi.advanceTimersByTimeAsync(COMMAND_SETTLES_MS / 2);
+    expect(spy).not.toHaveBeenCalled();
+
+    // What is computed from states only shows the command once it has reached them.
+    await vi.advanceTimersByTimeAsync(COMMAND_SETTLES_MS / 2);
     expect(spy.mock.calls.map(([filters]) => filters?.queryKey)).toEqual(AGGREGATE_QUERY_KEYS);
+
+    // Explicit cancellation suppresses any pending settle timer cleanly.
+    await invalidateAfterCommand(qc);
+    spy.mockClear();
+    cancelPendingCommandSettle();
+    await vi.advanceTimersByTimeAsync(COMMAND_SETTLES_MS * 2);
+    expect(spy).not.toHaveBeenCalled();
   });
 
   it('invalidates drafts, schema, discovery rules, collectors, and what is computed from states after config changes', async () => {

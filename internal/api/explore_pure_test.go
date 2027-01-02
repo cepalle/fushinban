@@ -124,9 +124,34 @@ func TestExplore_Counts(t *testing.T) {
 		t.Errorf("hosts of a check: %+v", disk.Summary)
 	}
 
-	host := Explore(v, ExploreQuery{GroupBy: levelHost, Search: "par-db"}).Items[0]
-	if host.Object == nil || host.Object.State != "UP" || host.WorstState != "CRITICAL" {
-		t.Errorf("the state of a host is its own, and its weather that of its services: %+v", host)
+	if got := Explore(v, ExploreQuery{GroupBy: levelHost, Search: "par-db"}).Items[0]; got.Object == nil || got.Object.State != "UP" || got.WorstState != "CRITICAL" {
+		t.Errorf("the state of a host is its own, and its weather that of its services: %+v", got)
+	}
+}
+
+func TestExplore_SummaryOnlyMatchesFullExplore(t *testing.T) {
+	v := exploreFixture()
+	for _, tc := range []ExploreQuery{
+		{GroupBy: levelRealm},
+		{GroupBy: levelHostGroup, objectFilter: objectFilter{Realm: "Paris"}},
+		{GroupBy: levelHost, objectFilter: objectFilter{HostGroup: "db"}},
+		{GroupBy: levelService, objectFilter: objectFilter{Check: "Disk"}},
+	} {
+		full := Explore(v, tc)
+		fast := tc
+		fast.SummaryOnly = true
+		got := Explore(v, fast)
+		if got.Summary != full.Summary {
+			t.Errorf("%+v: SummaryOnly summary = %+v, want %+v", tc, got.Summary, full.Summary)
+		}
+		if got.Items == nil || len(got.Items) != 0 || got.Total != 0 {
+			t.Errorf("%+v: SummaryOnly should return empty non-nil items and total 0, got total=%d items=%v", tc, got.Total, got.Items)
+		}
+	}
+	// Pre-indexed root problems in stateIndex match fixture (1 root host problem: lyo-sw-1; 3 root service problems).
+	if len(v.index.rootHostProblems) != 1 || len(v.index.rootServiceProblems) != 3 {
+		t.Errorf("pre-indexed root problems = %d hosts / %d services, want 1 / 3",
+			len(v.index.rootHostProblems), len(v.index.rootServiceProblems))
 	}
 }
 

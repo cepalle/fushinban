@@ -152,6 +152,7 @@ type Server struct {
 	overviewSF           singleflight.Group
 	impactGraphSF        singleflight.Group
 	configSF             singleflight.Group
+	slaComplianceSF      singleflight.Group
 	stateCache           stateSnapshotCache
 	configSnapMu         sync.RWMutex
 	configSnap           *configSnapshot

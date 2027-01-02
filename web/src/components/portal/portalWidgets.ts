@@ -6,6 +6,7 @@ import type { SavedView } from '../../api/enterprise';
 import { ExploreLevelSchema, ProblemGroupBySchema } from '../../api/schemas';
 import { LEVEL_LABELS, cleanSelection, isEmptySelection, type Selection } from '../../explore/selection';
 import { type Message, msg, t } from '../../i18n/i18n';
+import { finiteMinMax } from '../../utils/chartGeometry';
 import { objectLabel } from '../../utils/objectLink';
 import { parseBatchTargets } from './measureSeries';
 
@@ -366,8 +367,10 @@ export function parseLayoutText(text: string): LayoutText {
 
 /** An identifier no element of the dashboard has. */
 export function nextWidgetId(widgets: readonly DashboardWidget[]): string {
-  const numbers = widgets.map(({ id }) => Number(/^w-(\d{1,9})/.exec(id)?.[1] ?? 0));
-  return `w-${Math.max(0, ...numbers) + 1}`;
+  const range = finiteMinMax(
+    widgets.map(({ id }) => Number(/^w-(\d{1,9})/.exec(id)?.[1] ?? 0)),
+  );
+  return `w-${Math.max(0, range?.max ?? 0) + 1}`;
 }
 
 /** The scope someone looks at a dashboard with, as one value of the address. */

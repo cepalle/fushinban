@@ -235,3 +235,189 @@ func TestSavedViews_NoNPlusOnePrincipalResolution(t *testing.T) {
 		t.Fatalf("GET /api/v1/views/default called GetUserByID %d times for 15 views, want 1", calls)
 	}
 }
+
+type blockingSnapshotStore struct {
+	*memory.Store
+	callNum  atomic.Int32
+	blockOn  int32
+	entered  chan struct{}
+	release  chan struct{}
+	delayPer time.Duration
+}
+
+func (b *blockingSnapshotStore) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
+	if f.StatesOnly {
+		n := b.callNum.Add(1)
+		if b.delayPer > 0 {
+			time.Sleep(b.delayPer)
+		}
+		if n == b.blockOn {
+			close(b.entered)
+			select {
+			case <-b.release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+	return b.Store.ListHosts(ctx, f)
+}
+
+func TestStateSnapshotCache_ForgetPreventsStaleInFlightOverwriteAndStampsCompletion(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.New()
+	defer mem.Close()
+
+	st := &blockingSnapshotStore{
+		Store:    mem,
+		blockOn:  2, // block the background SWR reload
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+		delayPer: 15 * time.Millisecond,
+	}
+	if err := mem.SyncSchedulerState(ctx, "s1", []domain.HostStatus{{Name: "web-1", State: domain.HostDown, IsProblem: true, Acknowledged: false}}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	cache := stateSnapshotCache{ttl: time.Minute}
+	t0 := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	first, err := cache.load(ctx, st, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// fetchedAt must be stamped at load completion (>= t0 + 10ms because delayPer is 15ms).
+	if gotDelta := first.fetchedAt.Sub(t0); gotDelta < 10*time.Millisecond {
+		t.Fatalf("fetchedAt delta = %v, want >= 10ms (stamped at load completion)", gotDelta)
+	}
+
+	// Trigger background SWR refresh (age > ttl && age < 2*ttl). It will block inside ListHosts (call #2).
+	tSWR := first.fetchedAt.Add(time.Minute + time.Second)
+	swrSnap, err := cache.load(ctx, st, tSWR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if swrSnap != first {
+		t.Fatal("expected SWR to immediately return previous snapshot while refreshing")
+	}
+	<-st.entered
+
+	// Mutate store (command took effect) and call forget() while the pre-forget SWR reload is still in flight.
+	if err := mem.SyncSchedulerState(ctx, "s1", []domain.HostStatus{{Name: "web-1", State: domain.HostDown, IsProblem: true, Acknowledged: true}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tCmd := tSWR.Add(time.Second)
+	cache.forget(tCmd)
+
+	// Post-forget caller must NOT coalesce onto the blocked pre-forget singleflight (c.sf.Forget("snapshot")).
+	fresh, err := cache.load(ctx, st, tCmd.Add(10*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fresh.hosts) != 1 || !fresh.hosts[0].Acknowledged {
+		t.Fatalf("post-forget caller received stale state: %+v", fresh.hosts)
+	}
+
+	// Unblock the older pre-forget SWR reload and wait for it to finish.
+	close(st.release)
+	for deadline := time.Now().Add(5 * time.Second); cache.refreshing.Load() && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+
+	// Cache must still hold the fresh post-forget snapshot (gen prevented stale overwrite).
+	cache.mu.RLock()
+	cur := cache.cur
+	cache.mu.RUnlock()
+	if cur != fresh {
+		t.Fatalf("in-flight pre-forget SWR reload overwrote post-forget cache entry")
+	}
+}
+
+type scopedReadCounterStore struct {
+	*memory.Store
+	uncachedHostReads atomic.Int32
+	uncachedSvcReads  atomic.Int32
+	snapshotHostReads atomic.Int32
+}
+
+func (c *scopedReadCounterStore) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
+	if f.StatesOnly {
+		c.snapshotHostReads.Add(1)
+	} else {
+		c.uncachedHostReads.Add(1)
+	}
+	return c.Store.ListHosts(ctx, f)
+}
+
+func (c *scopedReadCounterStore) ListServices(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
+	if !f.StatesOnly {
+		c.uncachedSvcReads.Add(1)
+	}
+	return c.Store.ListServices(ctx, f)
+}
+
+func TestScopedOverviewAndImpactGraph_UseStateCache(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.New()
+	defer mem.Close()
+	st := &scopedReadCounterStore{Store: mem}
+	br := newContactScopeBroker()
+	srv := NewServer(Options{
+		Broker:    br,
+		Store:     st,
+		JWTSecret: "test-secret-for-scoped-cache-32bytes!",
+	})
+	defer srv.Close()
+
+	now := time.Now().UTC()
+	_ = mem.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "host-a", State: domain.HostDown, StateType: domain.StateHard, IsProblem: true, UpdatedAt: now,
+	})
+	_ = mem.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "host-b", State: domain.HostDown, StateType: domain.StateHard, IsProblem: true, UpdatedAt: now,
+	})
+	_ = mem.UpsertServiceStatus(ctx, domain.ServiceStatus{
+		HostName: "host-a", Description: "HTTP", State: domain.ServiceCritical, StateType: domain.StateHard, IsProblem: true, UpdatedAt: now,
+	})
+	_ = mem.UpsertServiceStatus(ctx, domain.ServiceStatus{
+		HostName: "host-b", Description: "DB", State: domain.ServiceCritical, StateType: domain.StateHard, IsProblem: true, UpdatedAt: now,
+	})
+
+	alice, err := mem.CreateUser(ctx, store.User{Username: "alice_v", Role: "viewer", ContactName: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := srv.issueSessionToken(ctx, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range 3 {
+		recOv := doAuthedJSON(t, srv, http.MethodGet, "/api/v1/overview", tok, nil)
+		if recOv.Code != http.StatusOK {
+			t.Fatalf("overview status=%d body=%s", recOv.Code, recOv.Body.String())
+		}
+		var ov store.OverviewStats
+		if err := json.Unmarshal(recOv.Body.Bytes(), &ov); err != nil {
+			t.Fatal(err)
+		}
+		if ov.TotalHosts != 1 || ov.TotalServices != 1 || ov.RootProblems != 2 {
+			t.Fatalf("unexpected scoped overview: %+v", ov)
+		}
+
+		recIG := doAuthedJSON(t, srv, http.MethodGet, "/api/v1/impact-graph", tok, nil)
+		if recIG.Code != http.StatusOK {
+			t.Fatalf("impact-graph status=%d body=%s", recIG.Code, recIG.Body.String())
+		}
+	}
+
+	if got := st.snapshotHostReads.Load(); got != 1 {
+		t.Errorf("expected 1 cached stateSnapshotCache load across 6 scoped calls, got %d", got)
+	}
+	if got := st.uncachedHostReads.Load(); got != 0 {
+		t.Errorf("expected 0 uncached ListHosts calls, got %d", got)
+	}
+	if got := st.uncachedSvcReads.Load(); got != 0 {
+		t.Errorf("expected 0 uncached ListServices calls, got %d", got)
+	}
+}

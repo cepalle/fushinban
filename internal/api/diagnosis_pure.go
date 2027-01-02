@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/perfdata"
 	"github.com/cepalle/fushinban/internal/store"
 )
 
@@ -50,7 +51,8 @@ const (
 	findSameHost       = "same_host"      // other checks of the host failed at the same time
 	findSameTime       = "same_time"      // other problems of the realm began at the same time
 	findConfigChanged  = "config_changed"
-	findCheckFailed    = "check_failed" // the check could not do its work
+	findDowntimeEnded  = "downtime_ended" // a maintenance window recently ended or was cancelled around onset
+	findCheckFailed    = "check_failed"   // the check could not do its work
 	findThreshold      = "threshold"
 	findRecurrent      = "recurrent"
 	findFlapping       = "flapping"
@@ -156,6 +158,7 @@ type diagnosisInput struct {
 	nearby    []domain.StateHistoryEntry
 	past      []domain.StateHistoryEntry
 	revisions []domain.ConfigRevision
+	downtimes []domain.Downtime
 	redact    func(string) string
 }
 
@@ -203,6 +206,7 @@ func Diagnose(in diagnosisInput) Diagnosis {
 	d.findSimilar(&in)
 	d.findSameTime(&in)
 	d.findConfigChanges(&in)
+	d.findRecentDowntimes(&in)
 	d.findFacts(&in)
 	d.Impacts = impactsOf(&in)
 	d.Events = eventsAround(&in, d.Since)
@@ -236,6 +240,11 @@ func (d *Diagnosis) hide(redact func(string) string) {
 	}
 	for i := range d.Events {
 		d.Events[i].Text = redact(d.Events[i].Text)
+	}
+	for i := range d.Findings {
+		if d.Findings[i].Code == findDowntimeEnded && d.Findings[i].Name != "" {
+			d.Findings[i].Name = redact(d.Findings[i].Name)
+		}
 	}
 }
 
@@ -510,6 +519,87 @@ func lastRevisionBefore(revisions []domain.ConfigRevision, onset *time.Time) *do
 	return last
 }
 
+// downtimeMatchesTarget reports whether dt covers the diagnosed object (or its host) and stays in scope.
+func downtimeMatchesTarget(dt *domain.Downtime, in *diagnosisInput) bool {
+	if !in.view.scope.Allows(dt.ObjectType, dt.HostName, dt.ServiceDesc) {
+		return false
+	}
+	target := in.address()
+	if dt.HostName != target.HostName {
+		return false
+	}
+	if in.service == nil {
+		return dt.ObjectType == domain.ObjectHost && dt.ServiceDesc == ""
+	}
+	return dt.ObjectType == domain.ObjectHost || (dt.ObjectType == domain.ObjectService && dt.ServiceDesc == target.ServiceDesc)
+}
+
+// downtimeEndedAt returns when a completed downtime ended around onset, or ok=false if it is
+// cancelled (no cancellation timestamp is stored), still active, never triggered, or outside the
+// diagnosis correlation window.
+func downtimeEndedAt(dt *domain.Downtime, onset, now time.Time) (at time.Time, ok bool) {
+	if dt.Cancelled {
+		return time.Time{}, false
+	}
+	from, to := onset.Add(-beforeOnset), onset.Add(afterOnset)
+	exp := dt.ExpiresAt()
+	if dt.Flexible() && dt.StartedAt == nil {
+		return time.Time{}, false
+	}
+	if exp.After(now) {
+		return time.Time{}, false
+	}
+	if exp.Before(from) || exp.After(to) {
+		return time.Time{}, false
+	}
+	return exp, true
+}
+
+// findRecentDowntimes correlates maintenance windows that recently ended around onset,
+// which frequently precede sudden alert storms.
+func (d *Diagnosis) findRecentDowntimes(in *diagnosisInput) {
+	if d.Since == nil {
+		return
+	}
+	var (
+		best     *domain.Downtime
+		bestAt   time.Time
+		bestDist time.Duration
+	)
+	for i := range in.downtimes {
+		dt := &in.downtimes[i]
+		if !downtimeMatchesTarget(dt, in) {
+			continue
+		}
+		at, ok := downtimeEndedAt(dt, *d.Since, in.now)
+		if !ok {
+			continue
+		}
+		dist := at.Sub(*d.Since).Abs()
+		if best == nil || dist < bestDist || (dist == bestDist && (at.After(bestAt) || (at.Equal(bestAt) && dt.ID < best.ID))) {
+			best = dt
+			bestAt = at
+			bestDist = dist
+		}
+	}
+	if best == nil {
+		return
+	}
+	name := strings.TrimSpace(best.Comment)
+	if name == "" {
+		name = strings.TrimSpace(best.Author)
+	}
+	atCopy := bestAt
+	d.add(DiagnosisFinding{
+		Code:   findDowntimeEnded,
+		Level:  findingClue,
+		Object: &ExploreAddress{HostName: best.HostName, ServiceDesc: best.ServiceDesc},
+		State:  "DOWNTIME_ENDED",
+		Name:   name,
+		At:     &atCopy,
+	})
+}
+
 // findFacts describes the problem itself.
 func (d *Diagnosis) findFacts(in *diagnosisInput) {
 	if why := checkFailure(d.Target.State, d.Target.Output); why != "" {
@@ -618,21 +708,20 @@ func measuresOf(metrics []domain.PerfMetric) []DiagnosisMeasure {
 	return out
 }
 
-// beyond reports whether a value raises an alert for a plain threshold, or for one written as the
-// lower bound "N:". Other ranges are left to the plugin, whose state is what counts.
+// beyond reports whether value violates a Nagios threshold range (raw, parsed via
+// perfdata.ParseRange) or, when raw is empty, a plain scalar upper bound limit (0:limit).
 func beyond(value float64, limit *float64, raw string) bool {
+	if raw = strings.TrimSpace(raw); raw != "" {
+		r, err := perfdata.ParseRange(raw)
+		if err != nil {
+			return false
+		}
+		return r.Alerts(value)
+	}
 	if limit == nil {
 		return false
 	}
-	raw = strings.TrimSpace(raw)
-	switch {
-	case raw == "" || !strings.ContainsAny(raw, ":@~"):
-		return value > *limit || value < 0
-	case strings.HasSuffix(raw, ":") && !strings.HasPrefix(raw, "@"):
-		return value < *limit
-	default:
-		return false
-	}
+	return value > *limit || value < 0
 }
 
 func impactsOf(in *diagnosisInput) DiagnosisObjects {
@@ -706,6 +795,27 @@ func eventsAround(in *diagnosisInput, onset *time.Time) []DiagnosisEvent {
 			continue
 		}
 		out = append(out, DiagnosisEvent{At: r.CreatedAt, Kind: "config", Text: r.Path, Author: r.Author})
+	}
+	for i := range in.downtimes {
+		dt := &in.downtimes[i]
+		if !downtimeMatchesTarget(dt, in) {
+			continue
+		}
+		at, ok := downtimeEndedAt(dt, *onset, in.now)
+		if !ok {
+			continue
+		}
+		addr := ExploreAddress{HostName: dt.HostName, ServiceDesc: dt.ServiceDesc}
+		out = append(out, DiagnosisEvent{
+			At:     at,
+			Kind:   "state",
+			Object: &addr,
+			State:  "DOWNTIME_ENDED",
+			Hard:   false,
+			Text:   dt.Comment,
+			Author: dt.Author,
+			Target: addr == target,
+		})
 	}
 	// The closest to the onset are kept, then told in order.
 	slices.SortStableFunc(out, func(a, b DiagnosisEvent) int {

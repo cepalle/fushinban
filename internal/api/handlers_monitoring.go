@@ -31,66 +31,19 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	scope := scopeOf(r)
 	if !scope.Unrestricted() {
-		hosts, err := s.stateStore.ListHosts(r.Context(), store.HostFilter{
-			AllowedHosts:   scope.Hosts(),
-			OmitLongOutput: true,
-		})
-		if err != nil {
-			s.writeInternalError(w, r, "overview hosts query failed", err)
+		view, snap, ok := s.liveView(w, r)
+		if !ok {
 			return
 		}
-		svcs, err := s.stateStore.ListServices(r.Context(), store.ServiceFilter{
-			AllowedHosts:    scope.Hosts(),
-			AllowedServices: scope.Services(),
-			OmitLongOutput:  true,
+		role := currentRole(r)
+		ov := memoized(&snap.results, resultKey(r, "overview", role), func() store.OverviewStats {
+			return computeScopedOverview(view, role)
 		})
-		if err != nil {
-			s.writeInternalError(w, r, "overview services query failed", err)
-			return
-		}
-		probs, rootProblems, err := s.stateStore.ListRootProblemsPage(r.Context(), store.ProblemFilter{
-			AllowedHosts:    scope.Hosts(),
-			AllowedServices: scope.Services(),
-			Limit:           store.MaxTopImpacts,
-		})
-		if err != nil {
-			s.writeInternalError(w, r, "overview problems query failed", err)
-			return
-		}
-		ov := store.OverviewStats{
-			HostsByState:    map[string]int{},
-			ServicesByState: map[string]int{},
-			TotalHosts:      len(hosts),
-			TotalServices:   len(svcs),
-			RootProblems:    rootProblems,
-		}
-		for _, h := range hosts {
-			ov.HostsByState[h.State.String()]++
-			if h.IsImpact {
-				ov.ImpactedNodes++
-			}
-			if h.IsProblem && !h.Acknowledged && !h.InDowntime {
-				ov.UnhandledProblems++
-			}
-		}
-		for _, svc := range svcs {
-			ov.ServicesByState[svc.State.String()]++
-			if svc.BPRule != "" {
-				ov.BPRuleServices++
-			}
-			if svc.IsImpact {
-				ov.ImpactedNodes++
-			}
-			if svc.IsProblem && !svc.Acknowledged && !svc.InDowntime {
-				ov.UnhandledProblems++
-			}
-		}
 		if baseOv, bErr := s.getOverviewSingleflight(r.Context()); bErr == nil {
 			ov.DaemonsTotal = baseOv.DaemonsTotal
 			ov.DaemonsHealthy = baseOv.DaemonsHealthy
 			ov.StorageBackend = baseOv.StorageBackend
 		}
-		ov.TopImpacts = nonNilSlice(redactProblemsForRole(probs, currentRole(r)))
 		writeJSON(w, http.StatusOK, ov)
 		return
 	}

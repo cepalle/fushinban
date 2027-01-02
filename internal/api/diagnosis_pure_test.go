@@ -224,13 +224,132 @@ func TestBeyond(t *testing.T) {
 		raw   string
 		want  bool
 	}{
-		{10, nil, "", false}, {10, number(5), "5", true}, {5, number(5), "5", false}, {-1, number(5), "5", true},
-		{3, number(5), "5:", true}, {6, number(5), "5:", false}, {6, number(5), "@5:10", false}, {6, number(5), "1:5", false},
+		// Plain scalar fallback (no raw string)
+		{10, nil, "", false},
+		{10, number(5), "", true},
+		{5, number(5), "", false},
+		{-1, number(5), "", true},
+		// Plain scalar via raw string (Nagios 0:5)
+		{10, number(5), "5", true},
+		{5, number(5), "5", false},
+		{-1, number(5), "5", true},
+		// Lower bound N:
+		{3, number(5), "5:", true},
+		{6, number(5), "5:", false},
+		// Inclusive range 10:20 (alert if < 10 or > 20)
+		{9, number(20), "10:20", true},
+		{15, number(20), "10:20", false},
+		{21, number(20), "10:20", true},
+		{6, number(5), "1:5", true},
+		// Inverted range @10:20 (alert if >= 10 and <= 20)
+		{6, number(5), "@5:10", true},
+		{10, nil, "@10:20", true},
+		{15, nil, "@10:20", true},
+		{20, nil, "@10:20", true},
+		{9, nil, "@10:20", false},
+		{21, nil, "@10:20", false},
+		// Negative infinity ~:10 (alert if > 10)
+		{-100, number(10), "~:10", false},
+		{10, number(10), "~:10", false},
+		{11, number(10), "~:10", true},
+		// Malformed raw range does not fabricate an alert
+		{10, number(5), "10:20:30", false},
 	} {
 		if got := beyond(tc.value, tc.limit, tc.raw); got != tc.want {
-			t.Errorf("beyond(%v, %q) = %v", tc.value, tc.raw, got)
+			t.Errorf("beyond(%v, %v, %q) = %v, want %v", tc.value, tc.limit, tc.raw, got, tc.want)
 		}
 	}
+}
+
+func TestDiagnose_CorrelatesEndedAndCancelledDowntimes(t *testing.T) {
+	host := domain.HostStatus{Name: "web-01", State: domain.HostUp}
+	svc := domain.ServiceStatus{
+		HostName: "web-01", Description: "HTTP", State: domain.ServiceCritical, StateType: domain.StateHard,
+		IsProblem: true, ProblemStartedAt: minute(0), ActiveChecksEnabled: true,
+	}
+	v := newStateView([]domain.HostStatus{host}, []domain.ServiceStatus{svc}, catalog.Everything())
+	hide := func(s string) string { return strings.ReplaceAll(s, "hunter2", "***") }
+
+	t.Run("expired_host_downtime_and_redaction", func(t *testing.T) {
+		d := Diagnose(diagnosisInput{
+			now: *minute(10), view: v, host: &host, service: &svc, redact: hide,
+			downtimes: []domain.Downtime{
+				{
+					ID: "dt-old", ObjectType: domain.ObjectHost, HostName: "web-01",
+					StartTime: *minute(-180), EndTime: *minute(-90), Fixed: true, Active: false, Comment: "old maint",
+				},
+				{
+					ID: "dt-active", ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HTTP",
+					StartTime: *minute(-10), EndTime: *minute(60), Fixed: true, Active: true, Comment: "still active",
+				},
+				{
+					ID: "dt-flex-unstarted", ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HTTP",
+					StartTime: *minute(-60), EndTime: *minute(-5), Fixed: false, Duration: 30 * time.Minute, Active: false, Comment: "never started",
+				},
+				{
+					ID: "dt-recent", ObjectType: domain.ObjectHost, HostName: "web-01",
+					Author: "ops", Comment: "kernel upgrade password=hunter2",
+					StartTime: *minute(-65), EndTime: *minute(-5), Fixed: true, Active: false,
+				},
+			},
+		})
+		f := d.finding(findDowntimeEnded)
+		if f == nil || f.Level != findingClue || f.State != "DOWNTIME_ENDED" || !f.At.Equal(*minute(-5)) {
+			t.Fatalf("expected downtime_ended clue at -5m, got %+v (all=%v)", f, codesOf(&d))
+		}
+		if strings.Contains(f.Name, "hunter2") || !strings.Contains(f.Name, "***") {
+			t.Errorf("expected redacted finding name, got %q", f.Name)
+		}
+		var dtEv *DiagnosisEvent
+		for i := range d.Events {
+			if d.Events[i].State == "DOWNTIME_ENDED" {
+				dtEv = &d.Events[i]
+			}
+		}
+		if dtEv == nil || dtEv.Kind != "state" || dtEv.Object == nil || dtEv.Object.HostName != "web-01" || strings.Contains(dtEv.Text, "hunter2") {
+			t.Fatalf("expected redacted state timeline event for ended downtime, got %+v", d.Events)
+		}
+	})
+
+	t.Run("cancelled_downtime_without_cancel_timestamp_is_not_fabricated", func(t *testing.T) {
+		d := Diagnose(diagnosisInput{
+			now: *minute(10), view: v, host: &host, service: &svc,
+			downtimes: []domain.Downtime{
+				{
+					ID: "dt-cancel", ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HTTP",
+					Author: "alice", Comment: "deploy finished early",
+					StartTime: *minute(-30), EndTime: *minute(90), Fixed: true, Active: false, Cancelled: true,
+				},
+			},
+		})
+		if f := d.finding(findDowntimeEnded); f != nil {
+			t.Fatalf("cancelled downtime without cancel timestamp should not fabricate a clue, got %+v", f)
+		}
+		if len(d.Events) != 0 {
+			t.Fatalf("cancelled downtime should not fabricate a timeline event, got %+v", d.Events)
+		}
+	})
+
+	t.Run("out_of_scope_host_downtime_excluded_for_service_only_contact", func(t *testing.T) {
+		svcOnlyScope := scopeOfContact(t, "alice", catalog.Objects{
+			Contacts: []domain.Contact{{Name: "alice"}},
+			Hosts:    []domain.Host{{Name: "web-01"}},
+			Services: []domain.Service{{HostName: "web-01", Description: "HTTP", Contacts: []string{"alice"}}},
+		})
+		scopedView := newStateView([]domain.HostStatus{host}, []domain.ServiceStatus{svc}, svcOnlyScope)
+		d := Diagnose(diagnosisInput{
+			now: *minute(10), view: scopedView, host: &host, service: &svc,
+			downtimes: []domain.Downtime{
+				{
+					ID: "dt-host-secret", ObjectType: domain.ObjectHost, HostName: "web-01",
+					Comment: "host-only secret", StartTime: *minute(-60), EndTime: *minute(-2), Fixed: true,
+				},
+			},
+		})
+		if d.finding(findDowntimeEnded) != nil || len(d.Events) != 0 {
+			t.Fatalf("out-of-scope host downtime leaked to service-only contact: findings=%+v events=%+v", d.Findings, d.Events)
+		}
+	})
 }
 
 func TestSnapshotTTL(t *testing.T) {

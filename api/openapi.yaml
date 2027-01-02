@@ -1049,6 +1049,11 @@ paths:
               - problems
               - size
               - name
+        - name: summary_only
+          in: query
+          description: When true, skips group allocation and sorting and returns only the selection summary
+          schema:
+            type: boolean
         - $ref: "#/components/parameters/LimitParam"
         - $ref: "#/components/parameters/CursorParam"
         - $ref: "#/components/parameters/OffsetParam"
@@ -7802,6 +7807,7 @@ components:
             - same_host
             - same_time
             - config_changed
+            - downtime_ended
             - check_failed
             - threshold
             - recurrent

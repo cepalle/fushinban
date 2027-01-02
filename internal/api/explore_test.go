@@ -57,7 +57,16 @@ func TestExploreAPI_DrillDownDiagnoseAndRedact(t *testing.T) {
 	if err := st.SyncSchedulerState(ctx, "s1", hosts, services); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.SaveConfigRevision(ctx, domain.ConfigRevision{Path: "web.cfg", Author: "admin", CreatedAt: since.Add(-time.Minute)}); err != nil {
+	if _, err := st.SaveConfigRevision(ctx, domain.ConfigRevision{
+		Path: "web.cfg", Author: "admin-secret-author", Content: "secret_cfg_body", CreatedAt: since.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertDowntime(ctx, domain.Downtime{
+		ID: "dt-web-0", ObjectType: domain.ObjectHost, HostName: "web-0",
+		Author: "ops", Comment: "maintenance window", StartTime: since.Add(-30 * time.Minute), EndTime: since.Add(-2 * time.Minute),
+		Fixed: true, Active: false,
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -86,6 +95,12 @@ func TestExploreAPI_DrillDownDiagnoseAndRedact(t *testing.T) {
 		t.Errorf("the administrator got what was prepared for the viewer: %s", body)
 	}
 
+	var summaryOnly ExploreResponse
+	get(viewer, "/api/v1/explore?group_by=host&summary_only=true", &summaryOnly)
+	if summaryOnly.Summary.HostsTotal != 5 || summaryOnly.Summary.Unhandled != 5 || len(summaryOnly.Items) != 0 || summaryOnly.Total != 0 {
+		t.Errorf("summary_only explore: %+v", summaryOnly)
+	}
+
 	var groups ProblemGroupsResponse
 	body = get(viewer, "/api/v1/problems/groups", &groups)
 	if groups.Total != 1 || groups.Items[0].Total != 5 || strings.Contains(body, "hunter2") {
@@ -94,6 +109,11 @@ func TestExploreAPI_DrillDownDiagnoseAndRedact(t *testing.T) {
 	var problems []store.ProblemSummary
 	if body := get(viewer, "/api/v1/problems?symptom="+groups.Items[0].Key+"&limit=3", &problems); len(problems) != 3 || strings.Contains(body, "hunter2") {
 		t.Errorf("members of the group: %s", body)
+	}
+	// Repeat identical searchProblems query to exercise resultMemo caching.
+	get(viewer, "/api/v1/problems?symptom="+groups.Items[0].Key+"&limit=3", &problems)
+	if len(problems) != 3 {
+		t.Errorf("memoized members of the group: %d", len(problems))
 	}
 	get(viewer, "/api/v1/problems?state=warning", &problems)
 	if len(problems) != 0 {
@@ -105,8 +125,15 @@ func TestExploreAPI_DrillDownDiagnoseAndRedact(t *testing.T) {
 	if d.Similar.Total != 4 || d.Since == nil || strings.Contains(body, "hunter2") || strings.Contains(body, "check_http") || strings.Contains(body, "web.cfg") {
 		t.Errorf("diagnosis for a viewer: %s", body)
 	}
-	if body := get(operator, "/api/v1/diagnosis?host=web-0&service=HTTP", &d); strings.Contains(body, "web.cfg") {
-		t.Errorf("an operator does not read the history of the configuration: %s", body)
+	if d.finding(findDowntimeEnded) == nil {
+		t.Errorf("expected downtime_ended finding for web-0/HTTP: %+v", d.Findings)
+	}
+	d = Diagnosis{}
+	if body := get(operator, "/api/v1/diagnosis?host=web-0&service=HTTP", &d); d.finding(findConfigChanged) == nil ||
+		d.finding(findConfigChanged).Name != "web.cfg" ||
+		strings.Contains(body, "admin-secret-author") ||
+		strings.Contains(body, "secret_cfg_body") {
+		t.Errorf("operator should receive redacted config clue (path+created_at only, zero content/author): %s", body)
 	}
 	d = Diagnosis{}
 	get(admin, "/api/v1/diagnosis?host=web-0&service=HTTP", &d)
@@ -159,11 +186,12 @@ func TestStateSnapshotCache_ServesTheOldOneWhileTheNextLoads(t *testing.T) {
 	for deadline := time.Now().Add(5 * time.Second); cache.refreshing.Load() && time.Now().Before(deadline); {
 		time.Sleep(time.Millisecond)
 	}
-	if second := load(now.Add(62 * time.Second)); second == first || st.reads.Load() != 2 {
+	second := load(now.Add(62 * time.Second))
+	if second == first || st.reads.Load() != 2 {
 		t.Errorf("not read again in the background (%d reads)", st.reads.Load())
 	}
-	if late := load(now.Add(time.Hour)); !late.fetchedAt.Equal(now.Add(time.Hour)) {
-		t.Errorf("served a state of %v after an hour", late.fetchedAt)
+	if late := load(now.Add(time.Hour)); late.fetchedAt.Before(now.Add(time.Hour)) || late == second || st.reads.Load() != 3 {
+		t.Errorf("served a state of %v after an hour (reads=%d)", late.fetchedAt, st.reads.Load())
 	}
 }
 

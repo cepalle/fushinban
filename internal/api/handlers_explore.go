@@ -108,7 +108,8 @@ func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
 		res := Explore(view, ExploreQuery{
 			objectFilter: objectFilterOf(q), GroupBy: level,
 			State: q.Get("state"), Show: q.Get("show"), Search: q.Get("q"), Sort: q.Get("sort"),
-			Limit: limit, Offset: offset, Redact: hide,
+			SummaryOnly: isTrue(q.Get("summary_only")),
+			Limit:       limit, Offset: offset, Redact: hide,
 		})
 		if hide != nil {
 			for i := range res.Items {
@@ -160,19 +161,31 @@ func (s *Server) handleProblemGroups(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ProblemGroupsResponse{result, PageInfo{limit, offset, snap.fetchedAt}})
 }
 
+type problemSearchPage struct {
+	items []store.ProblemSummary
+	total int
+}
+
 // searchProblems answers a search of root problems the store does not know how to make, such as
 // by host group or by symptom, from the live state.
 func (s *Server) searchProblems(w http.ResponseWriter, r *http.Request, query problemQuery, limit, offset int) {
-	view, _, ok := s.liveView(w, r)
+	view, snap, ok := s.liveView(w, r)
 	if !ok {
 		return
 	}
-	found := selectProblems(view, query)
-	page := make([]store.ProblemSummary, 0, limit)
-	for _, p := range pageOf(found, limit, offset) {
-		page = append(page, p.ProblemSummary)
-	}
-	writePrePaginatedJSON(w, r, redactProblemsForRole(page, currentRole(r)), len(found), limit, offset)
+	role := currentRole(r)
+	res := memoized(&snap.results, resultKey(r, "problems", role), func() problemSearchPage {
+		found := selectProblems(view, query)
+		page := make([]store.ProblemSummary, 0, min(limit, len(found)))
+		for _, p := range pageOf(found, limit, offset) {
+			page = append(page, p.ProblemSummary)
+		}
+		return problemSearchPage{
+			items: redactProblemsForRole(page, role),
+			total: len(found),
+		}
+	})
+	writePrePaginatedJSON(w, r, res.items, res.total, limit, offset)
 }
 
 func (s *Server) handleDiagnosis(w http.ResponseWriter, r *http.Request) {
@@ -211,26 +224,60 @@ func (s *Server) handleDiagnosis(w http.ResponseWriter, r *http.Request) {
 }
 
 // readDiagnosisTarget reads the object in question as it is now: the live state may be some
-// seconds old.
+// seconds old. For service targets, GetHost and GetService execute concurrently.
 func (s *Server) readDiagnosisTarget(ctx context.Context, in *diagnosisInput, host, desc, role string) error {
-	h, err := s.stateStore.GetHost(ctx, host)
-	switch {
-	case err == nil:
+	if desc == "" {
+		h, err := s.stateStore.GetHost(ctx, host)
+		if err != nil {
+			return err
+		}
 		redacted := redactHostForRole(*h, role)
 		in.host = &redacted
-	case desc == "" || !errors.Is(err, store.ErrNotFound):
-		return err
-	}
-	if desc == "" {
 		return nil
 	}
-	svc, err := s.stateStore.GetService(ctx, host, desc)
-	if err != nil {
+	var (
+		hostRes *domain.HostStatus
+		svcRes  *domain.ServiceStatus
+	)
+	g, gCtx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		h, err := s.stateStore.GetHost(gCtx, host)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		hostRes = h
+		return nil
+	})
+	g.Go(func() (err error) {
+		svcRes, err = s.stateStore.GetService(gCtx, host, desc)
+		return err
+	})
+	if err := g.Wait(); err != nil {
 		return err
 	}
-	redacted := redactServiceForRole(*svc, role)
-	in.service = &redacted
+	if hostRes != nil {
+		redacted := redactHostForRole(*hostRes, role)
+		in.host = &redacted
+	}
+	redactedSvc := redactServiceForRole(*svcRes, role)
+	in.service = &redactedSvc
 	return nil
+}
+
+// redactConfigRevisionsForOperator strips every field except path and created_at
+// so operators get config-change correlation clues with zero file content or author details.
+func redactConfigRevisionsForOperator(revs []domain.ConfigRevision) []domain.ConfigRevision {
+	out := make([]domain.ConfigRevision, len(revs))
+	for i := range revs {
+		out[i] = domain.ConfigRevision{
+			Path:      revs[i].Path,
+			CreatedAt: revs[i].CreatedAt,
+		}
+	}
+	return out
 }
 
 func (s *Server) readDiagnosisPast(r *http.Request, in *diagnosisInput) error {
@@ -239,6 +286,8 @@ func (s *Server) readDiagnosisPast(r *http.Request, in *diagnosisInput) error {
 		return nil
 	}
 	target := in.address()
+	role := currentRole(r)
+	scope := scopeOf(r)
 	g, ctx := errgroup.WithContext(r.Context())
 	g.Go(func() (err error) {
 		from, to := onset.Add(-beforeOnset), onset.Add(afterOnset)
@@ -255,10 +304,27 @@ func (s *Server) readDiagnosisPast(r *http.Request, in *diagnosisInput) error {
 		})
 		return err
 	})
-	if s.configRevStore != nil && isAdminRole(currentRole(r)) {
-		g.Go(func() (err error) {
-			in.revisions, err = s.configRevStore.ListConfigRevisions(ctx, "", maxRevisionsRead)
-			return err
+	if s.opStore != nil {
+		g.Go(func() error {
+			dts, err := s.opStore.ListDowntimes(ctx, target.HostName, "", false)
+			if err != nil {
+				return err
+			}
+			in.downtimes = redactDowntimesForRole(dts, role)
+			return nil
+		})
+	}
+	if s.configRevStore != nil && (isAdminRole(role) || (isOperatorRole(role) && scope.Unrestricted())) {
+		g.Go(func() error {
+			revs, err := s.configRevStore.ListConfigRevisions(ctx, "", maxRevisionsRead)
+			if err != nil {
+				return err
+			}
+			if !isAdminRole(role) {
+				revs = redactConfigRevisionsForOperator(revs)
+			}
+			in.revisions = revs
+			return nil
 		})
 	}
 	return g.Wait()
