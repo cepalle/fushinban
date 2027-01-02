@@ -296,7 +296,7 @@ func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCurs
 	selected := stubs[start:end]
 	out = make([]domain.HostStatus, 0, len(selected))
 	var pendingLong []storedLongOutput
-	if !f.OmitLongOutput {
+	if !f.OmitLongOutput && !f.StatesOnly {
 		pendingLong = make([]storedLongOutput, len(selected))
 	}
 	for _, st := range selected {
@@ -304,9 +304,14 @@ func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCurs
 		if !ok {
 			continue
 		}
-		cp := *h.Clone()
+		var cp domain.HostStatus
+		if f.StatesOnly {
+			cp = h.StateSummary()
+		} else {
+			cp = *h.Clone()
+		}
 		cp.Output = s.materializeHostOutputLocked(st.name, h.Output)
-		if f.OmitLongOutput {
+		if f.OmitLongOutput || f.StatesOnly {
 			cp.LongOutput = ""
 		} else if sl, ok := s.hostLongOutputs[st.name]; ok && sl.isStored() {
 			pendingLong[len(out)] = sl

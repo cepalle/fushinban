@@ -520,6 +520,11 @@ func hostOrderSQL(sortBy string) string {
 
 func (s *Store) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
 	where, args, _ := buildHostFilterWhere(f)
+	if f.StatesOnly {
+		sql, args := appendLimit("SELECT "+hostSummaryCols+hostFromSQL+where+hostOrderSQL(f.Sort), args, f.Limit, f.Offset)
+		out, err := queryRows(ctx, s.pool, scanHostSummary(), sql, args...)
+		return out, mapPGError(err)
+	}
 	sql, args := appendLimit("SELECT "+hostCols(f.OmitLongOutput)+hostFromSQL+where+hostOrderSQL(f.Sort), args, f.Limit, f.Offset)
 	out, _, err := readPage(ctx, s, pageQuery{sql: sql, args: args, codec: s.outputCodec}, scanHostRawWithBox(s.crypto), hydrateHostsLongOutputs)
 	return out, err
