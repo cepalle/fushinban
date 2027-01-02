@@ -811,6 +811,46 @@ paths:
           description: Free-text search filter across host, service description, state, realm, and output
           schema:
             type: string
+        - name: state
+          in: query
+          description: Only what is in this state, letter case ignored
+          schema:
+            type: string
+        - name: unhandled
+          in: query
+          description: Leaves out the problems acknowledged or in downtime
+          schema:
+            type: boolean
+        - name: hostgroup
+          in: query
+          description: Host group name; `ungrouped` for what belongs to none
+          schema:
+            type: string
+        - name: servicegroup
+          in: query
+          description: Service group name; hosts are then left out
+          schema:
+            type: string
+        - name: host
+          in: query
+          description: Exact host name
+          schema:
+            type: string
+        - name: check
+          in: query
+          description: Exact service description; hosts are then left out
+          schema:
+            type: string
+        - name: business_impact
+          in: query
+          description: Effective business impact, from 0 to 5
+          schema:
+            type: string
+        - name: symptom
+          in: query
+          description: Key of a group of the same symptom, as `/api/v1/problems/groups` gives it
+          schema:
+            type: string
         - $ref: "#/components/parameters/LimitParam"
         - $ref: "#/components/parameters/CursorParam"
         - $ref: "#/components/parameters/OffsetParam"
@@ -835,6 +875,233 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/problems/groups:
+    get:
+      tags:
+        - Monitoring
+      summary: Root problems grouped by what they have in common
+      description: >-
+        By default, groups the problems with the same symptom: the same check, in the same state,
+        with the same message once numbers and host names are taken out.
+      operationId: listProblemGroups
+      parameters:
+        - name: group_by
+          in: query
+          description: What the problems of a group share
+          schema:
+            type: string
+            enum:
+              - symptom
+              - check
+              - host
+              - hostgroup
+              - servicegroup
+              - realm
+        - name: realm
+          in: query
+          description: Realm name, letter case ignored
+          schema:
+            type: string
+        - name: q
+          in: query
+          description: Free-text search filter across host, service description, state, realm, and output
+          schema:
+            type: string
+        - name: state
+          in: query
+          description: Only what is in this state, letter case ignored
+          schema:
+            type: string
+        - name: unhandled
+          in: query
+          description: Leaves out the problems acknowledged or in downtime
+          schema:
+            type: boolean
+        - name: hostgroup
+          in: query
+          description: Host group name; `ungrouped` for what belongs to none
+          schema:
+            type: string
+        - name: servicegroup
+          in: query
+          description: Service group name; hosts are then left out
+          schema:
+            type: string
+        - name: host
+          in: query
+          description: Exact host name
+          schema:
+            type: string
+        - name: check
+          in: query
+          description: Exact service description; hosts are then left out
+          schema:
+            type: string
+        - name: business_impact
+          in: query
+          description: Effective business impact, from 0 to 5
+          schema:
+            type: string
+        - name: symptom
+          in: query
+          description: Key of a group of the same symptom, as `/api/v1/problems/groups` gives it
+          schema:
+            type: string
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - $ref: "#/components/parameters/OffsetParam"
+      responses:
+        "200":
+          description: A page of groups, those to handle first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemGroupsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/explore:
+    get:
+      tags:
+        - Monitoring
+      summary: One level of the installation within a selection, the worst first
+      description: >-
+        Every level counts the hosts and services of each element: realms, groups, business impacts,
+        checks, hosts, and services at last. The same selection goes from one level to the next.
+      operationId: explore
+      parameters:
+        - name: group_by
+          in: query
+          description: The level to list
+          schema:
+            type: string
+            enum:
+              - realm
+              - hostgroup
+              - servicegroup
+              - business_impact
+              - check
+              - host
+              - service
+        - name: realm
+          in: query
+          description: Realm name, letter case ignored
+          schema:
+            type: string
+        - name: hostgroup
+          in: query
+          description: Host group name; `ungrouped` for what belongs to none
+          schema:
+            type: string
+        - name: servicegroup
+          in: query
+          description: Service group name; hosts are then left out
+          schema:
+            type: string
+        - name: host
+          in: query
+          description: Exact host name
+          schema:
+            type: string
+        - name: check
+          in: query
+          description: Exact service description; hosts are then left out
+          schema:
+            type: string
+        - name: business_impact
+          in: query
+          description: Effective business impact, from 0 to 5
+          schema:
+            type: string
+        - name: show
+          in: query
+          description: Keeps what has problems, or problems nobody handles
+          schema:
+            type: string
+            enum:
+              - all
+              - problems
+              - unhandled
+        - name: state
+          in: query
+          description: Keeps what has at least one object in this state, letter case ignored
+          schema:
+            type: string
+        - name: q
+          in: query
+          description: Found in the name; also in the output at the level of services
+          schema:
+            type: string
+        - name: sort
+          in: query
+          description: Order of the elements
+          schema:
+            type: string
+            enum:
+              - severity
+              - problems
+              - size
+              - name
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - $ref: "#/components/parameters/OffsetParam"
+      responses:
+        "200":
+          description: A page of the level, and the count of the whole selection
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExploreResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/diagnosis:
+    get:
+      tags:
+        - Monitoring
+      summary: What helps to repair a host or a service
+      description: >-
+        Probable causes, what happened around the start of the problem, the same symptom elsewhere,
+        the measures beyond their thresholds, and what suffers from it.
+      operationId: getDiagnosis
+      parameters:
+        - name: host
+          in: query
+          required: true
+          description: Host name
+          schema:
+            type: string
+        - name: service
+          in: query
+          description: Service description; the host itself when missing
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The diagnosis, with no finding when all is well
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Diagnosis"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -2647,6 +2914,41 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /api/v1/commands/problems:
+    post:
+      tags:
+        - Commands
+      summary: Acknowledge, or put in downtime, every root problem a search finds (operator+)
+      description: >-
+        The criteria are those of `GET /api/v1/problems`. At least one of them is required, and the
+        command is refused past 5,000 problems. Only the problems the caller may see are concerned.
+      operationId: commandProblems
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProblemCommandRequest"
+      responses:
+        "200":
+          description: What became of the command, problem by problem
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemCommandResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
   /api/v1/commands/remove-ack:
     post:
       tags:
@@ -3170,6 +3472,73 @@ paths:
         - Monitoring
       summary: Unified event console feed (problems, state changes, notifications)
       operationId: getEventConsole
+      parameters:
+        - name: kind
+          in: query
+          description: Only one kind of events
+          schema:
+            type: string
+            enum:
+              - problem
+              - state_change
+              - notification
+        - name: state
+          in: query
+          description: Only what went to this state, letter case ignored
+          schema:
+            type: string
+        - name: q
+          in: query
+          description: Free-text search filter across host, service description, state, realm, and output
+          schema:
+            type: string
+        - name: unhandled
+          in: query
+          description: Only the problems nobody has taken care of
+          schema:
+            type: boolean
+        - name: realm
+          in: query
+          description: Realm name, letter case ignored
+          schema:
+            type: string
+        - name: hostgroup
+          in: query
+          description: Host group name; `ungrouped` for what belongs to none
+          schema:
+            type: string
+        - name: servicegroup
+          in: query
+          description: Service group name; hosts are then left out
+          schema:
+            type: string
+        - name: host
+          in: query
+          description: Exact host name
+          schema:
+            type: string
+        - name: check
+          in: query
+          description: Exact service description; hosts are then left out
+          schema:
+            type: string
+        - name: business_impact
+          in: query
+          description: Effective business impact, from 0 to 5
+          schema:
+            type: string
+        - name: from
+          in: query
+          description: Start of the period, as a date or as a duration before its end such as `24h`
+          schema:
+            type: string
+        - name: to
+          in: query
+          description: End of the period
+          schema:
+            type: string
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
       responses:
         "200":
           description: Unified events list
@@ -5686,6 +6055,83 @@ components:
             - "null"
           format: date-time
 
+    ProblemCommandRequest:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - acknowledge
+            - downtime
+        realm:
+          type: string
+        hostgroup:
+          type: string
+        servicegroup:
+          type: string
+        host:
+          type: string
+        check:
+          type: string
+        business_impact:
+          type: string
+        symptom:
+          type: string
+          description: Key of a group of the same symptom, as `/api/v1/problems/groups` gives it
+        state:
+          type: string
+        q:
+          type: string
+        unhandled:
+          type: boolean
+        comment:
+          type: string
+        sticky:
+          type: boolean
+        persistent:
+          type: boolean
+        notify:
+          type: boolean
+        include_acknowledged:
+          type: boolean
+          description: Also acknowledge the problems that already are
+        start_time:
+          type:
+            - string
+            - "null"
+          format: date-time
+        end_time:
+          type:
+            - string
+            - "null"
+          format: date-time
+
+    ProblemCommandResponse:
+      type: object
+      required:
+        - matched
+        - succeeded
+        - failed
+        - skipped
+        - errors
+      properties:
+        matched:
+          type: integer
+        succeeded:
+          type: integer
+        failed:
+          type: integer
+        skipped:
+          type: integer
+          description: Problems already acknowledged, left as they were
+        errors:
+          type: array
+          description: The first failures, at most 20
+          items:
+            type: string
+
     ScheduleDowntimeRequest:
       type: object
       required:
@@ -6854,7 +7300,7 @@ components:
           type: object
           description: >-
             Query parameters of the page the view opens, by name. In a `list` view, `list` says which
-            list: `hosts`, `problems` or `services` (the default).
+            list: `hosts`, `problems`, `explore` or `services` (the default).
           additionalProperties: true
         layout:
           type: object
@@ -6907,7 +7353,7 @@ components:
           type: object
           description: >-
             Query parameters of the page the view opens, by name. In a `list` view, `list` says which
-            list: `hosts`, `problems` or `services` (the default).
+            list: `hosts`, `problems`, `explore` or `services` (the default).
           additionalProperties: true
         layout:
           type: object
@@ -6952,7 +7398,7 @@ components:
           type: object
           description: >-
             Query parameters of the page the view opens, by name. In a `list` view, `list` says which
-            list: `hosts`, `problems` or `services` (the default).
+            list: `hosts`, `problems`, `explore` or `services` (the default).
           additionalProperties: true
         layout:
           type: object
@@ -6968,6 +7414,549 @@ components:
             - $ref: "#/components/schemas/SavedView"
             - type: "null"
 
+    ExploreAddress:
+      type: object
+      required:
+        - host_name
+      properties:
+        host_name:
+          type: string
+        service_desc:
+          type: string
+    ExploreObject:
+      type: object
+      required:
+        - host_name
+        - realm
+        - state
+        - state_type
+        - output
+        - acknowledged
+        - in_downtime
+        - flapping
+        - is_problem
+        - is_impact
+      properties:
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        display_name:
+          type: string
+        realm:
+          type: string
+        state:
+          type: string
+        state_type:
+          $ref: "#/components/schemas/StateType"
+        output:
+          type: string
+        since:
+          type: string
+          format: date-time
+        last_check:
+          type: string
+          format: date-time
+        acknowledged:
+          type: boolean
+        in_downtime:
+          type: boolean
+        flapping:
+          type: boolean
+        is_problem:
+          type: boolean
+        is_impact:
+          type: boolean
+    ExploreNode:
+      type: object
+      required:
+        - key
+        - group_by
+        - weather
+        - worst_state
+        - health_pct
+        - hosts_total
+        - hosts_up
+        - hosts_down
+        - hosts_pending
+        - services_total
+        - services_ok
+        - services_warning
+        - services_critical
+        - services_unknown
+        - services_pending
+        - root_problems
+        - unhandled_critical
+        - unhandled_warning
+        - handled_problems
+        - acknowledged
+        - in_downtime
+        - max_business_impact
+        - hosts_unreachable
+        - unhandled
+        - impacts
+      properties:
+        key:
+          type: string
+        group_by:
+          type: string
+        weather:
+          type: string
+          enum:
+            - sun
+            - partly_cloudy
+            - cloudy
+            - storm
+            - pending
+        worst_state:
+          type: string
+        health_pct:
+          type: number
+        hosts_total:
+          type: integer
+        hosts_up:
+          type: integer
+        hosts_down:
+          type: integer
+        hosts_pending:
+          type: integer
+        services_total:
+          type: integer
+        services_ok:
+          type: integer
+        services_warning:
+          type: integer
+        services_critical:
+          type: integer
+        services_unknown:
+          type: integer
+        services_pending:
+          type: integer
+        root_problems:
+          type: integer
+        unhandled_critical:
+          type: integer
+        unhandled_warning:
+          type: integer
+        handled_problems:
+          type: integer
+        acknowledged:
+          type: integer
+        in_downtime:
+          type: integer
+        max_business_impact:
+          type: integer
+        hosts_unreachable:
+          type: integer
+        unhandled:
+          type: integer
+        impacts:
+          type: integer
+        problem_since:
+          type: string
+          format: date-time
+        latest_problem_at:
+          type: string
+          format: date-time
+        object:
+          $ref: "#/components/schemas/ExploreObject"
+    ExploreResponse:
+      type: object
+      required:
+        - group_by
+        - total
+        - summary
+        - items
+        - limit
+        - offset
+        - generated_at
+      properties:
+        group_by:
+          type: string
+          enum:
+            - realm
+            - hostgroup
+            - servicegroup
+            - business_impact
+            - check
+            - host
+            - service
+        total:
+          type: integer
+        summary:
+          $ref: "#/components/schemas/ExploreNode"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExploreNode"
+        limit:
+          type: integer
+        offset:
+          type: integer
+        generated_at:
+          type: string
+          format: date-time
+    ProblemCommon:
+      type: object
+      required:
+        - realms
+        - host_groups
+        - service_groups
+      properties:
+        realms:
+          type: array
+          items:
+            type: string
+        host_groups:
+          type: array
+          items:
+            type: string
+        service_groups:
+          type: array
+          items:
+            type: string
+    ProblemGroup:
+      type: object
+      required:
+        - key
+        - group_by
+        - state
+        - output
+        - total
+        - unhandled
+        - acknowledged
+        - in_downtime
+        - hosts
+        - impacts
+        - max_business_impact
+        - common
+        - samples
+      properties:
+        key:
+          type: string
+        group_by:
+          type: string
+        service_desc:
+          type: string
+        state:
+          type: string
+        output:
+          type: string
+        total:
+          type: integer
+        unhandled:
+          type: integer
+        acknowledged:
+          type: integer
+        in_downtime:
+          type: integer
+        hosts:
+          type: integer
+        impacts:
+          type: integer
+        max_business_impact:
+          type: integer
+        first_started_at:
+          type: string
+          format: date-time
+        last_started_at:
+          type: string
+          format: date-time
+        common:
+          $ref: "#/components/schemas/ProblemCommon"
+        samples:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExploreAddress"
+    ProblemGroupsResponse:
+      type: object
+      required:
+        - group_by
+        - total
+        - problems
+        - unhandled
+        - states
+        - items
+        - limit
+        - offset
+        - generated_at
+      properties:
+        group_by:
+          type: string
+          enum:
+            - symptom
+            - check
+            - host
+            - hostgroup
+            - servicegroup
+            - realm
+        total:
+          type: integer
+        problems:
+          type: integer
+        unhandled:
+          type: integer
+        states:
+          type: object
+          additionalProperties:
+            type: integer
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProblemGroup"
+        limit:
+          type: integer
+        offset:
+          type: integer
+        generated_at:
+          type: string
+          format: date-time
+    DiagnosisTarget:
+      type: object
+      required:
+        - host_name
+        - realm
+        - state
+        - state_type
+        - output
+        - acknowledged
+        - in_downtime
+        - flapping
+        - is_problem
+        - is_impact
+        - attempt
+        - max_attempts
+        - effective_business_impact
+        - host_groups
+        - service_groups
+      properties:
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        display_name:
+          type: string
+        realm:
+          type: string
+        state:
+          type: string
+        state_type:
+          $ref: "#/components/schemas/StateType"
+        output:
+          type: string
+        since:
+          type: string
+          format: date-time
+        last_check:
+          type: string
+          format: date-time
+        acknowledged:
+          type: boolean
+        in_downtime:
+          type: boolean
+        flapping:
+          type: boolean
+        is_problem:
+          type: boolean
+        is_impact:
+          type: boolean
+        attempt:
+          type: integer
+        max_attempts:
+          type: integer
+        effective_business_impact:
+          type: integer
+        host_groups:
+          type: array
+          items:
+            type: string
+        service_groups:
+          type: array
+          items:
+            type: string
+        check_command:
+          type: string
+        bp_rule:
+          type: string
+        notes:
+          type: string
+        notes_url:
+          type: string
+        action_url:
+          type: string
+    DiagnosisFinding:
+      type: object
+      required:
+        - code
+        - level
+      properties:
+        code:
+          type: string
+          enum:
+            - caused_by
+            - caused_by_hidden
+            - host_down
+            - parent_down
+            - business_rule
+            - shared_symptom
+            - same_host
+            - same_time
+            - config_changed
+            - check_failed
+            - threshold
+            - recurrent
+            - flapping
+            - not_confirmed
+            - checks_off
+        level:
+          type: string
+          enum:
+            - cause
+            - clue
+            - fact
+        object:
+          $ref: "#/components/schemas/ExploreAddress"
+        state:
+          type: string
+        name:
+          type: string
+        count:
+          type: integer
+        value:
+          type: number
+        limit:
+          type: number
+        unit:
+          type: string
+        at:
+          type: string
+          format: date-time
+    DiagnosisMeasure:
+      type: object
+      required:
+        - label
+        - value
+        - level
+      properties:
+        label:
+          type: string
+        value:
+          type: number
+        unit:
+          type: string
+        warn:
+          type: number
+        crit:
+          type: number
+        min:
+          type: number
+        max:
+          type: number
+        level:
+          type: string
+          enum:
+            - critical
+            - warning
+            - ok
+    DiagnosisObjects:
+      type: object
+      required:
+        - total
+        - items
+      properties:
+        total:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExploreObject"
+    DiagnosisSimilar:
+      type: object
+      required:
+        - total
+        - items
+        - common
+      properties:
+        total:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExploreObject"
+        symptom:
+          type: string
+        common:
+          $ref: "#/components/schemas/ProblemCommon"
+    DiagnosisEvent:
+      type: object
+      required:
+        - at
+        - kind
+        - hard
+        - target
+      properties:
+        at:
+          type: string
+          format: date-time
+        kind:
+          type: string
+          enum:
+            - state
+            - config
+        object:
+          $ref: "#/components/schemas/ExploreAddress"
+        state:
+          type: string
+        hard:
+          type: boolean
+        text:
+          type: string
+        author:
+          type: string
+        target:
+          type: boolean
+    Diagnosis:
+      type: object
+      required:
+        - target
+        - healthy
+        - findings
+        - chain
+        - measures
+        - impacts
+        - similar
+        - same_time
+        - events
+      properties:
+        target:
+          $ref: "#/components/schemas/DiagnosisTarget"
+        healthy:
+          type: boolean
+        since:
+          type: string
+          format: date-time
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/DiagnosisFinding"
+        chain:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExploreObject"
+        measures:
+          type: array
+          items:
+            $ref: "#/components/schemas/DiagnosisMeasure"
+        impacts:
+          $ref: "#/components/schemas/DiagnosisObjects"
+        similar:
+          $ref: "#/components/schemas/DiagnosisSimilar"
+        same_time:
+          $ref: "#/components/schemas/DiagnosisObjects"
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/DiagnosisEvent"
     WeatherTile:
       type: object
       required:

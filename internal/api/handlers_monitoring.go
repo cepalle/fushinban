@@ -14,7 +14,6 @@ import (
 
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/livestatus"
-	"github.com/cepalle/fushinban/internal/redact"
 	"github.com/cepalle/fushinban/internal/store"
 )
 
@@ -399,16 +398,21 @@ func (s *Server) handleProblems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope, role, q := scopeOf(r), currentRole(r), r.URL.Query()
+	hide := outputRedaction(role)
+	if query := problemQueryOf(q, hide); query.beyondStore() {
+		s.searchProblems(w, r, query, limit, offset)
+		return
+	}
 	filter := store.ProblemFilter{
 		Realm:           q.Get("realm"),
 		Query:           q.Get("q"),
+		State:           q.Get("state"),
+		UnhandledOnly:   isTrue(q.Get("unhandled")),
 		AllowedHosts:    scope.Hosts(),
 		AllowedServices: scope.Services(),
+		Redact:          hide,
 		Limit:           limit,
 		Offset:          offset,
-	}
-	if isViewerRole(role) {
-		filter.Redact = redact.SecretOutputString
 	}
 	page, total, err := s.stateStore.ListRootProblemsPage(r.Context(), filter)
 	if err != nil {

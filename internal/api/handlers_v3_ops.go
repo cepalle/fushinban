@@ -55,6 +55,7 @@ func (s *Server) sendCommand(ctx context.Context, scope *catalog.Scope, actor st
 		return err
 	}
 	s.cgiState.forget()
+	s.stateCache.forget(s.nowTime())
 	return nil
 }
 

@@ -38,7 +38,6 @@ type EventConsoleFilter struct {
 	Query         string
 	State         string
 	Kind          string
-	Realm         string
 	UnhandledOnly bool
 	Limit         int
 }
@@ -120,6 +119,20 @@ func problemConsoleEvents(problems []store.ProblemSummary, now time.Time) []Cons
 		)
 	})
 	return events
+}
+
+// problemsOfPlace returns the open root problems of a part of the installation as events, and how
+// many there are when they are too many for a page.
+func problemsOfPlace(v *stateView, place objectFilter, filter EventConsoleFilter, role string, now time.Time) ([]ConsoleEvent, int) {
+	found := selectProblems(v, problemQuery{
+		objectFilter: place, State: filter.State, Unhandled: filter.UnhandledOnly, Search: filter.Query,
+		Redact: outputRedaction(role),
+	})
+	page := make([]store.ProblemSummary, 0, min(len(found), store.MaxProblemPage))
+	for _, p := range found[:min(len(found), store.MaxProblemPage)] {
+		page = append(page, p.ProblemSummary)
+	}
+	return problemConsoleEvents(redactProblemsForRole(page, role), now), len(found)
 }
 
 // mergeConsoleHistoryPage redacts, viewer-filters, merges, truncates to filter.Limit, and

@@ -5,70 +5,174 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 
+	"github.com/cepalle/fushinban/internal/catalog"
 	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/store"
 	"github.com/cepalle/fushinban/internal/timeperiod"
 )
 
-const defaultStateSnapshotTTL = 5 * time.Second
+const (
+	defaultStateSnapshotTTL = 5 * time.Second
+	maxStateSnapshotTTL     = time.Minute
+	// snapshotLoadShare is how many times its own load time a snapshot is kept: reading the state
+	// never takes more than a quarter of the time, however large the installation.
+	snapshotLoadShare = 4
+	// commandSettles is how long a command takes, at most, to go through the scheduler and reach
+	// the store. What is read meanwhile may not show its effect yet, and is kept settlingTTL only.
+	commandSettles = 3 * time.Second
+	settlingTTL    = 250 * time.Millisecond
+)
 
-// liveStateSnapshot caches lightweight host and service states (without long outputs)
-// for a few seconds, shared across all callers via singleflight so Weather and
-// wildcard BP rule previews never scan 250,000 services on every HTTP request.
+// liveStateSnapshot is the state of every host and service, as StateSummary tells it, shared by
+// the screens that count, group and compare objects. None of them reads 250,000 services on each
+// request. The statuses must not be modified.
 type liveStateSnapshot struct {
 	hosts     []domain.HostStatus
 	services  []domain.ServiceStatus
 	fetchedAt time.Time
+	// ttl is how long it is served without being read again.
+	ttl time.Duration
+	// settling tells that it was read right after a command, whose effect it may not show.
+	settling bool
+	// results keeps what was computed from it, for the next ones who ask for the same thing.
+	results resultMemo
+
+	indexOnce sync.Once
+	index     *stateIndex
+}
+
+// snapshotTTL returns how long a snapshot that took a given time to load is served.
+func snapshotTTL(base, took time.Duration) time.Duration {
+	if base <= 0 {
+		base = defaultStateSnapshotTTL
+	}
+	return min(max(base, took*snapshotLoadShare), max(base, maxStateSnapshotTTL))
 }
 
 type stateSnapshotCache struct {
-	ttl time.Duration
-	sf  singleflight.Group
-	mu  sync.RWMutex
-	cur *liveStateSnapshot
+	ttl        time.Duration
+	sf         singleflight.Group
+	refreshing atomic.Bool
+	mu         sync.RWMutex
+	cur        *liveStateSnapshot
+	// settledAt is when the effect of the last command is in the store for sure.
+	settledAt time.Time
 }
 
+// load returns the state of the installation. One that has just expired is still served while the
+// next one loads, so that those who look at a screen all day never wait for it; who comes back
+// after a while waits for a fresh one.
 func (c *stateSnapshotCache) load(ctx context.Context, st store.StateStore, now time.Time) (*liveStateSnapshot, error) {
-	ttl := c.ttl
-	if ttl <= 0 {
-		ttl = defaultStateSnapshotTTL
-	}
 	c.mu.RLock()
 	cur := c.cur
 	c.mu.RUnlock()
-	if cur != nil && now.Sub(cur.fetchedAt) < ttl {
-		return cur, nil
+	if cur != nil {
+		age := now.Sub(cur.fetchedAt)
+		if age < cur.ttl {
+			return cur, nil
+		}
+		if age < 2*cur.ttl && !cur.settling {
+			if c.refreshing.CompareAndSwap(false, true) {
+				go func(ctx context.Context) {
+					defer c.refreshing.Store(false)
+					if _, err := c.reload(ctx, st, now); err != nil {
+						slog.Warn("refresh of the live state failed", "error", err)
+					}
+				}(context.WithoutCancel(ctx))
+			}
+			return cur, nil
+		}
 	}
+	return c.reload(ctx, st, now)
+}
 
+// forget makes the next callers wait for a fresh state: an operator sees the effect of a command
+// as soon as it is in the store.
+func (c *stateSnapshotCache) forget(now time.Time) {
+	c.mu.Lock()
+	c.cur = nil
+	c.settledAt = now.Add(commandSettles)
+	c.mu.Unlock()
+}
+
+func (c *stateSnapshotCache) reload(ctx context.Context, st store.StateStore, now time.Time) (*liveStateSnapshot, error) {
 	return doSingleflight(ctx, &c.sf, "snapshot", func(sfCtx context.Context) (*liveStateSnapshot, error) {
-		var (
-			hosts []domain.HostStatus
-			svcs  []domain.ServiceStatus
-		)
+		started := time.Now()
+		snap := &liveStateSnapshot{fetchedAt: now}
 		g, gCtx := errgroup.WithContext(sfCtx)
 		g.Go(func() (err error) {
-			hosts, err = st.ListHosts(gCtx, store.HostFilter{OmitLongOutput: true})
+			snap.hosts, err = st.ListHosts(gCtx, store.HostFilter{StatesOnly: true})
 			return err
 		})
 		g.Go(func() (err error) {
-			svcs, err = st.ListServices(gCtx, store.ServiceFilter{OmitLongOutput: true})
+			snap.services, err = st.ListServices(gCtx, store.ServiceFilter{StatesOnly: true})
 			return err
 		})
 		if err := g.Wait(); err != nil {
 			return nil, err
 		}
-		snap := &liveStateSnapshot{hosts: hosts, services: svcs, fetchedAt: now}
+		took := time.Since(started)
 		c.mu.Lock()
+		defer c.mu.Unlock()
+		snap.ttl = snapshotTTL(c.ttl, took)
+		if snap.settling = now.Before(c.settledAt); snap.settling {
+			snap.ttl = min(snap.ttl, snapshotTTL(settlingTTL, took))
+		}
 		c.cur = snap
-		c.mu.Unlock()
 		return snap, nil
 	})
+}
+
+// maxMemoResults bounds the results kept for one snapshot.
+const maxMemoResults = 512
+
+// resultMemo keeps what was computed from a snapshot: a wall of screens showing the same dashboard
+// costs one computation. It goes away with the snapshot.
+type resultMemo struct {
+	mu      sync.Mutex
+	entries map[memoKey]*memoEntry
+}
+
+// memoKey tells apart what two callers may see (scope, whose pointer the catalog keeps as long as
+// the configuration) and what they asked for.
+type memoKey struct {
+	scope *catalog.Scope
+	query string
+}
+
+type memoEntry struct {
+	once  sync.Once
+	value any
+}
+
+// memoized returns the result kept under key, computing it the first time. The result must not
+// be modified.
+func memoized[T any](m *resultMemo, key memoKey, compute func() T) T {
+	m.mu.Lock()
+	e := m.entries[key]
+	if e == nil {
+		if len(m.entries) >= maxMemoResults {
+			m.mu.Unlock()
+			return compute()
+		}
+		if m.entries == nil {
+			m.entries = make(map[memoKey]*memoEntry)
+		}
+		e = &memoEntry{}
+		m.entries[key] = e
+	}
+	m.mu.Unlock()
+	e.once.Do(func() { e.value = compute() })
+	v, _ := e.value.(T)
+	return v
 }
 
 // parsedConfigObjects caches lazily-unmarshaled typed sub-collections from an
