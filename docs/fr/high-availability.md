@@ -109,7 +109,7 @@ Le chart Helm et `docker compose --profile cluster` font tout cela pour vous. Vo
 - Un seul Broker à la fois enregistre les résultats d'un Scheduler. Un autre prend le relais s'il s'arrête.
 - Un Scheduler inscrit une alerte dans la base avant de la confier, et seul le propriétaire de l'hôte peut le faire.
 
-La page *Topologie et graphe* de la Console web et `GET /api/v1/topology` montrent qui est actif. Tous les démons doivent avoir le même `config_hash`.
+La page *Topologie et graphe* de la Console web et `GET /api/v1/topology` montrent qui est actif. Tous les démons doivent avoir le même `config_hash`. Lorsqu'un satellite dérive ou échoue à se synchroniser, *Topologie et graphe* signale `DRIFT`, *essai sync* (`needs_config_streak`) et *Dernière erreur de diffusion de configuration :* (`last_push_error`), et les administrateurs peuvent cliquer sur *Resynchroniser* (`POST /api/v1/topology/daemons/{name}/resync`) pour contourner les délais de backoff de l'Arbiter et diffuser immédiatement la configuration active.
 
 ## Faites l'essai
 
@@ -132,6 +132,11 @@ Autre chose doit vous avertir si Fushinban lui-même s'arrête. Chaque démon se
 | `fushinban_database_up` | Elle est à 0 |
 | `fushinban_daemons_healthy` | Elle est sous `fushinban_daemons_total` |
 | `fushinban_events_emitted_total` | Elle augmente plus vite que `fushinban_events_stored_total` : [des mesures se perdent](./scaling.md#limites-connues) |
+| `fushinban_check_exec_p95_ms`, `fushinban_check_exec_p95_5m_ms` | Le p95 d'exécution 1 min / 5 min d'un Poller reste au-dessus de `1000` ms (ou dépasse `5000` ms) : plugins lents ou bloqués |
+| `fushinban_check_timeouts_1m` | Des dépassements de délai de contrôle sur la dernière minute dépassent `0` (également agrégé sur `/metrics` de l'API en `fushinban_daemon_timeouts_1m`) |
+| `fushinban_poller_max_slots` | `fushinban_checks_running` dépasse durablement 75–90 % de `fushinban_poller_max_slots` : ajoutez des Pollers ou relevez `--max-plugins` |
+| `fushinban_check_latency_p95_ms`, `fushinban_check_latency_p95_5m_ms` | Le p95 de retard d'ordonnancement 1 min / 5 min d'un Scheduler reste au-dessus de `1000` ms : la file de contrôles sature |
+| `fushinban_overdue_checks` | Les contrôles actifs en file ayant dépassé leur échéance restent au-dessus de `0` (également agrégé sur `/metrics` de l'API en `fushinban_daemon_overdue_checks`) |
 
 `/healthz` et `/readyz` répondent `200` quand un démon est vivant et prêt. Une Console web en retard reste prête : des données anciennes valent mieux que rien.
 
