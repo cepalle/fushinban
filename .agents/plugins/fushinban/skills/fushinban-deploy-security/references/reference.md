@@ -38,11 +38,14 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8090/api/v1/problems
 
 | Address | Gives |
 | --- | --- |
-| `/api/v1/overview`, `/api/v1/problems` | Totals, and open problems by cause. Filter the problems with `q` and `realm` |
+| `/api/v1/overview`, `/api/v1/problems` | Totals, and open problems by cause. Filter the problems with `q`, `realm`, `hostgroup`, `servicegroup`, `host`, `check`, `state` and `unhandled` |
+| `/api/v1/problems/groups` | The same problems, grouped by symptom, check, host, group or realm |
+| `/api/v1/explore` | One level of the installation within a selection: realms, groups, checks, hosts or services |
+| `/api/v1/diagnosis` | What helps to repair a host or a service: causes, clues, events around the start |
 | `/api/v1/hosts`, `/api/v1/services` | States |
 | `/api/v1/perfdata`, `/api/v1/history` | Measurements, and past events |
 | `/api/v1/reports/availability` | Availability over a period. Also `/summary` and `/histogram` |
-| `/api/v1/commands/...` | Acknowledge, plan a maintenance, force a check |
+| `/api/v1/commands/...` | Acknowledge, plan a maintenance, force a check. `/problems` does it for all the problems that a search finds |
 | `/api/v1/config/...` | [The configuration](https://cepalle.github.io/fushinban/docs/configuration/#change-a-running-system) |
 | `/api/v1/topology` | The daemons and their health |
 | `/healthz`, `/readyz`, `/metrics` | Health and metrics |

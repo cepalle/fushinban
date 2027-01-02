@@ -28,7 +28,7 @@ Formerly named Shinken-Go: [what changes for you](https://cepalle.github.io/fush
 - **Compatibility**: templates, groups, time periods, macros, Nagios plugins, 172 external commands, Livestatus, NSCA and NRPE. See [what is supported and what is not](https://cepalle.github.io/fushinban/docs/compatibility/).
 - **One binary** for Linux, Windows and macOS, with PostgreSQL, MySQL, MariaDB, MongoDB, Oracle or SQLite. It runs everything on one server, or one role per server.
 - **High availability**: checks go on when an Arbiter, a Scheduler or the database stops, and an alert is never sent twice.
-- **A Web Console** with causes, impacts, charts, reports, and a configuration editor with validation and rollback.
+- **A [Web Console](https://cepalle.github.io/fushinban/docs/console/)** with causes, impacts, charts, dashboards, reports, and a configuration editor with validation and rollback.
 - **Built-in checks**, 15 monitoring packs, network discovery, single sign-on, HTTPS and mutual TLS.
 
 ## Try it

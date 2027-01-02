@@ -36,11 +36,14 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8090/api/v1/problems
 
 | Adresse | Donne |
 | --- | --- |
-| `/api/v1/overview`, `/api/v1/problems` | Totaux, et problèmes ouverts par cause. Filtrer les problèmes avec `q` et `realm` |
+| `/api/v1/overview`, `/api/v1/problems` | Totaux, et problèmes ouverts par cause. Filtrer les problèmes avec `q`, `realm`, `hostgroup`, `servicegroup`, `host`, `check`, `state` et `unhandled` |
+| `/api/v1/problems/groups` | Les mêmes problèmes, groupés par symptôme, contrôle, hôte, groupe ou realm |
+| `/api/v1/explore` | Un niveau de l'installation dans une sélection : realms, groupes, contrôles, hôtes ou services |
+| `/api/v1/diagnosis` | Ce qui aide à réparer un hôte ou un service : causes, indices, événements autour du début |
 | `/api/v1/hosts`, `/api/v1/services` | États |
 | `/api/v1/perfdata`, `/api/v1/history` | Mesures, et événements passés |
 | `/api/v1/reports/availability` | Disponibilité sur une période. Aussi `/summary` et `/histogram` |
-| `/api/v1/commands/...` | Acquitter, planifier une maintenance, forcer un contrôle |
+| `/api/v1/commands/...` | Acquitter, planifier une maintenance, forcer un contrôle. `/problems` le fait pour tous les problèmes qu'une recherche trouve |
 | `/api/v1/config/...` | [La configuration](./configuration.md#modifier-un-système-en-marche) |
 | `/api/v1/topology` | Les démons et leur santé |
 | `/healthz`, `/readyz`, `/metrics` | Santé et métriques |

@@ -12,6 +12,7 @@ Fushinban monitors your servers, network and services. It loads Nagios 3/4 and S
 | Know how many services it can check | [Scale](./scaling.md) |
 | Add hosts and services | [Configure](./configuration.md) |
 | Monitor a website, a database or a cloud account | [Checks](./checks.md) |
+| Find a problem and its cause, or make a dashboard | [Web Console](./console.md) |
 | Survive the loss of a server | [High availability](./high-availability.md) |
 | Connect Thruk, NagVis, NSCA or a script | [Integrations](./integrations.md) |
 
