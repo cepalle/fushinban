@@ -1010,6 +1010,11 @@ paths:
           description: Leaves out the problems acknowledged or in downtime
           schema:
             type: boolean
+        - name: handled
+          in: query
+          description: Only the problems already acknowledged or in downtime
+          schema:
+            type: boolean
         - name: hostgroup
           in: query
           description: Host group name; `ungrouped` for what belongs to none
@@ -1107,6 +1112,11 @@ paths:
         - name: unhandled
           in: query
           description: Leaves out the problems acknowledged or in downtime
+          schema:
+            type: boolean
+        - name: handled
+          in: query
+          description: Only the problems already acknowledged or in downtime
           schema:
             type: boolean
         - name: hostgroup
@@ -4098,7 +4108,7 @@ paths:
             type: string
         - name: from
           in: query
-          description: Start of the period, as a date or as a duration before its end such as `24h`
+          description: Start of the period for state changes and notifications, as a date or as a duration before its end such as `24h` (open root problems are never hidden by time range)
           schema:
             type: string
         - name: to
@@ -6951,6 +6961,8 @@ components:
         q:
           type: string
         unhandled:
+          type: boolean
+        handled:
           type: boolean
         comment:
           type: string

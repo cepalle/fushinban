@@ -29,12 +29,10 @@ interface FigureView {
 function figureView(figure: StatusFigure, node: ExploreNode, selection: Selection): FigureView {
   const inTrouble = node.services_critical + node.services_warning + node.services_unknown;
   switch (figure) {
-    case 'unhandled': {
-      const path = problemsPath(selection);
-      return { value: node.unhandled, isBad: node.unhandled > 0, to: `${path}${path.includes('?') ? '&' : '?'}unhandled=true` };
-    }
+    case 'unhandled':
+      return { value: node.unhandled, isBad: node.unhandled > 0, to: problemsPath(selection, { unhandled: true }) };
     case 'handled':
-      return { value: node.handled_problems, isBad: false, to: problemsPath(selection) };
+      return { value: node.handled_problems, isBad: false, to: problemsPath(selection, { handled: true }) };
     case 'impacts':
       return { value: node.impacts, isBad: false, to: explorePath(selection, { level: 'host', show: 'problems' }) };
     case 'hosts_down':

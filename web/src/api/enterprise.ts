@@ -266,6 +266,8 @@ export const enterpriseApi = {
     state?: string;
     q?: string;
     unhandled?: boolean;
+    from?: string;
+    to?: string;
     limit?: number;
     cursor?: string;
     selection?: Selection;
@@ -276,6 +278,8 @@ export const enterpriseApi = {
       state: params.state,
       q: params.q,
       unhandled: params.unhandled,
+      from: params.from,
+      to: params.to,
       limit: params.limit || undefined,
       cursor: params.cursor,
     });

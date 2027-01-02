@@ -21,14 +21,20 @@ import { InspectLink } from '../components/inspector/InspectLink';
 import { inspectObject } from '../components/inspector/inspectTarget';
 import { ProblemsWidget } from '../components/portal/widgets/ProblemsWidget';
 import { StatusWidget } from '../components/portal/widgets/StatusWidget';
-import { t } from '../i18n/i18n';
+import { show, t } from '../i18n/i18n';
 import {
+  BROK_STREAM_FILTERS,
+  BROK_STREAM_FILTER_LABELS,
+  classifyBrokEvent,
   daemonKpiAccent,
   extractBrokTarget,
   hostKpiAccent,
+  matchesBrokStreamFilter,
   problemKpiAccent,
   serviceKpiAccent,
   summarizeDaemonRoles,
+  type BrokBadgeCategory,
+  type BrokStreamFilter,
   type DaemonRoleHealth,
   type KpiAccent,
 } from './tacticalOverview';
@@ -72,6 +78,19 @@ function daemonPillClass(health: DaemonRoleHealth): string {
   }
 }
 
+function brokCategoryBadgeClass(category: BrokBadgeCategory): string {
+  switch (category) {
+    case 'check':
+      return 'border-sky-500/35 bg-sky-500/10 text-sky-800 dark:text-sky-300';
+    case 'state_change':
+      return 'border-amber-500/35 bg-amber-500/15 text-amber-900 dark:text-amber-300';
+    case 'alert':
+      return 'border-rose-500/35 bg-rose-500/15 text-rose-800 dark:text-rose-300';
+    case 'system':
+      return 'border-slate-300/80 bg-slate-200/70 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300';
+  }
+}
+
 /**
  * Isolated subscriber to live SSE events so incoming brok frames only re-render
  * this panel instead of TacticalOverviewPage or the root AppShell.
@@ -79,8 +98,10 @@ function daemonPillClass(health: DaemonRoleHealth): string {
 const LiveBrokStreamPanel: React.FC = () => {
   const liveEvents = useStreamEvents();
   const [frozenEvents, setFrozenEvents] = useState<readonly StreamEvent[] | null>(null);
+  const [kindFilter, setKindFilter] = useState<BrokStreamFilter>('all');
   const paused = frozenEvents !== null;
   const shownEvents = frozenEvents ?? liveEvents;
+  const filteredEvents = shownEvents.filter((ev) => matchesBrokStreamFilter(ev, kindFilter));
 
   const togglePause = () => {
     setFrozenEvents((prev) => (prev === null ? [...liveEvents] : null));
@@ -89,7 +110,7 @@ const LiveBrokStreamPanel: React.FC = () => {
   return (
     <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900/70">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Radio
             className={`h-4 w-4 ${paused ? 'text-amber-500' : 'text-emerald-500'}`}
             aria-hidden="true"
@@ -101,24 +122,50 @@ const LiveBrokStreamPanel: React.FC = () => {
             </span>
           )}
         </div>
-        <button
-          type="button"
-          aria-pressed={paused}
-          onClick={togglePause}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-        >
-          {paused ? (
-            <>
-              <Play className="h-3 w-3" aria-hidden="true" />
-              {t('Resume')}
-            </>
-          ) : (
-            <>
-              <Pause className="h-3 w-3" aria-hidden="true" />
-              {t('Pause')}
-            </>
-          )}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label={t('Filter stream events')}
+            className="inline-flex flex-wrap gap-0.5 rounded-lg border border-slate-300 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-950"
+          >
+            {BROK_STREAM_FILTERS.map((filter) => {
+              const pressed = kindFilter === filter;
+              return (
+                <button
+                  key={filter}
+                  type="button"
+                  aria-pressed={pressed}
+                  onClick={() => setKindFilter(filter)}
+                  className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                    pressed
+                      ? 'bg-sky-700 text-white'
+                      : 'text-slate-700 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {t(BROK_STREAM_FILTER_LABELS[filter])}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            aria-pressed={paused}
+            onClick={togglePause}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+          >
+            {paused ? (
+              <>
+                <Play className="h-3 w-3" aria-hidden="true" />
+                {t('Resume')}
+              </>
+            ) : (
+              <>
+                <Pause className="h-3 w-3" aria-hidden="true" />
+                {t('Pause')}
+              </>
+            )}
+          </button>
+        </div>
       </div>
       <div
         tabIndex={0}
@@ -128,23 +175,39 @@ const LiveBrokStreamPanel: React.FC = () => {
           <div className="col-span-full py-8 text-center text-xs text-slate-600 dark:text-slate-400">
             {t('Listening for Scheduler events…')}
           </div>
+        ) : filteredEvents.length === 0 ? (
+          <div className="col-span-full py-8 text-center text-xs text-slate-600 dark:text-slate-400">
+            <p>{t('No matching stream events.')}</p>
+            <button
+              type="button"
+              onClick={() => setKindFilter('all')}
+              className="mt-1.5 font-semibold text-sky-700 hover:underline dark:text-sky-400"
+            >
+              {t('Show all')}
+            </button>
+          </div>
         ) : (
-          shownEvents.slice(0, 12).map((ev, i) => {
+          filteredEvents.slice(0, 12).map((ev, i) => {
             const target = extractBrokTarget(ev);
+            const meta = classifyBrokEvent(ev.type);
             return (
               <div
                 key={`${ev.timestamp}-${ev.type}-${i}`}
                 className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-mono font-semibold text-sky-700 dark:text-sky-400">
-                    {ev.type}
+                  <span
+                    title={meta.rawType}
+                    data-brok-category={meta.category}
+                    className={`inline-flex max-w-full items-center truncate rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${brokCategoryBadgeClass(meta.category)}`}
+                  >
+                    {show(meta.label)}
                   </span>
                   <span className="shrink-0 font-mono text-[10px] text-slate-600 tabular-nums dark:text-slate-400">
                     <Timestamp value={ev.timestamp} />
                   </span>
                 </div>
-                <div className="mt-0.5 truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                <div className="mt-1 truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
                   {target.inspectTarget ? (
                     <InspectLink
                       target={target.inspectTarget}
@@ -420,7 +483,11 @@ export const TacticalOverviewPage: React.FC = () => {
                           label: t('Output'),
                           padding: 'py-2.5',
                           className: 'max-w-[260px] truncate text-xs text-slate-600 dark:text-slate-400',
-                          cell: (p) => p.output,
+                          cell: (p) => (
+                            <span className="block truncate" title={p.output || undefined}>
+                              {p.output || '—'}
+                            </span>
+                          ),
                         },
                       ]}
                     />

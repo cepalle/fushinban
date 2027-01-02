@@ -29,14 +29,19 @@ export const NodeTile: React.FC<{
   selection: Selection;
   /** Where a click on a group leads. */
   to?: To;
-}> = ({ node, level, selection, to }) => {
+  /** Highlighted by Explorer j/k keyboard navigation. */
+  active?: boolean;
+}> = ({ node, level, selection, to, active = false }) => {
   const tone = nodeTone(node);
   const label = nodeLabel(level, node, selection);
   const target = nodeTarget(selection, level, node);
   const cover = 'truncate after:absolute after:inset-0 after:rounded-xl hover:underline';
   return (
     <div
-      className={`relative rounded-xl border bg-white p-3.5 transition-colors hover:bg-slate-50 has-[[aria-current]]:ring-2 has-[[aria-current]]:ring-sky-500 dark:bg-slate-900/70 dark:hover:bg-slate-900 ${TONE_STYLES[tone].border}`}
+      data-explorer-active={active ? 'true' : undefined}
+      className={`relative rounded-xl border bg-white p-3.5 transition-colors hover:bg-slate-50 has-[[aria-current]]:ring-2 has-[[aria-current]]:ring-sky-500 dark:bg-slate-900/70 dark:hover:bg-slate-900 ${
+        active ? 'ring-2 ring-sky-500 ring-offset-1 dark:ring-offset-slate-950' : ''
+      } ${TONE_STYLES[tone].border}`}
     >
       <div className="flex items-center gap-2">
         <ToneMark tone={tone} />

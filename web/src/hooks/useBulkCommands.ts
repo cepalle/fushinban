@@ -2,11 +2,10 @@
 
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { api, errorText } from '../api/client';
+import { errorText } from '../api/client';
 import { invalidateAfterCommand } from '../api/queryKeys';
 import type {
   BulkCommandRequest,
-  BulkCommandResponse,
   BulkCommandTarget,
   HostStatus,
   ServiceStatus,
@@ -21,21 +20,19 @@ import type { CommandTarget, ObjectListDefinition } from '../components/objects/
 import type { ToastNotice } from '../components/ToastBanner';
 import { type Message, msg, phrase } from '../i18n/i18n';
 import {
+  MAX_BULK_COMMAND_TARGETS,
+  executeBulkCommand,
   formatBulkCommandChunkFailureNotice,
   formatBulkCommandNotice,
+  type BulkCommandChunkOutcome,
 } from '../utils/bulkActions';
 import { useBulkSelection } from './useBulkSelection';
 
-export const MAX_BULK_TARGETS = 500;
+export const MAX_BULK_TARGETS = MAX_BULK_COMMAND_TARGETS;
+export type { BulkCommandChunkOutcome };
+export const executeBulkCommandChunks = executeBulkCommand;
 
 export type BulkDisableAction = 'disable_notifications' | 'disable_checks';
-
-export interface BulkCommandChunkOutcome {
-  readonly response: BulkCommandResponse;
-  readonly completedChunks: number;
-  readonly abortedTargets: number;
-  readonly chunkError?: unknown;
-}
 
 const TOGGLE_TITLES: Record<BulkToggleAction, Message> = {
   disable_notifications: msg('Bulk disable alerts'),
@@ -50,70 +47,6 @@ function toBulkTarget<T extends HostStatus | ServiceStatus>(
 ): BulkCommandTarget {
   const { host_name, service_desc } = targetFn(item);
   return service_desc ? { host_name, service_desc } : { host_name };
-}
-
-/**
- * Executes a bulk command in chunks of up to 500 targets. If a later chunk throws,
- * earlier chunks' succeeded/failed/denied counts are preserved alongside the error
- * and remaining unprocessed target count instead of being discarded.
- */
-export async function executeBulkCommandChunks(
-  req: BulkCommandRequest,
-  send: (chunkReq: BulkCommandRequest) => Promise<BulkCommandResponse> = api.bulkCommand,
-): Promise<BulkCommandChunkOutcome> {
-  if (req.targets.length <= MAX_BULK_TARGETS) {
-    try {
-      const res = await send(req);
-      return { response: res, completedChunks: 1, abortedTargets: 0 };
-    } catch (err) {
-      return {
-        response: {
-          action: req.action,
-          requested: 0,
-          succeeded: 0,
-          failed: 0,
-          denied: 0,
-          results: [],
-        },
-        completedChunks: 0,
-        abortedTargets: req.targets.length,
-        chunkError: err,
-      };
-    }
-  }
-
-  const aggregated: BulkCommandResponse = {
-    action: req.action,
-    requested: 0,
-    succeeded: 0,
-    failed: 0,
-    denied: 0,
-    results: [],
-  };
-  let completedChunks = 0;
-  let processedTargets = 0;
-
-  for (let i = 0; i < req.targets.length; i += MAX_BULK_TARGETS) {
-    const chunk = req.targets.slice(i, i + MAX_BULK_TARGETS);
-    try {
-      const res = await send({ ...req, targets: chunk });
-      aggregated.requested += res.requested;
-      aggregated.succeeded += res.succeeded;
-      aggregated.failed += res.failed;
-      aggregated.denied += res.denied;
-      aggregated.results.push(...res.results);
-      completedChunks += 1;
-      processedTargets += chunk.length;
-    } catch (err) {
-      return {
-        response: aggregated,
-        completedChunks,
-        abortedTargets: req.targets.length - processedTargets,
-        chunkError: err,
-      };
-    }
-  }
-  return { response: aggregated, completedChunks, abortedTargets: 0 };
 }
 
 /**

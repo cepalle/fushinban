@@ -41,11 +41,26 @@ export const NodeTable: React.FC<{
   level: ExploreLevel;
   selection: Selection;
   linkFor?: (node: ExploreNode) => To;
-}> = ({ nodes, level, selection, linkFor }) => {
+  activeKey?: string | null;
+}> = ({ nodes, level, selection, linkFor, activeKey = null }) => {
   if (level === 'service') {
     return (
       <div>
-        {nodes.map(({ key, object }) => object && <ObjectRow key={key} object={object} withinHost={Boolean(selection.host)} />)}
+        {nodes.map(({ key, object }) =>
+          object ? (
+            <div
+              key={key}
+              data-explorer-active={activeKey === key ? 'true' : undefined}
+              className={
+                activeKey === key
+                  ? 'rounded-lg ring-2 ring-inset ring-sky-500 bg-sky-500/10'
+                  : undefined
+              }
+            >
+              <ObjectRow object={object} withinHost={Boolean(selection.host)} />
+            </div>
+          ) : null,
+        )}
       </div>
     );
   }
@@ -69,8 +84,15 @@ export const NodeTable: React.FC<{
             const label = nodeLabel(level, node, selection);
             const target = nodeTarget(selection, level, node);
             const name = 'font-semibold text-sky-700 hover:underline dark:text-sky-400';
+            const isActive = activeKey === node.key;
             return (
-              <tr key={node.key} className="hover:bg-slate-50 has-[[aria-current]]:bg-sky-500/10 dark:hover:bg-slate-800/40">
+              <tr
+                key={node.key}
+                data-explorer-active={isActive ? 'true' : undefined}
+                className={`hover:bg-slate-50 has-[[aria-current]]:bg-sky-500/10 dark:hover:bg-slate-800/40 ${
+                  isActive ? 'bg-sky-500/10 ring-2 ring-inset ring-sky-500' : ''
+                }`}
+              >
                 <td className="max-w-72 px-2 py-1.5">
                   <span className="flex items-center gap-2">
                     <ToneMark tone={nodeTone(node)} />

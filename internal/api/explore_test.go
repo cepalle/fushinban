@@ -389,3 +389,54 @@ type silentBroker struct{ *stubBroker }
 func (silentBroker) SendCommand(context.Context, domain.ExternalCommand) error {
 	return errors.New("dial tcp 10.0.0.7:7768: connection refused")
 }
+
+func TestProblemsAPI_HandledFilter(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	srv := NewServer(Options{
+		Broker: &stubBroker{cfgObjs: map[string]any{}}, Store: st, JWTSecret: strings.Repeat("e", 32),
+		LoginRateLimit: NewRateLimiter(100, time.Minute),
+	})
+	_, _, viewer := seedTestUsers(t, srv, st)
+	h := srv.Handler()
+	if err := st.SyncSchedulerState(ctx, "s1",
+		[]domain.HostStatus{
+			{Name: "h-ack", Realm: "Paris", State: domain.HostDown, IsProblem: true, Acknowledged: true, Output: "down acked"},
+			{Name: "h-open", Realm: "Paris", State: domain.HostDown, IsProblem: true, Output: "down unhandled"},
+		},
+		[]domain.ServiceStatus{
+			{HostName: "h-open", Description: "DT-Svc", Realm: "Paris", State: domain.ServiceCritical, IsProblem: true, InDowntime: true, Output: "in maintenance"},
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := doAPIReq(h, http.MethodGet, "/api/v1/problems?handled=true", viewer, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/problems?handled=true: %d %s", rec.Code, rec.Body.String())
+	}
+	var problems []store.ProblemSummary
+	if err := json.Unmarshal(rec.Body.Bytes(), &problems); err != nil {
+		t.Fatal(err)
+	}
+	if len(problems) != 2 {
+		t.Fatalf("handled=true returned %d problems, want 2: %+v", len(problems), problems)
+	}
+	for _, p := range problems {
+		if !p.Acknowledged && !p.InDowntime {
+			t.Errorf("handled=true returned unhandled problem: %+v", p)
+		}
+	}
+
+	recGrp := doAPIReq(h, http.MethodGet, "/api/v1/problems/groups?handled=true", viewer, nil)
+	if recGrp.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/problems/groups?handled=true: %d %s", recGrp.Code, recGrp.Body.String())
+	}
+	var groups ProblemGroupsResponse
+	if err := json.Unmarshal(recGrp.Body.Bytes(), &groups); err != nil {
+		t.Fatal(err)
+	}
+	if groups.Problems != 2 || groups.Unhandled != 0 {
+		t.Fatalf("handled=true groups: got problems=%d unhandled=%d, want problems=2 unhandled=0", groups.Problems, groups.Unhandled)
+	}
+}

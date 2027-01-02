@@ -21,12 +21,13 @@ export type TriageCommand =
   | { readonly type: 'move'; readonly nextIndex: number }
   | { readonly type: 'inspect'; readonly index: number }
   | { readonly type: 'ack'; readonly index: number }
+  | { readonly type: 'snooze'; readonly index: number }
   | { readonly type: 'downtime'; readonly index: number }
   | { readonly type: 'recheck'; readonly index: number }
   | { readonly type: 'toggle_select'; readonly index: number };
 
 /**
- * Pure keyboard dispatcher for incident triage lists (`j`/`k`/`Enter`/`a`/`d`/`r`/`Space`).
+ * Pure keyboard dispatcher for incident triage lists (`j`/`k`/`Enter`/`a`/`s`/`d`/`r`/`Space`).
  * Respects typing targets, open modals, interactive targets (for Enter/Space), and operator RBAC.
  */
 export function resolveTriageKey(input: TriageKeyInput): TriageCommand | null {
@@ -76,6 +77,12 @@ export function resolveTriageKey(input: TriageKeyInput): TriageCommand | null {
         return null;
       }
       return { type: 'ack', index: input.activeIndex };
+    }
+    case 's': {
+      if (input.repeat || !input.canOperate || input.activeIndex < 0 || input.activeIndex >= input.itemCount) {
+        return null;
+      }
+      return { type: 'snooze', index: input.activeIndex };
     }
     case 'd': {
       if (input.repeat || !input.canOperate || input.activeIndex < 0 || input.activeIndex >= input.itemCount) {

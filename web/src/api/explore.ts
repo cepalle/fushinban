@@ -56,6 +56,7 @@ export interface ProblemSearch {
   readonly symptom?: string;
   readonly state?: string;
   readonly unhandled?: boolean;
+  readonly handled?: boolean;
   readonly q?: string;
   readonly limit?: number;
 }
@@ -80,12 +81,13 @@ export type ProblemCommand =
       readonly action: 'force_check';
     };
 
-function problemQuery({ selection, symptom, state, unhandled, q, limit }: ProblemSearch) {
+function problemQuery({ selection, symptom, state, unhandled, handled, q, limit }: ProblemSearch) {
   return {
     ...selectionParams(selection ?? {}),
     symptom: symptom || undefined,
     state: state || undefined,
     unhandled: unhandled || undefined,
+    handled: handled || undefined,
     q: q || undefined,
     limit,
   };

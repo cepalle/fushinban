@@ -334,7 +334,7 @@ func (s *Server) handleProblems(w http.ResponseWriter, r *http.Request) {
 	}
 	scope, role, q := scopeOf(r), currentRole(r), r.URL.Query()
 	hide := outputRedaction(role)
-	if query := problemQueryOf(q, hide); query.beyondStore() {
+	if query := problemQueryOf(q, hide); query.beyondStore() || query.Handled {
 		s.searchProblems(w, r, query, limit, offset)
 		return
 	}

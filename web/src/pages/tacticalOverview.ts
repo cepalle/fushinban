@@ -2,6 +2,8 @@
 
 import type { DaemonInfo, DaemonRole, OverviewStats, StreamEvent } from '../api/types';
 import { inspectObject, type InspectTarget } from '../components/inspector/inspectTarget';
+import { type DisplayText, type Message, msg, phrase } from '../i18n/i18n';
+import { assertNever } from '../utils/assertNever';
 
 export type KpiAccent = 'healthy' | 'warning' | 'critical' | 'neutral';
 
@@ -103,4 +105,110 @@ export function extractBrokTarget(ev: StreamEvent): BrokDisplayTarget {
     label: ev.source || ev.type,
     inspectTarget: null,
   };
+}
+
+export type BrokStreamFilter = 'all' | 'checks' | 'state_changes' | 'alerts';
+
+export const BROK_STREAM_FILTERS = [
+  'all',
+  'checks',
+  'state_changes',
+  'alerts',
+] as const satisfies readonly BrokStreamFilter[];
+
+export const BROK_STREAM_FILTER_LABELS: Readonly<Record<BrokStreamFilter, Message>> = {
+  all: msg('All'),
+  checks: msg('Checks'),
+  state_changes: msg('State Changes'),
+  alerts: msg('Alerts'),
+};
+
+export type BrokBadgeCategory = 'check' | 'state_change' | 'alert' | 'system';
+
+export interface BrokTypeMeta {
+  readonly label: DisplayText;
+  readonly category: BrokBadgeCategory;
+  readonly rawType: string;
+}
+
+function humanizeBrokType(raw: string): string {
+  const cleaned = raw.trim();
+  if (!cleaned) return 'Event';
+  return cleaned
+    .split(/[_\s]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(' ');
+}
+
+/** Maps internal Scheduler/Broker brok frame names to human-readable operator badges & categories. */
+export function classifyBrokEvent(rawType: string): BrokTypeMeta {
+  const normalized = rawType.trim().toLowerCase();
+  switch (normalized) {
+    case 'update_service_status':
+    case 'service_status':
+    case 'initial_service_status':
+    case 'service_check_result':
+      return { label: phrase('Service Check'), category: 'check', rawType };
+    case 'update_host_status':
+    case 'host_status':
+    case 'initial_host_status':
+    case 'host_check_result':
+      return { label: phrase('Host Check'), category: 'check', rawType };
+    case 'perfdata':
+      return { label: phrase('Perfdata'), category: 'check', rawType };
+    case 'notification':
+    case 'notification_sent':
+    case 'alert':
+      return { label: phrase('Alert'), category: 'alert', rawType };
+    case 'state_change':
+    case 'state_history':
+    case 'host_state_change':
+    case 'service_state_change':
+    case 'problem_detected':
+    case 'problem_resolved':
+      return { label: phrase('State Change'), category: 'state_change', rawType };
+    case 'acknowledgement':
+    case 'acknowledge':
+    case 'remove_acknowledgement':
+      return { label: phrase('Acknowledgement'), category: 'state_change', rawType };
+    case 'downtime':
+    case 'contact_downtime':
+    case 'downtime_start':
+    case 'downtime_end':
+    case 'schedule_downtime':
+      return { label: phrase('Downtime'), category: 'system', rawType };
+    case 'comment':
+    case 'comment_delete':
+    case 'add_comment':
+      return { label: phrase('Comment'), category: 'system', rawType };
+    case 'daemon_status':
+    case 'program_status':
+      return { label: phrase('Daemon Status'), category: 'system', rawType };
+    case 'config_snapshot':
+      return { label: phrase('Config Sync'), category: 'system', rawType };
+    case 'initial_sync':
+      return { label: phrase('Initial Sync'), category: 'system', rawType };
+    default:
+      return { label: humanizeBrokType(rawType), category: 'system', rawType };
+  }
+}
+
+/** Whether a stream brok event matches the active LiveBrokStreamPanel kind filter chip. */
+export function matchesBrokStreamFilter(
+  ev: Pick<StreamEvent, 'type'>,
+  filter: BrokStreamFilter,
+): boolean {
+  if (filter === 'all') return true;
+  const { category } = classifyBrokEvent(ev.type);
+  switch (filter) {
+    case 'checks':
+      return category === 'check';
+    case 'state_changes':
+      return category === 'state_change';
+    case 'alerts':
+      return category === 'alert';
+    default:
+      return assertNever(filter, 'BrokStreamFilter');
+  }
 }

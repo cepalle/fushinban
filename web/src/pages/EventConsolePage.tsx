@@ -1,14 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Inbox, Pin, RefreshCw, Search } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Download,
+  Inbox,
+  Pause,
+  Pin,
+  Play,
+  RefreshCw,
+  Search,
+  X,
+} from 'lucide-react';
 import { api, errorText } from '../api/client';
 import { enterpriseApi, type ConsoleEvent } from '../api/enterprise';
 import { invalidateAfterCommand, queryKeys } from '../api/queryKeys';
-import { useFallbackRefetchInterval } from '../api/sse';
-import type { AuthUser } from '../api/types';
+import { acquireQueryRootPause, useFallbackRefetchInterval } from '../api/sse';
+import type { AuthUser, BulkCommandRequest, BulkCommandTarget } from '../api/types';
 import { BulkActionBar } from '../components/BulkActionBar';
 import {
   BulkActionModal,
@@ -25,22 +36,42 @@ import { ScopePicker } from '../components/portal/ScopePicker';
 import { useTriageKeyboard } from '../components/problems/useTriageKeyboard';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { SavedFiltersMenu } from '../components/SavedFiltersMenu';
+import { SnoozeMenu } from '../components/SnoozeMenu';
 import { ObjectFlagPills, StateBadge } from '../components/StateBadge';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { Timestamp } from '../components/Timestamp';
 import { WallModeButton } from '../components/WallModeButton';
-import { cleanSelection, selectionParams } from '../explore/selection';
+import {
+  FIELD_LABELS,
+  SELECTION_FIELDS,
+  cleanSelection,
+  elementLabel,
+  selectionParams,
+} from '../explore/selection';
 import { useBulkSelection } from '../hooks/useBulkSelection';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useNow } from '../hooks/useNow';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
 import { msg, phrase, t, type Message } from '../i18n/i18n';
 import { assertNever } from '../utils/assertNever';
-import { formatBulkNotice, runBounded } from '../utils/bulkActions';
+import {
+  buildEventsCsv,
+  downloadCsvFile,
+  executeBulkCommand,
+  formatBulkCommandChunkFailureNotice,
+  formatBulkCommandNotice,
+} from '../utils/bulkActions';
+import {
+  EVENT_TIME_RANGES,
+  filterEventsByTimeRange,
+  isActionableEvent,
+  shouldOfferMessageExpand,
+  toBulkCommandTarget,
+  type EventTimeRange,
+} from '../utils/eventConsole';
 import { dedupeObjectTargets } from '../utils/triageShortcuts';
-
-const CONCURRENT_COMMANDS = 5;
 
 function eventKindLabel(kind: ConsoleEvent['kind']): string {
   switch (kind) {
@@ -55,6 +86,36 @@ function eventKindLabel(kind: ConsoleEvent['kind']): string {
   }
 }
 
+function eventKindFilterLabel(kind: string): string {
+  switch (kind) {
+    case 'problem':
+      return t('Root problems');
+    case 'state_change':
+      return t('State changes');
+    case 'notification':
+      return t('Notifications');
+    default:
+      return kind;
+  }
+}
+
+function rangeButtonLabel(range: EventTimeRange): string {
+  switch (range) {
+    case '':
+      return t('All');
+    case '1h':
+      return '1h';
+    case '6h':
+      return '6h';
+    case '24h':
+      return '24h';
+    case '7d':
+      return '7d';
+    default:
+      return assertNever(range, 'EventTimeRange');
+  }
+}
+
 const getEventKey = (ev: ConsoleEvent) => ev.id;
 const eventTargetLabel = (ev: ConsoleEvent) =>
   ev.service_desc ? `${ev.host_name} / ${ev.service_desc}` : ev.host_name;
@@ -62,6 +123,7 @@ const eventTargetLabel = (ev: ConsoleEvent) =>
 const EVENT_CONSOLE_FILTER_SCHEMA = {
   kind: { kind: 'string' },
   state: { kind: 'string' },
+  range: { kind: 'enum', values: EVENT_TIME_RANGES, defaultValue: '' },
   q: { kind: 'string' },
   realm: { kind: 'string' },
   hostgroup: { kind: 'string' },
@@ -71,6 +133,13 @@ const EVENT_CONSOLE_FILTER_SCHEMA = {
   host: { kind: 'string' },
   unhandled: { kind: 'boolean' },
 } as const satisfies UrlFilterSchema;
+
+interface FilterChip {
+  readonly key: string;
+  readonly label: string;
+  readonly removeLabel: string;
+  readonly onRemove: () => void;
+}
 
 export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
@@ -83,27 +152,37 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
     [realm, hostgroup, servicegroup, business_impact, check, host],
   );
   const debouncedQ = useDebouncedValue(filters.q, 250);
+  const [paused, setPaused] = useState(false);
+  const [expandedMessages, setExpandedMessages] = useState<Record<string, boolean>>({});
   const [bulkModal, setBulkModal] = useState<BulkModalKind>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [singleModal, setSingleModal] = useState<{ kind: ModalKind; target: ConsoleEvent } | null>(
     null,
   );
   const [notice, setNotice] = useState<ToastNotice | null>(null);
+  const didMountRef = useRef(false);
 
   const filterResetKey = JSON.stringify([
     filters.kind,
     filters.state,
+    filters.range,
     debouncedQ,
     filters.unhandled,
     selection,
   ]);
 
-  const refetchInterval = useFallbackRefetchInterval(10_000);
+  useEffect(() => {
+    if (!paused) return;
+    return acquireQueryRootPause(queryKeys.eventConsole[0]);
+  }, [paused]);
+
+  const fallbackRefetchInterval = useFallbackRefetchInterval(10_000);
   const query = useInfiniteQuery({
     queryKey: [
       ...queryKeys.eventConsole,
       filters.kind,
       filters.state,
+      filters.range,
       debouncedQ,
       filters.unhandled,
       selection,
@@ -115,12 +194,15 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
         state: filters.state || undefined,
         q: debouncedQ.trim() || undefined,
         unhandled: filters.unhandled || undefined,
+        from: filters.range || undefined,
         selection,
         limit: 100,
         cursor: pageParam || undefined,
       }),
     getNextPageParam: (lastPage) => lastPage.next_cursor || undefined,
-    refetchInterval,
+    refetchInterval: paused ? false : fallbackRefetchInterval,
+    refetchOnWindowFocus: !paused,
+    refetchOnReconnect: !paused,
   });
 
   const rawPages = useMemo(() => query.data?.pages ?? [], [query.data?.pages]);
@@ -135,7 +217,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
   );
 
   const {
-    items: events,
+    items: loadedEvents,
     canLoadMore,
     loadMoreError,
     handleLoadMore,
@@ -152,16 +234,18 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
     fetchNextPage: query.fetchNextPage,
   });
 
+  const nowMs = useNow();
+  const events = useMemo(
+    () => filterEventsByTimeRange(loadedEvents, filters.range, nowMs),
+    [loadedEvents, filters.range, nowMs],
+  );
+
   const pinnedProblems = rawPages[0]?.open_problems_count ?? 0;
 
-  const bulkSelection = useBulkSelection(events, getEventKey, filterResetKey);
+  const actionableEvents = useMemo(() => events.filter(isActionableEvent), [events]);
+  const bulkSelection = useBulkSelection(actionableEvents, getEventKey, filterResetKey);
   const { selectedItems } = bulkSelection;
-  const selectedProblems = useMemo(
-    () => selectedItems.filter((ev) => ev.kind === 'problem'),
-    [selectedItems],
-  );
-  const dedupedTargets = useMemo(() => dedupeObjectTargets(selectedItems), [selectedItems]);
-  const dedupedProblems = useMemo(() => dedupeObjectTargets(selectedProblems), [selectedProblems]);
+  const dedupedProblems = useMemo(() => dedupeObjectTargets(selectedItems), [selectedItems]);
   const unacknowledgedProblems = useMemo(
     () => dedupedProblems.filter((ev) => !ev.acknowledged),
     [dedupedProblems],
@@ -173,6 +257,14 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
     estimateSize: 44,
     overscan: 8,
   });
+
+  useEffect(() => {
+    if (!didMountRef.current) {
+      didMountRef.current = true;
+      return;
+    }
+    virtualRows.virtualizer.measure();
+  }, [expandedMessages, virtualRows.virtualizer]);
 
   const forceCheckMutation = useMutation({
     mutationFn: (ev: ConsoleEvent) =>
@@ -208,7 +300,20 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
     },
     onAck: (idx) => {
       const ev = events[idx];
-      if (ev) setSingleModal({ kind: 'ack', target: ev });
+      if (ev && isActionableEvent(ev)) {
+        setSingleModal({ kind: 'ack', target: ev });
+      }
+    },
+    onSnooze: (idx) => {
+      const ev = events[idx];
+      if (!ev || !isActionableEvent(ev)) return;
+      const trigger = scrollRef.current?.querySelector<HTMLButtonElement>(
+        `tr[data-index="${idx}"] button[aria-haspopup="menu"]`,
+      );
+      if (trigger) {
+        trigger.focus();
+        trigger.click();
+      }
     },
     onDowntime: (idx) => {
       const ev = events[idx];
@@ -233,50 +338,155 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const runBulk = async (
     title: Message,
     targets: readonly ConsoleEvent[],
-    command: (ev: ConsoleEvent) => Promise<unknown>,
+    buildRequest: (bulkTargets: BulkCommandTarget[]) => BulkCommandRequest,
   ) => {
     if (targets.length === 0) return;
     setBulkBusy(true);
     try {
-      const res = await runBounded(targets, CONCURRENT_COMMANDS, command, eventTargetLabel);
-      setNotice(formatBulkNotice(phrase(title), phrase('event(s)'), res));
+      const bulkTargets = targets.map(toBulkCommandTarget);
+      const outcome = await executeBulkCommand(buildRequest(bulkTargets));
+      if (outcome.chunkError !== undefined) {
+        if (outcome.completedChunks === 0) {
+          setNotice({
+            kind: 'error',
+            message: errorText(outcome.chunkError, phrase('Bulk command failed')),
+          });
+        } else {
+          setNotice(
+            formatBulkCommandChunkFailureNotice(
+              phrase(title),
+              outcome.response,
+              outcome.abortedTargets,
+              outcome.chunkError,
+            ),
+          );
+          if (outcome.response.succeeded > 0) {
+            void invalidateAfterCommand(qc);
+          }
+        }
+        setBulkModal(null);
+        return;
+      }
+      setNotice(formatBulkCommandNotice(phrase(title), phrase('event(s)'), outcome.response));
       setBulkModal(null);
       bulkSelection.clear();
       void invalidateAfterCommand(qc);
+    } catch (err) {
+      setNotice({ kind: 'error', message: errorText(err, phrase('Bulk command failed')) });
+      setBulkModal(null);
     } finally {
       setBulkBusy(false);
     }
   };
 
   const handleBulkRecheck = () =>
-    void runBulk(msg('Bulk recheck'), dedupedTargets, (ev) =>
-      api.forceCheck(ev.object_type, ev.host_name, ev.service_desc),
-    );
+    void runBulk(msg('Bulk recheck'), dedupedProblems, (targets) => ({
+      action: 'force_check',
+      targets,
+    }));
 
-  const handleBulkAck = ({ includeAcknowledged, ...options }: BulkAckParams) =>
+  const handleBulkAck = ({ includeAcknowledged, comment, sticky, persistent, notify }: BulkAckParams) =>
     void runBulk(
       msg('Bulk acknowledge'),
       includeAcknowledged ? dedupedProblems : unacknowledgedProblems,
-      (ev) =>
-        api.acknowledge({
-          object_type: ev.object_type,
-          host_name: ev.host_name,
-          service_desc: ev.service_desc || '',
-          ...options,
-        }),
+      (targets) => ({
+        action: 'acknowledge',
+        targets,
+        comment,
+        sticky,
+        persistent,
+        notify,
+      }),
     );
 
   const handleBulkDowntime = ({ comment, startTime, endTime }: BulkDowntimeParams) =>
-    void runBulk(msg('Bulk downtime'), dedupedTargets, (ev) =>
-      api.scheduleDowntime({
-        object_type: ev.object_type,
-        host_name: ev.host_name,
-        service_desc: ev.service_desc || '',
-        comment,
-        start_time: startTime,
-        end_time: endTime,
-      }),
-    );
+    void runBulk(msg('Bulk downtime'), dedupedProblems, (targets) => ({
+      action: 'downtime',
+      targets,
+      comment,
+      start_time: startTime,
+      end_time: endTime,
+    }));
+
+  const togglePaused = () => {
+    const next = !paused;
+    setPaused(next);
+    if (!next) {
+      void query.refetch();
+    }
+  };
+
+  const toggleMessageExpanded = (id: string) => {
+    setExpandedMessages((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const clearAllFilters = () =>
+    setFilters({
+      q: '',
+      kind: '',
+      state: '',
+      range: '',
+      unhandled: false,
+      realm: '',
+      hostgroup: '',
+      servicegroup: '',
+      business_impact: '',
+      check: '',
+      host: '',
+    });
+
+  const activeChips: FilterChip[] = [];
+  if (filters.q.trim()) {
+    activeChips.push({
+      key: 'q',
+      label: `${t('Search')}: ${filters.q.trim()}`,
+      removeLabel: t('Clear search filter'),
+      onRemove: () => setFilter('q', ''),
+    });
+  }
+  if (filters.kind) {
+    activeChips.push({
+      key: 'kind',
+      label: `${t('Kind')}: ${eventKindFilterLabel(filters.kind)}`,
+      removeLabel: t('Clear kind filter'),
+      onRemove: () => setFilter('kind', ''),
+    });
+  }
+  if (filters.state) {
+    activeChips.push({
+      key: 'state',
+      label: `${t('State')}: ${filters.state}`,
+      removeLabel: t('Clear state filter'),
+      onRemove: () => setFilter('state', ''),
+    });
+  }
+  if (filters.range) {
+    activeChips.push({
+      key: 'range',
+      label: `${t('Time range')}: ${filters.range}`,
+      removeLabel: t('Clear time range filter'),
+      onRemove: () => setFilter('range', ''),
+    });
+  }
+  if (filters.unhandled) {
+    activeChips.push({
+      key: 'unhandled',
+      label: t('Unhandled only'),
+      removeLabel: t('Clear unhandled filter'),
+      onRemove: () => setFilter('unhandled', false),
+    });
+  }
+  for (const field of SELECTION_FIELDS) {
+    const val = selection[field];
+    if (val) {
+      activeChips.push({
+        key: field,
+        label: `${t(FIELD_LABELS[field])}: ${elementLabel(field, val)}`,
+        removeLabel: t('Remove {field} filter', { field: t(FIELD_LABELS[field]) }),
+        onRemove: () => setFilter(field, ''),
+      });
+    }
+  }
 
   return (
     <div className="space-y-5">
@@ -285,6 +495,11 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <h1 className="inline-flex items-center gap-2 text-2xl font-bold tracking-tight">
             <Inbox className="h-6 w-6 text-sky-500" aria-hidden="true" />
             {t('Event Console')}
+            {paused && (
+              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-amber-800 dark:text-amber-300">
+                {t('Paused')}
+              </span>
+            )}
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
             {t('Unified event tray pinning open root problems above paginated state transitions and notifications.')}
@@ -292,6 +507,38 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <SavedFiltersMenu page="events" user={user} />
+          <button
+            type="button"
+            disabled={events.length === 0}
+            onClick={() => downloadCsvFile('fushinban-events.csv', buildEventsCsv(events))}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            {t('Export CSV')}
+          </button>
+          <button
+            type="button"
+            aria-pressed={paused}
+            aria-label={paused ? t('Resume auto-refresh') : t('Pause auto-refresh')}
+            onClick={togglePaused}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+              paused
+                ? 'border-amber-500/60 bg-amber-500/15 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300'
+                : 'border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800'
+            }`}
+          >
+            {paused ? (
+              <>
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                {t('Resume')}
+              </>
+            ) : (
+              <>
+                <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                {t('Pause')}
+              </>
+            )}
+          </button>
           <WallModeButton />
           <button
             type="button"
@@ -306,67 +553,124 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
 
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900/70">
-        <div className="relative min-w-[180px] flex-1">
-          <Search
-            className="pointer-events-none absolute left-2.5 top-2 h-4 w-4 text-slate-400"
-            aria-hidden="true"
+      <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900/70">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[180px] flex-1">
+            <Search
+              className="pointer-events-none absolute left-2.5 top-2 h-4 w-4 text-slate-400"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={filters.q}
+              onChange={(e) => setFilter('q', e.target.value)}
+              placeholder={t('Filter host, service, message…')}
+              className="w-full rounded-lg border border-slate-300 bg-transparent py-1.5 pl-8 pr-3 text-xs dark:border-slate-700"
+            />
+          </div>
+          <div
+            role="group"
+            aria-label={t('Time range')}
+            className="inline-flex flex-wrap gap-0.5 rounded-lg border border-slate-300 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-950"
+          >
+            {EVENT_TIME_RANGES.map((preset) => {
+              const pressed = filters.range === preset;
+              return (
+                <button
+                  key={preset || 'all'}
+                  type="button"
+                  aria-pressed={pressed}
+                  onClick={() => setFilter('range', preset)}
+                  className={`rounded-md px-2 py-1 font-mono text-xs font-medium transition-colors ${
+                    pressed
+                      ? 'bg-sky-700 text-white'
+                      : 'text-slate-700 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {rangeButtonLabel(preset)}
+                </button>
+              );
+            })}
+          </div>
+          <select
+            aria-label={t('Event kind')}
+            value={filters.kind}
+            onChange={(e) => setFilter('kind', e.target.value)}
+            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+          >
+            <option value="">{t('All kinds')}</option>
+            <option value="problem">{t('Root problems')}</option>
+            <option value="state_change">{t('State changes')}</option>
+            <option value="notification">{t('Notifications')}</option>
+          </select>
+          <select
+            aria-label={t('Event state')}
+            value={filters.state}
+            onChange={(e) => setFilter('state', e.target.value)}
+            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+          >
+            <option value="">{t('All states')}</option>
+            <option value="CRITICAL">CRITICAL</option>
+            <option value="DOWN">DOWN</option>
+            <option value="WARNING">WARNING</option>
+            <option value="UNKNOWN">UNKNOWN</option>
+            <option value="OK">OK</option>
+            <option value="UP">UP</option>
+          </select>
+          <ScopePicker
+            scope={selection}
+            onChange={(next) => {
+              const params = selectionParams(next);
+              setFilters({
+                realm: params.realm ?? '',
+                hostgroup: params.hostgroup ?? '',
+                servicegroup: params.servicegroup ?? '',
+                business_impact: params.business_impact ?? '',
+                check: params.check ?? '',
+                host: params.host ?? '',
+              });
+            }}
           />
-          <input
-            type="search"
-            value={filters.q}
-            onChange={(e) => setFilter('q', e.target.value)}
-            placeholder={t('Filter host, service, message…')}
-            className="w-full rounded-lg border border-slate-300 bg-transparent py-1.5 pl-8 pr-3 text-xs dark:border-slate-700"
-          />
+          <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={filters.unhandled}
+              onChange={(e) => setFilter('unhandled', e.target.checked)}
+            />
+            {t('Unhandled only')}
+          </label>
         </div>
-        <select
-          aria-label={t('Event kind')}
-          value={filters.kind}
-          onChange={(e) => setFilter('kind', e.target.value)}
-          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
-        >
-          <option value="">{t('All kinds')}</option>
-          <option value="problem">{t('Root problems')}</option>
-          <option value="state_change">{t('State changes')}</option>
-          <option value="notification">{t('Notifications')}</option>
-        </select>
-        <select
-          aria-label={t('Event state')}
-          value={filters.state}
-          onChange={(e) => setFilter('state', e.target.value)}
-          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
-        >
-          <option value="">{t('All states')}</option>
-          <option value="CRITICAL">CRITICAL</option>
-          <option value="DOWN">DOWN</option>
-          <option value="WARNING">WARNING</option>
-          <option value="UNKNOWN">UNKNOWN</option>
-          <option value="OK">OK</option>
-          <option value="UP">UP</option>
-        </select>
-        <ScopePicker
-          scope={selection}
-          onChange={(next) => {
-            const params = selectionParams(next);
-            setFilters({
-              realm: params.realm ?? '',
-              hostgroup: params.hostgroup ?? '',
-              servicegroup: params.servicegroup ?? '',
-              business_impact: params.business_impact ?? '',
-              check: params.check ?? '',
-              host: params.host ?? '',
-            });
-          }}
-        />
-        <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
-          <input
-            type="checkbox"
-            checked={filters.unhandled}
-            onChange={(e) => setFilter('unhandled', e.target.checked)}
-          />
-          {t('Unhandled only')}
-        </label>
+
+        {activeChips.length > 0 && (
+          <div
+            data-testid="event-console-active-chips"
+            className="flex flex-wrap items-center gap-1.5 text-xs"
+          >
+            {activeChips.map((chip) => (
+              <span
+                key={chip.key}
+                className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/10 px-2.5 py-0.5 font-mono text-[11px] text-sky-800 dark:text-sky-300"
+              >
+                {chip.label}
+                <button
+                  type="button"
+                  aria-label={chip.removeLabel}
+                  onClick={chip.onRemove}
+                  className="rounded-full p-0.5 hover:bg-sky-500/20"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </span>
+            ))}
+            <button
+              type="button"
+              onClick={clearAllFilters}
+              className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400"
+            >
+              {t('Clear all')}
+            </button>
+          </div>
+        )}
       </div>
 
       {pinnedProblems > 0 && (
@@ -406,14 +710,18 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
             <label className="inline-flex items-center gap-2 font-medium lg:hidden">
               <input
                 type="checkbox"
-                checked={bulkSelection.allVisibleSelected}
+                disabled={actionableEvents.length === 0}
+                title={
+                  actionableEvents.length === 0 ? t('No active problem events visible') : undefined
+                }
+                checked={actionableEvents.length > 0 && bulkSelection.allVisibleSelected}
                 onChange={bulkSelection.toggleAll}
                 aria-label={t('Select all')}
               />
               {t('Select all')}
             </label>
             <span className="hidden font-mono text-[11px] text-slate-500 sm:inline">
-              {t('j/k navigate · Enter inspect · a ack · d downtime · r recheck')}
+              {t('j/k navigate · Enter inspect · a ack · s snooze · d downtime · r recheck')}
             </span>
           </div>
         )}
@@ -429,8 +737,9 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
             rowKey={(ev) => ev.id}
             empty={t('No matching events.')}
             cellPadding="px-3 py-2.5"
-            className="min-w-[760px] text-xs"
+            className="min-w-[820px] text-xs"
             rows={virtualRows}
+            rowProps={(ev) => (ev.id === activeEventId ? { 'data-triage-active': 'true' } : undefined)}
             rowClassName={(ev) => {
               const base = ev.kind === 'problem' ? 'bg-rose-500/[0.03]' : '';
               return ev.id === activeEventId
@@ -444,30 +753,44 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   <input
                     type="checkbox"
                     aria-label={t('Select all visible events')}
-                    checked={bulkSelection.allVisibleSelected}
+                    disabled={actionableEvents.length === 0}
+                    title={
+                      actionableEvents.length === 0
+                        ? t('No active problem events visible')
+                        : undefined
+                    }
+                    checked={actionableEvents.length > 0 && bulkSelection.allVisibleSelected}
                     onChange={bulkSelection.toggleAll}
                   />
                 ),
                 card: 'select',
                 width: 'w-8',
-                cell: (ev) => (
-                  <input
-                    type="checkbox"
-                    checked={bulkSelection.isSelected(ev.id)}
-                    onChange={() => bulkSelection.toggleOne(ev)}
-                    aria-label={t('Select {name}', { name: eventTargetLabel(ev) })}
-                  />
-                ),
+                cell: (ev) => {
+                  const actionable = isActionableEvent(ev);
+                  return (
+                    <input
+                      type="checkbox"
+                      disabled={!actionable}
+                      title={!actionable ? t('Historical event — not an active problem') : undefined}
+                      checked={actionable && bulkSelection.isSelected(ev.id)}
+                      onChange={() => {
+                        if (actionable) bulkSelection.toggleOne(ev);
+                      }}
+                      aria-label={t('Select {name}', { name: eventTargetLabel(ev) })}
+                      className={!actionable ? 'cursor-not-allowed opacity-40' : undefined}
+                    />
+                  );
+                },
               },
               {
                 label: t('Time'),
                 className:
-                  'whitespace-nowrap font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums',
+                  'whitespace-nowrap font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums align-top',
                 cell: (ev) => <Timestamp value={ev.occurred_at} stacked />,
               },
               {
                 label: t('Kind'),
-                className: 'whitespace-nowrap font-mono uppercase text-[10px]',
+                className: 'whitespace-nowrap font-mono uppercase text-[10px] align-top',
                 cell: (ev) => (
                   <span className="inline-flex items-center gap-1 rounded border border-slate-300 px-1.5 py-0.5 dark:border-slate-700">
                     {ev.kind === 'problem' && (
@@ -479,13 +802,13 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
               },
               {
                 label: t('State'),
-                className: 'whitespace-nowrap',
+                className: 'whitespace-nowrap align-top',
                 cell: (ev) => <StateBadge state={ev.state} />,
               },
               {
                 label: t('Target'),
                 card: 'title',
-                className: 'font-mono',
+                className: 'font-mono align-top',
                 cell: (ev) => (
                   <div className="inline-flex flex-wrap items-center gap-1.5">
                     <InspectLink
@@ -501,8 +824,76 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
               },
               {
                 label: t('Message'),
-                className: 'max-w-md truncate text-slate-600 dark:text-slate-300',
-                cell: (ev) => ev.message || '—',
+                className: 'max-w-md text-slate-600 dark:text-slate-300 align-top',
+                cell: (ev) => {
+                  const message = ev.message;
+                  if (!message) return <span>—</span>;
+                  const isExpanded = Boolean(expandedMessages[ev.id]);
+                  const showChevron = shouldOfferMessageExpand(message);
+                  return (
+                    <button
+                      type="button"
+                      title={message}
+                      aria-expanded={isExpanded}
+                      onClick={() => toggleMessageExpanded(ev.id)}
+                      className="flex w-full max-w-md items-start gap-1 text-left hover:text-slate-900 dark:hover:text-slate-100"
+                    >
+                      {showChevron &&
+                        (isExpanded ? (
+                          <ChevronDown
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <ChevronRight
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400"
+                            aria-hidden="true"
+                          />
+                        ))}
+                      <span
+                        className={
+                          isExpanded
+                            ? 'min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-[11px]'
+                            : 'min-w-0 flex-1 truncate'
+                        }
+                      >
+                        {message}
+                      </span>
+                    </button>
+                  );
+                },
+              },
+              canOperate && {
+                label: t('Actions'),
+                card: 'actions',
+                className: 'whitespace-nowrap align-top',
+                align: 'right',
+                cell: (ev) => {
+                  if (!isActionableEvent(ev)) return null;
+                  const label = eventTargetLabel(ev);
+                  return (
+                    <SnoozeMenu
+                      objectType={ev.object_type}
+                      hostName={ev.host_name}
+                      serviceDesc={ev.service_desc}
+                      onSuccess={(preset) => {
+                        setNotice({
+                          kind: 'success',
+                          message: phrase('Snoozed {label} for {duration}.', {
+                            label,
+                            duration: preset.label,
+                          }),
+                        });
+                      }}
+                      onError={(err) => {
+                        setNotice({
+                          kind: 'error',
+                          message: errorText(err, phrase('Quick snooze failed')),
+                        });
+                      }}
+                    />
+                  );
+                },
               },
             ]}
           />
@@ -541,10 +932,7 @@ export const EventConsolePage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       <BulkActionModal
         kind={bulkModal}
-        count={bulkModal === 'ack' ? dedupedProblems.length : dedupedTargets.length}
-        skippedCount={
-          bulkModal === 'ack' ? bulkSelection.selectedCount - selectedProblems.length : 0
-        }
+        count={dedupedProblems.length}
         acknowledgedCount={acknowledgedCount}
         objectLabel={t('event(s)')}
         busy={bulkBusy}

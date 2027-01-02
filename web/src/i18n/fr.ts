@@ -130,8 +130,8 @@ export const fr = {
   'Dashboard search failed': 'Échec de la recherche de tableaux de bord',
   'Global quick search': 'Recherche rapide',
   'Search pages, hosts, and services': 'Chercher une page, un hôte ou un service',
-  'Jump to page, host, service, or type >, !, g:, d:…':
-    'Aller à une page, un hôte, un service, ou taper >, !, g:, d:…',
+  'Jump to page, host, service, or type >, !, g:, d:, v:…':
+    'Aller à une page, un hôte, un service, ou taper >, !, g:, d:, v:…',
   'Searching…': 'Recherche…',
   'Close global search': 'Fermer la recherche',
   'Live object search failed: {error}': 'Échec de la recherche d’objets : {error}',
@@ -945,6 +945,12 @@ export const fr = {
   'Open Change Drafts': 'Ouvrir les brouillons',
 
   // components/explore/NodeMosaic.tsx
+  'Filter by state tone': 'Filtrer par état',
+  'Clear filter': 'Effacer le filtre',
+  'Nothing matches this state filter.': 'Rien ne correspond à ce filtre d’état.',
+  Open: 'Ouvrir',
+  Inspect: 'Inspecter',
+  'Clear selection': 'Effacer la sélection',
   'Point at a square to see what it is.': 'Survolez un carré pour savoir ce que c’est.',
 
   // components/explore/NodeRow.tsx
@@ -1829,8 +1835,22 @@ export const fr = {
   'Select {name}': 'Sélectionner {name}',
   'Loading older events…': 'Chargement des événements plus anciens…',
   'Load older events': 'Charger les événements plus anciens',
+  Search: 'Recherche',
+  'Clear search filter': 'Effacer le filtre de recherche',
+  'Clear kind filter': 'Effacer le filtre de type',
+  'Clear time range filter': 'Effacer le filtre de période',
+  'Clear unhandled filter': 'Effacer le filtre non traités',
+  'Remove {field} filter': 'Retirer le filtre {field}',
+  'Clear all': 'Tout effacer',
+  'Time range': 'Période',
+  'No active problem events visible': 'Aucun événement de problème actif visible',
+  'Historical event — not an active problem': 'Événement historique — pas un problème actif',
+  'j/k navigate · Enter inspect · a ack · s snooze · d downtime · r recheck':
+    'j/k parcourir · Entrée inspecter · a acquitter · s reporter · d maintenance · r recontrôler',
 
   // pages/ExplorerPage.tsx
+  'j/k navigate · Enter open · i inspect':
+    'j/k parcourir · Entrée ouvrir · i inspecter',
   Everything: 'Tout',
   'With problems': 'En problème',
   'Worst first': 'Le pire d’abord',
@@ -2102,6 +2122,19 @@ export const fr = {
   Pause: 'Pause',
   Resume: 'Reprendre',
   'Listening for Scheduler events…': 'En attente d’événements du Scheduler…',
+  'Filter stream events': 'Filtrer les événements du flux',
+  'No matching stream events.': 'Aucun événement correspondant dans le flux.',
+  'State Changes': 'Changements d’état',
+  Alerts: 'Alertes',
+  'Service Check': 'Contrôle service',
+  'Host Check': 'Contrôle hôte',
+  Perfdata: 'Métriques',
+  Alert: 'Alerte',
+  'State Change': 'Changement d’état',
+  Acknowledgement: 'Acquittement',
+  'Daemon Status': 'État du démon',
+  'Config Sync': 'Synchro config',
+  'Initial Sync': 'Synchro initiale',
   'Tactical Overview': 'Vue d’ensemble',
   'Real-time health, root-cause separation, and business impact across all realms.':
     'Santé en temps réel, causes racines et impact métier de tous les realms.',
@@ -2918,4 +2951,5 @@ export const fr = {
   'Group downtime failed': 'Échec de la maintenance de groupe',
   'No objects in this scope': 'Aucun objet dans ce périmètre',
   'object(s)': 'objet(s)',
+  'Handled only': 'Pris en charge uniquement',
 } as const satisfies Catalog;

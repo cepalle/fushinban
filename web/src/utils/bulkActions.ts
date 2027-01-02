@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { getErrorMessage } from '../api/client';
-import type { PerfdataBatchSeries } from '../api/enterprise';
+import { api, getErrorMessage } from '../api/client';
+import type { ConsoleEvent, PerfdataBatchSeries } from '../api/enterprise';
 import {
   hostStateName,
   serviceStateName,
   type AuditEntry,
   type AvailabilityEntry,
+  type BulkCommandRequest,
   type BulkCommandResponse,
   type BulkCommandResult,
   type HistoryEntry,
@@ -224,6 +225,36 @@ export function buildProblemsCsv(problems: readonly ProblemSummary[]): string {
 }
 
 /**
+ * Builds an RFC 4180 formula-safe CSV export for visible Event Console entries.
+ */
+export function buildEventsCsv(events: readonly ConsoleEvent[]): string {
+  return buildCsv(
+    [
+      'occurred_at',
+      'kind',
+      'object_type',
+      'host_name',
+      'service_desc',
+      'state',
+      'acknowledged',
+      'in_downtime',
+      'message',
+    ],
+    events.map((ev) => [
+      ev.occurred_at,
+      ev.kind,
+      ev.object_type,
+      ev.host_name,
+      ev.service_desc ?? '',
+      ev.state,
+      Boolean(ev.acknowledged),
+      Boolean(ev.in_downtime),
+      ev.message,
+    ]),
+  );
+}
+
+/**
  * Builds an RFC 4180 formula-safe CSV export for History & Audit tabs.
  */
 export function buildHistoryCsv(
@@ -398,6 +429,79 @@ function firstBulkProblemSample(results: readonly BulkCommandResult[]): string {
     : issue.host_name;
   const detail = issue.error?.trim();
   return detail ? ` (${target}: ${detail})` : ` (${target}: ${issue.status})`;
+}
+
+export const MAX_BULK_COMMAND_TARGETS = 500;
+
+export interface BulkCommandChunkOutcome {
+  readonly response: BulkCommandResponse;
+  readonly completedChunks: number;
+  readonly abortedTargets: number;
+  readonly chunkError?: unknown;
+}
+
+/**
+ * Dispatches a `POST /api/v1/commands/bulk` request, chunking transparently at the API's
+ * 500-target ceiling. If a later chunk throws, earlier chunks' succeeded/failed/denied counts
+ * are preserved alongside `abortedTargets` and `chunkError` instead of being discarded.
+ */
+export async function executeBulkCommand(
+  req: BulkCommandRequest,
+  send: (chunkReq: BulkCommandRequest) => Promise<BulkCommandResponse> = api.bulkCommand,
+): Promise<BulkCommandChunkOutcome> {
+  if (req.targets.length <= MAX_BULK_COMMAND_TARGETS) {
+    try {
+      const res = await send(req);
+      return { response: res, completedChunks: 1, abortedTargets: 0 };
+    } catch (err) {
+      return {
+        response: {
+          action: req.action,
+          requested: 0,
+          succeeded: 0,
+          failed: 0,
+          denied: 0,
+          results: [],
+        },
+        completedChunks: 0,
+        abortedTargets: req.targets.length,
+        chunkError: err,
+      };
+    }
+  }
+
+  const aggregated: BulkCommandResponse = {
+    action: req.action,
+    requested: 0,
+    succeeded: 0,
+    failed: 0,
+    denied: 0,
+    results: [],
+  };
+  let completedChunks = 0;
+  let processedTargets = 0;
+
+  for (let i = 0; i < req.targets.length; i += MAX_BULK_COMMAND_TARGETS) {
+    const chunk = req.targets.slice(i, i + MAX_BULK_COMMAND_TARGETS);
+    try {
+      const res = await send({ ...req, targets: chunk });
+      aggregated.requested += res.requested;
+      aggregated.succeeded += res.succeeded;
+      aggregated.failed += res.failed;
+      aggregated.denied += res.denied;
+      aggregated.results.push(...res.results);
+      completedChunks += 1;
+      processedTargets += chunk.length;
+    } catch (err) {
+      return {
+        response: aggregated,
+        completedChunks,
+        abortedTargets: req.targets.length - processedTargets,
+        chunkError: err,
+      };
+    }
+  }
+  return { response: aggregated, completedChunks, abortedTargets: 0 };
 }
 
 /**

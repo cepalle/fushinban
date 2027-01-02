@@ -33,6 +33,7 @@ interface UseTriageKeyboardOptions {
   readonly canOperate: boolean;
   readonly onInspect: (index: number) => void;
   readonly onAck?: (index: number) => void;
+  readonly onSnooze?: (index: number) => void;
   readonly onDowntime?: (index: number) => void;
   readonly onRecheck?: (index: number) => void;
   readonly onToggleSelect?: (index: number) => void;
@@ -40,7 +41,7 @@ interface UseTriageKeyboardOptions {
 }
 
 /**
- * Wires keyboard-first incident triage (`j`/`k`/`Enter`/`a`/`d`/`r`/`Space`) to a list view,
+ * Wires keyboard-first incident triage (`j`/`k`/`Enter`/`a`/`s`/`d`/`r`/`Space`) to a list view,
  * delegating all key resolution to pure `resolveTriageKey`.
  */
 export function useTriageKeyboard({
@@ -50,6 +51,7 @@ export function useTriageKeyboard({
   canOperate,
   onInspect,
   onAck,
+  onSnooze,
   onDowntime,
   onRecheck,
   onToggleSelect,
@@ -77,6 +79,7 @@ export function useTriageKeyboard({
     canOperate,
     onInspect,
     onAck,
+    onSnooze,
     onDowntime,
     onRecheck,
     onToggleSelect,
@@ -89,6 +92,7 @@ export function useTriageKeyboard({
     canOperate,
     onInspect,
     onAck,
+    onSnooze,
     onDowntime,
     onRecheck,
     onToggleSelect,
@@ -125,6 +129,9 @@ export function useTriageKeyboard({
       if (command.type === 'toggle_select' && state.onToggleSelect === undefined) {
         return;
       }
+      if (command.type === 'snooze' && state.onSnooze === undefined) {
+        return;
+      }
       e.preventDefault();
       switch (command.type) {
         case 'move':
@@ -140,6 +147,9 @@ export function useTriageKeyboard({
           break;
         case 'ack':
           state.onAck?.(command.index);
+          break;
+        case 'snooze':
+          state.onSnooze?.(command.index);
           break;
         case 'downtime':
           state.onDowntime?.(command.index);

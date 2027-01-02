@@ -2916,6 +2916,7 @@ export interface components {
             state?: string;
             q?: string;
             unhandled?: boolean;
+            handled?: boolean;
             comment?: string;
             sticky?: boolean;
             persistent?: boolean;
@@ -5036,6 +5037,8 @@ export interface operations {
                 state?: string;
                 /** @description Leaves out the problems acknowledged or in downtime */
                 unhandled?: boolean;
+                /** @description Only the problems already acknowledged or in downtime */
+                handled?: boolean;
                 /** @description Host group name; `ungrouped` for what belongs to none */
                 hostgroup?: string;
                 /** @description Service group name; hosts are then left out */
@@ -5092,6 +5095,8 @@ export interface operations {
                 state?: string;
                 /** @description Leaves out the problems acknowledged or in downtime */
                 unhandled?: boolean;
+                /** @description Only the problems already acknowledged or in downtime */
+                handled?: boolean;
                 /** @description Host group name; `ungrouped` for what belongs to none */
                 hostgroup?: string;
                 /** @description Service group name; hosts are then left out */
@@ -7562,7 +7567,7 @@ export interface operations {
                 check?: string;
                 /** @description Effective business impact, from 0 to 5 */
                 business_impact?: string;
-                /** @description Start of the period, as a date or as a duration before its end such as `24h` */
+                /** @description Start of the period for state changes and notifications, as a date or as a duration before its end such as `24h` (open root problems are never hidden by time range) */
                 from?: string;
                 /** @description End of the period */
                 to?: string;

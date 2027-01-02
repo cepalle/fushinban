@@ -126,7 +126,7 @@ func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
 func problemQueryOf(q url.Values, hide func(string) string) problemQuery {
 	return problemQuery{
 		objectFilter: objectFilterOf(q), Symptom: strings.TrimSpace(q.Get("symptom")), State: q.Get("state"),
-		Unhandled: isTrue(q.Get("unhandled")), Search: q.Get("q"), Redact: hide,
+		Unhandled: isTrue(q.Get("unhandled")), Handled: isTrue(q.Get("handled")), Search: q.Get("q"), Redact: hide,
 	}
 }
 

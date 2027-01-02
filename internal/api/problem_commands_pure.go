@@ -34,6 +34,7 @@ type ProblemCommandRequest struct {
 	State        string `json:"state,omitempty"`
 	Search       string `json:"q,omitempty"`
 	Unhandled    bool   `json:"unhandled,omitempty"`
+	Handled      bool   `json:"handled,omitempty"`
 
 	Comment string `json:"comment"`
 	// Sticky, Persistent, Notify and IncludeAcknowledged are about acknowledgements.
@@ -62,7 +63,7 @@ func (r *ProblemCommandRequest) query(redact func(string) string) problemQuery {
 			Realm: r.Realm, HostGroup: r.HostGroup, ServiceGroup: r.ServiceGroup,
 			Host: r.Host, Check: r.Check, Impact: r.Impact,
 		},
-		Symptom: r.Symptom, State: r.State, Search: r.Search, Unhandled: r.Unhandled, Redact: redact,
+		Symptom: r.Symptom, State: r.State, Search: r.Search, Unhandled: r.Unhandled, Handled: r.Handled, Redact: redact,
 	}
 }
 
