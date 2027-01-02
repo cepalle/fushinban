@@ -75,13 +75,13 @@ All monitoring read routes respect contact scoping and redact sensitive fields f
 | `GET /api/v1/problems/groups` | `viewer`+ | Root problems grouped by `symptom`, `check`, `host`, `hostgroup`, `servicegroup` or `realm` |
 | `GET /api/v1/explore` | `viewer`+ | Hierarchical rollups at any level (`realm`, `hostgroup`, `servicegroup`, `business_impact`, `check`, `host`, `service`) |
 | `GET /api/v1/diagnosis` | `viewer`+ | Automated clues, cause chain, concurrent failures, recent config edits and timeline for a host or service |
-| `GET /api/v1/hosts`, `GET /api/v1/hosts/{name}` | `viewer`+ | Paginated host inventory and single host detail |
-| `GET /api/v1/services`, `GET /api/v1/services/{host}/{service}` | `viewer`+ | Paginated service inventory and single service detail |
+| `GET /api/v1/hosts`, `GET /api/v1/hosts/{name}` | `viewer`+ | Cursor-paginated host inventory (`state`, `realm`, `hostgroup`, `problem`, `unhandled`, `q`, `sort`) and single host detail |
+| `GET /api/v1/services`, `GET /api/v1/services/{host}/{service}` | `viewer`+ | Cursor-paginated service inventory (`state`, `host`, `realm`, `servicegroup`, `bp_only`, `problem`, `unhandled`, `q`, `sort`) and single service detail |
 | `GET /api/v1/events` | `viewer`+ | Unified event console pinning open root problems above state changes and notifications |
 | `GET /api/v1/weather` | `viewer`+ | Health weather summary grouped by realm, host group, service group or business impact |
-| `GET /api/v1/downtimes`, `GET /api/v1/comments`, `GET /api/v1/acknowledgements`, `GET /api/v1/contact-downtimes` | `viewer`+ | Active and scheduled annotations and contact silences |
+| `GET /api/v1/downtimes`, `GET /api/v1/comments`, `GET /api/v1/acknowledgements`, `GET /api/v1/contact-downtimes` | `viewer`+ | Active and scheduled annotations (with DB-level contact-scope pushdown) and contact silences |
 | `GET /api/v1/perfdata`, `POST /api/v1/perfdata/batch` | `viewer`+ | Single-series or multi-target (up to 16) performance measurements and hourly rollups. Accepts `from`, optional RFC3339 `to` (for brush zoom windows), and `points` |
-| `GET /api/v1/history` | `viewer`+ | Keyset-paginated state changes, notifications and (for `admin`) audit log entries |
+| `GET /api/v1/history` | `viewer`+ | Keyset-paginated state changes, notifications and (for `admin`) audit log entries; filterable by `state`, `state_type` (`HARD`/`SOFT`), `from`, `to`, `host`, `service`, and `q` |
 | `GET /api/v1/reports/availability`, `/summary`, `/histogram` | `viewer`+ | Nagios-compatible availability, top alert producers and transition histograms |
 | `GET /api/v1/reports/sla-compliance`, `GET /api/v1/reports/sla-trend` | `viewer`+ | SLA target compliance, error budget burn-down and daily availability trends |
 | `POST /api/v1/stream/ticket`, `GET /api/v1/stream` | `viewer`+ | Issue a short-lived SSE ticket and subscribe to the real-time event stream |
@@ -129,7 +129,7 @@ All monitoring read routes respect contact scoping and redact sensitive fields f
 | `POST /api/v1/discovery/scan`, `GET /api/v1/discovery/runs`, `GET /api/v1/discovery/rules` | `admin` | Run CIDR port scans, browse scan history and list compiled `discoveryrule` objects |
 | `POST /api/v1/discovery/analyze`, `POST /api/v1/discovery/host-analyze` | `admin` | Analyze JSON inventories or probe a single host via SNMPv2c / WinRM |
 | `GET /api/v1/sources`, `GET /api/v1/sources/runs`, `POST /api/v1/sources/{name}/run` | `admin` | Inspect scheduled `fushinban_source` collectors, run history and trigger an immediate sync |
-| `GET /api/v1/admin/maintenance/stats`, `POST /api/v1/admin/maintenance/prune`, `DELETE /api/v1/admin/output-dictionaries/{id}` | `admin` | Inspect row counts, run hourly rollup and TTL pruning, or remove an output dictionary |
+| `GET /api/v1/admin/maintenance/stats`, `POST /api/v1/admin/maintenance/prune`, `DELETE /api/v1/admin/output-dictionaries/{id}` | `admin` | Inspect telemetry row counts (including `output_dictionary`) and server `effective_policy` TTLs, run hourly rollup and TTL pruning, or remove an output dictionary |
 | `GET /healthz`, `GET /readyz`, `GET /metrics` | public (`/metrics` optional token) | Liveness, readiness and Prometheus metrics |
 | `GET /cgi-bin/*json.cgi`, `GET /nagios/cgi-bin/*` | authenticated | Nagios 4 JSON CGIs and classic HTML CGIs governed by `cgi.cfg` |
 

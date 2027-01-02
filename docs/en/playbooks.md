@@ -54,11 +54,12 @@ Move through the Web Console without leaving the keyboard:
 | Command Palette | `ArrowUp` / `ArrowDown` | Move through matching results and *Recent* items |
 | Command Palette | `Enter` | Open the selected page, host, service, or dashboard |
 | Command Palette | `Shift+Enter` | Open the matched object or group directly in the docked *Details* inspector |
-| *Root Problems* & *Event Console* | `j` / `k` | Move active triage highlight down or up |
-| *Root Problems* & *Event Console* | `Enter` | Open active item in the *Details* inspector |
-| *Root Problems* & *Event Console* | `a` | Acknowledge active item (`operator`+) |
-| *Root Problems* & *Event Console* | `d` | Schedule downtime for active item (`operator`+) |
-| *Root Problems* & *Event Console* | `r` | Force recheck on active item (`operator`+) |
+| *Root Problems*, *Event Console*, *Hosts* & *Services* | `j` / `k` | Move active triage highlight down or up |
+| *Hosts* & *Services* | `Space` | Toggle bulk selection checkbox on the active row |
+| *Root Problems*, *Event Console*, *Hosts* & *Services* | `Enter` | Open active item in the *Details* inspector |
+| *Root Problems*, *Event Console*, *Hosts* & *Services* | `a` | Acknowledge active problem item (`operator`+) |
+| *Root Problems*, *Event Console*, *Hosts* & *Services* | `d` | Schedule downtime for active item (`operator`+) |
+| *Root Problems*, *Event Console*, *Hosts* & *Services* | `r` | Force recheck on active item (`operator`+) |
 | Details panel (resize handle) | `ArrowLeft` / `ArrowRight` | Resize the docked *Details* panel |
 | Details panel (resize handle) | `Home` | Reset the docked *Details* panel width to default |
 | Details panel / Explorer | Browser *Back* (`Alt+Left`) | Step back to the previous inspected object, symptom, or Explorer breadcrumb |
@@ -74,10 +75,11 @@ Move through the Web Console without leaving the keyboard:
 | Config file editor | `Ctrl+S` or `Cmd+S` | Trigger *Save & Hot Reload* |
 | Config file editor | `Tab` | Insert 2 spaces at cursor |
 | Config file editor | `Esc` | Exit the code editor textarea |
+| *Livestatus* & *Operations* (*External Command Pipe*) | `Ctrl+Enter` | Execute the active LQL query or external command (`Cmd+Enter` on macOS) |
 
 ### Power-user tips
 
-- **Share exact views by URL**: *Explorer*, *Root Problems*, *Hosts*, *Services*, *Topology & Graph*, *Reports & SLA*, *Config & Validator*, and *Dashboards* (`?scope=...&range=...`) mirror their state in the URL. Send the address directly in chat.
+- **Share exact views by URL**: *Explorer*, *Root Problems*, *Hosts*, *Services*, *Downtimes & Comments*, *Service Weather*, *History & Audit*, *Topology & Graph*, *Reports & SLA*, *Config & Validator*, *Discovery*, and *Dashboards* (`?scope=...&range=...`) mirror their state in the URL. Send the address directly in chat.
 - **Bookmark recurring queries**: Use *Saved filters* on list pages to store team-specific filters (for example `realm=Europe` + `unhandled=true`) with one click.
 - **Pin any view to a board**: Click *Add to a dashboard* on *Explorer* or *Root Problems* to turn your current filter into a live dashboard card.
 - **Dedicate a wall screen**: Toggle *Wall Mode* on *Explorer*, *Root Problems*, *Topology & Graph*, or any *Dashboard* to hide navigation chrome on NOC TVs.
@@ -123,7 +125,7 @@ define service {
 }
 ```
 
-Test expressions interactively before saving on the *Business Indicators* page (`POST /api/v1/bp-rules/preview`).
+Test expressions interactively before saving on the *Business Indicators* page (`POST /api/v1/bp-rules/preview`): insert live hosts or services with *Insert host / service ref*, test failover quorum locally in the *Visual Logic Tree & What-If Simulator* (`LIVE → CRITICAL → WARNING → OK`), and stage the resulting block directly with *Stage to Draft*.
 
 ### 4. Route alerts by importance with `notificationway`
 

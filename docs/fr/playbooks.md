@@ -54,11 +54,12 @@ Naviguez dans la Console web sans quitter le clavier :
 | Palette de commandes | `ArrowUp` / `ArrowDown` | Parcourir les résultats et les *Récents* |
 | Palette de commandes | `Enter` | Ouvrir la page, l'hôte, le service ou le tableau sélectionné |
 | Palette de commandes | `Shift+Enter` | Ouvrir l'objet ou le groupe trouvé directement dans le panneau *Détail* ancré |
-| *Problèmes racines* et *Console d’événements* | `j` / `k` | Déplacer la sélection active vers le bas ou le haut |
-| *Problèmes racines* et *Console d’événements* | `Enter` | Ouvrir l'élément actif dans le panneau *Détail* |
-| *Problèmes racines* et *Console d’événements* | `a` | Acquitter l'élément actif (`operator`+) |
-| *Problèmes racines* et *Console d’événements* | `d` | Planifier une maintenance pour l'élément actif (`operator`+) |
-| *Problèmes racines* et *Console d’événements* | `r` | Forcer le contrôle de l'élément actif (`operator`+) |
+| *Problèmes racines*, *Console d’événements*, *Hôtes* et *Services* | `j` / `k` | Déplacer la sélection active vers le bas ou le haut |
+| *Hôtes* et *Services* | `Space` | Cocher ou décocher la ligne active pour les actions groupées |
+| *Problèmes racines*, *Console d’événements*, *Hôtes* et *Services* | `Enter` | Ouvrir l'élément actif dans le panneau *Détail* |
+| *Problèmes racines*, *Console d’événements*, *Hôtes* et *Services* | `a` | Acquitter l'élément en problème actif (`operator`+) |
+| *Problèmes racines*, *Console d’événements*, *Hôtes* et *Services* | `d` | Planifier une maintenance pour l'élément actif (`operator`+) |
+| *Problèmes racines*, *Console d’événements*, *Hôtes* et *Services* | `r` | Forcer le contrôle de l'élément actif (`operator`+) |
 | Panneau de détail (poignée) | `ArrowLeft` / `ArrowRight` | Redimensionner le panneau *Détail* ancré |
 | Panneau de détail (poignée) | `Home` | Réinitialiser la largeur par défaut du panneau *Détail* |
 | Panneau de détail / Explorateur | *Précédent* du navigateur (`Alt+Left`) | Revenir à l'objet, symptôme ou niveau d'Explorateur précédent |
@@ -74,10 +75,11 @@ Naviguez dans la Console web sans quitter le clavier :
 | Éditeur de fichier de config | `Ctrl+S` ou `Cmd+S` | Lancer *Enregistrer et recharger* |
 | Éditeur de fichier de config | `Tab` | Insérer 2 espaces au curseur |
 | Éditeur de fichier de config | `Esc` | Quitter la zone d'édition |
+| *Livestatus* et *Exploitation* (*Commandes externes*) | `Ctrl+Enter` | Exécuter la requête LQL ou la commande externe (`Cmd+Enter` sur macOS) |
 
 ### Astuces avancées
 
-- **Partager exactement une vue par URL** : *Explorateur*, *Problèmes racines*, *Hôtes*, *Services*, *Topologie et graphe*, *Rapports et SLA*, *Configuration* et *Tableaux de bord* (`?scope=...&range=...`) reflètent leur état dans l'URL. Envoyez l'adresse telle quelle.
+- **Partager exactement une vue par URL** : *Explorateur*, *Problèmes racines*, *Hôtes*, *Services*, *Maintenances et commentaires*, *Météo des services*, *Historique et audit*, *Topologie et graphe*, *Rapports et SLA*, *Configuration*, *Découverte* et *Tableaux de bord* (`?scope=...&range=...`) reflètent leur état dans l'URL. Envoyez l'adresse telle quelle.
 - **Enregistrer des filtres récurrents** : Utilisez *Filtres enregistrés* sur les listes pour mémoriser les filtres de votre équipe (par exemple `realm=Europe` + `unhandled=true`) en un clic.
 - **Épingler une vue dans un tableau** : Cliquez sur *Ajouter à un tableau de bord* depuis *Explorateur* ou *Problèmes racines* pour transformer le filtre courant en élément dynamique.
 - **Dédier un écran mural** : Activez le *Mode mural* sur *Explorateur*, *Problèmes racines*, *Topologie et graphe* ou tout *Tableau de bord* pour masquer la navigation sur les écrans NOC.
@@ -123,7 +125,7 @@ define service {
 }
 ```
 
-Testez vos expressions en direct avant d'enregistrer sur la page *Indicateurs métier* (`POST /api/v1/bp-rules/preview`).
+Testez vos expressions en direct avant d'enregistrer sur la page *Indicateurs métier* (`POST /api/v1/bp-rules/preview`) : insérez des hôtes ou services réels avec *Insérer un hôte / service*, vérifiez le quorum de bascule localement dans l'*Arbre logique visuel et simulateur d’incidents* (`LIVE → CRITICAL → WARNING → OK`), puis envoyez le bloc généré avec *Mettre en brouillon*.
 
 ### 4. Router les alertes selon l'importance avec `notificationway`
 

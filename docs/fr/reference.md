@@ -73,13 +73,13 @@ Toutes les routes de lecture respectent le périmètre de contact et masquent le
 | `GET /api/v1/problems/groups` | `viewer`+ | Problèmes racines groupés par `symptom`, `check`, `host`, `hostgroup`, `servicegroup` ou `realm` |
 | `GET /api/v1/explore` | `viewer`+ | Agrégations hiérarchiques à chaque niveau (`realm`, `hostgroup`, `servicegroup`, `business_impact`, `check`, `host`, `service`) |
 | `GET /api/v1/diagnosis` | `viewer`+ | Indices automatiques, chaîne causale, pannes simultanées, modifications récentes et chronologie d'un hôte ou service |
-| `GET /api/v1/hosts`, `GET /api/v1/hosts/{name}` | `viewer`+ | Inventaire paginé des hôtes et fiche d'un hôte |
-| `GET /api/v1/services`, `GET /api/v1/services/{host}/{service}` | `viewer`+ | Inventaire paginé des services et fiche d'un service |
+| `GET /api/v1/hosts`, `GET /api/v1/hosts/{name}` | `viewer`+ | Inventaire paginé par curseur des hôtes (`state`, `realm`, `hostgroup`, `problem`, `unhandled`, `q`, `sort`) et fiche d'un hôte |
+| `GET /api/v1/services`, `GET /api/v1/services/{host}/{service}` | `viewer`+ | Inventaire paginé par curseur des services (`state`, `host`, `realm`, `servicegroup`, `bp_only`, `problem`, `unhandled`, `q`, `sort`) et fiche d'un service |
 | `GET /api/v1/events` | `viewer`+ | Console d'événements épinglant les problèmes racines en tête devant les changements d'état et notifications |
 | `GET /api/v1/weather` | `viewer`+ | Météo de santé regroupée par realm, groupe d'hôtes, groupe de services ou impact métier |
-| `GET /api/v1/downtimes`, `GET /api/v1/comments`, `GET /api/v1/acknowledgements`, `GET /api/v1/contact-downtimes` | `viewer`+ | Annotations actives ou planifiées et absences de contacts |
+| `GET /api/v1/downtimes`, `GET /api/v1/comments`, `GET /api/v1/acknowledgements`, `GET /api/v1/contact-downtimes` | `viewer`+ | Annotations actives ou planifiées (avec descente en base du périmètre contact) et absences de contacts |
 | `GET /api/v1/perfdata`, `POST /api/v1/perfdata/batch` | `viewer`+ | Mesures de performance d'une série ou d'un lot (jusqu'à 16 cibles) et agrégats horaires. Accepte `from`, `to` optionnel en RFC3339 (pour le zoom par glisser) et `points` |
-| `GET /api/v1/history` | `viewer`+ | Changements d'état, notifications et (pour `admin`) entrées d'audit avec pagination par curseur |
+| `GET /api/v1/history` | `viewer`+ | Changements d'état, notifications et (pour `admin`) entrées d'audit avec pagination par curseur ; filtrables par `state`, `state_type` (`HARD`/`SOFT`), `from`, `to`, `host`, `service` et `q` |
 | `GET /api/v1/reports/availability`, `/summary`, `/histogram` | `viewer`+ | Disponibilité façon Nagios, principaux émetteurs d'alertes et histogrammes de transitions |
 | `GET /api/v1/reports/sla-compliance`, `GET /api/v1/reports/sla-trend` | `viewer`+ | Respect des SLA, consommation du budget d'erreur et tendance quotidienne |
 | `POST /api/v1/stream/ticket`, `GET /api/v1/stream` | `viewer`+ | Émettre un ticket SSE à durée courte et s'abonner au flux d'événements en direct |
@@ -127,7 +127,7 @@ Toutes les routes de lecture respectent le périmètre de contact et masquent le
 | `POST /api/v1/discovery/scan`, `GET /api/v1/discovery/runs`, `GET /api/v1/discovery/rules` | `admin` | Lancer une analyse CIDR, consulter l'historique et lister les règles `discoveryrule` compilées |
 | `POST /api/v1/discovery/analyze`, `POST /api/v1/discovery/host-analyze` | `admin` | Analyser un inventaire JSON ou sonder un hôte unique via SNMPv2c / WinRM |
 | `GET /api/v1/sources`, `GET /api/v1/sources/runs`, `POST /api/v1/sources/{name}/run` | `admin` | Inspecter les collecteurs planifiés `fushinban_source`, leur historique et lancer une synchronisation |
-| `GET /api/v1/admin/maintenance/stats`, `POST /api/v1/admin/maintenance/prune`, `DELETE /api/v1/admin/output-dictionaries/{id}` | `admin` | Consulter les compteurs de lignes, lancer l'agrégation horaire et la purge TTL, ou supprimer un dictionnaire |
+| `GET /api/v1/admin/maintenance/stats`, `POST /api/v1/admin/maintenance/prune`, `DELETE /api/v1/admin/output-dictionaries/{id}` | `admin` | Consulter les compteurs de télémétrie (dont `output_dictionary`) et les durées effectives `effective_policy` du serveur, lancer l'agrégation horaire et la purge TTL, ou supprimer un dictionnaire |
 | `GET /healthz`, `GET /readyz`, `GET /metrics` | public (`/metrics` jeton optionnel) | Santé, disponibilité et métriques Prometheus |
 | `GET /cgi-bin/*json.cgi`, `GET /nagios/cgi-bin/*` | authentifié | CGI JSON Nagios 4 et CGI HTML classiques régis par `cgi.cfg` |
 

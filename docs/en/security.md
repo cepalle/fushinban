@@ -27,7 +27,7 @@ Repeated sign-in failures from one address are slowed down.
 
 ### Delegate part of the configuration
 
-In *Users & RBAC*, an administrator can let an account linked to a contact change the configuration of its own hosts and services. This account:
+In *Users & RBAC*, an administrator can let an account linked to a contact change the configuration of its own hosts and services. The table's *Config Editing* column surfaces *Full (Admin)* and *Config Editor* grants directly, while the user modal validates *Contact scope (optional)* against compiled contacts, disables *Delegated config editing* when no contact scope applies, and shows a live *Effective Scope* summary. This account:
 
 - only reads and changes files whose objects all belong to its contact;
 - cannot touch shared objects: templates, commands, contacts, groups, time periods, and the dependencies and escalations of others;

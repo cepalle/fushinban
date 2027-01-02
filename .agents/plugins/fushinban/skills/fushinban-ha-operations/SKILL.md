@@ -14,11 +14,11 @@ description: >-
 
 | Need | Read |
 | --- | --- |
-| Web Console pages, Explorer, Inspector Diagnosis, Bulk Problem commands | [console.md](./references/console.md) |
+| Web Console pages, Explorer, Inspector Diagnosis, BP Simulator, Gantt & LQL Workbench | [console.md](./references/console.md) |
 | Custom dashboards `version: 2` JSON schema, templates, recipes, `/api/v1/views` | [dashboards.md](./references/dashboards.md) |
 | 5-minute triage playbook, keyboard shortcuts, alert-fatigue & SLA modeling | [playbooks.md](./references/playbooks.md) |
 | Failover, passive DMZ satellites (`--passive`, `--spool-dir`), metrics to watch | [high-availability.md](./references/high-availability.md) |
-| How many services, checks at the same time, Schedulers, disk space, known limits | [scaling.md](./references/scaling.md) |
+| 250k-service sizing, query/scoping fast paths, Schedulers, disk space, known limits | [scaling.md](./references/scaling.md) |
 | Database choice, retention, backup, `fushinban db-copy` | [storage.md](./references/storage.md) |
 | Livestatus, NSCA, external commands, Prometheus, API | [integrations.md](./references/integrations.md) |
 
