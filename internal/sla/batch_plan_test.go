@@ -268,3 +268,29 @@ func TestAssembleBatchComplianceWithFailures_SkipsAffectedTargetsOnly(t *testing
 		t.Fatalf("expected app-01 skipped on failed lead1 and app-02 evaluated as Met, got %+v", res.Items)
 	}
 }
+
+func TestPlanBatchSegments_ExactMidnightAddsBurnOnlyTaskWhenYesterdayRolledUp(t *testing.T) {
+	midnight := utcDay(2027, 4, 10)
+	win := Period{From: utcDay(2027, 4, 8), To: midnight}
+	t1 := ConfiguredTarget{ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "API", TargetPct: 99.5}
+	batch := ComplianceBatch{Window: win, Targets: []ConfiguredTarget{t1}}
+	stored := []DailyRollup{
+		rollupFor(t1.Object(), "", utcDay(2027, 4, 8)),
+		rollupFor(t1.Object(), "", utcDay(2027, 4, 9)),
+	}
+
+	exec := PlanBatchSegments(batch, midnight, stored)
+	if len(exec.Tasks) != 1 || !exec.Tasks[0].BurnOnly {
+		t.Fatalf("expected 1 BurnOnly task at exact UTC midnight with persisted rollups, got %+v", exec.Tasks)
+	}
+	wantSeg := Period{From: utcDay(2027, 4, 9), To: midnight}
+	if !exec.Tasks[0].Segment.From.Equal(wantSeg.From) || !exec.Tasks[0].Segment.To.Equal(wantSeg.To) {
+		t.Fatalf("BurnOnly segment = %+v, want %+v", exec.Tasks[0].Segment, wantSeg)
+	}
+
+	// Historical window (2 days ago) must NOT add any BurnOnly task.
+	histExec := PlanBatchSegments(batch, midnight.Add(24*time.Hour), stored)
+	if len(histExec.Tasks) != 0 {
+		t.Fatalf("historical window should have 0 tasks, got %+v", histExec.Tasks)
+	}
+}

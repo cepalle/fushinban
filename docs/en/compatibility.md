@@ -28,6 +28,7 @@ A directive keeps the name that Nagios or Shinken gave it. What only Fushinban d
 | | `fushinban_sla_window` | Over which time: `24h`, `7d`, `30d`, `month`, `quarter`, `year` |
 | | `fushinban_sla_period` | Time period that counts |
 | | `fushinban_sla_warning_margin` | How far above the target the warning starts |
+| | `fushinban_sla_burn_rate_alert` | `1`: escalate the passive `SLA` check on fast/slow burn rates (default `0`; burn-rate perfdata is always attached) |
 | | `fushinban_check_timeout` | Longest time of a check, in seconds. For all the uses of a command, write `timeout` in the command, as in Shinken |
 | | `fushinban_triggers` | The [triggers](./extend.md#triggers) to apply |
 | `checkmodulation` | `fushinban_check_interval`, `fushinban_retry_interval`, `fushinban_max_check_attempts` | Another pace during the period |

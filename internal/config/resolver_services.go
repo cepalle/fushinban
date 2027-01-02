@@ -37,6 +37,7 @@ type serviceBlockTemplate struct {
 	slaWarningMargin   float64
 	slaWindow          string
 	slaPeriod          string
+	slaBurnRateAlert   bool
 	checkPeriod        string
 	checkInterval      time.Duration
 	retryInterval      time.Duration
@@ -118,7 +119,7 @@ func (b *objectBuilder) buildServices() {
 // notification period, impact, and realm so SLA breach alerts pass through the
 // Scheduler's normal notification & at-most-once outbox pipeline.
 func (b *objectBuilder) synthesizeSLAServices() {
-	addPassiveSLA := func(hostName, desc, subjectType, subjectDesc string, contacts, contactGroups []string, notifPeriod string, notifInterval time.Duration, bi domain.BusinessImpact, realm string, target, warnMargin float64, window, period string) {
+	addPassiveSLA := func(hostName, desc, subjectType, subjectDesc string, contacts, contactGroups []string, notifPeriod string, notifInterval time.Duration, bi domain.BusinessImpact, realm string, target, warnMargin float64, window, period string, burnRateAlert bool) {
 		key := domain.ServiceKey{HostName: hostName, Description: desc}
 		if _, exists := b.cfg.Services[key]; exists {
 			return
@@ -137,6 +138,9 @@ func (b *objectBuilder) synthesizeSLAServices() {
 		}
 		if period != "" {
 			custom["_FUSHINBAN_SLA_PERIOD"] = period
+		}
+		if burnRateAlert {
+			custom["_FUSHINBAN_SLA_BURN_RATE_ALERT"] = "1"
 		}
 		b.cfg.Services[key] = domain.Service{
 			HostName:             hostName,
@@ -164,7 +168,7 @@ func (b *objectBuilder) synthesizeSLAServices() {
 		if h.SLATarget <= 0 {
 			continue
 		}
-		addPassiveSLA(hostName, "SLA", "host", "", h.Contacts, h.ContactGroups, h.NotificationPeriod, h.NotificationInterval, h.BusinessImpact, h.Realm, h.SLATarget, h.SLAWarningMargin, h.SLAWindow, h.SLAPeriod)
+		addPassiveSLA(hostName, "SLA", "host", "", h.Contacts, h.ContactGroups, h.NotificationPeriod, h.NotificationInterval, h.BusinessImpact, h.Realm, h.SLATarget, h.SLAWarningMargin, h.SLAWindow, h.SLAPeriod, h.SLABurnRateAlert)
 	}
 	if !b.hasServiceSLA {
 		return
@@ -176,7 +180,7 @@ func (b *objectBuilder) synthesizeSLAServices() {
 		}
 	}
 	for _, s := range existingSvcs {
-		addPassiveSLA(s.HostName, "SLA: "+s.Description, "service", s.Description, s.Contacts, s.ContactGroups, s.NotificationPeriod, s.NotificationInterval, s.BusinessImpact, s.Realm, s.SLATarget, s.SLAWarningMargin, s.SLAWindow, s.SLAPeriod)
+		addPassiveSLA(s.HostName, "SLA: "+s.Description, "service", s.Description, s.Contacts, s.ContactGroups, s.NotificationPeriod, s.NotificationInterval, s.BusinessImpact, s.Realm, s.SLATarget, s.SLAWarningMargin, s.SLAWindow, s.SLAPeriod, s.SLABurnRateAlert)
 	}
 }
 
@@ -358,6 +362,7 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		slaWarningMargin:   parseFloatDir(blk, "fushinban_sla_warning_margin", 0, svcErr),
 		slaWindow:          strings.TrimSpace(getStr(blk, "fushinban_sla_window")),
 		slaPeriod:          strings.TrimSpace(getStr(blk, "fushinban_sla_period")),
+		slaBurnRateAlert:   getBool(blk, "fushinban_sla_burn_rate_alert", false, svcErr),
 		baseCustomVars:     getCustomVars(blk),
 		parents:            getList(blk, "parents"),
 		svcGroups:          mergeUniqueLists(getList(blk, "servicegroups"), getList(blk, "service_groups")),
@@ -483,6 +488,7 @@ func (b *objectBuilder) materializeServiceInstance(
 		SLAWarningMargin:           tpl.slaWarningMargin,
 		SLAWindow:                  tpl.slaWindow,
 		SLAPeriod:                  tpl.slaPeriod,
+		SLABurnRateAlert:           tpl.slaBurnRateAlert,
 		EventHandler:               eventHandler,
 		EventHandlerEnabled:        ehEnabled,
 		CheckModulations:           cloneStringSlice(tpl.checkMods),

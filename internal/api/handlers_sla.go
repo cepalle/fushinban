@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -29,25 +30,45 @@ const (
 	downtimeFleetCapHint      = 5000
 )
 
+type slaComplianceCache struct {
+	mu   sync.Mutex
+	core slaComplianceMemoCore
+}
+
+func (c *slaComplianceCache) get(key, cfgHash string, now time.Time) (sla.ComplianceResult, bool) {
+	c.mu.Lock()
+	res, ok := c.core.get(key, cfgHash, now)
+	c.mu.Unlock()
+	return res, ok
+}
+
+func (c *slaComplianceCache) put(key, cfgHash string, res sla.ComplianceResult, now time.Time) {
+	c.mu.Lock()
+	c.core.put(key, cfgHash, res, now)
+	c.mu.Unlock()
+}
+
 func (s *Server) handleReportSLACompliance(w http.ResponseWriter, r *http.Request) {
 	if s.historyStore == nil || s.stateStore == nil || s.opStore == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
 		return
 	}
 	now := s.nowTime().UTC().Truncate(time.Second)
-	explicitRange := strings.TrimSpace(r.URL.Query().Get("from")) != "" || strings.TrimSpace(r.URL.Query().Get("to")) != ""
+	hasExplicitFromTo := strings.TrimSpace(r.URL.Query().Get("from")) != "" || strings.TrimSpace(r.URL.Query().Get("to")) != ""
+	explicitRange := hasExplicitFromTo
+	windowParam := strings.TrimSpace(r.URL.Query().Get("window"))
 	var (
 		period sla.Period
 		err    error
 	)
-	if windowParam := strings.TrimSpace(r.URL.Query().Get("window")); windowParam != "" && !explicitRange {
+	if windowParam != "" && !hasExplicitFromTo {
 		period, err = sla.ResolveWindow(windowParam, now)
 		if err != nil {
 			writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", err.Error())
 			return
 		}
 		explicitRange = true
-	} else if !explicitRange {
+	} else if !hasExplicitFromTo {
 		period = sla.Period{From: now.Add(-defaultReportWindow), To: now}
 	} else {
 		period, err = s.parseReportRange(r)
@@ -109,22 +130,35 @@ func (s *Server) handleReportSLACompliance(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusOK, sla.MergeComplianceResults(period.From, period.To, nil))
 			return
 		}
-		sfKey := strings.Join([]string{
-			cfgHash,
-			strconv.FormatBool(scope.Unrestricted()),
-			scope.Contact(),
-			target.host,
-			target.service,
-			strconv.FormatInt(period.From.Unix(), 10),
-			strconv.FormatInt(period.To.Unix(), 10),
-			strconv.FormatBool(explicitRange),
-			strconv.FormatBool(includeSoft),
-			strconv.FormatFloat(warningMargin, 'g', -1, 64),
-			strconv.FormatInt(now.Unix(), 10),
-		}, "\x00")
+		memoKey, sfKey := buildSLAComplianceCacheKeys(slaComplianceCacheKeyInput{
+			cfgHash:           cfgHash,
+			unrestricted:      scope.Unrestricted(),
+			contact:           scope.Contact(),
+			host:              target.host,
+			service:           target.service,
+			hasExplicitFromTo: hasExplicitFromTo,
+			windowParam:       windowParam,
+			period:            period,
+			explicitRange:     explicitRange,
+			includeSoft:       includeSoft,
+			warningMargin:     warningMargin,
+			now:               now,
+		})
+		if cached, ok := s.slaComplianceCache.get(memoKey, cfgHash, now); ok {
+			writeJSON(w, http.StatusOK, cached)
+			return
+		}
 		reqID := RequestIDFromContext(r.Context())
 		res, evalErr := doSingleflightWithTimeout(r.Context(), &s.slaComplianceSF, sfKey, slaComplianceTimeout, func(sfCtx context.Context) (sla.ComplianceResult, error) {
-			return s.evaluateConfiguredSLABatches(sfCtx, reqID, scope, target, selected, period, explicitRange, tpEval, includeSoft, warningMargin, now)
+			if cached, ok := s.slaComplianceCache.get(memoKey, cfgHash, now); ok {
+				return cached, nil
+			}
+			computed, err := s.evaluateConfiguredSLABatches(sfCtx, reqID, scope, target, selected, period, explicitRange, tpEval, includeSoft, warningMargin, now)
+			if err != nil {
+				return sla.ComplianceResult{}, err
+			}
+			s.slaComplianceCache.put(memoKey, cfgHash, computed, now)
+			return computed, nil
 		})
 		if evalErr != nil {
 			s.writeInternalError(w, r, "sla compliance availability query failed", evalErr)
@@ -134,12 +168,22 @@ func (s *Server) handleReportSLACompliance(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	measured, err := s.measureAvailability(r.Context(), scope, target, period, measuring{includeSoft: includeSoft})
+	var burnMeter *sla.BurnWindowMeter
+	if refEnd, live := sla.BurnRateReferenceTime(period, now); live {
+		burnMeter = sla.NewBurnWindowMeter(refEnd, includeSoft)
+	}
+	measured, err := s.measureAvailability(r.Context(), scope, target, period, measuring{
+		includeSoft: includeSoft,
+		burn:        burnMeter,
+	})
 	if err != nil {
 		s.writeInternalError(w, r, "sla compliance availability query failed", err)
 		return
 	}
 	result := sla.EvaluateCompliance(period, measured, sla.TargetMap(targets), defaultTarget, warningMargin)
+	if burnMeter != nil {
+		sla.AttachBurnRates(&result, burnMeter.Report(), tpEval, now)
+	}
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -176,18 +220,25 @@ func (s *Server) evaluateConfiguredSLABatches(
 	type segmentWork struct {
 		batchIdx int
 		task     sla.SegmentTask
+		burnEnd  time.Time
 	}
 	execPlans := make([]sla.BatchExecutionPlan, len(batchPlan.Batches))
 	var works []segmentWork
 	for i, batch := range batchPlan.Batches {
 		exec := sla.PlanBatchSegments(batch, now, pre.rollups)
 		execPlans[i] = exec
+		refEnd, isLive := sla.BurnRateReferenceTime(batch.Window, now)
 		for _, task := range exec.Tasks {
-			works = append(works, segmentWork{batchIdx: i, task: task})
+			var burnEnd time.Time
+			if isLive && task.Segment.From.Before(refEnd) && !task.Segment.To.Before(refEnd) {
+				burnEnd = refEnd
+			}
+			works = append(works, segmentWork{batchIdx: i, task: task, burnEnd: burnEnd})
 		}
 	}
 
 	workResults := make([]map[sla.Object]sla.Availability, len(works))
+	workBurns := make([]map[sla.Object]sla.BurnWindowMeasurements, len(works))
 	if len(works) > 0 {
 		g, gCtx := errgroup.WithContext(ctx)
 		g.SetLimit(maxConcurrentSLASegments)
@@ -196,11 +247,12 @@ func (s *Server) evaluateConfiguredSLABatches(
 			work := w
 			tpName := batchPlan.Batches[work.batchIdx].TimePeriod
 			g.Go(func() error {
-				measured, mErr := s.measureSLASegmentTask(gCtx, scope, work.task, tpName, tpEval, includeSoft, &pre)
+				measured, burns, mErr := s.measureSLASegmentTask(gCtx, scope, work.task, tpName, tpEval, includeSoft, work.burnEnd, &pre)
 				if mErr != nil {
 					return mErr
 				}
 				workResults[idx] = measured
+				workBurns[idx] = burns
 				return nil
 			})
 		}
@@ -210,19 +262,28 @@ func (s *Server) evaluateConfiguredSLABatches(
 	}
 
 	measuredByBatch := make([]map[sla.Period]map[sla.Object]sla.Availability, len(batchPlan.Batches))
+	burnByBatch := make([]map[sla.Object]sla.BurnWindowMeasurements, len(batchPlan.Batches))
 	for i, w := range works {
-		if workResults[i] == nil {
-			continue
+		if !w.task.BurnOnly && workResults[i] != nil {
+			if measuredByBatch[w.batchIdx] == nil {
+				measuredByBatch[w.batchIdx] = make(map[sla.Period]map[sla.Object]sla.Availability)
+			}
+			measuredByBatch[w.batchIdx][w.task.Segment] = workResults[i]
 		}
-		if measuredByBatch[w.batchIdx] == nil {
-			measuredByBatch[w.batchIdx] = make(map[sla.Period]map[sla.Object]sla.Availability)
+		if len(workBurns[i]) > 0 {
+			if burnByBatch[w.batchIdx] == nil {
+				burnByBatch[w.batchIdx] = make(map[sla.Object]sla.BurnWindowMeasurements, len(workBurns[i]))
+			}
+			maps.Copy(burnByBatch[w.batchIdx], workBurns[i])
 		}
-		measuredByBatch[w.batchIdx][w.task.Segment] = workResults[i]
 	}
 
 	parts := make([]sla.ComplianceResult, len(batchPlan.Batches))
 	for i, batch := range batchPlan.Batches {
 		parts[i] = sla.AssembleBatchCompliance(batch, execPlans[i], measuredByBatch[i], warningMargin)
+		if _, isLive := sla.BurnRateReferenceTime(batch.Window, now); isLive {
+			sla.AttachBurnRates(&parts[i], burnByBatch[i], tpEval, now)
+		}
 	}
 	return sla.MergeComplianceResults(defaultPeriod.From, defaultPeriod.To, parts), nil
 }
@@ -338,11 +399,22 @@ func (s *Server) measureSLASegmentTask(
 	tpName string,
 	tpEval *timeperiod.Evaluator,
 	includeSoft bool,
+	burnEnd time.Time,
 	pre *slaPreloadedState,
-) (map[sla.Object]sla.Availability, error) {
-	meter := sla.NewMeter(task.Segment, includeSoft)
+) (map[sla.Object]sla.Availability, map[sla.Object]sla.BurnWindowMeasurements, error) {
+	var meter *sla.Meter
+	if !task.BurnOnly {
+		meter = sla.NewMeter(task.Segment, includeSoft)
+	}
+	var burnMeter *sla.BurnWindowMeter
+	if !burnEnd.IsZero() {
+		burnMeter = sla.NewBurnWindowMeterWithCap(burnEnd, includeSoft, len(task.Objects))
+	}
 	if tpName != "" && tpEval != nil {
-		meter.Within(sla.Parts(tpEval, tpName, task.Segment))
+		if meter != nil {
+			meter.Within(sla.Parts(tpEval, tpName, task.Segment))
+		}
+		burnMeter.Within(tpEval, tpName)
 	}
 
 	tracked := make([]sla.Object, 0, len(task.Objects))
@@ -355,9 +427,15 @@ func (s *Server) measureSLASegmentTask(
 			}
 			tracked = append(tracked, obj)
 			if includeSoft {
-				meter.Track(obj, h.State.String(), h.LastStateChange, pre.downtimesByObj[obj])
+				if meter != nil {
+					meter.Track(obj, h.State.String(), h.LastStateChange, pre.downtimesByObj[obj])
+				}
+				burnMeter.Track(obj, h.State.String(), h.LastStateChange, pre.downtimesByObj[obj])
 			} else {
-				meter.Track(obj, h.LastHardState.String(), h.LastHardStateChange, pre.downtimesByObj[obj])
+				if meter != nil {
+					meter.Track(obj, h.LastHardState.String(), h.LastHardStateChange, pre.downtimesByObj[obj])
+				}
+				burnMeter.Track(obj, h.LastHardState.String(), h.LastHardStateChange, pre.downtimesByObj[obj])
 			}
 		case domain.ObjectService:
 			svc, ok := pre.servicesByKey[domain.ServiceKey{HostName: obj.HostName, Description: obj.ServiceDesc}]
@@ -366,45 +444,67 @@ func (s *Server) measureSLASegmentTask(
 			}
 			tracked = append(tracked, obj)
 			if includeSoft {
-				meter.Track(obj, svc.State.String(), svc.LastStateChange, pre.downtimesByObj[obj])
+				if meter != nil {
+					meter.Track(obj, svc.State.String(), svc.LastStateChange, pre.downtimesByObj[obj])
+				}
+				burnMeter.Track(obj, svc.State.String(), svc.LastStateChange, pre.downtimesByObj[obj])
 			} else {
-				meter.Track(obj, svc.LastHardState.String(), svc.LastHardStateChange, pre.downtimesByObj[obj])
+				if meter != nil {
+					meter.Track(obj, svc.LastHardState.String(), svc.LastHardStateChange, pre.downtimesByObj[obj])
+				}
+				burnMeter.Track(obj, svc.LastHardState.String(), svc.LastHardStateChange, pre.downtimesByObj[obj])
 			}
 		default:
 		}
+	}
+	if task.BurnOnly && len(tracked) == 0 {
+		return nil, nil, nil
 	}
 	filterObjs := tracked
 	if len(filterObjs) == 0 {
 		filterObjs = task.Objects
 	}
-	filter := buildSLASegmentHistoryFilter(scope, filterObjs, task.Segment, includeSoft)
+	// Extend the single history read back to min(seg.From, burnEnd-24h) when
+	// measuring live burn rates so 1h/6h/24h windows always use exact raw
+	// state transitions with zero extra DB queries and zero rollup proration.
+	histSeg := sla.BurnRateHistoryPeriod(task.Segment, burnEnd)
+	filter := buildSLASegmentHistoryFilter(scope, filterObjs, histSeg, includeSoft)
 	earlier := filter
 	earlier.From, earlier.To = nil, nil
 
-	initial, err := s.historyStore.LastStateChanges(ctx, earlier, task.Segment.From)
+	initial, err := s.historyStore.LastStateChanges(ctx, earlier, histSeg.From)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for i := range initial {
-		meter.Observe(&initial[i])
+		if meter != nil {
+			meter.Observe(&initial[i])
+		}
+		burnMeter.Observe(&initial[i])
 	}
 	if err := s.historyStore.EachStateChange(ctx, filter, func(e *domain.StateHistoryEntry) error {
-		meter.Observe(e)
+		if meter != nil {
+			meter.Observe(e)
+		}
+		burnMeter.Observe(e)
 		return nil
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(tracked) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	report := meter.Report()
-	out := make(map[sla.Object]sla.Availability, len(report))
-	for i := range report {
-		a := report[i]
-		out[sla.Object{Type: a.ObjectType, HostName: a.HostName, ServiceDesc: a.ServiceDesc}] = a
+	var out map[sla.Object]sla.Availability
+	if meter != nil {
+		report := meter.Report()
+		out = make(map[sla.Object]sla.Availability, len(report))
+		for i := range report {
+			a := report[i]
+			out[sla.Object{Type: a.ObjectType, HostName: a.HostName, ServiceDesc: a.ServiceDesc}] = a
+		}
 	}
-	return out, nil
+	return out, burnMeter.Report(), nil
 }
 
 func buildSLASegmentHistoryFilter(

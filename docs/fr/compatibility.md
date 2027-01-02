@@ -28,6 +28,7 @@ Une directive garde le nom que Nagios ou Shinken lui a donné. Ce que seul Fushi
 | | `fushinban_sla_window` | Sur quelle durée : `24h`, `7d`, `30d`, `month`, `quarter`, `year` |
 | | `fushinban_sla_period` | Période de temps qui compte |
 | | `fushinban_sla_warning_margin` | À quelle distance au-dessus de l'objectif l'avertissement commence |
+| | `fushinban_sla_burn_rate_alert` | `1` : escalade le contrôle passif `SLA` en cas de consommation rapide ou lente (par défaut `0` ; les métriques de consommation sont toujours jointes) |
 | | `fushinban_check_timeout` | Durée maximale d'un contrôle, en secondes. Pour tous les usages d'une commande, écrivez `timeout` dans la commande, comme dans Shinken |
 | | `fushinban_triggers` | Les [triggers](./extend.md#triggers) à appliquer |
 | `checkmodulation` | `fushinban_check_interval`, `fushinban_retry_interval`, `fushinban_max_check_attempts` | Un autre rythme pendant la période |

@@ -40,7 +40,7 @@ const (
 		business_rule_host_notification_options business_rule_service_notification_options
 		maintenance_period maintenance_checks_enabled maintenance_check_command maintenance_check_period
 		maintenance_check_interval maintenance_retry_interval snapshot_enabled snapshot_command snapshot_period snapshot_criteria snapshot_interval
-		fushinban_sla_period fushinban_sla_target fushinban_sla_warning_margin fushinban_sla_window `
+		fushinban_sla_burn_rate_alert fushinban_sla_period fushinban_sla_target fushinban_sla_warning_margin fushinban_sla_window `
 	display     = " notes notes_url action_url icon_image icon_image_alt "
 	hostDisplay = " statusmap_image 2d_coords 3d_coords vrml_image "
 	groupTexts  = " alias notes members "

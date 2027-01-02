@@ -7675,6 +7675,57 @@ components:
         breached:
           type: integer
 
+    SLABurnRateSummary:
+      type: object
+      description: >-
+        Google SRE Workbook Chapter 5 multi-window SLO burn rates (1h, 6h, 24h)
+        and error-budget exhaustion forecast. When status is exhausted,
+        hours_to_exhaustion is 0 and estimated_exhaustion_at is omitted. When
+        error-budget burn is zero or exhaustion exceeds 365 days (8760h), both
+        forecast fields are omitted.
+      required:
+        - status
+        - burn_rate_1h
+        - burn_rate_6h
+        - burn_rate_24h
+        - avail_1h_pct
+        - avail_6h_pct
+        - avail_24h_pct
+        - error_budget_total_sec
+        - error_budget_remaining_sec
+        - error_budget_consumed_pct
+      properties:
+        status:
+          type: string
+          enum:
+            - ok
+            - slow_burn
+            - fast_burn
+            - exhausted
+        burn_rate_1h:
+          type: number
+        burn_rate_6h:
+          type: number
+        burn_rate_24h:
+          type: number
+        avail_1h_pct:
+          type: number
+        avail_6h_pct:
+          type: number
+        avail_24h_pct:
+          type: number
+        error_budget_total_sec:
+          type: number
+        error_budget_remaining_sec:
+          type: number
+        error_budget_consumed_pct:
+          type: number
+        hours_to_exhaustion:
+          type: number
+        estimated_exhaustion_at:
+          type: string
+          format: date-time
+
     SLAComplianceItem:
       type: object
       required:
@@ -7737,6 +7788,8 @@ components:
           type: string
         configured:
           type: boolean
+        burn_rate:
+          $ref: "#/components/schemas/SLABurnRateSummary"
 
     SLAComplianceAlert:
       type: object

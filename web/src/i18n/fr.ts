@@ -1509,6 +1509,8 @@ export const fr = {
   Met: 'Respectés',
   'At Risk': 'Menacés',
   Breached: 'Dépassés',
+  '{count} burning/exhausted SLO': '{count} SLO en consommation ou épuisé',
+  '{count} burning/exhausted SLOs': '{count} SLO en consommation ou épuisés',
 
   // components/portal/widgets/SeriesChart.tsx
   'Curves of {count} measures': 'Courbes de {count} mesures',
@@ -1596,6 +1598,39 @@ export const fr = {
   'Outage history for {object}': 'Historique des incidents pour {object}',
   'No host or service declares {directive}. Enable the simulation above or add it to the configuration.':
     'Aucun hôte ni service ne déclare {directive}. Activez la simulation ci-dessus ou ajoutez-la à la configuration.',
+  'Burn Rate & Forecast': 'Consommation et prévision',
+  'Filter burning/exhausted SLOs': 'Filtrer les SLO en consommation ou épuisés',
+  'Showing burning/exhausted only · Click to show all':
+    'SLO en consommation ou épuisés uniquement · Tout afficher',
+  'Showing {shown} burning/exhausted of {total} tracked SLOs':
+    '{shown} SLO en consommation ou épuisés sur {total} suivis',
+  'Budget Exhausted (no active burn)': 'Budget épuisé (aucune consommation active)',
+  'No active burn': 'Aucune consommation active',
+  'Burn Rate': 'Consommation',
+  Forecast: 'Prévision',
+  'Burn rate unavailable for historical periods':
+    'Taux de consommation indisponible pour les périodes passées',
+  '1h window: {rate} ({avail}% availability)':
+    'Fenêtre 1 h : {rate} ({avail} % de disponibilité)',
+  '6h window: {rate} ({avail}% availability)':
+    'Fenêtre 6 h : {rate} ({avail} % de disponibilité)',
+  '24h window: {rate} ({avail}% availability)':
+    'Fenêtre 24 h : {rate} ({avail} % de disponibilité)',
+  'Estimated exhaustion: {timestamp}': 'Épuisement estimé : {timestamp}',
+  'No error budget exhaustion projected': 'Aucun épuisement du budget d’erreur prévu',
+  'Error budget consumed: {pct}%': 'Budget d’erreur consommé : {pct} %',
+
+  // components/reports/sloBurnRatePure.ts
+  'Budget Exhausted': 'Budget épuisé',
+  Exhausted: 'Épuisé',
+  'Fast Burn (Page)': 'Consommation rapide (Astreinte)',
+  'Fast Burn': 'Consommation rapide',
+  'Slow Burn (Ticket)': 'Consommation lente (Ticket)',
+  'Slow Burn': 'Consommation lente',
+  'Healthy Burn': 'Consommation saine',
+  OK: 'OK',
+  'Budget exhausted': 'Budget épuisé',
+  'Exhausts in {duration}': 'Épuisement dans {duration}',
 
   // components/users/UserModals.tsx
   Username: 'Nom d’utilisateur',

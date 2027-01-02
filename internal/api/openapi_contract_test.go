@@ -416,6 +416,7 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 	assertSchemaMatchesStruct("SLADailyRollup", store.SLADailyRollup{})
 	assertSchemaMatchesStruct("ComplianceResult", sla.ComplianceResult{})
 	assertSchemaMatchesStruct("SLAComplianceItem", sla.Compliance{})
+	assertSchemaMatchesStruct("SLABurnRateSummary", sla.BurnRateSummary{})
 	assertSchemaMatchesStruct("SLAComplianceSummary", sla.ComplianceSummary{})
 	assertSchemaMatchesStruct("SLAComplianceAlert", sla.ComplianceAlert{})
 	assertSchemaMatchesStruct("ObjectProvenance", config.ObjectProvenance{})
@@ -450,6 +451,7 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 		"EventConsoleResponse":     {"total", "open_problems_count", "next_cursor", "events"},
 		"WeatherResponse":          {"group_by", "generated_at", "tiles"},
 		"SLATrendResponse":         {"from", "to", "window", "points"},
+		"SLABurnRateSummary":       {"status", "burn_rate_1h", "burn_rate_6h", "burn_rate_24h", "avail_1h_pct", "avail_6h_pct", "avail_24h_pct", "error_budget_total_sec", "error_budget_remaining_sec", "error_budget_consumed_pct", "hours_to_exhaustion", "estimated_exhaustion_at"},
 		"ApplyConfigDraftResponse": {"ok", "draft", "applied_paths"},
 		"BulkCommandRequest":       {"action", "targets", "comment", "sticky", "notify", "persistent", "expire_time", "start_time", "end_time", "duration_sec", "duration", "fixed"},
 		"BulkCommandResponse":      {"action", "requested", "succeeded", "failed", "denied", "results"},

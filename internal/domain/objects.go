@@ -173,6 +173,7 @@ type Host struct {
 	SLAWarningMargin           float64           `json:"sla_warning_margin,omitempty"`
 	SLAWindow                  string            `json:"sla_window,omitempty"`
 	SLAPeriod                  string            `json:"sla_period,omitempty"`
+	SLABurnRateAlert           bool              `json:"sla_burn_rate_alert,omitempty"`
 	Realm                      string            `json:"realm"`
 	EventHandler               string            `json:"event_handler,omitempty"`
 	EventHandlerEnabled        bool              `json:"event_handler_enabled"`
@@ -243,6 +244,7 @@ type Service struct {
 	SLAWarningMargin           float64           `json:"sla_warning_margin,omitempty"`
 	SLAWindow                  string            `json:"sla_window,omitempty"`
 	SLAPeriod                  string            `json:"sla_period,omitempty"`
+	SLABurnRateAlert           bool              `json:"sla_burn_rate_alert,omitempty"`
 	Realm                      string            `json:"realm"`
 	EventHandler               string            `json:"event_handler,omitempty"`
 	EventHandlerEnabled        bool              `json:"event_handler_enabled"`

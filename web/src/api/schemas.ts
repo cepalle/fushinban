@@ -88,6 +88,7 @@ import type {
   ResyncDaemonResponse,
   RetentionStats,
   RollbackRevisionResponse,
+  SLABurnRateSummary,
   SaveConfigFileResponse,
   ServiceDetailResponse,
   ServiceStatus,
@@ -1352,6 +1353,23 @@ export const PackManifestListSchema = z.array(PackManifestSchema);
 
 export const SLAComplianceStatusSchema = z.enum(['met', 'warning', 'breached']);
 
+export const SLABurnRateStatusSchema = z.enum(['ok', 'slow_burn', 'fast_burn', 'exhausted']);
+
+export const SLABurnRateSummarySchema = z.looseObject({
+  status: SLABurnRateStatusSchema,
+  burn_rate_1h: z.number(),
+  burn_rate_6h: z.number(),
+  burn_rate_24h: z.number(),
+  avail_1h_pct: z.number(),
+  avail_6h_pct: z.number(),
+  avail_24h_pct: z.number(),
+  error_budget_total_sec: z.number(),
+  error_budget_remaining_sec: z.number(),
+  error_budget_consumed_pct: z.number(),
+  hours_to_exhaustion: nullishToUndefined(z.number()),
+  estimated_exhaustion_at: nullishToUndefined(z.string()),
+});
+
 export const SLAComplianceItemSchema = z.looseObject({
   object_type: ObjectTypeSchema,
   host_name: z.string(),
@@ -1372,6 +1390,7 @@ export const SLAComplianceItemSchema = z.looseObject({
   window: z.string().optional(),
   period: z.string().optional(),
   configured: z.boolean(),
+  burn_rate: nullishToUndefined(SLABurnRateSummarySchema),
 });
 
 export const SLAComplianceAlertSchema = z.looseObject({
@@ -1993,6 +2012,7 @@ type _SchemaTypeAlignment = [
   _AssertAssignable<z.output<typeof HistogramReportSchema>, HistogramReport>,
   _AssertAssignable<z.output<typeof DiscoveryRuleSchema>, DiscoveryRule>,
   _AssertAssignable<z.output<typeof DiscoveryRuleSchema>, _OpenAPISchemas['DiscoveryRule']>,
+  _AssertAssignable<z.output<typeof SLABurnRateSummarySchema>, SLABurnRateSummary>,
   _AssertAssignable<z.output<typeof SLAComplianceItemSchema>, SLAComplianceItem>,
   _AssertAssignable<z.output<typeof SLAComplianceAlertSchema>, SLAComplianceAlert>,
   _AssertAssignable<z.output<typeof SLAComplianceResponseSchema>, SLAComplianceResponse>,

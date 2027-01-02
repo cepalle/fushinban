@@ -125,14 +125,19 @@ type measuring struct {
 	ofHosts bool
 	// hostOnly skips loading services when measuring a host-only SLA target.
 	hostOnly bool
-	prepare  func(*sla.Meter) // sets the meter up, unless it is nil
+	prepare  func(*sla.Meter)     // sets the meter up, unless it is nil
+	burn     *sla.BurnWindowMeter // optional live multi-window burn-rate meter
 }
 
 // measureAvailability computes the availability of the objects within reach that are monitored at
 // present.
 func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, target reportTarget, p sla.Period, how measuring) ([]sla.Availability, error) {
 	includeSoft := how.includeSoft
-	filter := target.history(scope, p)
+	histPeriod := p
+	if how.burn != nil {
+		histPeriod = sla.BurnRateHistoryPeriod(p, how.burn.RefEnd())
+	}
+	filter := target.history(scope, histPeriod)
 	if !includeSoft {
 		filter.StateType = "hard"
 	}
@@ -193,7 +198,7 @@ func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, 
 		return err
 	})
 	g.Go(func() (err error) {
-		initial, err = s.historyStore.LastStateChanges(gCtx, earlier, p.From)
+		initial, err = s.historyStore.LastStateChanges(gCtx, earlier, histPeriod.From)
 		return err
 	})
 	if err := g.Wait(); err != nil {
@@ -214,8 +219,10 @@ func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, 
 		o := sla.Object{Type: domain.ObjectHost, HostName: h.Name}
 		if includeSoft {
 			meter.Track(o, h.State.String(), h.LastStateChange, planned[o])
+			how.burn.Track(o, h.State.String(), h.LastStateChange, planned[o])
 		} else {
 			meter.Track(o, h.LastHardState.String(), h.LastHardStateChange, planned[o])
+			how.burn.Track(o, h.LastHardState.String(), h.LastHardStateChange, planned[o])
 		}
 	}
 	for i := range services {
@@ -230,15 +237,19 @@ func (s *Server) measureAvailability(ctx context.Context, scope *catalog.Scope, 
 		}
 		if includeSoft {
 			meter.Track(o, svc.State.String(), svc.LastStateChange, inDowntime)
+			how.burn.Track(o, svc.State.String(), svc.LastStateChange, inDowntime)
 		} else {
 			meter.Track(o, svc.LastHardState.String(), svc.LastHardStateChange, inDowntime)
+			how.burn.Track(o, svc.LastHardState.String(), svc.LastHardStateChange, inDowntime)
 		}
 	}
 	for i := range initial {
 		meter.Observe(&initial[i])
+		how.burn.Observe(&initial[i])
 	}
 	if err := s.historyStore.EachStateChange(ctx, filter, func(e *domain.StateHistoryEntry) error {
 		meter.Observe(e)
+		how.burn.Observe(e)
 		return nil
 	}); err != nil {
 		return nil, err

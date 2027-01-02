@@ -3,7 +3,7 @@
 import type React from 'react';
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Download, History, PanelRightOpen } from 'lucide-react';
+import { Download, Flame, History, PanelRightOpen } from 'lucide-react';
 import type {
   SLAComplianceResponse,
   SLAComplianceStatus,
@@ -20,13 +20,24 @@ import {
   nextTimelineIndex,
   outageHistoryPath,
 } from '../../utils/chartGeometry';
+import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
 import { objectLabel } from '../../utils/objectLink';
 import { InspectLink } from '../inspector/InspectLink';
 import { inspectObject } from '../inspector/inspectTarget';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { Trans } from '../../i18n/Trans';
 import { DataTable } from '../DataTable';
-import { msg, t } from '../../i18n/i18n';
+import { msg, show, t } from '../../i18n/i18n';
+import {
+  burnMultiplierClass,
+  burnRateSeverityMeta,
+  countBurnRateStatuses,
+  formatBurnRateMultiplier,
+  formatExhaustionForecast,
+  isBurnRateAtRisk,
+  sortByWorstBurn,
+  worstBurnRate,
+} from './sloBurnRatePure';
 
 function slaStatusBadgeClass(status: SLAComplianceStatus): string {
   switch (status) {
@@ -99,6 +110,22 @@ export const SlaComplianceTab: React.FC<Props> = ({
   trend,
 }) => {
   const [activeBarIdx, setActiveBarIdx] = useState<number | null>(null);
+  const [burnOnly, setBurnOnly] = useState(false);
+  const [dateFormat] = useDateFormat();
+
+  const sortedItems = useMemo(
+    () => sortByWorstBurn(compliance.data?.items ?? []),
+    [compliance.data?.items],
+  );
+  const burnCounts = useMemo(() => countBurnRateStatuses(sortedItems), [sortedItems]);
+  const effectiveBurnOnly = burnOnly && burnCounts.atRisk > 0;
+  const displayedItems = useMemo(
+    () =>
+      effectiveBurnOnly
+        ? sortedItems.filter((item) => isBurnRateAtRisk(item.burn_rate))
+        : sortedItems,
+    [effectiveBurnOnly, sortedItems],
+  );
 
   const dailyTrendSeries = useMemo(
     () => aggregateDailySlaTrend(trend.data?.points ?? []),
@@ -225,7 +252,9 @@ export const SlaComplianceTab: React.FC<Props> = ({
       >
         {compliance.data && (
           <div className="space-y-4">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+            <div
+              className={`grid grid-cols-1 gap-3 ${burnCounts.atRisk > 0 ? 'sm:grid-cols-5' : 'sm:grid-cols-4'}`}
+            >
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4">
                 <div className="text-[11px] uppercase text-slate-600 dark:text-slate-400">{t('Tracked')}</div>
                 <div className="mt-1 text-2xl font-bold font-mono">
@@ -256,6 +285,48 @@ export const SlaComplianceTab: React.FC<Props> = ({
                   {compliance.data.summary.breached}
                 </div>
               </div>
+              {burnCounts.atRisk > 0 && (
+                <button
+                  type="button"
+                  data-testid="sla-burn-filter-pill"
+                  aria-pressed={effectiveBurnOnly}
+                  onClick={() => setBurnOnly((prev) => !prev)}
+                  className={`rounded-xl border p-4 text-left transition ${
+                    burnCounts.exhausted > 0 || burnCounts.fastBurn > 0
+                      ? `border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/15 ${
+                          effectiveBurnOnly ? 'ring-2 ring-rose-500/70' : ''
+                        }`
+                      : `border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/15 ${
+                          effectiveBurnOnly ? 'ring-2 ring-amber-500/70' : ''
+                        }`
+                  }`}
+                >
+                  <div
+                    className={`flex items-center gap-1.5 text-[11px] uppercase font-medium ${
+                      burnCounts.exhausted > 0 || burnCounts.fastBurn > 0
+                        ? 'text-rose-800 dark:text-rose-400'
+                        : 'text-amber-800 dark:text-amber-400'
+                    }`}
+                  >
+                    <Flame className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>{t('Burn Rate & Forecast')}</span>
+                  </div>
+                  <div
+                    className={`mt-1 text-2xl font-bold font-mono tabular-nums ${
+                      burnCounts.exhausted > 0 || burnCounts.fastBurn > 0
+                        ? 'text-rose-800 dark:text-rose-400'
+                        : 'text-amber-800 dark:text-amber-400'
+                    }`}
+                  >
+                    {burnCounts.atRisk}
+                  </div>
+                  <div className="mt-1 text-[10px] font-medium text-slate-600 dark:text-slate-300">
+                    {effectiveBurnOnly
+                      ? t('Showing burning/exhausted only · Click to show all')
+                      : t('Filter burning/exhausted SLOs')}
+                  </div>
+                </button>
+              )}
             </div>
 
             <QueryStateGuard
@@ -453,9 +524,27 @@ export const SlaComplianceTab: React.FC<Props> = ({
               </div>
             )}
 
+            {effectiveBurnOnly && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs">
+                <span className="font-medium text-amber-900 dark:text-amber-300">
+                  {t('Showing {shown} burning/exhausted of {total} tracked SLOs', {
+                    shown: displayedItems.length,
+                    total: sortedItems.length,
+                  })}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setBurnOnly(false)}
+                  className="font-medium text-sky-700 hover:underline dark:text-sky-400"
+                >
+                  {t('Show all')}
+                </button>
+              </div>
+            )}
+
             <div tabIndex={0} className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
               <DataTable
-                items={compliance.data.items}
+                items={displayedItems}
                 rowKey={(item) => `${item.object_type}:${item.host_name}:${item.service_desc ?? ''}`}
                 empty={
                   <Trans
@@ -568,6 +657,123 @@ export const SlaComplianceTab: React.FC<Props> = ({
                         {formatErrorBudgetSeconds(item.downtime_budget_remaining_seconds)}
                       </span>
                     ),
+                  },
+                  {
+                    label: t('Burn Rate'),
+                    cell: (item) => {
+                      const br = item.burn_rate;
+                      if (!br) {
+                        return (
+                          <span
+                            className="font-mono text-slate-400 dark:text-slate-500"
+                            title={t('Burn rate unavailable for historical periods')}
+                          >
+                            —
+                          </span>
+                        );
+                      }
+                      const meta = burnRateSeverityMeta(br.status);
+                      const isIdleExhausted = br.status === 'exhausted' && worstBurnRate(br) <= 0;
+                      return (
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              data-burn-status={br.status}
+                              title={
+                                isIdleExhausted
+                                  ? t('Budget Exhausted (no active burn)')
+                                  : t(meta.label)
+                              }
+                              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${meta.badgeClass}`}
+                            >
+                              {br.status !== 'ok' && !isIdleExhausted && (
+                                <Flame className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              )}
+                              {t(meta.shortLabel)}
+                            </span>
+                            {isIdleExhausted && (
+                              <span className="text-[10px] font-sans text-slate-500 dark:text-slate-400">
+                                {t('No active burn')}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1 font-mono text-[10px] tabular-nums">
+                            <span
+                              className={burnMultiplierClass(br.burn_rate_1h)}
+                              title={t('1h window: {rate} ({avail}% availability)', {
+                                rate: formatBurnRateMultiplier(br.burn_rate_1h),
+                                avail: br.avail_1h_pct.toFixed(2),
+                              })}
+                            >
+                              1h {formatBurnRateMultiplier(br.burn_rate_1h)}
+                            </span>
+                            <span className="text-slate-400" aria-hidden="true">
+                              /
+                            </span>
+                            <span
+                              className={burnMultiplierClass(br.burn_rate_6h)}
+                              title={t('6h window: {rate} ({avail}% availability)', {
+                                rate: formatBurnRateMultiplier(br.burn_rate_6h),
+                                avail: br.avail_6h_pct.toFixed(2),
+                              })}
+                            >
+                              6h {formatBurnRateMultiplier(br.burn_rate_6h)}
+                            </span>
+                            <span className="text-slate-400" aria-hidden="true">
+                              /
+                            </span>
+                            <span
+                              className={burnMultiplierClass(br.burn_rate_24h)}
+                              title={t('24h window: {rate} ({avail}% availability)', {
+                                rate: formatBurnRateMultiplier(br.burn_rate_24h),
+                                avail: br.avail_24h_pct.toFixed(2),
+                              })}
+                            >
+                              24h {formatBurnRateMultiplier(br.burn_rate_24h)}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    },
+                  },
+                  {
+                    label: t('Forecast'),
+                    className: 'font-mono tabular-nums',
+                    cell: (item) => {
+                      const br = item.burn_rate;
+                      if (!br) {
+                        return <span className="text-slate-400 dark:text-slate-500">—</span>;
+                      }
+                      const forecast = formatExhaustionForecast(br);
+                      if (!forecast) {
+                        return (
+                          <span
+                            className="text-slate-400 dark:text-slate-500"
+                            title={t('No error budget exhaustion projected')}
+                          >
+                            —
+                          </span>
+                        );
+                      }
+                      const meta = burnRateSeverityMeta(br.status);
+                      const formattedEta = br.estimated_exhaustion_at
+                        ? formatNagiosDate(br.estimated_exhaustion_at, dateFormat)
+                        : '—';
+                      const tooltip =
+                        formattedEta !== '—'
+                          ? t('Estimated exhaustion: {timestamp}', { timestamp: formattedEta })
+                          : t('Error budget consumed: {pct}%', {
+                              pct: Math.max(0, br.error_budget_consumed_pct).toFixed(1),
+                            });
+                      return (
+                        <span
+                          title={tooltip}
+                          className={`whitespace-nowrap text-[11px] font-medium ${meta.textClass}`}
+                        >
+                          {show(forecast)}
+                        </span>
+                      );
+                    },
                   },
                   {
                     label: t('Outages'),

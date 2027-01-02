@@ -28,6 +28,7 @@ type Target struct {
 	WarningMargin float64           `json:"warning_margin_pct"`
 	Window        string            `json:"window,omitempty"`
 	Period        string            `json:"period,omitempty"`
+	BurnRateAlert bool              `json:"burn_rate_alert,omitempty"`
 }
 
 // Compliance evaluates one monitored object's availability against an SLA target.
@@ -51,6 +52,7 @@ type Compliance struct {
 	Window                      string            `json:"window,omitempty"`
 	Period                      string            `json:"period,omitempty"`
 	Configured                  bool              `json:"configured"`
+	BurnRate                    *BurnRateSummary  `json:"burn_rate,omitempty"`
 }
 
 // ComplianceSummary aggregates counts across evaluated SLA compliance items.

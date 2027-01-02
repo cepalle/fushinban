@@ -40,11 +40,15 @@ type ComplianceBatchPlan struct {
 
 // SegmentTask describes a single raw-history segment [Segment.From, Segment.To)
 // shared by one or more SLA objects inside a ComplianceBatch.
+// BurnOnly is true when the task exists solely to measure exact trailing-24h
+// burn rates for live windows whose availability is already fully covered by
+// persisted daily rollups (for example at exact UTC midnight).
 type SegmentTask struct {
 	Segment     Period
 	Objects     []Object
 	HasHosts    bool
 	HasServices bool
+	BurnOnly    bool
 }
 
 // TargetWindowPlan pairs a ConfiguredTarget with its planned rollup/segment partition.
@@ -245,6 +249,48 @@ func PlanBatchSegmentsWithBackfill(batch ComplianceBatch, now time.Time, stored 
 	slices.SortFunc(exec.Tasks, func(a, b SegmentTask) int {
 		return cmp.Or(a.Segment.From.Compare(b.Segment.From), a.Segment.To.Compare(b.Segment.To))
 	})
+
+	// For live burn-rate windows (e.g. exact UTC midnight when yesterday's daily
+	// rollup is already persisted and LiveSegment is nil), ensure every target in
+	// the batch still gets exact raw-history burn-rate coverage over [refEnd-24h, refEnd)
+	// without ever prorating daily rollups.
+	if refEnd, isLive := BurnRateReferenceTime(batch.Window, now); isLive {
+		covered := make(map[Object]struct{}, len(batch.Targets))
+		for _, task := range exec.Tasks {
+			if task.Segment.From.Before(refEnd) && !task.Segment.To.Before(refEnd) {
+				for _, o := range task.Objects {
+					covered[o] = struct{}{}
+				}
+			}
+		}
+		var missing []Object
+		for _, ct := range batch.Targets {
+			o := ct.Object()
+			if _, ok := covered[o]; !ok {
+				missing = append(missing, o)
+			}
+		}
+		if len(missing) > 0 {
+			slices.SortFunc(missing, Object.compare)
+			var hasHosts, hasServices bool
+			for _, o := range missing {
+				switch o.Type {
+				case domain.ObjectHost:
+					hasHosts = true
+				case domain.ObjectService:
+					hasServices = true
+				default:
+				}
+			}
+			exec.Tasks = append(exec.Tasks, SegmentTask{
+				Segment:     Period{From: refEnd.Add(-24 * time.Hour), To: refEnd},
+				Objects:     missing,
+				HasHosts:    hasHosts,
+				HasServices: hasServices,
+				BurnOnly:    true,
+			})
+		}
+	}
 	return exec
 }
 

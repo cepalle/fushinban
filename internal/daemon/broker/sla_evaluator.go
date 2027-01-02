@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"sync"
 	"time"
 
@@ -191,7 +192,9 @@ func (d *Daemon) EvaluateSLAOnce(ctx context.Context, now time.Time, submit SLAP
 			}
 			batchRollups := selectSLARollupsForTargets(rollupsByObj, batch.Targets)
 			exec := sla.PlanBatchSegmentsWithBackfill(batch, now, batchRollups, true)
+			refEnd, isLive := sla.BurnRateReferenceTime(batch.Window, now)
 			measuredBySeg := make(map[sla.Period]map[sla.Object]sla.Availability, len(exec.Tasks))
+			burnByObj := make(map[sla.Object]sla.BurnWindowMeasurements)
 			failedSegs := make(map[sla.Period]error)
 			for _, task := range exec.Tasks {
 				if ctx.Err() != nil {
@@ -199,20 +202,29 @@ func (d *Daemon) EvaluateSLAOnce(ctx context.Context, now time.Time, submit SLAP
 					chunkInterrupted = true
 					break
 				}
-				segMeasured, segErr := d.measureSLASegment(ctx, task, batch.TimePeriod, tpEval, &pre)
+				var burnEnd time.Time
+				if isLive && task.Segment.From.Before(refEnd) && !task.Segment.To.Before(refEnd) {
+					burnEnd = refEnd
+				}
+				segMeasured, segBurns, segErr := d.measureSLASegment(ctx, task, batch.TimePeriod, tpEval, burnEnd, &pre)
 				if ctx.Err() != nil {
 					resumeTarget = firstChunkTargetInBatch(chunk, batch)
 					chunkInterrupted = true
 					break
 				}
 				if segErr != nil {
-					normSeg := sla.Period{From: task.Segment.From.UTC(), To: task.Segment.To.UTC()}
-					failedSegs[normSeg] = segErr
+					if !task.BurnOnly {
+						normSeg := sla.Period{From: task.Segment.From.UTC(), To: task.Segment.To.UTC()}
+						failedSegs[normSeg] = segErr
+					}
 					d.logger.Warn("measure SLA batch segment failed", "from", task.Segment.From, "to", task.Segment.To, "objects", len(task.Objects), "err", segErr)
 					continue
 				}
-				if segMeasured != nil {
+				if !task.BurnOnly && segMeasured != nil {
 					measuredBySeg[task.Segment] = segMeasured
+				}
+				if len(segBurns) > 0 {
+					maps.Copy(burnByObj, segBurns)
 				}
 			}
 			if chunkInterrupted {
@@ -220,6 +232,9 @@ func (d *Daemon) EvaluateSLAOnce(ctx context.Context, now time.Time, submit SLAP
 			}
 
 			compRes, backfilled := sla.AssembleBatchComplianceWithFailures(batch, exec, measuredBySeg, failedSegs, sla.DefaultWarningMarginPct)
+			if isLive {
+				sla.AttachBurnRates(&compRes, burnByObj, tpEval, now)
+			}
 			if newRollups = append(newRollups, backfilled...); len(newRollups) >= slaRollupBatch {
 				saveRollups()
 			}
@@ -326,11 +341,22 @@ func (d *Daemon) measureSLASegment(
 	task sla.SegmentTask,
 	tpName string,
 	tpEval *timeperiod.Evaluator,
+	burnEnd time.Time,
 	pre *brokerSLAPreloadedState,
-) (map[sla.Object]sla.Availability, error) {
-	meter := sla.NewMeter(task.Segment, false)
+) (map[sla.Object]sla.Availability, map[sla.Object]sla.BurnWindowMeasurements, error) {
+	var meter *sla.Meter
+	if !task.BurnOnly {
+		meter = sla.NewMeter(task.Segment, false)
+	}
+	var burnMeter *sla.BurnWindowMeter
+	if !burnEnd.IsZero() {
+		burnMeter = sla.NewBurnWindowMeterWithCap(burnEnd, false, len(task.Objects))
+	}
 	if tpName != "" && tpEval != nil {
-		meter.Within(sla.Parts(tpEval, tpName, task.Segment))
+		if meter != nil {
+			meter.Within(sla.Parts(tpEval, tpName, task.Segment))
+		}
+		burnMeter.Within(tpEval, tpName)
 	}
 
 	tracked := make([]sla.Object, 0, len(task.Objects))
@@ -342,44 +368,63 @@ func (d *Daemon) measureSLASegment(
 				continue
 			}
 			tracked = append(tracked, obj)
-			meter.Track(obj, h.LastHardState.String(), h.LastHardStateChange, pre.downtimesByObj[obj])
+			if meter != nil {
+				meter.Track(obj, h.LastHardState.String(), h.LastHardStateChange, pre.downtimesByObj[obj])
+			}
+			burnMeter.Track(obj, h.LastHardState.String(), h.LastHardStateChange, pre.downtimesByObj[obj])
 		case domain.ObjectService:
 			svc, ok := pre.servicesByKey[domain.ServiceKey{HostName: obj.HostName, Description: obj.ServiceDesc}]
 			if !ok {
 				continue
 			}
 			tracked = append(tracked, obj)
-			meter.Track(obj, svc.LastHardState.String(), svc.LastHardStateChange, pre.downtimesByObj[obj])
+			if meter != nil {
+				meter.Track(obj, svc.LastHardState.String(), svc.LastHardStateChange, pre.downtimesByObj[obj])
+			}
+			burnMeter.Track(obj, svc.LastHardState.String(), svc.LastHardStateChange, pre.downtimesByObj[obj])
 		default:
 		}
 	}
 	if len(tracked) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	filter := buildBrokerSLASegmentHistoryFilter(tracked, task.Segment)
+	// Extend the single history read back to min(seg.From, burnEnd-24h) when
+	// measuring live burn rates so 1h/6h/24h windows always use exact raw
+	// state transitions with zero extra DB queries and zero rollup proration.
+	histSeg := sla.BurnRateHistoryPeriod(task.Segment, burnEnd)
+	filter := buildBrokerSLASegmentHistoryFilter(tracked, histSeg)
 	earlier := filter
 	earlier.From, earlier.To = nil, nil
-	initChanges, err := d.store.LastStateChanges(ctx, earlier, task.Segment.From)
+	initChanges, err := d.store.LastStateChanges(ctx, earlier, histSeg.From)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for i := range initChanges {
-		meter.Observe(&initChanges[i])
+		if meter != nil {
+			meter.Observe(&initChanges[i])
+		}
+		burnMeter.Observe(&initChanges[i])
 	}
 	if err := d.store.EachStateChange(ctx, filter, func(e *domain.StateHistoryEntry) error {
-		meter.Observe(e)
+		if meter != nil {
+			meter.Observe(e)
+		}
+		burnMeter.Observe(e)
 		return nil
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	rep := meter.Report()
-	out := make(map[sla.Object]sla.Availability, len(rep))
-	for i := range rep {
-		a := rep[i]
-		out[sla.Object{Type: a.ObjectType, HostName: a.HostName, ServiceDesc: a.ServiceDesc}] = a
+	var out map[sla.Object]sla.Availability
+	if meter != nil {
+		rep := meter.Report()
+		out = make(map[sla.Object]sla.Availability, len(rep))
+		for i := range rep {
+			a := rep[i]
+			out[sla.Object{Type: a.ObjectType, HostName: a.HostName, ServiceDesc: a.ServiceDesc}] = a
+		}
 	}
-	return out, nil
+	return out, burnMeter.Report(), nil
 }
 
 func decodeSLATargetConfigs(r io.Reader) ([]sla.ConfiguredTarget, *timeperiod.Evaluator, error) {

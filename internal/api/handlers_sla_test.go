@@ -14,6 +14,7 @@ import (
 
 	"github.com/cepalle/fushinban/internal/config"
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/rpc"
 	"github.com/cepalle/fushinban/internal/sla"
 	"github.com/cepalle/fushinban/internal/store"
 	"github.com/cepalle/fushinban/internal/store/memory"
@@ -522,5 +523,534 @@ func TestSLACompliance_BatchesQueriesAcrossManyTargets(t *testing.T) {
 	if st.lastChangesCalls > 4 || st.eachChangeCalls > 4 {
 		t.Errorf("history queries not batched: lastChanges=%d eachChange=%d (want <= 4 for 40 targets across 2 windows)",
 			st.lastChangesCalls, st.eachChangeCalls)
+	}
+
+	// Verify live batch compliance also populated burn_rate on every item with ZERO extra DB queries.
+	for _, it := range resp.Items {
+		if it.BurnRate == nil {
+			t.Fatalf("expected BurnRate populated on batched item %s/%s", it.HostName, it.ServiceDesc)
+		}
+		if it.HostName == "svc-host-aa" {
+			if it.BurnRate.Status != sla.BurnRateStatusExhausted {
+				t.Errorf("svc-host-aa BurnRate.Status = %q, want %q", it.BurnRate.Status, sla.BurnRateStatusExhausted)
+			}
+			if it.BurnRate.HoursToExhaustion == nil || *it.BurnRate.HoursToExhaustion != 0 {
+				t.Errorf("svc-host-aa exhausted HoursToExhaustion = %v, want 0", it.BurnRate.HoursToExhaustion)
+			}
+		} else if it.BurnRate.Status != sla.BurnRateStatusOK || it.BurnRate.BurnRate1h != 0 {
+			t.Errorf("healthy item %s BurnRate = %+v, want ok with 0 burn", it.HostName, it.BurnRate)
+		}
+	}
+}
+
+func TestSLACompliance_BurnRateLiveHistoricalSimulationAndScoped(t *testing.T) {
+	ctx := context.Background()
+	base := memory.New()
+	defer base.Close()
+
+	now := time.Date(2027, 4, 10, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-35 * 24 * time.Hour)
+
+	_ = base.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "pay-01", State: domain.HostUp, LastHardState: domain.HostUp,
+		StateType: domain.StateHard, LastHardStateChange: &started,
+	})
+	_ = base.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "other-01", State: domain.HostUp, LastHardState: domain.HostUp,
+		StateType: domain.StateHard, LastHardStateChange: &started,
+	})
+	for _, svc := range []struct{ host, desc string }{
+		{"pay-01", "FastBurn"},
+		{"pay-01", "SlowBurn"},
+		{"pay-01", "MaintOK"},
+		{"other-01", "Secret"},
+	} {
+		_ = base.UpsertServiceStatus(ctx, domain.ServiceStatus{
+			HostName: svc.host, Description: svc.desc,
+			State: domain.ServiceOK, LastHardState: domain.ServiceOK,
+			StateType: domain.StateHard, LastHardStateChange: &started,
+		})
+		_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: svc.host, ServiceDesc: svc.desc,
+			State: "OK", StateType: domain.StateHard, OccurredAt: started,
+		})
+	}
+
+	// FastBurn (99.9% over 30d, budget=2592s): 60s down in last 1h (16.67x) + 300s down 3h ago -> 360s in 6h (16.67x).
+	// Budget remaining = 2592 - 360 = 2232s (>0), so status MUST be "fast_burn" with forecast ~37.2h!
+	for _, ev := range []struct {
+		at    time.Time
+		state string
+	}{
+		{now.Add(-3 * time.Hour), "CRITICAL"},
+		{now.Add(-175 * time.Minute), "OK"},
+		{now.Add(-10 * time.Minute), "CRITICAL"},
+		{now.Add(-9 * time.Minute), "OK"},
+	} {
+		_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "FastBurn",
+			State: ev.state, StateType: domain.StateHard, OccurredAt: ev.at,
+		})
+	}
+
+	// SlowBurn (99.9% over 30d): 0s in last 1h, 180s down 4h ago (6h = 8.33x), + 420s down 12h ago (24h = 6.94x).
+	for _, ev := range []struct {
+		at    time.Time
+		state string
+	}{
+		{now.Add(-12 * time.Hour), "CRITICAL"},
+		{now.Add(-713 * time.Minute), "OK"},
+		{now.Add(-4 * time.Hour), "CRITICAL"},
+		{now.Add(-237 * time.Minute), "OK"},
+	} {
+		_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "SlowBurn",
+			State: ev.state, StateType: domain.StateHard, OccurredAt: ev.at,
+		})
+	}
+
+	// MaintOK: 30m CRITICAL outage in last 1h completely covered by scheduled downtime -> burn_rate ok (0x)!
+	_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "MaintOK",
+		State: "CRITICAL", StateType: domain.StateHard, OccurredAt: now.Add(-40 * time.Minute),
+	})
+	_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "MaintOK",
+		State: "OK", StateType: domain.StateHard, OccurredAt: now.Add(-10 * time.Minute),
+	})
+	if err := base.UpsertDowntime(ctx, domain.Downtime{
+		ID: "dt-maint-ok", ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "MaintOK",
+		Fixed: true, StartTime: now.Add(-45 * time.Minute), EndTime: now.Add(-5 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	broker := &lot2BrokerStub{
+		objects: map[string]any{
+			"hash": "sla-burn-api",
+			"contacts": []domain.Contact{
+				{Name: "alice"},
+				{Name: "bob"},
+			},
+			"hosts": []domain.Host{
+				{Name: "pay-01", Contacts: []string{"alice"}},
+				{Name: "other-01", Contacts: []string{"bob"}},
+			},
+			"services": []domain.Service{
+				{HostName: "pay-01", Description: "FastBurn", SLATarget: 99.9, SLAWindow: "30d", Contacts: []string{"alice"}},
+				{HostName: "pay-01", Description: "SlowBurn", SLATarget: 99.9, SLAWindow: "30d", Contacts: []string{"alice"}},
+				{HostName: "pay-01", Description: "MaintOK", SLATarget: 99.9, SLAWindow: "30d", Contacts: []string{"alice"}},
+				{HostName: "other-01", Description: "Secret", SLATarget: 99.9, SLAWindow: "30d", Contacts: []string{"bob"}},
+			},
+		},
+	}
+
+	st := newSLACountingStore(base)
+	srv := NewServer(Options{
+		Broker:    broker,
+		Store:     st,
+		JWTSecret: "0123456789abcdef0123456789abcdef",
+	})
+	defer srv.Close()
+	srv.nowFunc = func() time.Time { return now }
+
+	adminUser, _ := base.CreateUser(ctx, store.User{Username: "admin", Role: "admin"})
+	adminTok, _, err := srv.Auth().IssueToken(adminUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceUser, _ := base.CreateUser(ctx, store.User{Username: "alice", Role: "viewer", ContactName: "alice"})
+	aliceTok, _, err := srv.Auth().IssueToken(aliceUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Live configured targets report: populates burn_rate cleanly with zero extra history queries.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/reports/sla-compliance", nil)
+	req.Header.Set("Authorization", "Bearer "+adminTok)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("live status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var liveResp sla.ComplianceResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &liveResp); err != nil {
+		t.Fatal(err)
+	}
+	bySvc := make(map[string]sla.Compliance, len(liveResp.Items))
+	for _, it := range liveResp.Items {
+		bySvc[it.HostName+"/"+it.ServiceDesc] = it
+	}
+	if len(bySvc) != 4 {
+		t.Fatalf("expected 4 targets for admin, got %d", len(bySvc))
+	}
+
+	fb := bySvc["pay-01/FastBurn"].BurnRate
+	if fb == nil || fb.Status != sla.BurnRateStatusFastBurn {
+		t.Fatalf("FastBurn BurnRate = %+v, want fast_burn", fb)
+	}
+	if fb.BurnRate1h != 16.67 || fb.BurnRate6h != 16.67 || fb.HoursToExhaustion == nil || *fb.HoursToExhaustion < 36 || *fb.HoursToExhaustion > 38 || fb.EstimatedExhaustionAt == nil {
+		t.Errorf("FastBurn details unexpected: %+v", fb)
+	}
+
+	sb := bySvc["pay-01/SlowBurn"].BurnRate
+	if sb == nil || sb.Status != sla.BurnRateStatusSlowBurn {
+		t.Fatalf("SlowBurn BurnRate = %+v, want slow_burn", sb)
+	}
+	if sb.BurnRate1h != 0 || sb.BurnRate6h != 8.33 || sb.BurnRate24h != 6.94 {
+		t.Errorf("SlowBurn rates unexpected: %+v", sb)
+	}
+
+	mo := bySvc["pay-01/MaintOK"].BurnRate
+	if mo == nil || mo.Status != sla.BurnRateStatusOK || mo.BurnRate1h != 0 || mo.Avail1hPct != 100 {
+		t.Fatalf("MaintOK scheduled downtime should yield 0 burn, got %+v", mo)
+	}
+	// Single 30d window with no rollups -> exactly 1 LastStateChanges + 1 EachStateChange for all 4 targets!
+	if st.lastChangesCalls != 1 || st.eachChangeCalls != 1 {
+		t.Errorf("expected 1 batched history scan (0 extra burn-rate queries), got last=%d each=%d", st.lastChangesCalls, st.eachChangeCalls)
+	}
+
+	// 2. Contact-scoped viewer sees ONLY alice's 3 services (never bob's Secret), with singleflight isolation.
+	sReq := httptest.NewRequest(http.MethodGet, "/api/v1/reports/sla-compliance", nil)
+	sReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	sRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(sRec, sReq)
+	if sRec.Code != http.StatusOK {
+		t.Fatalf("scoped status=%d body=%s", sRec.Code, sRec.Body.String())
+	}
+	var scopedResp sla.ComplianceResult
+	if err := json.Unmarshal(sRec.Body.Bytes(), &scopedResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(scopedResp.Items) != 3 {
+		t.Fatalf("scoped viewer expected 3 items, got %d", len(scopedResp.Items))
+	}
+	for _, it := range scopedResp.Items {
+		if it.HostName == "other-01" {
+			t.Fatalf("out-of-scope host leaked into scoped compliance response: %+v", it)
+		}
+		if it.BurnRate == nil {
+			t.Errorf("expected BurnRate populated for scoped item %s/%s", it.HostName, it.ServiceDesc)
+		}
+	}
+
+	// 3. Historical completed window (60d..30d ago): MUST omit burn_rate from JSON completely!
+	histFrom := now.Add(-60 * 24 * time.Hour).Format(time.RFC3339)
+	histTo := now.Add(-30 * 24 * time.Hour).Format(time.RFC3339)
+	hReq := httptest.NewRequest(http.MethodGet, "/api/v1/reports/sla-compliance?from="+histFrom+"&to="+histTo, nil)
+	hReq.Header.Set("Authorization", "Bearer "+adminTok)
+	hRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(hRec, hReq)
+	if hRec.Code != http.StatusOK {
+		t.Fatalf("historical status=%d body=%s", hRec.Code, hRec.Body.String())
+	}
+	if strings.Contains(hRec.Body.String(), `"burn_rate"`) {
+		t.Fatalf("historical compliance window must omit burn_rate, got body: %s", hRec.Body.String())
+	}
+
+	// 4. What-if simulation (?target_pct=99.9): populates burn_rate when live, omits when historical.
+	simReq := httptest.NewRequest(http.MethodGet, "/api/v1/reports/sla-compliance?host=pay-01&service=FastBurn&window=30d&target_pct=99.9", nil)
+	simReq.Header.Set("Authorization", "Bearer "+adminTok)
+	simRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(simRec, simReq)
+	if simRec.Code != http.StatusOK {
+		t.Fatalf("simulation live status=%d body=%s", simRec.Code, simRec.Body.String())
+	}
+	var simResp sla.ComplianceResult
+	if err := json.Unmarshal(simRec.Body.Bytes(), &simResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(simResp.Items) != 1 || simResp.Items[0].BurnRate == nil || simResp.Items[0].BurnRate.Status != sla.BurnRateStatusFastBurn {
+		t.Fatalf("simulation live expected fast_burn BurnRate, got %+v", simResp.Items)
+	}
+
+	simHistReq := httptest.NewRequest(http.MethodGet, "/api/v1/reports/sla-compliance?host=pay-01&service=FastBurn&from="+histFrom+"&to="+histTo+"&target_pct=99.9", nil)
+	simHistReq.Header.Set("Authorization", "Bearer "+adminTok)
+	simHistRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(simHistRec, simHistReq)
+	if simHistRec.Code != http.StatusOK {
+		t.Fatalf("simulation historical status=%d body=%s", simHistRec.Code, simHistRec.Body.String())
+	}
+	if strings.Contains(simHistRec.Body.String(), `"burn_rate"`) {
+		t.Fatalf("historical simulation must omit burn_rate, got body: %s", simHistRec.Body.String())
+	}
+}
+
+type rotatingConfigBroker struct {
+	lot2BrokerStub
+	hash string
+}
+
+func (b *rotatingConfigBroker) GetTopology(context.Context) (rpc.TopologySnapshot, error) {
+	return rpc.TopologySnapshot{ConfigHash: b.hash}, nil
+}
+
+// HIGH #2 end-to-end API regression test: persisted daily rollups MUST NEVER be
+// prorated across 1h/6h/24h burn windows after UTC midnight; the live segment
+// extends its single history read back to refEnd-24h with zero extra DB queries.
+func TestSLACompliance_MidnightUTCNoRollupProration(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("no_false_alarm_at_00_05_utc_after_yesterday_14_00_outage", func(t *testing.T) {
+		base := memory.New()
+		defer base.Close()
+
+		now := time.Date(2027, 4, 10, 0, 5, 0, 0, time.UTC)
+		started := now.Add(-35 * 24 * time.Hour)
+		_ = base.UpsertHostStatus(ctx, domain.HostStatus{
+			Name: "pay-01", State: domain.HostUp, LastHardState: domain.HostUp,
+			StateType: domain.StateHard, LastHardStateChange: &started,
+		})
+		_ = base.UpsertServiceStatus(ctx, domain.ServiceStatus{
+			HostName: "pay-01", Description: "Checkout",
+			State: domain.ServiceOK, LastHardState: domain.ServiceOK,
+			StateType: domain.StateHard, LastHardStateChange: &started,
+		})
+		_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "Checkout",
+			State: "OK", StateType: domain.StateHard, OccurredAt: started,
+		})
+		// Yesterday 14:00-16:00 (2h outage) + persisted daily rollup for yesterday.
+		_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "Checkout",
+			State: "CRITICAL", StateType: domain.StateHard, OccurredAt: time.Date(2027, 4, 9, 14, 0, 0, 0, time.UTC),
+		})
+		_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "Checkout",
+			State: "OK", StateType: domain.StateHard, OccurredAt: time.Date(2027, 4, 9, 16, 0, 0, 0, time.UTC),
+		})
+		// Also emit a recovery/state record later in the evening (23:30) that previously
+		// defeated the old PriorAt <= wFrom shortcut and triggered uniform rollup proration.
+		_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "Checkout",
+			State: "OK", StateType: domain.StateHard, OccurredAt: time.Date(2027, 4, 9, 23, 30, 0, 0, time.UTC),
+		})
+		_ = base.UpsertSLADailyRollups(ctx, []store.SLADailyRollup{{
+			Day: time.Date(2027, 4, 9, 0, 0, 0, 0, time.UTC), ObjectType: domain.ObjectService,
+			HostName: "pay-01", ServiceDesc: "Checkout", TotalSeconds: 86400,
+			AvailableSeconds: 79200, UnplannedDowntimeSeconds: 7200,
+		}})
+
+		broker := &rotatingConfigBroker{
+			lot2BrokerStub: lot2BrokerStub{objects: map[string]any{
+				"hash":  "midnight-a",
+				"hosts": []domain.Host{{Name: "pay-01"}},
+				"services": []domain.Service{{
+					HostName: "pay-01", Description: "Checkout", SLATarget: 99.64, SLAWindow: "30d",
+				}},
+			}},
+			hash: "midnight-a",
+		}
+		st := newSLACountingStore(base)
+		srv := NewServer(Options{Broker: broker, Store: st, JWTSecret: "0123456789abcdef0123456789abcdef"})
+		defer srv.Close()
+		srv.nowFunc = func() time.Time { return now }
+
+		adminUser, _ := base.CreateUser(ctx, store.User{Username: "admin", Role: "admin"})
+		tok, _, err := srv.Auth().IssueToken(adminUser)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/reports/sla-compliance", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp sla.ComplianceResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Items) != 1 || resp.Items[0].BurnRate == nil {
+			t.Fatalf("expected 1 item with BurnRate, got %+v", resp.Items)
+		}
+		br := resp.Items[0].BurnRate
+		if br.Status != sla.BurnRateStatusOK || br.BurnRate1h != 0 || br.BurnRate6h != 0 {
+			t.Fatalf("expected true 0x 1h/6h (status=ok) at 00:05 UTC after yesterday 14:00 outage, NOT prorated fast_burn: %+v", br)
+		}
+		// Lead + Live = 2 batched history scans (ZERO extra burn-rate queries!).
+		if st.lastChangesCalls > 2 || st.eachChangeCalls > 2 {
+			t.Errorf("expected <= 2 history scans (zero extra burn queries), got last=%d each=%d", st.lastChangesCalls, st.eachChangeCalls)
+		}
+	})
+
+	t.Run("no_missed_alarm_at_00_10_utc_when_outage_started_23_40_yesterday", func(t *testing.T) {
+		base := memory.New()
+		defer base.Close()
+
+		now := time.Date(2027, 4, 10, 0, 10, 0, 0, time.UTC)
+		started := now.Add(-35 * 24 * time.Hour)
+		outageStart := time.Date(2027, 4, 9, 23, 40, 0, 0, time.UTC)
+		_ = base.UpsertHostStatus(ctx, domain.HostStatus{
+			Name: "pay-01", State: domain.HostUp, LastHardState: domain.HostUp,
+			StateType: domain.StateHard, LastHardStateChange: &started,
+		})
+		_ = base.UpsertServiceStatus(ctx, domain.ServiceStatus{
+			HostName: "pay-01", Description: "Checkout",
+			State: domain.ServiceCritical, LastHardState: domain.ServiceCritical,
+			StateType: domain.StateHard, LastHardStateChange: &outageStart,
+		})
+		_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "Checkout",
+			State: "OK", StateType: domain.StateHard, OccurredAt: started,
+		})
+		_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "Checkout",
+			State: "CRITICAL", StateType: domain.StateHard, OccurredAt: outageStart,
+		})
+		_ = base.UpsertSLADailyRollups(ctx, []store.SLADailyRollup{{
+			Day: time.Date(2027, 4, 9, 0, 0, 0, 0, time.UTC), ObjectType: domain.ObjectService,
+			HostName: "pay-01", ServiceDesc: "Checkout", TotalSeconds: 86400,
+			AvailableSeconds: 85200, UnplannedDowntimeSeconds: 1200, // 20m at end of yesterday
+		}})
+
+		broker := &rotatingConfigBroker{
+			lot2BrokerStub: lot2BrokerStub{objects: map[string]any{
+				"hash":  "midnight-b",
+				"hosts": []domain.Host{{Name: "pay-01"}},
+				"services": []domain.Service{{
+					HostName: "pay-01", Description: "Checkout", SLATarget: 99.5, SLAWindow: "30d",
+				}},
+			}},
+			hash: "midnight-b",
+		}
+		st := newSLACountingStore(base)
+		srv := NewServer(Options{Broker: broker, Store: st, JWTSecret: "0123456789abcdef0123456789abcdef"})
+		defer srv.Close()
+		srv.nowFunc = func() time.Time { return now }
+
+		adminUser, _ := base.CreateUser(ctx, store.User{Username: "admin", Role: "admin"})
+		tok, _, err := srv.Auth().IssueToken(adminUser)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/reports/sla-compliance", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp sla.ComplianceResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Items) != 1 || resp.Items[0].BurnRate == nil {
+			t.Fatalf("expected 1 item with BurnRate, got %+v", resp.Items)
+		}
+		br := resp.Items[0].BurnRate
+		if br.Status != sla.BurnRateStatusFastBurn || br.BurnRate1h != 100 || br.BurnRate6h != 16.67 {
+			t.Fatalf("expected true fast_burn (1h=100x, 6h=16.67x) at 00:10 UTC for 23:40 outage, NOT diluted slow_burn: %+v", br)
+		}
+		if st.lastChangesCalls > 2 || st.eachChangeCalls > 2 {
+			t.Errorf("expected <= 2 history scans, got last=%d each=%d", st.lastChangesCalls, st.eachChangeCalls)
+		}
+	})
+}
+
+// arch-auditor #1(d) regression test: 15s-bucketed sfKey + bounded 15s config-hash-keyed
+// memo cache shares computed SLA compliance across dashboard refreshes 2s apart and
+// invalidates immediately on config-hash change or TTL expiry.
+func TestSLACompliance_MemoCacheHitTTLExpiryAndConfigHashInvalidation(t *testing.T) {
+	ctx := context.Background()
+	base := memory.New()
+	defer base.Close()
+
+	curNow := time.Date(2027, 4, 10, 12, 0, 1, 0, time.UTC)
+	started := curNow.Add(-10 * 24 * time.Hour)
+	_ = base.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "web-01", State: domain.HostUp, LastHardState: domain.HostUp,
+		StateType: domain.StateHard, LastHardStateChange: &started,
+	})
+	_ = base.UpsertServiceStatus(ctx, domain.ServiceStatus{
+		HostName: "web-01", Description: "HTTP",
+		State: domain.ServiceOK, LastHardState: domain.ServiceOK,
+		StateType: domain.StateHard, LastHardStateChange: &started,
+	})
+
+	broker := &rotatingConfigBroker{
+		lot2BrokerStub: lot2BrokerStub{objects: map[string]any{
+			"hash":  "cfg-v1",
+			"hosts": []domain.Host{{Name: "web-01"}},
+			"services": []domain.Service{{
+				HostName: "web-01", Description: "HTTP", SLATarget: 99.5, SLAWindow: "30d",
+			}},
+		}},
+		hash: "cfg-v1",
+	}
+	st := newSLACountingStore(base)
+	srv := NewServer(Options{Broker: broker, Store: st, JWTSecret: "0123456789abcdef0123456789abcdef"})
+	defer srv.Close()
+	srv.nowFunc = func() time.Time { return curNow }
+
+	adminUser, _ := base.CreateUser(ctx, store.User{Username: "admin", Role: "admin"})
+	tok, _, err := srv.Auth().IssueToken(adminUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callCompliance := func(path string) sla.ComplianceResult {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var out sla.ComplianceResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1. Cold request at 12:00:01 computes once.
+	r1 := callCompliance("/api/v1/reports/sla-compliance?window=30d")
+	if len(r1.Items) != 1 || r1.Items[0].TargetPct != 99.5 {
+		t.Fatalf("r1 unexpected: %+v", r1)
+	}
+	callsAfterFirst := st.eachChangeCalls
+	if callsAfterFirst == 0 {
+		t.Fatal("expected initial request to query history store")
+	}
+
+	// 2. Dashboard refresh 2 seconds later (12:00:03) hits memo cache -> ZERO extra store queries!
+	curNow = curNow.Add(2 * time.Second)
+	r2 := callCompliance("/api/v1/reports/sla-compliance?window=30d")
+	if len(r2.Items) != 1 || r2.Items[0].TargetPct != 99.5 {
+		t.Fatalf("r2 unexpected: %+v", r2)
+	}
+	if st.eachChangeCalls != callsAfterFirst {
+		t.Fatalf("expected cache hit 2s later (eachChangeCalls=%d), got %d", callsAfterFirst, st.eachChangeCalls)
+	}
+
+	// 3. Config-hash rotation 1 second later (12:00:04, still inside 15s TTL!) invalidates cache immediately!
+	curNow = curNow.Add(time.Second)
+	broker.hash = "cfg-v2"
+	broker.objects = map[string]any{
+		"hash":  "cfg-v2",
+		"hosts": []domain.Host{{Name: "web-01"}},
+		"services": []domain.Service{{
+			HostName: "web-01", Description: "HTTP", SLATarget: 99.9, SLAWindow: "30d",
+		}},
+	}
+	r3 := callCompliance("/api/v1/reports/sla-compliance?window=30d")
+	if len(r3.Items) != 1 || r3.Items[0].TargetPct != 99.9 {
+		t.Fatalf("expected refreshed target_pct=99.9 after config-hash rotation, got %+v", r3.Items)
+	}
+	callsAfterReload := st.eachChangeCalls
+	if callsAfterReload <= callsAfterFirst {
+		t.Fatalf("expected recomputation after config-hash rotation, eachChangeCalls stayed %d", callsAfterReload)
+	}
+
+	// 4. Advance past 15s TTL (12:00:20) -> cache expires and recomputes cleanly!
+	curNow = curNow.Add(16 * time.Second)
+	_ = callCompliance("/api/v1/reports/sla-compliance?window=30d")
+	if st.eachChangeCalls <= callsAfterReload {
+		t.Fatalf("expected recomputation after 15s TTL expiry, eachChangeCalls stayed %d", st.eachChangeCalls)
 	}
 }

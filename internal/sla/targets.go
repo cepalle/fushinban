@@ -17,6 +17,11 @@ import (
 // never treat those synthesized services as SLA subjects themselves.
 const VarSLAManaged = "_FUSHINBAN_SLA_MANAGED"
 
+// VarSLABurnRateAlert is the optional custom-variable key ("1"/"true"/"yes"/"on")
+// that opts a host or service into multi-window burn-rate escalation on passive
+// SLA checks when the first-class fushinban_sla_burn_rate_alert directive is not set.
+const VarSLABurnRateAlert = "_SLA_BURN_RATE_ALERT"
+
 // ConfiguredTarget describes a host or service configured with an explicit SLA objective.
 type ConfiguredTarget struct {
 	ObjectType    domain.ObjectType `json:"object_type"`
@@ -26,6 +31,7 @@ type ConfiguredTarget struct {
 	WarningMargin float64           `json:"warning_margin_pct"`
 	Window        string            `json:"window,omitempty"`
 	Period        string            `json:"period,omitempty"`
+	BurnRateAlert bool              `json:"burn_rate_alert,omitempty"`
 }
 
 // Object returns the SLA Object key identifying this target.
@@ -100,6 +106,7 @@ func ExtractConfiguredTargets(
 		if period == "" && varSLAPeriod != "" {
 			period = customVarValue(h.CustomVars, varSLAPeriod)
 		}
+		burnRateAlert := h.SLABurnRateAlert || parseCustomBool(h.CustomVars, VarSLABurnRateAlert)
 		targets = append(targets, ConfiguredTarget{
 			ObjectType:    domain.ObjectHost,
 			HostName:      h.Name,
@@ -107,6 +114,7 @@ func ExtractConfiguredTargets(
 			WarningMargin: warnMargin,
 			Window:        win,
 			Period:        period,
+			BurnRateAlert: burnRateAlert,
 		})
 	}
 
@@ -133,6 +141,7 @@ func ExtractConfiguredTargets(
 		if period == "" && varSLAPeriod != "" {
 			period = customVarValue(s.CustomVars, varSLAPeriod)
 		}
+		burnRateAlert := s.SLABurnRateAlert || parseCustomBool(s.CustomVars, VarSLABurnRateAlert)
 		targets = append(targets, ConfiguredTarget{
 			ObjectType:    domain.ObjectService,
 			HostName:      s.HostName,
@@ -141,6 +150,7 @@ func ExtractConfiguredTargets(
 			WarningMargin: warnMargin,
 			Window:        win,
 			Period:        period,
+			BurnRateAlert: burnRateAlert,
 		})
 	}
 
@@ -150,6 +160,10 @@ func ExtractConfiguredTargets(
 
 // FormatPassiveCheck renders the Nagios/Shinken passive check exit code, plugin
 // status output, and performance data for an evaluated SLA compliance item.
+// Multi-window burn-rate perfdata is always attached when c.BurnRate is present,
+// while escalating the passive check severity for fast_burn/slow_burn/exhausted
+// is strictly opt-in via t.BurnRateAlert (default false) so existing SLA checks
+// never unexpectedly flip CRITICAL while still meeting their availability target.
 func FormatPassiveCheck(t ConfiguredTarget, c Compliance) (exitCode int, output, perfdata string) {
 	exitCode = 0
 	prefix := "SLA OK"
@@ -163,6 +177,20 @@ func FormatPassiveCheck(t ConfiguredTarget, c Compliance) (exitCode int, output,
 		exitCode = 2
 		prefix = "SLA CRITICAL"
 	}
+	if t.BurnRateAlert && c.BurnRate != nil {
+		switch c.BurnRate.Status {
+		case BurnRateStatusFastBurn, BurnRateStatusExhausted:
+			if exitCode < 2 {
+				exitCode = 2
+				prefix = "SLA CRITICAL"
+			}
+		case BurnRateStatusSlowBurn:
+			if exitCode < 1 {
+				exitCode = 1
+				prefix = "SLA WARNING"
+			}
+		}
+	}
 	winLabel := strings.TrimSpace(t.Window)
 	if winLabel == "" {
 		winLabel = strings.TrimSpace(c.Window)
@@ -174,6 +202,16 @@ func FormatPassiveCheck(t ConfiguredTarget, c Compliance) (exitCode int, output,
 		prefix, c.ActualPct, c.TargetPct, winLabel, c.DowntimeBudgetRemainingSecs)
 	perfdata = fmt.Sprintf("availability=%.2f%%;%.2f:;%.2f:;0;100 budget_remaining=%.0fs;;; unplanned_downtime=%.0fs;;;0",
 		c.ActualPct, c.WarningThresholdPct, c.TargetPct, c.DowntimeBudgetRemainingSecs, c.UnplannedDowntimeSeconds)
+	if c.BurnRate != nil {
+		if c.BurnRate.Status != BurnRateStatusOK {
+			output += fmt.Sprintf(" [burn: %s 1h=%.2fx 6h=%.2fx 24h=%.2fx]",
+				c.BurnRate.Status, c.BurnRate.BurnRate1h, c.BurnRate.BurnRate6h, c.BurnRate.BurnRate24h)
+		}
+		perfdata += fmt.Sprintf(" burn_rate_1h=%.2f;%.1f;%.1f;0 burn_rate_6h=%.2f;%.1f;%.1f;0 burn_rate_24h=%.2f;%.1f;;0",
+			c.BurnRate.BurnRate1h, SlowBurnRateThreshold, FastBurnRateThreshold,
+			c.BurnRate.BurnRate6h, SlowBurnRateThreshold, FastBurnRateThreshold,
+			c.BurnRate.BurnRate24h, SlowBurnRateThreshold)
+	}
 	return exitCode, output, perfdata
 }
 
@@ -202,4 +240,13 @@ func parseCustomFloat(vars map[string]string, key string) float64 {
 		return 0
 	}
 	return v
+}
+
+func parseCustomBool(vars map[string]string, key string) bool {
+	switch strings.ToLower(customVarValue(vars, key)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }

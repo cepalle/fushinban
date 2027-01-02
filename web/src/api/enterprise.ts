@@ -27,18 +27,24 @@ import {
   SourceSyncOutcomeSchema,
   WeatherResponseSchema,
 } from './schemas';
-import type { DiscoveryRule, DiscoveryRun, ObjectType, ValidationIssue } from './types';
+import type {
+  DiscoveryRule,
+  DiscoveryRun,
+  ObjectType,
+  SLABurnRateStatus,
+  SLABurnRateSummary,
+  SLAReport,
+  ValidationIssue,
+} from './types';
 
 type Schemas = components['schemas'];
 type MakeOptional<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
 
-export type { DiscoveryRule };
+export type { DiscoveryRule, SLABurnRateStatus, SLABurnRateSummary, SLAReport };
 
 export type SLAComplianceStatus = Schemas['SLAComplianceItem']['status'];
 
-export type SLAComplianceItem = Omit<Schemas['SLAComplianceItem'], 'object_type'> & {
-  object_type: ObjectType;
-};
+export type SLAComplianceItem = SLAReport;
 
 export type SLADailyRollupPoint = Omit<Schemas['SLADailyRollup'], 'object_type'> & {
   object_type: ObjectType;
