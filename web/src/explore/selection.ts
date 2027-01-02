@@ -2,6 +2,8 @@
 
 import { type Message, msg, t } from '../i18n/i18n';
 import type { ExploreLevel } from '../api/explore';
+import type { GroupDowntimeTargetType } from '../api/types';
+import { assertNever } from '../utils/assertNever';
 
 /**
  * A part of the installation, by where its objects belong: the whole of it when empty. The same
@@ -168,14 +170,65 @@ export function explorePath(selection: Selection, options: ExploreAddressOptions
   return search ? `/explore?${search}` : '/explore';
 }
 
+export interface ProblemsPathOptions {
+  readonly symptom?: string;
+  readonly unhandled?: boolean;
+  readonly handled?: boolean;
+}
+
 /** Address of the root problems of a selection. */
-export function problemsPath(selection: Selection, symptom?: string): string {
+export function problemsPath(
+  selection: Selection,
+  symptomOrOptions?: string | ProblemsPathOptions,
+): string {
   const params = new URLSearchParams();
   for (const field of SELECTION_FIELDS) {
     const value = selection[field];
     if (value) params.set(field, value);
   }
-  if (symptom) params.set('symptom', symptom);
+  if (typeof symptomOrOptions === 'string') {
+    if (symptomOrOptions) params.set('symptom', symptomOrOptions);
+  } else if (symptomOrOptions) {
+    if (symptomOrOptions.symptom) params.set('symptom', symptomOrOptions.symptom);
+    if (symptomOrOptions.unhandled) params.set('unhandled', 'true');
+    if (symptomOrOptions.handled) params.set('handled', 'true');
+  }
   const search = params.toString();
   return search ? `/problems?${search}` : '/problems';
+}
+
+export interface GroupDowntimeTarget {
+  readonly targetType: GroupDowntimeTargetType;
+  readonly targetName: string;
+  readonly includeServices: boolean;
+}
+
+/**
+ * Resolves a `POST /api/v1/downtimes/group` target when `selection` represents a single
+ * real hostgroup, servicegroup, or realm (excluding synthetic `ungrouped` and compound scopes).
+ */
+export function resolveGroupDowntimeTarget(selection: Selection): GroupDowntimeTarget | null {
+  const active = SELECTION_FIELDS.flatMap((field) => {
+    const value = selection[field]?.trim();
+    return value ? [{ field, value }] : [];
+  });
+  if (active.length !== 1) return null;
+  const only = active[0];
+  if (!only) return null;
+  switch (only.field) {
+    case 'hostgroup':
+      if (only.value === UNGROUPED) return null;
+      return { targetType: 'hostgroup', targetName: only.value, includeServices: true };
+    case 'servicegroup':
+      if (only.value === UNGROUPED) return null;
+      return { targetType: 'servicegroup', targetName: only.value, includeServices: false };
+    case 'realm':
+      return { targetType: 'realm', targetName: only.value, includeServices: true };
+    case 'business_impact':
+    case 'check':
+    case 'host':
+      return null;
+    default:
+      return assertNever(only.field, 'SelectionField');
+  }
 }

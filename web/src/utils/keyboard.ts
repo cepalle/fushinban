@@ -22,3 +22,6 @@ export function isTypingTarget(target: EventTarget | null): boolean {
   }
   return false;
 }
+
+/** Alias for `isTypingTarget`, used by page-level keyboard shortcut handlers. */
+export const isEditableTarget = isTypingTarget;

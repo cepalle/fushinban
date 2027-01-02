@@ -322,7 +322,7 @@ describe('ObjectInspector Quick-Snooze & RBAC', () => {
 });
 
 describe('EventConsolePage unified bulk actions & keyboard triage', () => {
-  it('supports Select-All, BulkActionBar + BulkActionModal (Ack/Downtime/Recheck), and j/k/Enter/a/d/r', async () => {
+  it('supports Select-All on active problems, single-call BulkActionBar + BulkActionModal (Ack/Downtime/Recheck), and j/k/Enter/a/s/d/r', async () => {
     vi.spyOn(enterpriseApi, 'events').mockResolvedValue({
       total: 2,
       open_problems_count: 1,
@@ -352,40 +352,84 @@ describe('EventConsolePage unified bulk actions & keyboard triage', () => {
         },
       ],
     });
-    const ackSpy = vi.spyOn(api, 'acknowledge').mockResolvedValue({ ok: true });
+    const bulkSpy = vi
+      .spyOn(api, 'bulkCommand')
+      .mockResolvedValueOnce({
+        action: 'acknowledge',
+        requested: 1,
+        succeeded: 1,
+        failed: 0,
+        denied: 0,
+        results: [{ host_name: 'core-01', status: 'ok' }],
+      })
+      .mockResolvedValueOnce({
+        action: 'force_check',
+        requested: 1,
+        succeeded: 1,
+        failed: 0,
+        denied: 0,
+        results: [{ host_name: 'core-01', status: 'ok' }],
+      })
+      .mockResolvedValueOnce({
+        action: 'downtime',
+        requested: 1,
+        succeeded: 1,
+        failed: 0,
+        denied: 0,
+        results: [{ host_name: 'core-01', status: 'ok' }],
+      });
     const recheckSpy = vi.spyOn(api, 'forceCheck').mockResolvedValue({ ok: true });
-    const dtSpy = vi.spyOn(api, 'scheduleDowntime').mockResolvedValue({ ok: true });
 
     renderAt(<EventConsolePage user={operatorUser} />, '/events');
     await screen.findByText('core-01');
 
-    // Select-All selects both rows; Bulk Ack skips the non-problem row and acks only core-01.
+    // Historical row checkbox is disabled with clear tooltip; Select-All selects only active problems.
+    const historicalCheckbox = screen.getByLabelText('Select web-01 / HTTP');
+    expect(historicalCheckbox).toBeDisabled();
+    expect(historicalCheckbox).toHaveAttribute('title', 'Historical event — not an active problem');
+
     fireEvent.click(screen.getByLabelText('Select all visible events'));
-    expect(screen.getByText('2 event(s) selected')).toBeInTheDocument();
+    expect(screen.getByText('1 event(s) selected')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Bulk Ack/i }));
     const ackDialog = screen.getByRole('dialog');
-    expect(ackDialog).toHaveTextContent('1 selected event(s) without any problem will be skipped.');
     fireEvent.click(within(ackDialog).getByRole('button', { name: 'Apply to 1' }));
     await waitFor(() => {
-      expect(ackSpy).toHaveBeenCalledTimes(1);
+      expect(bulkSpy).toHaveBeenCalledTimes(1);
     });
-    expect(ackSpy).toHaveBeenCalledWith(expect.objectContaining({ host_name: 'core-01' }));
+    expect(bulkSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        action: 'acknowledge',
+        targets: [{ host_name: 'core-01' }],
+      }),
+    );
 
-    // Bulk Recheck via Select-All
+    // Bulk Recheck via Select-All -> single api.bulkCommand call
     fireEvent.click(screen.getByLabelText('Select all visible events'));
     fireEvent.click(screen.getByRole('button', { name: /Bulk Recheck/i }));
     await waitFor(() => {
-      expect(recheckSpy).toHaveBeenCalledTimes(2);
+      expect(bulkSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(bulkSpy).toHaveBeenNthCalledWith(2, {
+      action: 'force_check',
+      targets: [{ host_name: 'core-01' }],
     });
 
-    // Bulk Downtime via Select-All
+    // Bulk Downtime via Select-All -> single api.bulkCommand call
     fireEvent.click(screen.getByLabelText('Select all visible events'));
     fireEvent.click(screen.getByRole('button', { name: /Bulk Downtime/i }));
     const dtDialog = screen.getByRole('dialog');
-    fireEvent.click(within(dtDialog).getByRole('button', { name: 'Apply to 2' }));
+    fireEvent.click(within(dtDialog).getByRole('button', { name: 'Apply to 1' }));
     await waitFor(() => {
-      expect(dtSpy).toHaveBeenCalledTimes(2);
+      expect(bulkSpy).toHaveBeenCalledTimes(3);
     });
+    expect(bulkSpy).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({
+        action: 'downtime',
+        targets: [{ host_name: 'core-01' }],
+      }),
+    );
 
     // Keyboard triage on EventConsolePage: j -> Enter inspects core-01, r rechecks core-01
     fireEvent.keyDown(window, { key: 'j' });

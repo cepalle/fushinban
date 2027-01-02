@@ -61,6 +61,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       symptom: '',
       state: '',
       unhandled: false,
+      handled: false,
     });
 
   // What a link from elsewhere narrowed the page to, and has no field of its own here.
@@ -165,10 +166,29 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             <input
               type="checkbox"
               checked={filters.unhandled}
-              onChange={(e) => setFilter('unhandled', e.target.checked)}
+              onChange={(e) =>
+                setFilters({
+                  unhandled: e.target.checked,
+                  ...(e.target.checked ? { handled: false } : {}),
+                })
+              }
               className="h-3.5 w-3.5 accent-sky-700"
             />
             {t('Only what nobody handles')}
+          </label>
+          <label className="inline-flex items-center gap-1.5 px-1 text-xs">
+            <input
+              type="checkbox"
+              checked={filters.handled}
+              onChange={(e) =>
+                setFilters({
+                  handled: e.target.checked,
+                  ...(e.target.checked ? { unhandled: false } : {}),
+                })
+              }
+              className="h-3.5 w-3.5 accent-sky-700"
+            />
+            {t('Handled only')}
           </label>
         </div>
         {chips.length > 0 && (

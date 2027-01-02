@@ -41,6 +41,7 @@ export const PROBLEMS_FILTER_SCHEMA = {
   symptom: { kind: 'string' },
   state: { kind: 'string' },
   unhandled: { kind: 'boolean' },
+  handled: { kind: 'boolean' },
 } as const satisfies UrlFilterSchema;
 
 export type ProblemFilters = UrlFilterValues<typeof PROBLEMS_FILTER_SCHEMA>;
@@ -56,6 +57,7 @@ export function problemSearchOf(filters: ProblemFilters): ProblemSearch {
     symptom: filters.symptom.trim(),
     state: filters.state.trim(),
     unhandled: filters.unhandled,
+    handled: filters.handled,
     q: filters.q.trim(),
   };
 }
@@ -63,6 +65,11 @@ export function problemSearchOf(filters: ProblemFilters): ProblemSearch {
 /** Whether the filters leave something out: then no problem found does not mean no problem. */
 export function isNarrowed(search: ProblemSearch): boolean {
   return Boolean(
-    search.symptom || search.state || search.unhandled || search.q || Object.keys(search.selection ?? {}).length > 0,
+    search.symptom ||
+      search.state ||
+      search.unhandled ||
+      search.handled ||
+      search.q ||
+      Object.keys(search.selection ?? {}).length > 0,
   );
 }

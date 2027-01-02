@@ -118,6 +118,59 @@ func TestEventConsole_TimeRangeValidationAndRelativeFrom(t *testing.T) {
 	if wRel.Code != http.StatusOK {
 		t.Fatalf("expected 200 for from=1h&to=2h (from relative to to), got %d: %s", wRel.Code, wRel.Body.String())
 	}
+
+	// Time range `from=1h` filters historical state changes & notifications server-side
+	// while ALWAYS keeping active open root problems even when they started long before `from`.
+	oldProblemStart := fixedNow.Add(-48 * time.Hour)
+	if err := st.SyncSchedulerState(t.Context(), "scheduler-1", nil, []domain.ServiceStatus{
+		{
+			HostName: "db-01", Description: "Replication", State: domain.ServiceCritical,
+			StateType: domain.StateHard, IsProblem: true, EffectiveBusinessImpact: 5,
+			Output: "CRITICAL - lag 48h", ProblemStartedAt: &oldProblemStart,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []domain.StateHistoryEntry{
+		{ObjectType: domain.ObjectHost, HostName: "web-recent", State: "DOWN", OccurredAt: fixedNow.Add(-20 * time.Minute)},
+		{ObjectType: domain.ObjectHost, HostName: "web-old", State: "DOWN", OccurredAt: fixedNow.Add(-5 * time.Hour)},
+	} {
+		if err := st.AppendStateHistory(t.Context(), h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.AppendNotification(t.Context(), store.NotificationLogEntry{
+		ObjectType: domain.ObjectHost, HostName: "web-old", State: "DOWN",
+		NotificationType: "PROBLEM", ContactName: "oncall", OccurredAt: fixedNow.Add(-5 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reqWindow := httptest.NewRequest(http.MethodGet, "/api/v1/events?from=1h", nil)
+	reqWindow.Header.Set("Authorization", "Bearer "+token)
+	wWindow := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wWindow, reqWindow)
+	if wWindow.Code != http.StatusOK {
+		t.Fatalf("expected 200 for from=1h, got %d: %s", wWindow.Code, wWindow.Body.String())
+	}
+	var got struct {
+		OpenProblemsCount int            `json:"open_problems_count"`
+		Events            []ConsoleEvent `json:"events"`
+	}
+	if err := json.Unmarshal(wWindow.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal from=1h response: %v", err)
+	}
+	if got.OpenProblemsCount != 1 {
+		t.Fatalf("expected open_problems_count=1, got %d", got.OpenProblemsCount)
+	}
+	var gotIDs []string
+	for _, ev := range got.Events {
+		gotIDs = append(gotIDs, ev.Kind+":"+ev.HostName)
+	}
+	wantIDs := []string{"problem:db-01", "state_change:web-recent"}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("from=1h returned %v, want %v (open problem must never be hidden, old history must be filtered)", gotIDs, wantIDs)
+	}
 }
 
 // The whole state is searched and counted, however many problems matter more.

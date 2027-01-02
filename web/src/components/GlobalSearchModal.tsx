@@ -236,8 +236,7 @@ export const GlobalSearchModal: React.FC<Props> = ({
   const dashboardsQuery = useQuery({
     queryKey: queryKeys.savedViews,
     queryFn: () => enterpriseApi.listViews(),
-    enabled:
-      open && (parsed.mode === 'dashboards' || (parsed.mode === 'all' && debouncedTerm.length > 0)),
+    enabled: open,
     staleTime: 60_000,
   });
 
@@ -474,7 +473,7 @@ export const GlobalSearchModal: React.FC<Props> = ({
             activeIndex >= 0 && flatResults[activeIndex] ? `${listId}-${activeIndex}` : undefined
           }
           aria-label={t('Search pages, hosts, and services')}
-          placeholder={t('Jump to page, host, service, or type >, !, g:, d:…')}
+          placeholder={t('Jump to page, host, service, or type >, !, g:, d:, v:…')}
           className="flex-1 bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
         />
         {isSearching && (

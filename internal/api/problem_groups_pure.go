@@ -38,6 +38,7 @@ type problemQuery struct {
 	Symptom   string // key of a group of the same symptom
 	State     string
 	Unhandled bool
+	Handled   bool
 	Search    string
 	Redact    func(string) string
 }
@@ -60,7 +61,7 @@ func selectProblems(v *stateView, q problemQuery) []foundProblem {
 	text := store.ProblemFilter{Redact: q.Redact}
 	out := []foundProblem{}
 	add := func(p foundProblem, handled bool) {
-		if (q.Unhandled && handled) || (q.State != "" && !strings.EqualFold(p.State, q.State)) ||
+		if (q.Unhandled && handled) || (q.Handled && !handled) || (q.State != "" && !strings.EqualFold(p.State, q.State)) ||
 			!text.MatchesText(q.Search, p.HostName, p.ServiceDesc, p.State, p.Realm, p.Output) ||
 			(q.Symptom != "" && symptomKey(&p.ProblemSummary) != q.Symptom) {
 			return

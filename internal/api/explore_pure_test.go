@@ -290,6 +290,15 @@ func TestGroupProblems(t *testing.T) {
 	if n := len(selectProblems(v, problemQuery{Symptom: ntp.Key, Unhandled: true, Search: "FRA-1"})); n != 10 {
 		t.Errorf("unhandled members that match: %d", n)
 	}
+	if n := len(selectProblems(v, problemQuery{Handled: true})); n != 3 {
+		t.Errorf("handled problems across view: got %d, want 3 (1 ack + 1 downtime on NTP + 1 ack on gw)", n)
+	}
+	if n := len(selectProblems(v, problemQuery{Symptom: ntp.Key, Handled: true})); n != 2 {
+		t.Errorf("handled NTP problems: got %d, want 2", n)
+	}
+	if n := len(selectProblems(v, problemQuery{Unhandled: true, Handled: true})); n != 0 {
+		t.Errorf("mutually exclusive unhandled+handled should return 0, got %d", n)
+	}
 	if by := GroupProblems(selectProblems(v, problemQuery{}), levelCheck, 1, 0); by.Total != 2 || len(by.Items) != 1 {
 		t.Errorf("by check, one per page: %+v", by)
 	}

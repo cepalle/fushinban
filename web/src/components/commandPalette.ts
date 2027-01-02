@@ -260,7 +260,7 @@ export function updatePaletteModel(
  * - `>` quick actions
  * - `!` unhandled root problems
  * - `g:` realms / hostgroups / servicegroups
- * - `d:` dashboards
+ * - `d:` or `v:` dashboards / saved views
  */
 export function parsePaletteQuery(rawQuery: string): ParsedPaletteQuery {
   const trimmedStart = rawQuery.trimStart();
@@ -285,7 +285,7 @@ export function parsePaletteQuery(rawQuery: string): ParsedPaletteQuery {
       raw: rawQuery,
     };
   }
-  if (/^d:/i.test(trimmedStart)) {
+  if (/^[dv]:/i.test(trimmedStart)) {
     return {
       mode: 'dashboards',
       term: trimmedStart.slice(2).trim(),

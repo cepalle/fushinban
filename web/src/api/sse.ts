@@ -52,6 +52,7 @@ const DASHBOARD_PAUSED_ROOTS = new Set<string>([
 ]);
 
 let dashboardPauseCount = 0;
+const pausedQueryRoots = new Map<string, number>();
 
 /**
  * Suppresses SSE-driven auto-invalidations for dashboard widget query roots while
@@ -68,10 +69,31 @@ export function acquireDashboardPause(): () => void {
   };
 }
 
+/**
+ * Suppresses SSE-driven auto-invalidations for a specific query root (e.g. `explore`
+ * or `eventConsole`) while its view has live refresh paused. Returns a release function.
+ */
+export function acquireQueryRootPause(root: string): () => void {
+  pausedQueryRoots.set(root, (pausedQueryRoots.get(root) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = (pausedQueryRoots.get(root) ?? 0) - 1;
+    if (next <= 0) {
+      pausedQueryRoots.delete(root);
+    } else {
+      pausedQueryRoots.set(root, next);
+    }
+  };
+}
+
 function isPausedDashboardKey(queryKey: readonly string[]): boolean {
-  if (dashboardPauseCount <= 0) return false;
   const root = queryKey[0];
-  return typeof root === 'string' && DASHBOARD_PAUSED_ROOTS.has(root);
+  if (typeof root !== 'string') return false;
+  if ((pausedQueryRoots.get(root) ?? 0) > 0) return true;
+  if (dashboardPauseCount <= 0) return false;
+  return DASHBOARD_PAUSED_ROOTS.has(root);
 }
 
 function extractMessageFrame(ev: Event): { data: string; lastEventId: string } | undefined {
@@ -608,6 +630,7 @@ class LiveStreamStore {
     this.dispatchQueue = [];
     this.dropUpdates = false;
     dashboardPauseCount = 0;
+    pausedQueryRoots.clear();
     this.dispatch({ type: 'reset' });
   }
 }
