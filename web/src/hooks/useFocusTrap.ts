@@ -68,6 +68,7 @@ export function useFocusTrap(
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!isTopTrap()) return;
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
         e.preventDefault();
         onEscapeRef.current?.();
         return;

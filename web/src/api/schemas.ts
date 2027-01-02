@@ -1597,6 +1597,7 @@ export const BPRulePreviewResponseSchema = z.looseObject({
   state: z.string(),
   explanation: z.string(),
   dependencies: nullishArray(BPRuleDependencySchema),
+  resolved_refs: nullishToUndefined(z.record(z.string(), nullishArray(BPRuleDependencySchema))),
   generated_cfg: z.string(),
 });
 

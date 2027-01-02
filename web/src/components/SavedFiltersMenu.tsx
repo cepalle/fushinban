@@ -36,12 +36,14 @@ export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> 
   const buttonRef = useRef<HTMLButtonElement>(null);
   const panelId = useId();
 
+  const filtersActive = hasFilters(search);
   const query = useQuery({
     queryKey: queryKeys.savedViews,
     queryFn: () => enterpriseApi.listViews(),
-    enabled: open,
+    enabled: open || filtersActive,
   });
   const views = savedViewsOf(query.data ?? [], page, user.username);
+  const activeView = filtersActive ? views.find((v) => isViewApplied(v, search)) : undefined;
   const trimmedName = name.trim();
   const sameName = views.find((v) => v.owner === user.username && v.name === trimmedName);
 
@@ -97,10 +99,23 @@ export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> 
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
         onClick={() => setOpen((prev) => !prev)}
-        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+        className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
+          activeView
+            ? 'border-sky-500/50 bg-sky-500/10 text-sky-800 hover:bg-sky-500/15 dark:text-sky-200 dark:hover:bg-sky-500/20'
+            : 'border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800'
+        }`}
       >
-        <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />{' '}{t('Saved filters')}
-        <ChevronDown className="h-3 w-3" aria-hidden="true" />
+        <Bookmark className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />{' '}{t('Saved filters')}
+        {activeView && (
+          <span
+            data-testid="active-saved-filter"
+            title={activeView.name}
+            className="max-w-[140px] truncate rounded-full bg-sky-600/15 px-1.5 py-0.5 text-[11px] font-semibold text-sky-800 dark:bg-sky-400/20 dark:text-sky-200"
+          >
+            {activeView.name}
+          </span>
+        )}
+        <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
       </button>
 
       {open && (

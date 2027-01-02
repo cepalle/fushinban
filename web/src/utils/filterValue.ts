@@ -21,3 +21,56 @@ export function filterWhileTyping(text: string, known: readonly string[]): strin
 export function filterWhenDone(text: string, known: readonly string[]): string {
   return matchFilterValue(text, known) ?? text.trim();
 }
+
+export interface HighlightSegment {
+  readonly text: string;
+  readonly match: boolean;
+}
+
+/**
+ * Filters combobox options by case-insensitive substring match, ordering prefix matches before
+ * inner substring matches while keeping relative order within each bucket.
+ */
+export function filterComboboxOptions(
+  options: readonly string[],
+  query: string,
+): readonly string[] {
+  const needle = query.trim().toLowerCase();
+  if (needle === '') return options;
+  const prefixes: string[] = [];
+  const inners: string[] = [];
+  for (const option of options) {
+    const folded = option.toLowerCase();
+    const idx = folded.indexOf(needle);
+    if (idx === 0) {
+      prefixes.push(option);
+    } else if (idx > 0) {
+      inners.push(option);
+    }
+  }
+  return [...prefixes, ...inners];
+}
+
+/**
+ * Splits `option` into safe text segments highlighting the first case-insensitive match of
+ * `query`, without generating HTML strings.
+ */
+export function highlightMatchSegments(
+  option: string,
+  query: string,
+): readonly HighlightSegment[] {
+  const needle = query.trim();
+  if (needle === '') return [{ text: option, match: false }];
+  const idx = option.toLowerCase().indexOf(needle.toLowerCase());
+  if (idx < 0) return [{ text: option, match: false }];
+  const segments: HighlightSegment[] = [];
+  if (idx > 0) {
+    segments.push({ text: option.slice(0, idx), match: false });
+  }
+  segments.push({ text: option.slice(idx, idx + needle.length), match: true });
+  const tail = option.slice(idx + needle.length);
+  if (tail.length > 0) {
+    segments.push({ text: tail, match: false });
+  }
+  return segments;
+}

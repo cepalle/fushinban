@@ -77,11 +77,17 @@ describe('resolveTriageKey', () => {
       type: 'recheck',
       index: 1,
     });
+    expect(resolveTriageKey(keyInput({ key: ' ', activeIndex: 1 }))).toEqual({
+      type: 'toggle_select',
+      index: 1,
+    });
+    expect(resolveTriageKey(keyInput({ key: ' ', activeIndex: 1, interactiveTarget: true }))).toBeNull();
 
-    // Viewers cannot trigger operator actions a/d/r, but can still navigate and inspect.
+    // Viewers cannot trigger operator actions a/d/r/Space, but can still navigate and inspect.
     expect(resolveTriageKey(keyInput({ key: 'a', canOperate: false }))).toBeNull();
     expect(resolveTriageKey(keyInput({ key: 'd', canOperate: false }))).toBeNull();
     expect(resolveTriageKey(keyInput({ key: 'r', canOperate: false }))).toBeNull();
+    expect(resolveTriageKey(keyInput({ key: ' ', canOperate: false }))).toBeNull();
     expect(resolveTriageKey(keyInput({ key: 'Enter', canOperate: false }))).toEqual({
       type: 'inspect',
       index: 1,

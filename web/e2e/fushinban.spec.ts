@@ -277,7 +277,7 @@ test.describe('Monitoring Views, Pagination & Canvas Impact Graph', () => {
     // Services & BP Rule
     await page.getByRole('link', { name: 'Services' }).click();
     await expect(page.getByRole('heading', { name: 'Services' })).toBeVisible();
-    await page.getByLabel('BP Rules only').check();
+    await page.getByRole('button', { name: 'BP Rules only' }).click();
     await page.getByRole('link', { name: 'E-Commerce Storefront' }).click();
     await expect(page.getByRole('heading', { name: 'E-Commerce Storefront' })).toBeVisible();
     await expect(page.getByText('Business Process Rule')).toBeVisible();

@@ -244,8 +244,14 @@ export interface ImpactGraphParams {
   problems_only?: boolean;
 }
 
-/** What a caller decides of its request: only the timeout interrupts it. */
-type RequestOptions = Omit<RequestInit, 'signal'>;
+/** What a caller decides of its request, including optional caller-driven cancellation. */
+type RequestOptions = Omit<RequestInit, 'signal'> & { signal?: AbortSignal };
+
+function createRequestAbortError(): Error {
+  const err = new Error('Request aborted');
+  err.name = 'AbortError';
+  return err;
+}
 
 /** Sends a request, and reads its answer within the time it is given. */
 async function performFetch<T>(
@@ -253,18 +259,28 @@ async function performFetch<T>(
   init: RequestOptions,
   read: (resp: Response) => T | Promise<T>,
 ): Promise<T> {
-  const timeout = requestTimeout(path, init.method);
+  const { signal: externalSignal, ...fetchInit } = init;
+  if (externalSignal?.aborted) {
+    throw createRequestAbortError();
+  }
+  const timeout = requestTimeout(path, fetchInit.method);
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeout.ms);
   try {
-    return await read(await fetchChecked(path, { ...init, signal: controller.signal }));
+    return await read(await fetchChecked(path, { ...fetchInit, signal: controller.signal }));
   } catch (err) {
+    if (externalSignal?.aborted) {
+      throw createRequestAbortError();
+    }
     if (controller.signal.aborted) {
       throw new RequestTimeoutError(timeout.message);
     }
     throw err;
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -455,7 +471,10 @@ export const api = {
     requestValidated('/api/v1/overview', OverviewStatsSchema),
   hosts: (params = ''): Promise<HostStatus[]> =>
     requestValidated(`/api/v1/hosts${params ? `?${params}` : ''}`, HostStatusListSchema),
-  hostsPage: (params: HostQueryParams = {}): Promise<PaginatedResponse<HostStatus>> => {
+  hostsPage: (
+    params: HostQueryParams = {},
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<PaginatedResponse<HostStatus>> => {
     const qs = buildQuery({
       q: params.q,
       state: params.state,
@@ -468,13 +487,20 @@ export const api = {
       cursor: params.cursor,
       envelope: 'true',
     });
-    return requestValidated(`/api/v1/hosts?${qs}`, PaginatedHostsResponseSchema);
+    return requestValidated(
+      `/api/v1/hosts?${qs}`,
+      PaginatedHostsResponseSchema,
+      options?.signal ? { signal: options.signal } : {},
+    );
   },
   hostDetail: (name: string): Promise<HostDetailResponse> =>
     requestValidated(`/api/v1/hosts/${encodeURIComponent(name)}`, HostDetailResponseSchema),
   services: (params = ''): Promise<ServiceStatus[]> =>
     requestValidated(`/api/v1/services${params ? `?${params}` : ''}`, ServiceStatusListSchema),
-  servicesPage: (params: ServiceQueryParams = {}): Promise<PaginatedResponse<ServiceStatus>> => {
+  servicesPage: (
+    params: ServiceQueryParams = {},
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<PaginatedResponse<ServiceStatus>> => {
     const qs = buildQuery({
       q: params.q,
       state: params.state,
@@ -489,7 +515,11 @@ export const api = {
       cursor: params.cursor,
       envelope: 'true',
     });
-    return requestValidated(`/api/v1/services?${qs}`, PaginatedServicesResponseSchema);
+    return requestValidated(
+      `/api/v1/services?${qs}`,
+      PaginatedServicesResponseSchema,
+      options?.signal ? { signal: options.signal } : {},
+    );
   },
   serviceDetail: (host: string, desc: string): Promise<ServiceDetailResponse> =>
     requestValidated(

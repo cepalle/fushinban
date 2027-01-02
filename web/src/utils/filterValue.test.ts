@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest';
-import { filterWhenDone, filterWhileTyping, matchFilterValue } from './filterValue';
+import {
+  filterComboboxOptions,
+  filterWhenDone,
+  filterWhileTyping,
+  highlightMatchSegments,
+  matchFilterValue,
+} from './filterValue';
 
 const known = ['Europe', 'US', 'us'];
 
@@ -22,5 +28,19 @@ describe('filterValue', () => {
   it('takes an unknown name once the typing is over', () => {
     expect(filterWhenDone(' Mars ', known)).toBe('Mars');
     expect(filterWhenDone('europe', known)).toBe('Europe');
+  });
+
+  it('filters combobox options with prefix priority and splits match highlight segments safely', () => {
+    expect(filterComboboxOptions(['EU-West', 'West-Core', 'US-East'], 'west')).toEqual([
+      'West-Core',
+      'EU-West',
+    ]);
+    expect(highlightMatchSegments('EU-West', 'west')).toEqual([
+      { text: 'EU-', match: false },
+      { text: 'West', match: true },
+    ]);
+    expect(highlightMatchSegments('US-East', 'west')).toEqual([
+      { text: 'US-East', match: false },
+    ]);
   });
 });

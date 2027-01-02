@@ -104,7 +104,11 @@ export type PerfdataBatchSeries = Schemas['PerfdataBatchSeries'];
 
 export type PerfdataBatchResponse = Schemas['PerfdataBatchResponse'];
 
-export type BPRulePreviewResponse = Schemas['BPRulePreview'];
+export type BPRuleDependency = Schemas['BPRuleDependency'];
+
+export type BPRulePreviewResponse = Schemas['BPRulePreview'] & {
+  resolved_refs?: Record<string, BPRuleDependency[]>;
+};
 
 export type InventoryAsset = Schemas['InventoryAsset'];
 

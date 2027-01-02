@@ -61,6 +61,14 @@ describe('CSV cells and bulk commands', () => {
     expect(csvEscapeCell('+SUM(A1:A2)')).toBe("'+SUM(A1:A2)");
     expect(csvEscapeCell('-1+2')).toBe("'-1+2");
     expect(csvEscapeCell('@evil')).toBe("'@evil");
+    // L8: formula characters preceded by whitespace/spaces/tabs/newlines must also be neutralized
+    expect(csvEscapeCell('   =1+1')).toBe("'   =1+1");
+    expect(csvEscapeCell(' \t+SUM(A1:A2)')).toBe("' \t+SUM(A1:A2)");
+    expect(csvEscapeCell('\n=CMD|calc')).toBe('"\'\n=CMD|calc"');
+    expect(csvEscapeCell(' \r\n@evil')).toBe('"\' \r\n@evil"');
+    expect(csvEscapeCell('\tplain')).toBe("'\tplain");
+    expect(csvEscapeCell('\nplain')).toBe('"\'\nplain"');
+    expect(csvEscapeCell('  plain')).toBe('  plain');
     expect(csvEscapeCell(-42.5)).toBe('-42.5');
     expect(csvEscapeCell('plain')).toBe('plain');
 

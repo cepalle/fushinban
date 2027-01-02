@@ -17,9 +17,12 @@ import { buildServicesCsv } from '../utils/bulkActions';
 const SERVICES: ObjectListDefinition<ServiceStatus> = {
   page: 'services',
   queryKey: queryKeys.services,
-  fetchPage: ({ group, flag, ...query }) =>
-    api.servicesPage({ ...query, servicegroup: group, bp_only: flag }),
-  filters: objectListFilters('servicegroup', 'bp'),
+  fetchPage: ({ group, bpOnly, ...query }, options) =>
+    options?.signal
+      ? api.servicesPage({ ...query, servicegroup: group, bp_only: bpOnly }, options)
+      : api.servicesPage({ ...query, servicegroup: group, bp_only: bpOnly }),
+  filters: objectListFilters('servicegroup'),
+  hasBpFilter: true,
   groupNames: (values) => values.serviceGroups,
   states: ['OK', 'WARNING', 'CRITICAL', 'UNKNOWN'],
   text: {
@@ -37,7 +40,6 @@ const SERVICES: ObjectListDefinition<ServiceStatus> = {
     filterRealm: msg('Filter services by realm'),
     filterGroup: msg('Filter services by servicegroup'),
     groupPlaceholder: msg('Servicegroup…'),
-    flag: msg('BP Rules only'),
     bulkActions: msg('Bulk service actions'),
     selectAll: msg('Select all visible services'),
     nameColumn: msg('Host / Service'),
@@ -59,7 +61,7 @@ const SERVICES: ObjectListDefinition<ServiceStatus> = {
   selectLabel: (s) =>
     t('Select service {host} / {service}', { host: s.host_name, service: s.description }),
 
-  widths: { name: 'w-[22%]', flags: 'w-[11%]', output: 'w-[28%]' },
+  widths: { name: 'w-[26%] min-w-[240px]', flags: 'w-[11%]', output: 'w-[24%]' },
 };
 
 export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => (
