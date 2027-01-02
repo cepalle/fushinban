@@ -21,7 +21,7 @@ export const ListCardControls: React.FC<{
   /** Not given when the user may not act on objects. */
   onToggleAll?: () => void;
 }> = ({ current, onSort, allSelected, onToggleAll }) => (
-  <div className="flex items-center justify-between gap-3 px-1 text-xs md:hidden">
+  <div className="flex items-center justify-between gap-3 px-1 text-xs lg:hidden">
     <label className="inline-flex items-center gap-2">
       <span className="text-slate-600 dark:text-slate-400">{t('Sort by')}</span>
       <select

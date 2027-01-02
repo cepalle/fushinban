@@ -168,7 +168,7 @@ export const ProblemList: React.FC<{
               <div
                 ref={scrollRef}
                 data-testid="problems-virtual-list"
-                className="max-h-[680px] overflow-y-auto pr-1"
+                className="max-h-[70vh] overflow-y-auto pr-1 md:max-h-none md:h-[calc(100vh-20rem)] md:min-h-[24rem]"
               >
                 <div style={{ height: `${totalSize}px`, position: 'relative' }}>
                   {virtualItems.map((vItem) => {

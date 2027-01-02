@@ -26,6 +26,12 @@ describe('findings in words', () => {
     expect(words({ code: 'same_host', count: 1200 })).toContain('1,200 other checks');
     expect(words({ code: 'check_failed', name: 'timeout' })).toContain('ran out of time');
     expect(words({ code: 'check_failed', name: 'something new' })).toContain('could not tell the state');
+    expect(words({ code: 'downtime_ended', name: 'kernel patch', at: '2027-01-01T10:55:00Z' })).toBe(
+      'A maintenance window (kernel patch) ended shortly before, 5m ago.',
+    );
+    expect(words({ code: 'downtime_ended', at: '2027-01-01T10:55:00Z' })).toBe(
+      'A maintenance window ended shortly before, 5m ago.',
+    );
     expect(words({ code: 'not_confirmed' })).toBe('Not confirmed yet: attempt 3 of 3.');
   });
 

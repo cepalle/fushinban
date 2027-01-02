@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { Play } from 'lucide-react';
 import { api, getErrorMessage } from '../api/client';
 import type { LivestatusCell, LivestatusResult } from '../api/types';
+import { HelpLink } from '../components/HelpLink';
 import { useVirtualList } from '../hooks/useVirtualList';
 import { msg, t } from '../i18n/i18n';
 
@@ -68,7 +69,14 @@ export const LivestatusPage: React.FC = () => {
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight">{t('Livestatus Query Console')}</h1>
+        <div className="flex items-center gap-2">
+          <h1 className="text-2xl font-bold tracking-tight">{t('Livestatus Query Console')}</h1>
+          <HelpLink
+            page="integrations"
+            anchor={{ en: 'livestatus', fr: 'livestatus' }}
+            topic={t('Livestatus Query Console')}
+          />
+        </div>
         <p className="text-sm text-slate-600 dark:text-slate-400">
           {t('Run live Nagios/Shinken Livestatus queries against the cluster state store.')}
         </p>
@@ -139,7 +147,7 @@ export const LivestatusPage: React.FC = () => {
 
       {result &&
         (showJSON ? (
-          <pre tabIndex={0} className="max-h-[560px] overflow-auto rounded-2xl border border-slate-800 bg-slate-950 p-4 font-mono text-xs text-emerald-300">
+          <pre tabIndex={0} className="max-h-[70vh] overflow-auto rounded-2xl border border-slate-800 bg-slate-950 p-4 font-mono text-xs text-emerald-300 md:max-h-none md:h-[calc(100vh-20rem)] md:min-h-[24rem]">
             {JSON.stringify(result, null, 2)}
           </pre>
         ) : (
@@ -147,7 +155,7 @@ export const LivestatusPage: React.FC = () => {
             ref={scrollRef}
             data-testid="livestatus-virtual-scroll"
             tabIndex={0}
-            className="max-h-[560px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
+            className="max-h-[70vh] overflow-auto rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/70 md:max-h-none md:h-[calc(100vh-20rem)] md:min-h-[24rem]"
           >
             <table
               className="w-full table-fixed text-left text-xs font-mono"

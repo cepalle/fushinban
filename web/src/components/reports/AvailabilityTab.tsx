@@ -6,6 +6,8 @@ import type { AvailabilityEntry, AvailabilityReport } from '../../api/types';
 import { buildAvailabilityCsv, downloadCsvFile } from '../../utils/bulkActions';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { DataTable } from '../DataTable';
+import { InspectLink } from '../inspector/InspectLink';
+import { inspectObject } from '../inspector/inspectTarget';
 import { objectLabel } from '../../utils/objectLink';
 import { t } from '../../i18n/i18n';
 
@@ -83,8 +85,14 @@ export const AvailabilityTab: React.FC<Props> = ({
             {
               label: t('Target'),
               card: 'title',
-              className: 'font-semibold text-sky-700 dark:text-sky-400',
-              cell: (item) => objectLabel(item.host_name, item.service_desc),
+              cell: (item) => (
+                <InspectLink
+                  target={inspectObject(item.host_name, item.service_desc)}
+                  className="font-semibold text-sky-700 hover:underline dark:text-sky-400"
+                >
+                  {objectLabel(item.host_name, item.service_desc)}
+                </InspectLink>
+              ),
             },
             {
               label: 'SLA %',

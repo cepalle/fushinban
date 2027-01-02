@@ -8,6 +8,7 @@ import { enterpriseApi, type WeatherGroupBy, type WeatherTile } from '../api/ent
 import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { WallModeButton } from '../components/WallModeButton';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { explorePath, narrowSelection } from '../explore/selection';
 import { assertNever } from '../utils/assertNever';
@@ -122,7 +123,7 @@ export const WeatherPage: React.FC = () => {
             {t('At-a-glance health weather across realms, host groups, service groups, and business impact tiers.')}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <select
             aria-label={t('Group weather tiles by')}
             value={groupBy}
@@ -139,6 +140,7 @@ export const WeatherPage: React.FC = () => {
               </option>
             ))}
           </select>
+          <WallModeButton />
           <button
             type="button"
             onClick={() => void query.refetch()}

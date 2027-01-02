@@ -9,6 +9,9 @@ import { api, getErrorMessage } from '../api/client';
 import { enterpriseApi, type BPRulePreviewResponse } from '../api/enterprise';
 import { queryKeys } from '../api/queryKeys';
 import { serviceStateName, type AuthUser } from '../api/types';
+import { HelpLink } from '../components/HelpLink';
+import { InspectLink } from '../components/inspector/InspectLink';
+import { inspectObject } from '../components/inspector/inspectTarget';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { StateBadge } from '../components/StateBadge';
 import { useClipboardCopy } from '../hooks/useClipboardCopy';
@@ -109,10 +112,17 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="inline-flex items-center gap-2 text-2xl font-bold tracking-tight">
-          <Layers className="h-6 w-6 text-sky-500" aria-hidden="true" />
-          {t('Business Indicators & Clusters')}
-        </h1>
+        <div className="flex items-center gap-2">
+          <h1 className="inline-flex items-center gap-2 text-2xl font-bold tracking-tight">
+            <Layers className="h-6 w-6 text-sky-500" aria-hidden="true" />
+            {t('Business Indicators & Clusters')}
+          </h1>
+          <HelpLink
+            page="configuration"
+            anchor={{ en: 'business-services', fr: 'services-métier' }}
+            topic={t('Business Indicators & Clusters')}
+          />
+        </div>
         <p className="text-sm text-slate-600 dark:text-slate-400">
           {t('Combine host and service checks into high-level business indicators using Shinken bp_rule expressions, with live evaluation.')}
         </p>
@@ -310,8 +320,13 @@ export const BusinessIndicatorsPage: React.FC<{ user?: AuthUser }> = ({ user }) 
               {bpServices.map((svc) => (
                 <div key={`${svc.host_name}/${svc.description}`} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
                   <div>
-                    <span className="font-mono font-semibold">{svc.host_name}</span>
-                    <span className="text-slate-600 dark:text-slate-400"> / {svc.description}</span>
+                    <InspectLink
+                      target={inspectObject(svc.host_name, svc.description)}
+                      className="font-mono text-sky-700 hover:underline dark:text-sky-400"
+                    >
+                      <span className="font-semibold">{svc.host_name}</span>
+                      <span> / {svc.description}</span>
+                    </InspectLink>
                     {svc.bp_rule && (
                       <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400">{svc.bp_rule}</div>
                     )}

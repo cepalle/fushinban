@@ -13,6 +13,9 @@ const FOCUSABLE_SELECTOR = [
 
 const FIELD_SELECTOR = 'input, select, textarea';
 
+/** Stack of active focus traps so nested dialogs (e.g. a modal over a mobile drawer) delegate Escape and Tab only to the top trap. */
+const activeTrapStack: symbol[] = [];
+
 /** Whether a modal dialog covers the page: shortcuts of the page are off meanwhile. */
 export function isModalOpen(): boolean {
   return document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
@@ -38,6 +41,10 @@ export function useFocusTrap(
   useEffect(() => {
     if (!active) return;
 
+    const trapToken = Symbol('focusTrap');
+    activeTrapStack.push(trapToken);
+    const isTopTrap = () => activeTrapStack[activeTrapStack.length - 1] === trapToken;
+
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const container = containerRef.current;
@@ -59,6 +66,7 @@ export function useFocusTrap(
     }
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (!isTopTrap()) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onEscapeRef.current?.();
@@ -89,6 +97,8 @@ export function useFocusTrap(
     document.addEventListener('keydown', handleKeyDown);
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
+      const idx = activeTrapStack.lastIndexOf(trapToken);
+      if (idx !== -1) activeTrapStack.splice(idx, 1);
       if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
         previouslyFocused.focus();
       }

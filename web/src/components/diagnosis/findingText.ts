@@ -45,6 +45,10 @@ export function findingText(finding: DiagnosisFinding, target: Diagnosis['target
       return { message: msg('{count} other problems began within five minutes in {name}.'), vars: { count, name } };
     case 'config_changed':
       return { message: msg('The configuration file {name} was changed shortly before, {when}.'), vars: { name, when } };
+    case 'downtime_ended':
+      return name
+        ? { message: msg('A maintenance window ({name}) ended shortly before, {when}.'), vars: { name, when } }
+        : { message: msg('A maintenance window ended shortly before, {when}.'), vars: { when } };
     case 'check_failed':
       return { message: CHECK_FAILURES[name] ?? msg('The check could not tell the state: its output says why.'), vars: {} };
     case 'threshold':

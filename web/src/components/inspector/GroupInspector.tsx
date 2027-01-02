@@ -82,7 +82,7 @@ export const GroupInspector: React.FC<{ selection: Selection; user: AuthUser }> 
       >
         {summary && (
           <div className="space-y-3">
-            <div className="grid grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <Figure
                 label={t('to handle')}
                 value={formatCount(summary.unhandled)}

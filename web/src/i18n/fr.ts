@@ -115,6 +115,12 @@ export const fr = {
   'Type to search pages, hosts, and services.':
     'Tapez pour chercher une page, un hôte ou un service.',
   '↑↓ navigate · Enter open · Esc close': '↑↓ parcourir · Entrée ouvrir · Échap fermer',
+  page: 'page',
+  host: 'hôte',
+  service: 'service',
+
+  // components/HelpLink.tsx
+  'Documentation: {topic}': 'Documentation : {topic}',
 
   // components/ImpactGraph.tsx
   'Showing top {shown} of {total} cluster nodes (root problems and impacts prioritized). Set a {root} node filter to focus on a specific subgraph.':
@@ -138,6 +144,9 @@ export const fr = {
   'Storage Connected': 'Stockage connecté',
   '6-Daemon Monitoring': 'Supervision à 6 démons',
   'Close navigation menu': 'Fermer le menu',
+  'Expand sidebar': 'Déplier la barre latérale',
+  'Collapse sidebar': 'Replier la barre latérale',
+  Documentation: 'Documentation',
   'Nagios Classic UI': 'Interface Nagios classique',
   'About Fushinban': 'À propos de Fushinban',
   'Skip to content': 'Aller au contenu',
@@ -148,6 +157,8 @@ export const fr = {
   'Search… Ctrl+K (open global quick search)': 'Chercher… Ctrl+K (ouvre la recherche rapide)',
   'Quick search (Ctrl+K or /)': 'Recherche rapide (Ctrl+K ou /)',
   'Search…': 'Chercher…',
+  'Keyboard Shortcuts': 'Raccourcis clavier',
+  'Keyboard Shortcuts (?)': 'Raccourcis clavier (?)',
   'Date format': 'Format de date',
   'Nagios date_format': 'date_format de Nagios',
   'Switch to light theme': 'Passer au thème clair',
@@ -254,6 +265,13 @@ export const fr = {
   'Performance chart for {metric}': 'Graphique de performance de {metric}',
   'min {min} · max {max}{uom}': 'min {min} · max {max}{uom}',
 
+  // components/PreferencesPopover.tsx
+  'User preferences and menu ({username})': 'Préférences et menu ({username})',
+  Preferences: 'Préférences',
+  Theme: 'Thème',
+  Light: 'Clair',
+  Dark: 'Sombre',
+
   // components/QueryStateGuard.tsx
   'It may have been renamed or removed from the configuration.':
     'Il a peut-être été renommé ou retiré de la configuration.',
@@ -301,6 +319,32 @@ export const fr = {
     'Filtrez ou triez la liste, puis revenez l’enregistrer ici.',
   'Saved filters are not available': 'Filtres enregistrés indisponibles',
 
+  // components/ShortcutsModal.tsx
+  'Global Navigation': 'Navigation globale',
+  'Open global quick search': 'Ouvrir la recherche rapide',
+  'Show keyboard shortcuts': 'Afficher les raccourcis clavier',
+  Esc: 'Échap',
+  'Close modal, details panel, or Wall Mode': 'Fermer la fenêtre, le panneau de détails ou le mode mural',
+  'Details Panel': 'Panneau de détails',
+  'Resize docked details panel (when handle is focused)':
+    'Redimensionner le panneau ancré (poignée sélectionnée)',
+  Home: 'Début',
+  'Reset details panel width to default': 'Réinitialiser la largeur du panneau de détails',
+  Back: 'Retour',
+  'Return to previous inspected item': 'Revenir à l’élément inspecté précédent',
+  'Tabs & Views': 'Onglets et vues',
+  'Move between tabs in a tab bar': 'Passer d’un onglet à l’autre',
+  End: 'Fin',
+  'Jump to first or last tab': 'Aller au premier ou au dernier onglet',
+  Enter: 'Entrée',
+  'Navigate and open search results': 'Parcourir et ouvrir les résultats de recherche',
+  'Dashboards (Edit Mode)': 'Tableaux de bord (édition)',
+  'Resize widget when its resize handle is focused':
+    'Redimensionner le bloc lorsque sa poignée est sélectionnée',
+  'Navigate Fushinban without leaving the keyboard.':
+    'Naviguez dans Fushinban sans quitter le clavier.',
+  'Close keyboard shortcuts': 'Fermer les raccourcis clavier',
+
   // components/SidebarNav.tsx
   'Primary navigation': 'Navigation principale',
 
@@ -317,6 +361,9 @@ export const fr = {
 
   // components/ToastBanner.tsx
   'Dismiss notification': 'Fermer le message',
+
+  // components/WallModeHud.tsx
+  'Wall Mode status bar': 'Barre d’état du mode mural',
 
   // components/WallModeButton.tsx
   'Exit Wall Mode': 'Quitter le mode mural',
@@ -695,6 +742,8 @@ export const fr = {
   '{count} other checks of this host failed at the same time, {object} among them.': '{count} autres contrôles de cet hôte sont tombés au même moment, dont {object}.',
   '{count} other problems began within five minutes in {name}.': '{count} autres problèmes ont commencé à moins de cinq minutes dans {name}.',
   'The configuration file {name} was changed shortly before, {when}.': 'Le fichier de configuration {name} a été modifié peu avant, {when}.',
+  'A maintenance window ({name}) ended shortly before, {when}.': 'Une maintenance ({name}) s’est terminée peu avant, {when}.',
+  'A maintenance window ended shortly before, {when}.': 'Une maintenance s’est terminée peu avant, {when}.',
   '{name} is at {value}, beyond its threshold of {limit}.': '{name} est à {value}, au-delà de son seuil de {limit}.',
   'It already happened {count} times over the last 7 days, last {when}.': 'C’est déjà arrivé {count} fois ces 7 derniers jours, la dernière {when}.',
   'Its state keeps changing.': 'Son état ne cesse de changer.',
@@ -901,6 +950,14 @@ export const fr = {
 
   // components/inspector/useProblemCommand.ts
   'The command was not sent.': 'La commande n’a pas été envoyée.',
+
+  // components/inspector/InspectorPanel.tsx
+  'Resize details panel': 'Redimensionner le panneau de détails',
+  'Drag to resize (double-click to reset)': 'Glisser pour redimensionner (double-clic pour réinitialiser)',
+
+  // components/objects/ObjectListPage.tsx
+  'Inspect {name}': 'Inspecter {name}',
+  'Open in details panel': 'Ouvrir dans le panneau de détails',
 
   // components/legacyImporterMachine.ts
   'Imported converted configuration into {path} & hot-reloaded Arbiter (hash {hash}).':
@@ -1354,6 +1411,7 @@ export const fr = {
   'Reloading…': 'Rechargement…',
   'Hot Reload Arbiter': 'Recharger l’Arbiter',
   'Configuration sections': 'Sections de la configuration',
+  'Time periods': 'Périodes',
   'Loading active configuration snapshot…': 'Chargement de la configuration en service…',
   'Unable to load compiled configuration snapshot':
     'Impossible de charger la configuration en service',
@@ -1431,6 +1489,9 @@ export const fr = {
     'Tous les événements : les problèmes racines en cours restent en haut, suivis des changements d’état et des notifications.',
   'Filter host, service, message…': 'Filtrer par hôte, service, message…',
   'Event kind': 'Type d’événement',
+  Problem: 'Problème',
+  'State change': 'Changement d’état',
+  Notification: 'Notification',
   'All kinds': 'Tous les types',
   'Root problems': 'Problèmes racines',
   'State changes': 'Changements d’état',
@@ -1706,6 +1767,9 @@ export const fr = {
 
   // pages/TacticalOverviewPage.tsx
   'Live Brok Stream': 'Flux en direct',
+  Paused: 'En pause',
+  Pause: 'Pause',
+  Resume: 'Reprendre',
   'Listening for Scheduler events…': 'En attente d’événements du Scheduler…',
   'Tactical Overview': 'Vue d’ensemble',
   'Real-time health, root-cause separation, and business impact across all realms.':
@@ -1716,12 +1780,16 @@ export const fr = {
   '{count} impacts suppressed': '{count} impact(s) sans alerte',
   'Cluster Daemons': 'Démons du cluster',
   healthy: 'en bonne santé',
-  'Top Root Problems by Business Impact': 'Problèmes racines par impact métier',
+  '{role}: {healthy}/{total} healthy': '{role} : {healthy}/{total} en bonne santé',
+  '{role}: view topology': '{role} : voir la topologie',
+  'Active Root Problems': 'Problèmes racines en cours',
+  'Active root problems view': 'Affichage des problèmes racines en cours',
+  'By symptom': 'Par symptôme',
+  'By BI': 'Par impact métier',
   'Open triage view →': 'Voir tous les problèmes →',
   'All systems healthy — zero active root problems.': 'Tout va bien : aucun problème racine.',
   'Effective BI': 'Impact réel',
   Impacts: 'Impacts',
-  'What is wrong, by symptom': 'Ce qui ne va pas, par symptôme',
   'Where it is': 'Où ça se passe',
   'Open the explorer →': 'Ouvrir l’explorateur →',
   'One by one →': 'Un par un →',

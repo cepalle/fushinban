@@ -2,6 +2,7 @@
 
 import type React from 'react';
 import { useCallback, useId, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { t } from '../i18n/i18n';
@@ -64,7 +65,7 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
   const isBackdrop = (target: EventTarget) =>
     target instanceof Node && !dialogRef.current?.contains(target);
 
-  return (
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
@@ -117,6 +118,7 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
           {children}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 };

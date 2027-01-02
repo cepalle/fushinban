@@ -8,6 +8,7 @@ import { ApiError, api, getErrorMessage } from '../api/client';
 import { enterpriseApi } from '../api/enterprise';
 import { invalidateAfterConfigChange, queryKeys } from '../api/queryKeys';
 import type { AuthUser } from '../api/types';
+import { HelpLink } from '../components/HelpLink';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { DiscoveryCfgPreview } from '../components/discovery/DiscoveryCfgPreview';
 import { DiscoveryRunHistorySidebar } from '../components/discovery/DiscoveryRunHistorySidebar';
@@ -238,7 +239,14 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">{t('Network Discovery')}</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-bold tracking-tight">{t('Network Discovery')}</h1>
+            <HelpLink
+              page="extend"
+              anchor={{ en: 'discovery', fr: 'découverte' }}
+              topic={t('Network Discovery')}
+            />
+          </div>
           <p className="text-sm text-slate-600 dark:text-slate-400">
             {t('Probe hosts & CIDRs, match discovery rules, and generate ready-to-validate Nagios/Shinken configuration.')}
           </p>

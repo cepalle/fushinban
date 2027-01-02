@@ -11,6 +11,9 @@ import { AlertSummaryTab } from '../components/reports/AlertSummaryTab';
 import { AvailabilityTab } from '../components/reports/AvailabilityTab';
 import { HistogramTab, type HistogramBucketSize } from '../components/reports/HistogramTab';
 import { SlaComplianceTab, type SlaTrendTarget } from '../components/reports/SlaComplianceTab';
+import { HelpLink } from '../components/HelpLink';
+import { TabBar } from '../components/TabBar';
+import { tabPanelProps } from '../components/tabBarLogic';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { assertNever } from '../utils/assertNever';
 import { type Message, msg, t } from '../i18n/i18n';
@@ -125,43 +128,35 @@ export const ReportsPage: React.FC = () => {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="inline-flex items-center gap-2 text-2xl font-bold tracking-tight">
-            <BarChart3 className="h-6 w-6 text-sky-500" aria-hidden="true" />
-            {t('Reports & SLA')}
-          </h1>
+          <div className="flex items-center gap-2">
+            <h1 className="inline-flex items-center gap-2 text-2xl font-bold tracking-tight">
+              <BarChart3 className="h-6 w-6 text-sky-500" aria-hidden="true" />
+              {t('Reports & SLA')}
+            </h1>
+            <HelpLink
+              page="compatibility"
+              anchor={{ en: 'names-of-fushinban', fr: 'noms-propres-à-fushinban' }}
+              topic={t('Reports & SLA')}
+            />
+          </div>
           <p className="text-sm text-slate-600 dark:text-slate-400">
             {t('Nagios 4 availability percentages, top alert producers, and alert frequency histograms.')}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div
-            role="tablist"
-            aria-label={t('Report type')}
-            className="flex flex-wrap rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
-          >
-            {(
-              [
-                ['availability', t('Availability / SLA')],
-                ['compliance', t('SLA Compliance')],
-                ['summary', t('Alert Summary')],
-                ['histogram', t('Histogram')],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                aria-selected={tab === id}
-                onClick={() => setFilter('tab', id, { replace: false })}
-                className={`rounded-md px-3 py-1.5 font-medium ${
-                  tab === id ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          <TabBar
+            label={t('Report type')}
+            idPrefix="reports"
+            activeId={tab}
+            onChange={(id) => setFilter('tab', id, { replace: false })}
+            tabs={[
+              { id: 'availability', label: t('Availability / SLA') },
+              { id: 'compliance', label: t('SLA Compliance') },
+              { id: 'summary', label: t('Alert Summary') },
+              { id: 'histogram', label: t('Histogram') },
+            ]}
+          />
 
           {tab === 'compliance' ? (
             <select
@@ -201,75 +196,77 @@ export const ReportsPage: React.FC = () => {
         </div>
       </div>
 
-      {(() => {
-        switch (tab) {
-          case 'compliance':
-            return (
-              <SlaComplianceTab
-                slaWindow={slaWindow}
-                simulateDefaultTarget={simulateDefaultTarget}
-                onToggleSimulateDefaultTarget={setSimulateDefaultTarget}
-                slaTargetPct={slaTargetPct}
-                onChangeSlaTargetPct={setSlaTargetPct}
-                includeSoft={includeSoft}
-                onToggleIncludeSoft={setIncludeSoft}
-                selectedTrendTarget={selectedTrendTarget}
-                onSelectTrendTarget={setSelectedTrendTarget}
-                compliance={{
-                  data: complianceQuery.data,
-                  isLoading: complianceQuery.isLoading,
-                  isError: complianceQuery.isError,
-                  error: complianceQuery.error,
-                  refetch: complianceQuery.refetch,
-                }}
-                trend={{
-                  data: trendQuery.data,
-                  isLoading: trendQuery.isLoading,
-                  isError: trendQuery.isError,
-                  error: trendQuery.error,
-                  refetch: trendQuery.refetch,
-                }}
-              />
-            );
-          case 'availability':
-            return (
-              <AvailabilityTab
-                range={range}
-                includeSoft={includeSoft}
-                onToggleIncludeSoft={setIncludeSoft}
-                data={availQuery.data}
-                isLoading={availQuery.isLoading}
-                isError={availQuery.isError}
-                error={availQuery.error}
-                onRetry={() => void availQuery.refetch()}
-              />
-            );
-          case 'summary':
-            return (
-              <AlertSummaryTab
-                data={summaryQuery.data}
-                isLoading={summaryQuery.isLoading}
-                isError={summaryQuery.isError}
-                error={summaryQuery.error}
-                onRetry={() => void summaryQuery.refetch()}
-              />
-            );
-          case 'histogram':
-            return (
-              <HistogramTab
-                bucket={bucket}
-                onChangeBucket={setBucket}
-                data={histQuery.data}
-                isLoading={histQuery.isLoading}
-                isError={histQuery.isError}
-                error={histQuery.error}
-                onRetry={() => void histQuery.refetch()}
-              />
-            );
-          default:
-            return assertNever(tab, 'ReportsPage active tab');
-        }
-      })()}
+      <div {...tabPanelProps('reports', tab)}>
+        {(() => {
+          switch (tab) {
+            case 'compliance':
+              return (
+                <SlaComplianceTab
+                  slaWindow={slaWindow}
+                  simulateDefaultTarget={simulateDefaultTarget}
+                  onToggleSimulateDefaultTarget={setSimulateDefaultTarget}
+                  slaTargetPct={slaTargetPct}
+                  onChangeSlaTargetPct={setSlaTargetPct}
+                  includeSoft={includeSoft}
+                  onToggleIncludeSoft={setIncludeSoft}
+                  selectedTrendTarget={selectedTrendTarget}
+                  onSelectTrendTarget={setSelectedTrendTarget}
+                  compliance={{
+                    data: complianceQuery.data,
+                    isLoading: complianceQuery.isLoading,
+                    isError: complianceQuery.isError,
+                    error: complianceQuery.error,
+                    refetch: complianceQuery.refetch,
+                  }}
+                  trend={{
+                    data: trendQuery.data,
+                    isLoading: trendQuery.isLoading,
+                    isError: trendQuery.isError,
+                    error: trendQuery.error,
+                    refetch: trendQuery.refetch,
+                  }}
+                />
+              );
+            case 'availability':
+              return (
+                <AvailabilityTab
+                  range={range}
+                  includeSoft={includeSoft}
+                  onToggleIncludeSoft={setIncludeSoft}
+                  data={availQuery.data}
+                  isLoading={availQuery.isLoading}
+                  isError={availQuery.isError}
+                  error={availQuery.error}
+                  onRetry={() => void availQuery.refetch()}
+                />
+              );
+            case 'summary':
+              return (
+                <AlertSummaryTab
+                  data={summaryQuery.data}
+                  isLoading={summaryQuery.isLoading}
+                  isError={summaryQuery.isError}
+                  error={summaryQuery.error}
+                  onRetry={() => void summaryQuery.refetch()}
+                />
+              );
+            case 'histogram':
+              return (
+                <HistogramTab
+                  bucket={bucket}
+                  onChangeBucket={setBucket}
+                  data={histQuery.data}
+                  isLoading={histQuery.isLoading}
+                  isError={histQuery.isError}
+                  error={histQuery.error}
+                  onRetry={() => void histQuery.refetch()}
+                />
+              );
+            default:
+              return assertNever(tab, 'ReportsPage active tab');
+          }
+        })()}
+      </div>
     </div>
   );
 };

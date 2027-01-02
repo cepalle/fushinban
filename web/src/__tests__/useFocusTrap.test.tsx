@@ -119,4 +119,34 @@ describe('useFocusTrap', () => {
       }
     }
   });
+
+  it('delegates Escape and Tab only to the topmost active nested trap', () => {
+    const outerEscape = vi.fn();
+    const innerEscape = vi.fn();
+    const NestedHarness: React.FC<{ innerOpen: boolean }> = ({ innerOpen }) => {
+      const outerRef = useRef<HTMLDivElement | null>(null);
+      const innerRef = useRef<HTMLDivElement | null>(null);
+      useFocusTrap(outerRef, true, outerEscape);
+      useFocusTrap(innerRef, innerOpen, innerEscape);
+      return (
+        <div ref={outerRef} role="dialog" aria-modal="true">
+          <button type="button">Outer Button</button>
+          {innerOpen && (
+            <div ref={innerRef} role="dialog" aria-modal="true">
+              <button type="button">Inner Button</button>
+            </div>
+          )}
+        </div>
+      );
+    };
+
+    const { rerender } = render(<NestedHarness innerOpen />);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(innerEscape).toHaveBeenCalledTimes(1);
+    expect(outerEscape).not.toHaveBeenCalled();
+
+    rerender(<NestedHarness innerOpen={false} />);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(outerEscape).toHaveBeenCalledTimes(1);
+  });
 });

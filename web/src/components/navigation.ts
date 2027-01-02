@@ -107,3 +107,9 @@ export function parseClosedGroups(raw: string | null): readonly string[] {
 export function toggleClosedGroup(closed: readonly string[], id: string): readonly string[] {
   return closed.includes(id) ? closed.filter((other) => other !== id) : [...closed, id];
 }
+
+export const SIDEBAR_COLLAPSED_STORAGE_KEY = 'fushinban_sidebar_collapsed';
+
+export function parseSidebarCollapsed(raw: string | null): boolean {
+  return raw === '1' || raw === 'true';
+}

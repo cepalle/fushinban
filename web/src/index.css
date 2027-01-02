@@ -16,6 +16,23 @@
     font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   }
 
+  /* Consistent keyboard focus ring across all interactive controls. */
+  :is(
+      a,
+      button,
+      input,
+      select,
+      textarea,
+      summary,
+      [role="tab"],
+      [role="button"],
+      [role="separator"],
+      [tabindex]:not(main)
+    ):focus-visible {
+    outline: 2px solid var(--color-sky-500, #0ea5e9);
+    outline-offset: 2px;
+  }
+
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
@@ -48,15 +65,25 @@ html.fushinban-wall-mode main {
   max-width: none;
 }
 
+html.fushinban-wall-mode [data-testid="inspector"][data-docked="true"] {
+  top: 0;
+  height: 100vh;
+}
+
+.card-cell-value {
+  display: contents;
+}
+
 /*
- * A table whose rows become cards on a narrow screen. Its cells say what they are:
+ * A table whose rows become cards on narrow & tablet screens (< 64rem / 1024px) so 390px phones
+ * and 768px tablets never suffer forced horizontal overflow. Its cells say what they are:
  * - data-card="title": the name of the card, first and without a label;
  * - data-card="select": the checkbox, in the top right corner;
  * - data-card="actions": the buttons, without a label;
- * - data-label="…": any other cell, with the text of its column header.
+ * - data-label="…": any other cell, rendered as a flexbox key-value row whose label wraps cleanly.
  * A cell with none of them keeps the whole width ("no results", padding of a virtual list).
  */
-@media (width < 48rem) {
+@media (width < 64rem) {
   .card-table {
     display: block;
     min-width: 0;
@@ -84,13 +111,13 @@ html.fushinban-wall-mode main {
   .card-table > tbody > tr > td {
     display: block;
     max-width: none;
-    padding: 0.1875rem 0;
+    padding: 0.25rem 0;
     text-align: left;
   }
 
   .card-table > tbody > tr > td[data-card="title"] {
     order: -1;
-    padding-right: 2.5rem;
+    padding-right: 2.75rem;
     font-size: 0.8125rem;
     overflow-wrap: anywhere;
   }
@@ -106,24 +133,35 @@ html.fushinban-wall-mode main {
     padding-top: 0.5rem;
   }
 
+  .card-table > tbody > tr > td[data-card="actions"] button,
+  .card-table > tbody > tr > td[data-card="actions"] a {
+    min-height: 2.25rem;
+    min-width: 2.25rem;
+  }
+
   .card-table > tbody > tr > td[data-label] {
-    position: relative;
+    display: flex;
+    align-items: baseline;
+    gap: 0.75rem;
     min-height: 1.5rem;
-    padding-left: 7.5rem;
     white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
     overflow-wrap: anywhere;
   }
 
   .card-table > tbody > tr > td[data-label]::before {
     content: attr(data-label);
-    position: absolute;
-    left: 0;
-    width: 7rem;
+    flex: 0 0 auto;
+    width: 42%;
+    max-width: 11rem;
+    min-width: 5.5rem;
     font-family: ui-sans-serif, system-ui, sans-serif;
     font-size: 0.6875rem;
     font-weight: 500;
-    line-height: 1rem;
+    line-height: 1.25;
     text-transform: none;
+    overflow-wrap: break-word;
     color: var(--color-slate-600);
   }
 
@@ -131,9 +169,19 @@ html.fushinban-wall-mode main {
     color: var(--color-slate-400);
   }
 
+  .card-table > tbody > tr > td[data-label] > .card-cell-value {
+    display: block;
+    flex: 1 1 0%;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
   /* Nothing to show: no flag on this object, no text. */
   .card-table > tbody > tr > td[data-label]:empty,
-  .card-table > tbody > tr > td[data-label]:has(> div:only-child:empty) {
+  .card-table > tbody > tr > td[data-label]:has(> div:only-child:empty),
+  .card-table > tbody > tr > td[data-label]:has(> .card-cell-value:empty),
+  .card-table > tbody > tr > td[data-label]:has(> .card-cell-value > div:only-child:empty) {
     display: none;
   }
 }

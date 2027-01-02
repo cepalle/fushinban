@@ -10,7 +10,11 @@ import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuditEntry, AuthUser, NotificationLogEntry, StateHistoryEntry } from '../api/types';
 import { StateBadge, StateTypePill } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
+import { TabBar } from '../components/TabBar';
+import { tabPanelProps } from '../components/tabBarLogic';
 import { Timestamp } from '../components/Timestamp';
+import { InspectLink } from '../components/inspector/InspectLink';
+import { inspectObject } from '../components/inspector/inspectTarget';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { useVirtualList } from '../hooks/useVirtualList';
@@ -166,26 +170,13 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             {t('State transitions, Reactionner alert deliveries, and operator audit logs.')}
           </p>
         </div>
-        <div
-          role="tablist"
-          aria-label={t('History log category')}
-          className="flex flex-wrap rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
-        >
-          {visibleTabs.map((tab) => (
-            <button
-              key={tab}
-              type="button"
-              role="tab"
-              aria-selected={effectiveTab === tab}
-              onClick={() => handleTabChange(tab)}
-              className={`rounded-md px-3 py-1.5 font-medium capitalize ${
-                effectiveTab === tab ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              {historyTabLabel(tab)}
-            </button>
-          ))}
-        </div>
+        <TabBar
+          label={t('History log category')}
+          idPrefix="history"
+          activeId={effectiveTab}
+          onChange={handleTabChange}
+          tabs={visibleTabs.map((id) => ({ id, label: historyTabLabel(id) }))}
+        />
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -233,6 +224,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
       </div>
 
+      <div {...tabPanelProps('history', effectiveTab)}>
       <QueryStateGuard
         isLoading={isLoading}
         isError={isError}
@@ -248,7 +240,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           role="region"
           aria-label={t('History entries')}
           tabIndex={0}
-          className="max-h-[620px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
+          className="max-h-[70vh] overflow-auto rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/70 md:max-h-none md:h-[calc(100vh-20rem)] md:min-h-[24rem]"
         >
           {rows.length === 0 ? (
             <div className="py-12 text-center text-sm text-slate-600 dark:text-slate-400">{t('No entries recorded yet.')}</div>
@@ -274,8 +266,18 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         label: t('Target'),
                         width: 'w-[24%]',
                         card: 'title',
-                        className: 'font-semibold text-sky-700 dark:text-sky-400 truncate',
-                        cell: (e) => objectLabel(e.host_name, e.service_desc),
+                        className: 'truncate',
+                        cell: (e) =>
+                          e.host_name ? (
+                            <InspectLink
+                              target={inspectObject(e.host_name, e.service_desc)}
+                              className="font-semibold text-sky-700 hover:underline dark:text-sky-400"
+                            >
+                              {objectLabel(e.host_name, e.service_desc)}
+                            </InspectLink>
+                          ) : (
+                            objectLabel(e.host_name, e.service_desc)
+                          ),
                       },
                       {
                         label: t('State'),
@@ -322,8 +324,18 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         label: t('Target'),
                         width: 'w-[24%]',
                         card: 'title',
-                        className: 'text-sky-700 dark:text-sky-400 truncate',
-                        cell: (e) => objectLabel(e.host_name, e.service_desc),
+                        className: 'truncate',
+                        cell: (e) =>
+                          e.host_name ? (
+                            <InspectLink
+                              target={inspectObject(e.host_name, e.service_desc)}
+                              className="font-semibold text-sky-700 hover:underline dark:text-sky-400"
+                            >
+                              {objectLabel(e.host_name, e.service_desc)}
+                            </InspectLink>
+                          ) : (
+                            objectLabel(e.host_name, e.service_desc)
+                          ),
                       },
                       {
                         label: t('Contact'),
@@ -393,6 +405,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           })()}
         </div>
       </QueryStateGuard>
+      </div>
     </div>
   );
 };

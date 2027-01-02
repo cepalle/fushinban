@@ -3,7 +3,7 @@
 import { useMemo, useState } from 'react';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { Link, useLocation } from 'react-router-dom';
-import { Download, Search } from 'lucide-react';
+import { Download, PanelRightOpen, Search } from 'lucide-react';
 import { useFallbackRefetchInterval } from '../../api/sse';
 import type { AuthUser, HostStatus, ServiceStatus } from '../../api/types';
 import { useBulkCommands } from '../../hooks/useBulkCommands';
@@ -20,6 +20,8 @@ import { BulkActionBar } from '../BulkActionBar';
 import { BulkActionModal } from '../BulkActionModal';
 import { DataTable } from '../DataTable';
 import { FilterCombobox } from '../FilterCombobox';
+import { inspectObject } from '../inspector/inspectTarget';
+import { useInspector } from '../inspector/useInspector';
 import { ListCardControls } from '../ListCardControls';
 import { PaginationBar } from '../PaginationBar';
 import { QueryStateGuard } from '../QueryStateGuard';
@@ -51,6 +53,7 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
 }: Props<T>) {
   const { page, text } = definition;
   const { search } = useLocation();
+  const { inspect } = useInspector();
   const canOperate = Boolean(user && (user.role === 'admin' || user.role === 'operator'));
 
   const { filters, setFilter } = useUrlSyncedFilters(definition.filters);
@@ -251,7 +254,7 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
             <div
               ref={scrollRef}
               data-testid={`${page}-virtual-scroll`}
-              className="max-h-[640px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
+              className="max-h-[70vh] overflow-auto rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/70 md:max-h-none md:h-[calc(100vh-20rem)] md:min-h-[24rem]"
             >
               <DataTable
                 items={items}
@@ -259,6 +262,7 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
                 empty={t(text.empty)}
                 cellPadding="px-4 py-3"
                 className="min-w-[960px] table-fixed text-sm"
+                rowClassName="group"
                 rows={virtualRows}
                 sorting={sorting}
                 columns={[
@@ -291,19 +295,31 @@ export function ObjectListPage<T extends HostStatus | ServiceStatus>({
                     card: 'title',
                     cell: (item) => {
                       const { host_name, service_desc } = definition.target(item);
+                      const label = definition.name(item);
                       return (
-                        <>
-                          <Link
-                            to={objectPath(host_name, service_desc)}
-                            state={listLinkState(search)}
-                            className="font-mono text-xs font-bold text-sky-700 dark:text-sky-400 hover:underline"
-                          >
-                            {definition.name(item)}
-                          </Link>
-                          <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                            {definition.detail(item)}
+                        <div className="flex items-start justify-between gap-1.5">
+                          <div className="min-w-0">
+                            <Link
+                              to={objectPath(host_name, service_desc)}
+                              state={listLinkState(search)}
+                              className="font-mono text-xs font-bold text-sky-700 hover:underline dark:text-sky-400"
+                            >
+                              {label}
+                            </Link>
+                            <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                              {definition.detail(item)}
+                            </div>
                           </div>
-                        </>
+                          <button
+                            type="button"
+                            onClick={() => inspect(inspectObject(host_name, service_desc))}
+                            aria-label={t('Inspect {name}', { name: label })}
+                            title={t('Open in details panel')}
+                            className="inline-flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded-md p-1 text-slate-400 transition-opacity hover:bg-slate-200/70 hover:text-sky-700 focus-visible:opacity-100 sm:min-h-6 sm:min-w-6 sm:opacity-60 sm:group-hover:opacity-100 dark:hover:bg-slate-800 dark:hover:text-sky-400"
+                          >
+                            <PanelRightOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
                       );
                     },
                   },

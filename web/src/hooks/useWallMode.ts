@@ -1,10 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import { isTypingTarget } from '../utils/keyboard';
 import { isModalOpen } from './useFocusTrap';
 
 const WALL_MODE_CLASS = 'fushinban-wall-mode';
+
+let wallModeActive = false;
+const listeners = new Set<() => void>();
+
+function notify(): void {
+  for (const listener of listeners) listener();
+}
+
+function applyWallModeClass(active: boolean): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.classList.toggle(WALL_MODE_CLASS, active);
+}
+
+function setWallModeState(active: boolean): void {
+  if (wallModeActive === active) {
+    applyWallModeClass(active);
+    return;
+  }
+  wallModeActive = active;
+  applyWallModeClass(active);
+  notify();
+}
 
 function syncBrowserFullscreen(enter: boolean): void {
   if (typeof document === 'undefined') return;
@@ -22,67 +44,81 @@ function syncBrowserFullscreen(enter: boolean): void {
   }
 }
 
+let globalListenersAttached = false;
+
+function handleFullscreenChange(): void {
+  if (!document.fullscreenElement && wallModeActive) {
+    setWallModeState(false);
+  }
+}
+
+function handleDocumentKeyDown(e: KeyboardEvent): void {
+  if (!wallModeActive) return;
+  // Escape first closes what has the focus: a menu, which says so, or a field being filled in.
+  if (e.key !== 'Escape' || e.defaultPrevented || isModalOpen() || isTypingTarget(e.target)) return;
+  setWallModeState(false);
+  syncBrowserFullscreen(false);
+}
+
+function ensureGlobalListeners(): void {
+  if (globalListenersAttached || typeof document === 'undefined') return;
+  globalListenersAttached = true;
+  document.addEventListener('fullscreenchange', handleFullscreenChange);
+  document.addEventListener('keydown', handleDocumentKeyDown);
+}
+
+function releaseGlobalListeners(): void {
+  if (!globalListenersAttached || typeof document === 'undefined') return;
+  globalListenersAttached = false;
+  document.removeEventListener('fullscreenchange', handleFullscreenChange);
+  document.removeEventListener('keydown', handleDocumentKeyDown);
+}
+
+function subscribe(listener: () => void): () => void {
+  if (listeners.size === 0 && typeof document !== 'undefined') {
+    wallModeActive = document.documentElement.classList.contains(WALL_MODE_CLASS);
+    ensureGlobalListeners();
+  }
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) {
+      releaseGlobalListeners();
+      wallModeActive = false;
+      applyWallModeClass(false);
+    }
+  };
+}
+
+function getSnapshot(): boolean {
+  return wallModeActive;
+}
+
 /**
- * Manages full-screen NOC Wall Mode by toggling a root class (hiding sidebar/header chrome)
- * and best-effort synchronizing with the browser Fullscreen API without side effects inside
- * React state updaters (StrictMode-safe).
+ * Manages full-screen NOC Wall Mode across the shell (buttons + WallModeHud) via a shared store
+ * synchronized with the root CSS class and best-effort Fullscreen API.
  */
 export function useWallMode(): {
   wallMode: boolean;
   toggleWallMode: () => void;
   exitWallMode: () => void;
 } {
-  const [wallMode, setWallMode] = useState<boolean>(() =>
-    typeof document !== 'undefined' && document.documentElement.classList.contains(WALL_MODE_CLASS),
-  );
+  const wallMode = useSyncExternalStore(subscribe, getSnapshot);
 
-  // Keep the root CSS class synchronized via effect rather than inside state updaters.
   useEffect(() => {
-    if (typeof document === 'undefined') return;
-    document.documentElement.classList.toggle(WALL_MODE_CLASS, wallMode);
-    return () => {
-      document.documentElement.classList.remove(WALL_MODE_CLASS);
-    };
+    applyWallModeClass(wallMode);
   }, [wallMode]);
 
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const onFullscreenChange = () => {
-      if (!document.fullscreenElement && document.documentElement.classList.contains(WALL_MODE_CLASS)) {
-        setWallMode(false);
-      }
-    };
-    document.addEventListener('fullscreenchange', onFullscreenChange);
-    return () => {
-      document.removeEventListener('fullscreenchange', onFullscreenChange);
-    };
-  }, []);
-
   const exitWallMode = useCallback(() => {
-    setWallMode(false);
+    setWallModeState(false);
     syncBrowserFullscreen(false);
   }, []);
 
-  // The browser leaves its own full screen on Escape; without it (refused, or not supported)
-  // the page has to.
-  useEffect(() => {
-    if (!wallMode) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      // Escape first closes what has the focus: a menu, which says so, or a field being filled in.
-      if (e.key !== 'Escape' || e.defaultPrevented || isModalOpen() || isTypingTarget(e.target)) return;
-      exitWallMode();
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [wallMode, exitWallMode]);
-
   const toggleWallMode = useCallback(() => {
-    const next = !wallMode;
-    setWallMode(next);
+    const next = !wallModeActive;
+    setWallModeState(next);
     syncBrowserFullscreen(next);
-  }, [wallMode]);
+  }, []);
 
   return { wallMode, toggleWallMode, exitWallMode };
 }
