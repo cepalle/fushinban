@@ -1510,6 +1510,210 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /api/v1/downtimes/group:
+    post:
+      tags:
+        - Commands
+      summary: Schedule maintenance downtime for all in-scope objects in a hostgroup, servicegroup, or realm (operator+)
+      description: >-
+        Resolves matching visible in-scope hosts and services (bounded at 5,000 objects), optionally
+        including services of matching hosts and propagating across host parent->child links within
+        contact scope. Unrestricted callers receive 404 when the target group or realm does not exist;
+        contact-scoped callers always receive 403 when zero visible in-scope objects match (without
+        distinguishing nonexistent from out-of-scope targets or counting hidden members in denied).
+      operationId: scheduleGroupDowntime
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GroupDowntimeRequest"
+      responses:
+        "200":
+          description: Group downtime scheduling outcome
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GroupDowntimeResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/recurring-downtimes:
+    get:
+      tags:
+        - Monitoring
+      summary: List first-class recurring maintenance schedules (viewer+, contact-scoped)
+      operationId: listRecurringDowntimes
+      responses:
+        "200":
+          description: Contact-scoped recurring maintenance schedules with upcoming occurrences
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RecurringDowntime"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    post:
+      tags:
+        - Commands
+      summary: Create a first-class recurring maintenance schedule (operator+)
+      description: >-
+        Persists a recurring maintenance schedule with strict contact-scope validation and 5,000-target
+        ceiling enforcement, audits CREATE_RECURRING_DOWNTIME, and wakes the Broker's background
+        materializer asynchronously for upcoming windows within the 48-hour horizon.
+      operationId: createRecurringDowntime
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecurringDowntimeRequest"
+      responses:
+        "201":
+          description: Created recurring maintenance schedule
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecurringDowntime"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/recurring-downtimes/preview:
+    post:
+      tags:
+        - Monitoring
+      summary: Preview the next upcoming occurrences of a recurring maintenance schedule (viewer+)
+      operationId: previewRecurringDowntime
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecurringDowntimePreviewRequest"
+      responses:
+        "200":
+          description: Computed upcoming maintenance windows (defaults to next 5 occurrences)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecurringDowntimePreviewResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /api/v1/recurring-downtimes/{id}:
+    put:
+      tags:
+        - Commands
+      summary: Update a recurring maintenance schedule (operator+)
+      description: >-
+        Enforces strict contact-scope validation on both the existing target and the updated target
+        plus the 5,000-target ceiling, audits UPDATE_RECURRING_DOWNTIME, cancels obsolete active/future
+        materialized windows (all of them when paused), and wakes the background materializer when enabled.
+      operationId: updateRecurringDowntime
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecurringDowntimeRequest"
+      responses:
+        "200":
+          description: Updated recurring maintenance schedule
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecurringDowntime"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      tags:
+        - Commands
+      summary: Delete a recurring maintenance schedule (operator+)
+      description: >-
+        Enforces strict contact-scope validation on the schedule target, removes the schedule,
+        audits DELETE_RECURRING_DOWNTIME, and cancels all active/future materialized maintenance
+        windows previously created by this schedule.
+      operationId: deleteRecurringDowntime
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Recurring maintenance schedule deleted
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
   /api/v1/comments:
     get:
       tags:
@@ -5375,6 +5579,94 @@ components:
           type: string
           format: date-time
 
+    RecurringDowntime:
+      type: object
+      required:
+        - id
+        - name
+        - target_type
+        - schedule_kind
+        - start_hour
+        - start_minute
+        - duration_minutes
+        - timezone
+        - fixed
+        - comment
+        - author
+        - enabled
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        target_type:
+          type: string
+          enum:
+            - host
+            - service
+            - hostgroup
+            - servicegroup
+            - realm
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        target_name:
+          type: string
+        include_services:
+          type: boolean
+        schedule_kind:
+          type: string
+          enum:
+            - daily
+            - weekly
+            - monthly
+        weekdays:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+            maximum: 6
+        day_of_month:
+          type: integer
+          minimum: 0
+          maximum: 31
+        start_hour:
+          type: integer
+          minimum: 0
+          maximum: 23
+        start_minute:
+          type: integer
+          minimum: 0
+          maximum: 59
+        duration_minutes:
+          type: integer
+          minimum: 1
+          maximum: 43200
+        timezone:
+          type: string
+        fixed:
+          type: boolean
+        comment:
+          type: string
+        author:
+          type: string
+        enabled:
+          type: boolean
+        next_occurrences:
+          type: array
+          items:
+            type: string
+            format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
     Acknowledgement:
       type: object
       required:
@@ -6789,6 +7081,206 @@ components:
             - string
             - "null"
           format: date-time
+
+    GroupDowntimeRequest:
+      type: object
+      required:
+        - target_type
+        - target_name
+        - comment
+      properties:
+        target_type:
+          type: string
+          enum:
+            - hostgroup
+            - servicegroup
+            - realm
+        target_name:
+          type: string
+        include_services:
+          type: boolean
+        start_time:
+          type:
+            - string
+            - "null"
+          format: date-time
+        end_time:
+          type:
+            - string
+            - "null"
+          format: date-time
+        fixed:
+          type:
+            - boolean
+            - "null"
+        duration:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Flexible downtime duration in seconds (used when fixed is false)
+        comment:
+          type: string
+        propagate:
+          type: boolean
+          description: Propagate host downtime to in-scope child hosts via parent topology
+
+    GroupDowntimeResponse:
+      type: object
+      required:
+        - target_type
+        - target_name
+        - scheduled
+        - failed
+        - denied
+      properties:
+        target_type:
+          type: string
+        target_name:
+          type: string
+        scheduled:
+          type: integer
+        failed:
+          type: integer
+        denied:
+          type: integer
+
+    RecurringDowntimeRequest:
+      type: object
+      required:
+        - name
+        - target_type
+        - schedule_kind
+        - start_hour
+        - start_minute
+        - duration_minutes
+      properties:
+        name:
+          type: string
+        target_type:
+          type: string
+          enum:
+            - host
+            - service
+            - hostgroup
+            - servicegroup
+            - realm
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        target_name:
+          type: string
+        include_services:
+          type: boolean
+        schedule_kind:
+          type: string
+          enum:
+            - daily
+            - weekly
+            - monthly
+        weekdays:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+            maximum: 6
+        day_of_month:
+          type: integer
+          minimum: 0
+          maximum: 31
+        start_hour:
+          type: integer
+          minimum: 0
+          maximum: 23
+        start_minute:
+          type: integer
+          minimum: 0
+          maximum: 59
+        duration_minutes:
+          type: integer
+          minimum: 1
+          maximum: 43200
+        timezone:
+          type: string
+        fixed:
+          type:
+            - boolean
+            - "null"
+        comment:
+          type: string
+        enabled:
+          type:
+            - boolean
+            - "null"
+
+    RecurringDowntimePreviewRequest:
+      type: object
+      required:
+        - schedule_kind
+        - start_hour
+        - start_minute
+        - duration_minutes
+      properties:
+        schedule_kind:
+          type: string
+          enum:
+            - daily
+            - weekly
+            - monthly
+        weekdays:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+            maximum: 6
+        day_of_month:
+          type: integer
+          minimum: 0
+          maximum: 31
+        start_hour:
+          type: integer
+          minimum: 0
+          maximum: 23
+        start_minute:
+          type: integer
+          minimum: 0
+          maximum: 59
+        duration_minutes:
+          type: integer
+          minimum: 1
+          maximum: 43200
+        timezone:
+          type: string
+        count:
+          type: integer
+          minimum: 1
+          maximum: 20
+
+    RecurringDowntimeOccurrence:
+      type: object
+      required:
+        - start_time
+        - end_time
+      properties:
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+
+    RecurringDowntimePreviewResponse:
+      type: object
+      required:
+        - timezone
+        - occurrences
+      properties:
+        timezone:
+          type: string
+        occurrences:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecurringDowntimeOccurrence"
 
     AddCommentRequest:
       type: object

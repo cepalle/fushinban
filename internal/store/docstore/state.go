@@ -349,6 +349,20 @@ func (s *Store) ListDowntimesFiltered(ctx context.Context, f store.DowntimeFilte
 	})
 }
 
+// GetDowntimesByIDs implements store.OperationStore.
+func (s *Store) GetDowntimesByIDs(ctx context.Context, ids []string) (map[string]domain.Downtime, error) {
+	return query(ctx, s, func(m *memory.Store) (map[string]domain.Downtime, error) {
+		return m.GetDowntimesByIDs(ctx, ids)
+	})
+}
+
+// ListDowntimesByIDPrefix implements store.OperationStore.
+func (s *Store) ListDowntimesByIDPrefix(ctx context.Context, prefix string) ([]domain.Downtime, error) {
+	return query(ctx, s, func(m *memory.Store) ([]domain.Downtime, error) {
+		return m.ListDowntimesByIDPrefix(ctx, prefix)
+	})
+}
+
 // UpsertAcknowledgement implements store.OperationStore.
 func (s *Store) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error {
 	return s.apply(ctx, func(m *memory.Store) error { return m.UpsertAcknowledgement(ctx, a) })

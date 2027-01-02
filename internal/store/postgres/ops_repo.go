@@ -100,6 +100,48 @@ func (s *Store) ListDowntimesFiltered(ctx context.Context, f store.DowntimeFilte
 	return scanDowntimes(rows, s.crypto, nil)
 }
 
+func (s *Store) GetDowntimesByIDs(ctx context.Context, ids []string) (map[string]domain.Downtime, error) {
+	out := make(map[string]domain.Downtime)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	clean := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			clean = append(clean, textenc.SanitizeUTF8(id))
+		}
+	}
+	if len(clean) == 0 {
+		return out, nil
+	}
+	for chunk := range slices.Chunk(sortedUnique(clean), retentionHostChunkSize) {
+		rows, err := s.pool.Query(ctx, downtimeSelectSQL+" WHERE id = ANY($1::text[])", chunk)
+		if err != nil {
+			return nil, mapPGError(err)
+		}
+		batch, err := scanDowntimes(rows, s.crypto, nil)
+		if err != nil {
+			return nil, err
+		}
+		for i := range batch {
+			out[batch[i].ID] = batch[i]
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) ListDowntimesByIDPrefix(ctx context.Context, prefix string) ([]domain.Downtime, error) {
+	if prefix == "" {
+		return nil, nil
+	}
+	pattern := escapeLikePrefix(textenc.SanitizeUTF8(prefix))
+	rows, err := s.pool.Query(ctx, downtimeSelectSQL+` WHERE id LIKE $1 ESCAPE '\' ORDER BY start_time ASC, id ASC`, pattern)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return scanDowntimes(rows, s.crypto, nil)
+}
+
 func (s *Store) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error {
 	return mapPGError(upsertAcknowledgementExec(ctx, s.pool.Exec, s.crypto, a))
 }

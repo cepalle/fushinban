@@ -306,3 +306,120 @@ func (s *Store) ListCollectorRuns(ctx context.Context, sourceName string, limit 
 	}
 	return out, mapPGError(rows.Err())
 }
+
+const recurringDowntimeCols = `
+	id, name, target_type, host_name, service_desc, target_name, include_services,
+	schedule_kind, weekdays, day_of_month, start_hour, start_minute, duration_minutes,
+	timezone, fixed, comment, author, enabled, created_at, updated_at
+`
+
+func (s *Store) scanRecurringDowntime(row pgx.Row) (domain.RecurringDowntime, error) {
+	var r domain.RecurringDowntime
+	var weekdaysRaw []byte
+	if err := row.Scan(
+		&r.ID, &r.Name, &r.TargetType, &r.HostName, &r.ServiceDesc, &r.TargetName, &r.IncludeServices,
+		&r.ScheduleKind, &weekdaysRaw, &r.DayOfMonth, &r.StartHour, &r.StartMinute, &r.DurationMinutes,
+		&r.Timezone, &r.Fixed, &r.Comment, &r.Author, &r.Enabled, &r.CreatedAt, &r.UpdatedAt,
+	); err != nil {
+		return r, err
+	}
+	if len(weekdaysRaw) > 0 {
+		if err := json.Unmarshal(weekdaysRaw, &r.Weekdays); err != nil {
+			return r, fmt.Errorf("decode recurring downtime %s weekdays: %w", r.ID, err)
+		}
+		if len(r.Weekdays) == 0 {
+			r.Weekdays = nil
+		}
+	}
+	r.Comment = s.crypto.DecryptOrPlaceholder(r.Comment, "recurring_downtimes|"+r.ID+"|comment")
+	return r, nil
+}
+
+func (s *Store) UpsertRecurringDowntime(ctx context.Context, r domain.RecurringDowntime) error {
+	prepared, err := store.PrepareRecurringDowntime(r, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	pg := textenc.SanitizeUTF8
+	encComment, err := s.crypto.EncryptWithAAD(pg(prepared.Comment), "recurring_downtimes|"+pg(prepared.ID)+"|comment")
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO recurring_downtimes (
+			id, name, target_type, host_name, service_desc, target_name, include_services,
+			schedule_kind, weekdays, day_of_month, start_hour, start_minute, duration_minutes,
+			timezone, fixed, comment, author, enabled, created_at, updated_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+		ON CONFLICT (id) DO UPDATE SET
+			name = EXCLUDED.name,
+			target_type = EXCLUDED.target_type,
+			host_name = EXCLUDED.host_name,
+			service_desc = EXCLUDED.service_desc,
+			target_name = EXCLUDED.target_name,
+			include_services = EXCLUDED.include_services,
+			schedule_kind = EXCLUDED.schedule_kind,
+			weekdays = EXCLUDED.weekdays,
+			day_of_month = EXCLUDED.day_of_month,
+			start_hour = EXCLUDED.start_hour,
+			start_minute = EXCLUDED.start_minute,
+			duration_minutes = EXCLUDED.duration_minutes,
+			timezone = EXCLUDED.timezone,
+			fixed = EXCLUDED.fixed,
+			comment = EXCLUDED.comment,
+			author = CASE WHEN recurring_downtimes.author <> '' THEN recurring_downtimes.author ELSE EXCLUDED.author END,
+			enabled = EXCLUDED.enabled,
+			updated_at = EXCLUDED.updated_at
+	`,
+		pg(prepared.ID), pg(prepared.Name), pg(prepared.TargetType), pg(prepared.HostName),
+		pg(prepared.ServiceDesc), pg(prepared.TargetName), prepared.IncludeServices,
+		pg(prepared.ScheduleKind), mustJSON(prepared.Weekdays, "[]"), prepared.DayOfMonth,
+		prepared.StartHour, prepared.StartMinute, prepared.DurationMinutes,
+		pg(prepared.Timezone), prepared.Fixed, encComment, pg(prepared.Author),
+		prepared.Enabled, prepared.CreatedAt, prepared.UpdatedAt,
+	)
+	return mapPGError(err)
+}
+
+func (s *Store) GetRecurringDowntime(ctx context.Context, id string) (*domain.RecurringDowntime, error) {
+	r, err := s.scanRecurringDowntime(s.pool.QueryRow(
+		ctx,
+		"SELECT "+recurringDowntimeCols+" FROM recurring_downtimes WHERE id = $1",
+		textenc.SanitizeUTF8(strings.TrimSpace(id)),
+	))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		return nil, mapPGError(err)
+	}
+	return &r, nil
+}
+
+func (s *Store) ListRecurringDowntimes(ctx context.Context) ([]domain.RecurringDowntime, error) {
+	rows, err := s.pool.Query(ctx, "SELECT "+recurringDowntimeCols+" FROM recurring_downtimes ORDER BY name ASC, id ASC")
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer rows.Close()
+	var out []domain.RecurringDowntime
+	for rows.Next() {
+		r, err := s.scanRecurringDowntime(rows)
+		if err != nil {
+			return nil, mapPGError(err)
+		}
+		out = append(out, r)
+	}
+	return out, mapPGError(rows.Err())
+}
+
+func (s *Store) DeleteRecurringDowntime(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, "DELETE FROM recurring_downtimes WHERE id = $1", textenc.SanitizeUTF8(strings.TrimSpace(id)))
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}

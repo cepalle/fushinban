@@ -130,6 +130,9 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	d.useNagiosFiles(req.Files) //nolint:contextcheck // modules live as long as the Broker
 	d.signalSchedulersChanged()
+	if req.Active {
+		d.signalRecurringReconcile()
+	}
 	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

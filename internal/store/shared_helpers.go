@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cepalle/fushinban/internal/domain"
+	"github.com/cepalle/fushinban/internal/downtime"
 )
 
 // MaxConfigDraftListRows is the uniform upper bound returned by ListConfigDrafts across all stores.
@@ -151,4 +152,22 @@ func HostSet(names []string) map[string]bool {
 		set[n] = true
 	}
 	return set
+}
+
+// PrepareRecurringDowntime trims, validates, and sets default timestamps on a
+// RecurringDowntime before persistence across all storage backends.
+func PrepareRecurringDowntime(r domain.RecurringDowntime, now time.Time) (domain.RecurringDowntime, error) {
+	norm, err := downtime.NormalizeRecurringDowntime(r)
+	if err != nil {
+		return domain.RecurringDowntime{}, err
+	}
+	if norm.ID == "" {
+		return domain.RecurringDowntime{}, fmt.Errorf("%w: recurring downtime id is required", ErrValidation)
+	}
+	if norm.CreatedAt.IsZero() {
+		norm.CreatedAt = now
+	}
+	norm.UpdatedAt = now
+	norm.NextOccurrences = nil
+	return norm, nil
 }

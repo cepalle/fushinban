@@ -9,6 +9,7 @@ import {
   MessageSquare,
   Plus,
   RefreshCw,
+  Repeat,
   Trash2,
   XCircle,
 } from 'lucide-react';
@@ -21,6 +22,7 @@ import {
   type AnnotationModalKind,
 } from '../components/downtimes/CreateAnnotationModal';
 import { DowntimeTimelineBar } from '../components/downtimes/DowntimeTimelineBar';
+import { RecurringSchedulesTab } from '../components/downtimes/RecurringSchedulesTab';
 import { InspectLink } from '../components/inspector/InspectLink';
 import { inspectObject } from '../components/inspector/inspectTarget';
 import { useInspector } from '../components/inspector/useInspector';
@@ -49,13 +51,14 @@ import {
   type TimelineWindowId,
 } from '../utils/downtimeTimeline';
 import { objectLabel } from '../utils/objectLink';
+import { formatGroupDowntimeToast } from '../utils/recurringSchedulePure';
 
 const CONCURRENT_COMMANDS = 5;
 
 const DOWNTIMES_URL_SCHEMA = {
   tab: {
     kind: 'enum',
-    values: ['downtimes', 'comments', 'acknowledgements'],
+    values: ['downtimes', 'comments', 'acknowledgements', 'recurring'],
     defaultValue: 'downtimes',
   },
   host: { kind: 'string' },
@@ -135,6 +138,7 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: queryKeys.downtimes });
+    void qc.invalidateQueries({ queryKey: queryKeys.recurringDowntimes });
     void qc.invalidateQueries({ queryKey: queryKeys.comments });
     void qc.invalidateQueries({ queryKey: queryKeys.acknowledgements });
     void invalidateAfterCommand(qc);
@@ -287,28 +291,31 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             { id: 'downtimes', label: t('Downtimes'), icon: Clock },
             { id: 'comments', label: t('Comments'), icon: MessageSquare },
             { id: 'acknowledgements', label: t('Acknowledgements'), icon: CheckCircle2 },
+            { id: 'recurring', label: t('Recurring Schedules'), icon: Repeat },
           ]}
         />
 
-        <div className="flex items-center gap-3">
-          <input
-            aria-label={t('Filter by host')}
-            value={hostFilter}
-            onChange={(e) => setFilter('host', e.target.value)}
-            placeholder={t('Filter host…')}
-            className="h-8 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-xs"
-          />
-          {tab === 'downtimes' && (
-            <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
-              <input
-                type="checkbox"
-                checked={effectiveStatus === 'active'}
-                onChange={(e) => selectStatus(e.target.checked ? 'active' : 'all')}
-              />
-              {t('Active only')}
-            </label>
-          )}
-        </div>
+        {tab !== 'recurring' && (
+          <div className="flex items-center gap-3">
+            <input
+              aria-label={t('Filter by host')}
+              value={hostFilter}
+              onChange={(e) => setFilter('host', e.target.value)}
+              placeholder={t('Filter host…')}
+              className="h-8 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 font-mono text-xs"
+            />
+            {tab === 'downtimes' && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+                <input
+                  type="checkbox"
+                  checked={effectiveStatus === 'active'}
+                  onChange={(e) => selectStatus(e.target.checked ? 'active' : 'all')}
+                />
+                {t('Active only')}
+              </label>
+            )}
+          </div>
+        )}
       </div>
 
       <div {...tabPanelProps('downtimes', tab)} className="space-y-4">
@@ -806,20 +813,27 @@ export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             </div>
           </QueryStateGuard>
         )}
+        {tab === 'recurring' && (
+          <RecurringSchedulesTab
+            canOperate={canOperate}
+            onNotice={setNotice}
+            onMutated={refresh}
+          />
+        )}
       </div>
 
       <CreateAnnotationModal
         kind={modalKind}
         initialHost={hostFilter.trim()}
         onClose={() => setModalKind(null)}
-        onSuccess={(submittedKind) => {
-          setNotice({
-            kind: 'success',
-            message:
-              submittedKind === 'downtime'
-                ? phrase('Downtime scheduled successfully.')
-                : phrase('Comment added successfully.'),
-          });
+        onSuccess={(result) => {
+          if (result.kind === 'comment') {
+            setNotice({ kind: 'success', message: phrase('Comment added successfully.') });
+          } else if (result.groupResult) {
+            setNotice(formatGroupDowntimeToast(result.groupResult));
+          } else {
+            setNotice({ kind: 'success', message: phrase('Downtime scheduled successfully.') });
+          }
           refresh();
         }}
       />

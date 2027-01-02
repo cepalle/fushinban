@@ -235,4 +235,101 @@ func testSavedViewsAndDelegation(t *testing.T, st FullStore) {
 	if len(tieRuns) != 3 || tieRuns[0].ID != "crun-tie-c" || tieRuns[1].ID != "crun-tie-b" || tieRuns[2].ID != "crun-tie-a" {
 		t.Fatalf("ListCollectorRuns tie-break order = %+v, want [crun-tie-c, crun-tie-b, crun-tie-a]", tieRuns)
 	}
+
+	// 6. RecurringDowntimes CRUD, validation, update preservation, and deterministic ordering.
+	if err := st.UpsertRecurringDowntime(ctx, domain.RecurringDowntime{
+		ID: "", Name: "Missing ID", TargetType: domain.RecurringTargetHost, HostName: "web-01",
+		ScheduleKind: domain.ScheduleKindDaily, StartHour: 2, StartMinute: 0, DurationMinutes: 60, Timezone: "UTC",
+	}); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("expected ErrValidation for missing recurring downtime ID, got %v", err)
+	}
+	if err := st.UpsertRecurringDowntime(ctx, domain.RecurringDowntime{
+		ID: "rd-bad-tz", Name: "Bad TZ", TargetType: domain.RecurringTargetHost, HostName: "web-01",
+		ScheduleKind: domain.ScheduleKindDaily, StartHour: 2, StartMinute: 0, DurationMinutes: 60, Timezone: "Mars/Olympus",
+	}); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid timezone, got %v", err)
+	}
+
+	rd1 := domain.RecurringDowntime{
+		ID:              "rd-b",
+		Name:            "Weekly DB Maintenance",
+		TargetType:      domain.RecurringTargetHostgroup,
+		TargetName:      "databases",
+		IncludeServices: true,
+		ScheduleKind:    domain.ScheduleKindWeekly,
+		Weekdays:        []int{6, 0, 6},
+		StartHour:       3,
+		StartMinute:     30,
+		DurationMinutes: 120,
+		Timezone:        "Europe/Paris",
+		Fixed:           true,
+		Comment:         "Weekend patching",
+		Author:          "alice",
+		Enabled:         true,
+	}
+	rd2 := domain.RecurringDowntime{
+		ID:              "rd-a",
+		Name:            "Monthly Patch Window",
+		TargetType:      domain.RecurringTargetHost,
+		HostName:        "web-01",
+		ScheduleKind:    domain.ScheduleKindMonthly,
+		DayOfMonth:      31,
+		StartHour:       1,
+		StartMinute:     0,
+		DurationMinutes: 60,
+		Timezone:        "UTC",
+		Fixed:           false,
+		Comment:         "Monthly reboot",
+		Author:          "bob",
+		Enabled:         true,
+	}
+	if err := st.UpsertRecurringDowntime(ctx, rd1); err != nil {
+		t.Fatalf("UpsertRecurringDowntime(rd1): %v", err)
+	}
+	if err := st.UpsertRecurringDowntime(ctx, rd2); err != nil {
+		t.Fatalf("UpsertRecurringDowntime(rd2): %v", err)
+	}
+	gotRD1, err := st.GetRecurringDowntime(ctx, rd1.ID)
+	if err != nil {
+		t.Fatalf("GetRecurringDowntime(rd1): %v", err)
+	}
+	if gotRD1.Name != rd1.Name || !gotRD1.IncludeServices || len(gotRD1.Weekdays) != 2 || gotRD1.Weekdays[0] != 0 || gotRD1.Weekdays[1] != 6 || gotRD1.Author != "alice" || gotRD1.Timezone != "Europe/Paris" {
+		t.Fatalf("unexpected rd1 roundtrip: %+v", gotRD1)
+	}
+
+	listedRD, err := st.ListRecurringDowntimes(ctx)
+	if err != nil {
+		t.Fatalf("ListRecurringDowntimes: %v", err)
+	}
+	if len(listedRD) != 2 || listedRD[0].ID != "rd-a" || listedRD[1].ID != "rd-b" {
+		t.Fatalf("ListRecurringDowntimes order = %+v, want [rd-a, rd-b]", listedRD)
+	}
+
+	// Update preserves original CreatedAt and Author.
+	origCreated := gotRD1.CreatedAt
+	rd1Upd := *gotRD1
+	rd1Upd.Comment = "Updated patching window"
+	rd1Upd.Enabled = false
+	rd1Upd.Author = "mallory"
+	if err := st.UpsertRecurringDowntime(ctx, rd1Upd); err != nil {
+		t.Fatalf("UpsertRecurringDowntime update: %v", err)
+	}
+	gotRD1After, err := st.GetRecurringDowntime(ctx, rd1.ID)
+	if err != nil {
+		t.Fatalf("GetRecurringDowntime after update: %v", err)
+	}
+	if gotRD1After.Comment != "Updated patching window" || gotRD1After.Enabled || gotRD1After.Author != "alice" || !gotRD1After.CreatedAt.Equal(origCreated) {
+		t.Fatalf("unexpected rd1 after update: %+v (origCreated=%v)", gotRD1After, origCreated)
+	}
+
+	if err := st.DeleteRecurringDowntime(ctx, rd1.ID); err != nil {
+		t.Fatalf("DeleteRecurringDowntime(rd1): %v", err)
+	}
+	if _, err := st.GetRecurringDowntime(ctx, rd1.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+	if err := st.DeleteRecurringDowntime(ctx, "rd-does-not-exist"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound deleting missing recurring downtime, got %v", err)
+	}
+	_ = st.DeleteRecurringDowntime(ctx, rd2.ID)
 }

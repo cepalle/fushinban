@@ -23,19 +23,20 @@ var (
 	recordTable = Table{Name: "records", Grouped: true}
 	changeTable = Table{Name: "changes"}
 
-	leaseTable     = Table{Name: "leases"}
-	cursorTable    = Table{Name: "brok_cursors"}
-	configTable    = Table{Name: "canonical_config"}
-	daemonTable    = Table{Name: "daemons"}
-	snapshotTable  = Table{Name: "config_snapshots"}
-	revisionTable  = Table{Name: "config_revisions", Grouped: true}
-	discoverTable  = Table{Name: "discovery_runs"}
-	viewTable      = Table{Name: "saved_views"}
-	slaRollupTable = Table{Name: "sla_daily_rollups", Grouped: true}
-	draftTable     = Table{Name: "config_drafts"}
-	collectorTable = Table{Name: "collector_runs"}
-	oidcTable      = Table{Name: "oidc_states"}
-	ticketTable    = Table{Name: "sse_tickets"}
+	leaseTable             = Table{Name: "leases"}
+	cursorTable            = Table{Name: "brok_cursors"}
+	configTable            = Table{Name: "canonical_config"}
+	daemonTable            = Table{Name: "daemons"}
+	snapshotTable          = Table{Name: "config_snapshots"}
+	revisionTable          = Table{Name: "config_revisions", Grouped: true}
+	discoverTable          = Table{Name: "discovery_runs"}
+	viewTable              = Table{Name: "saved_views"}
+	slaRollupTable         = Table{Name: "sla_daily_rollups", Grouped: true}
+	draftTable             = Table{Name: "config_drafts"}
+	collectorTable         = Table{Name: "collector_runs"}
+	recurringDowntimeTable = Table{Name: "recurring_downtimes"}
+	oidcTable              = Table{Name: "oidc_states"}
+	ticketTable            = Table{Name: "sse_tickets"}
 
 	ownerTable      = Table{Name: "alert_owners"}
 	outboxTable     = Table{Name: "alert_outbox", Grouped: true}
@@ -57,7 +58,7 @@ var (
 func Tables() []Table {
 	return []Table{
 		metaTable, recordTable, changeTable, leaseTable, cursorTable, configTable, daemonTable, snapshotTable, revisionTable,
-		discoverTable, viewTable, slaRollupTable, draftTable, collectorTable, oidcTable, ticketTable, ownerTable, outboxTable, outboxKeyTable, alertStateTable, historyTable,
+		discoverTable, viewTable, slaRollupTable, draftTable, collectorTable, recurringDowntimeTable, oidcTable, ticketTable, ownerTable, outboxTable, outboxKeyTable, alertStateTable, historyTable,
 		notificationTable, auditTable, perfdataTable, hourlyTable, metricTable, eventTable,
 	}
 }
@@ -111,6 +112,7 @@ type Store struct {
 var (
 	_ store.Store                     = (*Store)(nil)
 	_ store.BrokerStore               = (*Store)(nil)
+	_ store.RecurringDowntimeStore    = (*Store)(nil)
 	_ store.CanonicalConfigBatchStore = (*Store)(nil)
 	_ store.ScheduleQueueStatsStore   = (*Store)(nil)
 	_ store.AuditEntryWriter          = (*Store)(nil)

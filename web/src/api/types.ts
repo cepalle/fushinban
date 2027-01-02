@@ -160,6 +160,101 @@ export type PerfdataResponse = Schemas['PerfdataResponse'];
 
 export type Downtime = Schemas['Downtime'];
 
+export type GroupDowntimeTargetType = 'hostgroup' | 'servicegroup' | 'realm';
+
+export type RecurringDowntimeTargetType =
+  | 'host'
+  | 'service'
+  | 'hostgroup'
+  | 'servicegroup'
+  | 'realm';
+
+export type RecurringScheduleKind = 'daily' | 'weekly' | 'monthly';
+
+export interface GroupDowntimeRequest {
+  target_type: GroupDowntimeTargetType;
+  target_name: string;
+  include_services?: boolean;
+  start_time?: string | null;
+  end_time?: string | null;
+  fixed?: boolean | null;
+  duration?: number;
+  comment: string;
+  propagate?: boolean;
+}
+
+export interface GroupDowntimeResponse {
+  target_type: string;
+  target_name: string;
+  scheduled: number;
+  failed: number;
+  denied: number;
+}
+
+export interface RecurringDowntime {
+  id: string;
+  name: string;
+  target_type: RecurringDowntimeTargetType;
+  host_name?: string;
+  service_desc?: string;
+  target_name?: string;
+  include_services?: boolean;
+  schedule_kind: RecurringScheduleKind;
+  weekdays?: number[];
+  day_of_month?: number;
+  start_hour: number;
+  start_minute: number;
+  duration_minutes: number;
+  timezone: string;
+  fixed: boolean;
+  comment: string;
+  author: string;
+  enabled: boolean;
+  next_occurrences?: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RecurringDowntimeRequest {
+  name: string;
+  target_type: RecurringDowntimeTargetType;
+  host_name?: string;
+  service_desc?: string;
+  target_name?: string;
+  include_services?: boolean;
+  schedule_kind: RecurringScheduleKind;
+  weekdays?: number[];
+  day_of_month?: number;
+  start_hour: number;
+  start_minute: number;
+  duration_minutes: number;
+  timezone?: string;
+  fixed?: boolean | null;
+  comment?: string;
+  enabled?: boolean | null;
+}
+
+export interface RecurringDowntimePreviewRequest {
+  schedule_kind: RecurringScheduleKind;
+  weekdays?: number[];
+  day_of_month?: number;
+  start_hour: number;
+  start_minute: number;
+  duration_minutes: number;
+  timezone?: string;
+  count?: number;
+}
+
+export interface RecurringDowntimeOccurrence {
+  start_time: string;
+  end_time: string;
+}
+
+export interface RecurringDowntimePreviewResponse {
+  timezone: string;
+  occurrences: RecurringDowntimeOccurrence[];
+}
+
 export type Acknowledgement = Schemas['Acknowledgement'];
 
 export type Comment = Schemas['Comment'];

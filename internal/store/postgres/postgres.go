@@ -112,6 +112,7 @@ var (
 	_ store.OutputCodecProvider       = (*Store)(nil)
 	_ store.CompactRetentionStore     = (*Store)(nil)
 	_ store.SavedViewStore            = (*Store)(nil)
+	_ store.RecurringDowntimeStore    = (*Store)(nil)
 	_ store.UserDelegationStore       = (*Store)(nil)
 	_ store.CanonicalConfigBatchStore = (*Store)(nil)
 	_ store.ScheduleQueueStatsStore   = (*Store)(nil)
@@ -380,6 +381,11 @@ func unmarshalJSONB(raw []byte, dst any) error {
 func escapeLikePattern(q string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return "%" + r.Replace(q) + "%"
+}
+
+func escapeLikePrefix(prefix string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(prefix) + "%"
 }
 
 func clampHistoryLimit(limit int) int {

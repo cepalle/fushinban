@@ -479,7 +479,8 @@ func testOperationsParity(t *testing.T, st FullStore) {
 		t.Fatalf("ListAcknowledgements(activeOnly=true) expired/order mismatch: %+v", activeAcks)
 	}
 
-	// Deterministic DESC ordering on downtimes and comments.
+	// Deterministic ordering: active/upcoming downtimes soonest start_time ASC,
+	// historical/cancelled downtimes start_time DESC after pending; comments DESC.
 	for _, d := range []domain.Downtime{
 		{ID: "dt-old", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", StartTime: now.Add(-2 * time.Minute), EndTime: future, Active: true, CreatedAt: now},
 		{ID: "dt-new", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", StartTime: now.Add(-1 * time.Minute), EndTime: future, Active: true, CreatedAt: now},
@@ -489,8 +490,62 @@ func testOperationsParity(t *testing.T, st FullStore) {
 		}
 	}
 	dts, err := st.ListDowntimes(ctx, "op-h1", "", true)
-	if err != nil || len(dts) != 2 || dts[0].ID != "dt-new" || dts[1].ID != "dt-old" {
-		t.Fatalf("ListDowntimes order mismatch: %+v err=%v", dts, err)
+	if err != nil || len(dts) != 2 || dts[0].ID != "dt-old" || dts[1].ID != "dt-new" {
+		t.Fatalf("ListDowntimes soonest-first order mismatch: %+v err=%v", dts, err)
+	}
+
+	// Verify pending-first (soonest start_time ASC) before historical/cancelled (start_time DESC),
+	// plus targeted GetDowntimesByIDs and ListDowntimesByIDPrefix without row caps.
+	for _, d := range []domain.Downtime{
+		{ID: "rec:s1:100", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", StartTime: now.Add(30 * time.Minute), EndTime: now.Add(2 * time.Hour), Fixed: true, CreatedAt: now},
+		{ID: "rec:s1:200", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", StartTime: now.Add(48 * time.Hour), EndTime: now.Add(50 * time.Hour), Fixed: true, Cancelled: true, CreatedAt: now},
+		{ID: "rec:s1_other:300", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", StartTime: now.Add(-4 * time.Hour), EndTime: now.Add(-2 * time.Hour), Fixed: true, CreatedAt: now},
+		{ID: "rec:s10:400", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", StartTime: now.Add(72 * time.Hour), EndTime: now.Add(74 * time.Hour), Fixed: true, CreatedAt: now},
+	} {
+		if err := st.UpsertDowntime(ctx, d); err != nil {
+			t.Fatalf("UpsertDowntime %s: %v", d.ID, err)
+		}
+	}
+	allDts, err := st.ListDowntimesFiltered(ctx, store.DowntimeFilter{HostName: "op-h1", ActiveOnly: false, Limit: 10})
+	if err != nil {
+		t.Fatalf("ListDowntimesFiltered(all): %v", err)
+	}
+	wantAllOrder := []string{"dt-old", "dt-new", "rec:s1:100", "rec:s10:400", "rec:s1:200", "rec:s1_other:300"}
+	gotAllOrder := make([]string, len(allDts))
+	for i := range allDts {
+		gotAllOrder[i] = allDts[i].ID
+	}
+	if !reflect.DeepEqual(gotAllOrder, wantAllOrder) {
+		t.Fatalf("ListDowntimesFiltered(all) order = %v, want %v", gotAllOrder, wantAllOrder)
+	}
+	// Under tight Limit=3, today's nearest windows MUST appear ahead of far-future (+72h) and cancelled/ended rows!
+	top3, err := st.ListDowntimesFiltered(ctx, store.DowntimeFilter{HostName: "op-h1", ActiveOnly: false, Limit: 3})
+	if err != nil || len(top3) != 3 || top3[0].ID != "dt-old" || top3[1].ID != "dt-new" || top3[2].ID != "rec:s1:100" {
+		t.Fatalf("ListDowntimesFiltered(limit=3) nearest windows dropped: %+v err=%v", top3, err)
+	}
+
+	byIDs, err := st.GetDowntimesByIDs(ctx, []string{"rec:s1:200", "rec:s1:100", "nonexistent"})
+	if err != nil {
+		t.Fatalf("GetDowntimesByIDs: %v", err)
+	}
+	if len(byIDs) != 2 || !byIDs["rec:s1:200"].Cancelled || byIDs["rec:s1:100"].Cancelled {
+		t.Fatalf("GetDowntimesByIDs mismatch: %+v", byIDs)
+	}
+
+	// Prefix lookup must escape LIKE wildcards ('_', '%', '\') and exclude rec:s10:* / rec:s1_other:*.
+	byPref, err := st.ListDowntimesByIDPrefix(ctx, "rec:s1:")
+	if err != nil {
+		t.Fatalf("ListDowntimesByIDPrefix(rec:s1:): %v", err)
+	}
+	if len(byPref) != 2 || byPref[0].ID != "rec:s1:100" || byPref[1].ID != "rec:s1:200" {
+		t.Fatalf("ListDowntimesByIDPrefix(rec:s1:) = %+v, want [rec:s1:100, rec:s1:200]", byPref)
+	}
+	byUnderscore, err := st.ListDowntimesByIDPrefix(ctx, "rec:s1_other:")
+	if err != nil || len(byUnderscore) != 1 || byUnderscore[0].ID != "rec:s1_other:300" {
+		t.Fatalf("ListDowntimesByIDPrefix(rec:s1_other:) = %+v err=%v", byUnderscore, err)
+	}
+	if emptyPref, err := st.ListDowntimesByIDPrefix(ctx, ""); err != nil || len(emptyPref) != 0 {
+		t.Fatalf("ListDowntimesByIDPrefix(empty) = %+v err=%v, want empty", emptyPref, err)
 	}
 
 	for _, c := range []domain.Comment{

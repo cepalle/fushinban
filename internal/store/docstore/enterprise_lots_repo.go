@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cepalle/fushinban/internal/domain"
 	"github.com/cepalle/fushinban/internal/store"
 )
 
@@ -189,4 +190,55 @@ func (s *Store) ListCollectorRuns(ctx context.Context, sourceName string, limit 
 		return cmp.Or(b.StartedAt.Compare(a.StartedAt), cmp.Compare(b.ID, a.ID))
 	})
 	return out[:min(len(out), clampListLimit(limit))], nil
+}
+
+func (s *Store) UpsertRecurringDowntime(ctx context.Context, r domain.RecurringDowntime) error {
+	return s.update(ctx, "", func(u *unit) error {
+		now, err := u.Now(ctx)
+		if err != nil {
+			return err
+		}
+		prepared, err := store.PrepareRecurringDowntime(r, now)
+		if err != nil {
+			return err
+		}
+		key := nameKey(prepared.ID)
+		if existing, exists, err := getJSON[domain.RecurringDowntime](ctx, u, recurringDowntimeTable, key); err != nil {
+			return err
+		} else if exists {
+			prepared.CreatedAt = existing.CreatedAt
+			if existing.Author != "" {
+				prepared.Author = existing.Author
+			}
+		}
+		return putJSON(u, recurringDowntimeTable, key, "", prepared)
+	})
+}
+
+func (s *Store) GetRecurringDowntime(ctx context.Context, id string) (*domain.RecurringDowntime, error) {
+	return found(readJSON[domain.RecurringDowntime](ctx, s.eng, recurringDowntimeTable, nameKey(strings.TrimSpace(id))))
+}
+
+func (s *Store) ListRecurringDowntimes(ctx context.Context) ([]domain.RecurringDowntime, error) {
+	all, err := readAll[domain.RecurringDowntime](ctx, s.eng, recurringDowntimeTable, Range{})
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(all, func(a, b domain.RecurringDowntime) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+	})
+	return all, nil
+}
+
+func (s *Store) DeleteRecurringDowntime(ctx context.Context, id string) error {
+	key := nameKey(strings.TrimSpace(id))
+	return s.update(ctx, "", func(u *unit) error {
+		if _, exists, err := getJSON[domain.RecurringDowntime](ctx, u, recurringDowntimeTable, key); err != nil {
+			return err
+		} else if !exists {
+			return store.ErrNotFound
+		}
+		u.remove(recurringDowntimeTable, key)
+		return nil
+	})
 }

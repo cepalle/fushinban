@@ -83,6 +83,13 @@ type EventSubscriber interface {
 	Subscribe() (<-chan domain.StreamEvent, func())
 }
 
+// RecurringDowntimeMaterializer is an optional interface implemented by brokers
+// that run a background recurring maintenance schedule reconciler and can be
+// woken asynchronously without blocking HTTP handlers.
+type RecurringDowntimeMaterializer interface {
+	TriggerRecurringDowntimeAsync()
+}
+
 // BrokerReadiness is an optional interface implemented by brokers that expose
 // explicit readiness checks for /readyz.
 type BrokerReadiness interface {
