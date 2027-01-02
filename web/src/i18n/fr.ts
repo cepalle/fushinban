@@ -285,8 +285,15 @@ export const fr = {
   'Waiting for perfdata samples for {metric}…': 'En attente de données pour {metric}…',
   metric: 'la métrique',
   'hourly min/max band': 'min. et max. par heure',
+  Data: 'Données',
+  Thresholds: 'Seuils',
+  Zero: 'Zéro',
+  'Y-axis scale': 'Échelle de l’axe Y',
+  'Click to include thresholds in Y-axis': 'Cliquer pour inclure les seuils sur l’axe Y',
+  'min:': 'min. :',
   'last:': 'dernier :',
   'avg:': 'moy. :',
+  'p95:': 'p95 :',
   'max:': 'max. :',
   'Performance chart for {metric}': 'Graphique de performance de {metric}',
   'min {min} · max {max}{uom}': 'min {min} · max {max}{uom}',
@@ -747,6 +754,9 @@ export const fr = {
 
   // components/detail/PerfdataPanel.tsx
   'Perfdata metrics': 'Métriques',
+  'Overlay {metric}': 'Superposer {metric}',
+  'Single metric': 'Métrique unique',
+  'Reset zoom': 'Réinitialiser le zoom',
   'Perfdata zoom controls': 'Zoom du graphique',
   'Zoom in time range': 'Réduire la période affichée',
   'Zoom in': 'Zoom avant',
@@ -762,7 +772,8 @@ export const fr = {
 
   // components/detail/StateHistoryCard.tsx
   'State transition timeline': 'Chronologie des états',
-  'Hover timeline for state duration': 'Survolez la chronologie pour voir la durée d’un état',
+  'Hover or focus timeline to inspect and jump to a transition':
+    'Survolez ou parcourez la chronologie pour inspecter et atteindre une transition',
 
   // components/diagnosis/DiagnosisCard.tsx
   Diagnosis: 'Diagnostic',
@@ -1293,6 +1304,9 @@ export const fr = {
   // components/portal/widgets/SeriesChart.tsx
   'Curves of {count} measures': 'Courbes de {count} mesures',
   'Last values': 'Dernières valeurs',
+  'Fit to data': 'Ajuster aux données',
+  'All series hidden': 'Toutes les séries sont masquées',
+  'Inspect {label}': 'Inspecter {label}',
 
   // components/portal/widgets/StatusWidget.tsx
   'Nothing to show: all is well here.': 'Rien à afficher : tout va bien ici.',
@@ -1359,13 +1373,18 @@ export const fr = {
   'All tracked objects': 'tous les objets suivis',
   'Show all': 'Tout afficher',
   'Daily SLA availability trend': 'Tendance quotidienne de la disponibilité',
+  'Target: {pct}%': 'Objectif : {pct} %',
+  'Unplanned downtime: {duration}': 'Indisponibilité non prévue : {duration}',
   'Active SLA Alerts ({count})': 'Alertes SLA en cours ({count})',
   Object: 'Objet',
   'Window / Period': 'Fenêtre et période',
   Actual: 'Mesuré',
   Margin: 'Marge',
   'Show the daily trend': 'Afficher la tendance quotidienne',
-  'Error Budget Left (s)': 'Budget d’erreur restant (s)',
+  'Error Budget Left': 'Budget d’erreur restant',
+  Outages: 'Incidents',
+  History: 'Historique',
+  'Outage history for {object}': 'Historique des incidents pour {object}',
   'No host or service declares {directive}. Enable the simulation above or add it to the configuration.':
     'Aucun hôte ni service ne déclare {directive}. Activez la simulation ci-dessus ou ajoutez-la à la configuration.',
 
@@ -1614,6 +1633,10 @@ export const fr = {
   Result: 'Résultat',
   Actor: 'Auteur',
   Details: 'Détails',
+  'Service:': 'Service :',
+  'Clear host filter': 'Effacer le filtre d’hôte',
+  'Clear service filter': 'Effacer le filtre de service',
+  'Clear custom time range': 'Effacer la période personnalisée',
 
   // pages/HostDetailPage.tsx
   'Forced check scheduled for host {name}.': 'Contrôle forcé demandé pour l’hôte {name}.',
@@ -1786,6 +1809,9 @@ export const fr = {
   Histogram: 'Histogramme',
   'SLA window': 'Fenêtre de SLA',
   'Report range': 'Période du rapport',
+  'Filter by host…': 'Filtrer par hôte…',
+  'Filter by service': 'Filtrer par service',
+  'Filter by service…': 'Filtrer par service…',
 
   // pages/ServiceDetailPage.tsx
   'Forced check scheduled for {host} / {service}.':
@@ -1945,8 +1971,6 @@ export const fr = {
 
   // utils/chartGeometry.ts
   '{days}d {hours}h': '{days}j {hours}h',
-  '{day}: {pct}% (unplanned downtime: {unplanned}s)':
-    '{day} : {pct} % (panne non prévue : {unplanned} s)',
 
   // utils/commandBuilder.ts
   'End time must be after start time.': 'La fin doit être après le début.',

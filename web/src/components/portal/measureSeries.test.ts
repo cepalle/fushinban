@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import type { PerfdataBatchSeries } from '../../api/enterprise';
 import {
   byUnit,
+  computeMeasureStats,
   computeSeriesChart,
   formatBatchTargetsInput,
   formatTarget,
@@ -18,7 +19,12 @@ import {
 
 const FRAME = { width: 120, height: 120, left: 10, right: 10, top: 10, bottom: 10 };
 
-function batch(host: string, values: readonly (readonly [minute: number, value: number])[], uom = '%'): PerfdataBatchSeries {
+function batch(
+  host: string,
+  values: readonly (readonly [minute: number, value: number])[],
+  uom = '%',
+  thresholds?: { warn?: number; crit?: number },
+): PerfdataBatchSeries {
   return {
     host,
     metric: 'used',
@@ -29,6 +35,8 @@ function batch(host: string, values: readonly (readonly [minute: number, value: 
       metric: 'used',
       value,
       uom,
+      ...(thresholds?.warn !== undefined ? { warn: thresholds.warn } : {}),
+      ...(thresholds?.crit !== undefined ? { crit: thresholds.crit } : {}),
     })),
   };
 }
@@ -82,6 +90,55 @@ describe('curves', () => {
     expect(chart?.lines[0]?.path).toBe('M10.0,85.0 L110.0,10.0');
     expect(chart?.timeAt(60)).toBe(Date.UTC(2027, 0, 1, 10, 5));
     expect(computeSeriesChart([], FRAME)).toBeNull();
+  });
+
+  it('computes single-series warn/crit thresholds, off-scale badges, and keeps narrow X ticks', () => {
+    const single = readSeries([batch('a', [[0, 15], [30, 25]], 'ms', { warn: 80, crit: 120 })]);
+    const narrowFrame = { width: 320, height: 180, left: 50, right: 10, top: 10, bottom: 20 };
+
+    // Default data-fit keeps far-away thresholds off-scale without crushing baseline
+    const dataFit = computeSeriesChart(single, narrowFrame);
+    expect(dataFit).not.toBeNull();
+    expect(dataFit?.warn).toBe(80);
+    expect(dataFit?.crit).toBe(120);
+    expect(dataFit?.warnY).toBeNull();
+    expect(dataFit?.critY).toBeNull();
+    expect(dataFit?.offScaleThresholds).toEqual([
+      { kind: 'warn', value: 80, direction: 'above' },
+      { kind: 'crit', value: 120, direction: 'above' },
+    ]);
+    // Narrow containers keep both start and end X ticks instead of dropping end timestamp
+    expect(dataFit?.xTicks).toHaveLength(2);
+
+    // includeThresholds pulls warn & crit onto the chart
+    const withThresholds = computeSeriesChart(single, narrowFrame, { includeThresholds: true });
+    expect(withThresholds?.warnY).not.toBeNull();
+    expect(withThresholds?.critY).not.toBeNull();
+    expect(withThresholds?.offScaleThresholds).toEqual([]);
+    expect(withThresholds?.thresholdBands.map((b) => b.kind)).toEqual(['warn', 'crit']);
+
+    // Multi-series omits single-series threshold lines
+    const multi = readSeries([
+      batch('a', [[0, 15], [30, 25]], 'ms', { warn: 20, crit: 30 }),
+      batch('b', [[0, 18], [30, 22]], 'ms', { warn: 20, crit: 30 }),
+    ]);
+    const multiChart = computeSeriesChart(multi, narrowFrame);
+    expect(multiChart?.warnY).toBeNull();
+    expect(multiChart?.critY).toBeNull();
+    expect(multiChart?.offScaleThresholds).toEqual([]);
+  });
+
+  it('computes pure summary stats (min, avg, p95, max, last) for measure series', () => {
+    const [one] = readSeries([batch('a', [[0, 10], [1, 20], [2, 30], [3, 40], [4, 50]])]);
+    if (!one) throw new Error('expected a series');
+    expect(computeMeasureStats(one.points)).toEqual({
+      min: 10,
+      avg: 30,
+      p95: 48,
+      max: 50,
+      last: 50,
+      count: 5,
+    });
   });
 
   it('draw a flat one, and one far from zero, within the chart', () => {

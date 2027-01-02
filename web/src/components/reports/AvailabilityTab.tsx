@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { Download } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Download, History } from 'lucide-react';
 import type { AvailabilityEntry, AvailabilityReport } from '../../api/types';
 import { buildAvailabilityCsv, downloadCsvFile } from '../../utils/bulkActions';
+import { outageHistoryPath } from '../../utils/chartGeometry';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { DataTable } from '../DataTable';
 import { InspectLink } from '../inspector/InspectLink';
@@ -138,6 +140,26 @@ export const AvailabilityTab: React.FC<Props> = ({
               label: t('Indeterminate'),
               className: 'text-slate-600 dark:text-slate-400',
               cell: (item) => `${item.indeterminate_percent.toFixed(2)}%`,
+            },
+            {
+              label: t('Outages'),
+              cell: (item) => (
+                <Link
+                  to={outageHistoryPath({
+                    host: item.host_name,
+                    service: item.service_desc,
+                    from: data?.from,
+                    to: data?.to,
+                  })}
+                  aria-label={t('Outage history for {object}', {
+                    object: objectLabel(item.host_name, item.service_desc),
+                  })}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 px-2 py-0.5 text-[11px] font-sans font-medium text-sky-700 hover:bg-slate-100 dark:text-sky-400 dark:hover:bg-slate-800"
+                >
+                  <History className="h-3 w-3" aria-hidden="true" />
+                  {t('History')}
+                </Link>
+              ),
             },
           ]}
         />

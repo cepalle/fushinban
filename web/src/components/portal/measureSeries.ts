@@ -2,7 +2,16 @@
 
 import { z } from 'zod';
 import type { PerfdataBatchSeries, PerfdataBatchTarget } from '../../api/enterprise';
-import { finiteMinMax } from '../../utils/chartGeometry';
+import {
+  computeSeriesStats,
+  computeThresholdGeometry,
+  computeTimeTicks,
+  finiteMinMax,
+  type ChartXTick,
+  type OffScaleThreshold,
+  type SeriesStats,
+  type ThresholdBand,
+} from '../../utils/chartGeometry';
 
 /** How many objects one request may ask the measures of. */
 export const MAX_TARGETS = 16;
@@ -149,6 +158,14 @@ export function measureLevel(value: number, warn?: number, crit?: number): Measu
   return beyond(warn) ? 'warning' : 'ok';
 }
 
+/** Summary statistics (`min`, `avg`, `p95`, `max`, `last`) for one measure series. */
+export function computeMeasureStats(points: readonly SeriesPoint[]): SeriesStats {
+  function* values(): Generator<number> {
+    for (const p of points) yield p.value;
+  }
+  return computeSeriesStats(values());
+}
+
 /** Round values that cover a range, three to six of them. */
 export function niceTicks(min: number, max: number): readonly number[] {
   const span = max - min;
@@ -174,46 +191,115 @@ export interface ChartFrame {
   readonly bottom: number;
 }
 
+export interface SeriesChartOptions {
+  /** Include single-series warn/crit thresholds when computing Y bounds (default: false = data-fit). */
+  readonly includeThresholds?: boolean;
+}
+
 export interface SeriesChart {
   readonly ticks: readonly { readonly value: number; readonly y: number }[];
+  readonly xTicks: readonly ChartXTick[];
   readonly lines: readonly { readonly series: MeasureSeries; readonly path: string }[];
+  readonly low: number;
+  readonly high: number;
   readonly from: number;
   readonly to: number;
+  readonly warn: number | undefined;
+  readonly warnY: number | null;
+  readonly crit: number | undefined;
+  readonly critY: number | null;
+  readonly offScaleThresholds: readonly OffScaleThreshold[];
+  readonly thresholdBands: readonly ThresholdBand[];
   readonly x: (time: number) => number;
   readonly y: (value: number) => number;
   readonly timeAt: (x: number) => number;
 }
 
 /** Places curves in a frame, or nothing without a point to draw. */
-export function computeSeriesChart(series: readonly MeasureSeries[], frame: ChartFrame): SeriesChart | null {
-  const times = finiteMinMax(series.flatMap(({ points }) => points.map((p) => p.time)));
-  const values = finiteMinMax(series.flatMap(({ points }) => points.map((p) => p.value)));
-  if (!times || !values) return null;
+export function computeSeriesChart(
+  series: readonly MeasureSeries[],
+  frame: ChartFrame,
+  options: SeriesChartOptions = {},
+): SeriesChart | null {
+  let minTime = Infinity;
+  let maxTime = -Infinity;
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  let found = false;
+
+  for (const one of series) {
+    for (const p of one.points) {
+      if (!Number.isFinite(p.time) || !Number.isFinite(p.value)) continue;
+      if (p.time < minTime) minTime = p.time;
+      if (p.time > maxTime) maxTime = p.time;
+      if (p.value < minVal) minVal = p.value;
+      if (p.value > maxVal) maxVal = p.value;
+      found = true;
+    }
+  }
+  if (!found) return null;
+
+  const single = series.length === 1 ? series[0] : undefined;
+  const warn = single?.warn !== undefined && Number.isFinite(single.warn) ? single.warn : undefined;
+  const crit = single?.crit !== undefined && Number.isFinite(single.crit) ? single.crit : undefined;
+
+  if (options.includeThresholds && single) {
+    if (warn !== undefined) {
+      if (warn < minVal) minVal = warn;
+      if (warn > maxVal) maxVal = warn;
+    }
+    if (crit !== undefined) {
+      if (crit < minVal) minVal = crit;
+      if (crit > maxVal) maxVal = crit;
+    }
+  }
+
   // A curve that stays near zero is seen from zero; one far from it keeps its relief.
-  const floor = values.min >= 0 && values.min <= (values.max - values.min) * 0.5 ? 0 : values.min;
-  const pad = values.max === floor ? Math.max(Math.abs(values.max) * 0.1, 1) : 0;
-  const scale = niceTicks(floor - (floor === 0 ? 0 : pad), values.max + pad);
+  const floor = minVal >= 0 && minVal <= (maxVal - minVal) * 0.5 ? 0 : minVal;
+  const pad = maxVal === floor ? Math.max(Math.abs(maxVal) * 0.1, 1) : 0;
+  const scale = niceTicks(floor - (floor === 0 ? 0 : pad), maxVal + pad);
   const low = scale[0] ?? 0;
   const high = scale.at(-1) ?? 1;
 
   const plotWidth = Math.max(1, frame.width - frame.left - frame.right);
   const plotHeight = Math.max(1, frame.height - frame.top - frame.bottom);
-  const duration = Math.max(1, times.max - times.min);
-  const x = (time: number) => frame.left + ((time - times.min) / duration) * plotWidth;
-  const y = (value: number) => frame.top + plotHeight - ((value - low) / (high - low || 1)) * plotHeight;
+  const duration = Math.max(1, maxTime - minTime);
+  const x = (time: number) =>
+    maxTime === minTime
+      ? frame.left + plotWidth / 2
+      : frame.left + ((time - minTime) / duration) * plotWidth;
+  const y = (value: number) =>
+    frame.top + plotHeight - ((value - low) / (high - low || 1)) * plotHeight;
+
+  const thresholds = single
+    ? computeThresholdGeometry(warn, crit, low, high, frame.top, plotHeight)
+    : { warnY: null, critY: null, offScaleThresholds: [], thresholdBands: [] };
+
+  const xTickTarget = frame.width <= 380 ? 2 : frame.width <= 520 ? 4 : 5;
+  const xTicks = computeTimeTicks(minTime, maxTime, frame.left, plotWidth, xTickTarget);
+
   return {
     ticks: scale.map((value) => ({ value, y: y(value) })),
+    xTicks,
     lines: series.map((one) => ({
       series: one,
       path: one.points
         .map((p, i) => `${i === 0 ? 'M' : 'L'}${x(p.time).toFixed(1)},${y(p.value).toFixed(1)}`)
         .join(' '),
     })),
-    from: times.min,
-    to: times.max,
+    low,
+    high,
+    from: minTime,
+    to: maxTime,
+    warn,
+    warnY: thresholds.warnY,
+    crit,
+    critY: thresholds.critY,
+    offScaleThresholds: thresholds.offScaleThresholds,
+    thresholdBands: thresholds.thresholdBands,
     x,
     y,
-    timeAt: (at) => times.min + ((at - frame.left) / plotWidth) * duration,
+    timeAt: (at) => minTime + ((at - frame.left) / plotWidth) * duration,
   };
 }
 

@@ -188,6 +188,7 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               <DiagnosisCard host={h.name} />
 
               <PerfdataPanel
+                host={h.name}
                 metrics={data.metrics}
                 selectedMetric={metric}
                 onSelectMetric={setSelectedMetric}

@@ -499,8 +499,10 @@ export const api = {
     service: string,
     metric: string,
     range: string,
+    to?: string,
   ): Promise<PerfdataResponse> => {
     const qs = new URLSearchParams({ host, service, from: range, points: '180' });
+    if (to) qs.set('to', to);
     if (metric) qs.set('metric', metric);
     return requestValidated(`/api/v1/perfdata?${qs.toString()}`, PerfdataResponseSchema);
   },
@@ -522,7 +524,14 @@ export const api = {
     type: 'state' | 'notification' | 'audit',
     q = '',
     limit = 100,
-    params: { cursor?: string; offset?: number } = {},
+    params: {
+      cursor?: string;
+      offset?: number;
+      host?: string;
+      service?: string;
+      from?: string;
+      to?: string;
+    } = {},
   ): Promise<{
     items: HistoryEntry[];
     next_cursor?: string;
@@ -535,6 +544,10 @@ export const api = {
       qs.set('offset', String(params.offset));
     }
     if (q) qs.set('q', q);
+    if (params.host) qs.set('host', params.host);
+    if (params.service) qs.set('service', params.service);
+    if (params.from) qs.set('from', params.from);
+    if (params.to) qs.set('to', params.to);
 
     const itemSchema = historyEntrySchemaFor(type);
     const responseSchema = z.union([

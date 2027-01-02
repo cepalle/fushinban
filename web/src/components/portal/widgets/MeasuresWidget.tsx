@@ -34,22 +34,29 @@ const LEVEL_TEXT: Readonly<Record<MeasureLevel, string>> = {
 
 const SPARK = { width: 120, height: 28 } as const;
 
-const Sparkline: React.FC<{ series: MeasureSeries; className?: string }> = ({ series, className = '' }) => (
-  <svg
-    viewBox={`0 0 ${SPARK.width} ${SPARK.height}`}
-    preserveAspectRatio="none"
-    aria-hidden="true"
-    className={`text-sky-700 dark:text-sky-400 ${className}`}
-  >
-    <path
-      d={sparklinePath(series.points, SPARK.width, SPARK.height)}
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      vectorEffect="non-scaling-stroke"
-    />
-  </svg>
-);
+const Sparkline: React.FC<{ series: MeasureSeries; className?: string }> = ({ series, className = '' }) => {
+  const path = sparklinePath(series.points, SPARK.width, SPARK.height);
+  return (
+    <svg
+      viewBox={`0 0 ${SPARK.width} ${SPARK.height}`}
+      preserveAspectRatio="none"
+      aria-hidden="true"
+      className={`text-sky-700 dark:text-sky-400 ${className}`}
+    >
+      {path ? (
+        <path
+          d={path}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.5}
+          vectorEffect="non-scaling-stroke"
+        />
+      ) : series.points.length === 1 ? (
+        <circle cx={SPARK.width / 2} cy={SPARK.height / 2} r={2.5} fill="currentColor" />
+      ) : null}
+    </svg>
+  );
+};
 
 /** What a last value reads like: its level is said in words too, never by the colour alone. */
 function lastValue(series: MeasureSeries): { readonly text: string; readonly level: MeasureLevel; readonly note: string } {
