@@ -270,6 +270,28 @@ export type HistogramBucket = Schemas['HistogramBucket'];
 
 export type HistogramReport = Schemas['HistogramReport'];
 
+export type SLABurnRateStatus = 'ok' | 'slow_burn' | 'fast_burn' | 'exhausted';
+
+export interface SLABurnRateSummary {
+  status: SLABurnRateStatus;
+  burn_rate_1h: number;
+  burn_rate_6h: number;
+  burn_rate_24h: number;
+  avail_1h_pct: number;
+  avail_6h_pct: number;
+  avail_24h_pct: number;
+  error_budget_total_sec: number;
+  error_budget_remaining_sec: number;
+  error_budget_consumed_pct: number;
+  hours_to_exhaustion?: number;
+  estimated_exhaustion_at?: string;
+}
+
+export type SLAReport = Omit<Schemas['SLAComplianceItem'], 'object_type' | 'burn_rate'> & {
+  object_type: ObjectType;
+  burn_rate?: SLABurnRateSummary;
+};
+
 export type PassiveCheckRequest = Schemas['PassiveCheckRequest'];
 
 export type LivestatusCell =

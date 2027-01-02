@@ -35,7 +35,7 @@ const (
 // which holds code in Python: see isPythonTrigger.
 var formerTypes = map[string]string{"trigger": typeTrigger, "snmptrap": typeSNMPTrap, "source": typeSource}
 
-const ownCheckable = "sla_target sla_window sla_warning_margin sla_period check_timeout triggers"
+const ownCheckable = "sla_target sla_window sla_warning_margin sla_period sla_burn_rate_alert check_timeout triggers"
 
 const (
 	checkableVariants = ` check_modulations=checkmodulations macro_modulations=macromodulations

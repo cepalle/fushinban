@@ -813,6 +813,7 @@ func (b *objectBuilder) buildHost(
 		SLAWarningMargin:           parseFloatDir(blk, "fushinban_sla_warning_margin", 0, hostErr),
 		SLAWindow:                  strings.TrimSpace(getStr(blk, "fushinban_sla_window")),
 		SLAPeriod:                  strings.TrimSpace(getStr(blk, "fushinban_sla_period")),
+		SLABurnRateAlert:           getBool(blk, "fushinban_sla_burn_rate_alert", false, hostErr),
 		Realm:                      getStr(blk, "realm"),
 		EventHandler:               eventHandler,
 		EventHandlerEnabled:        getBool(blk, "event_handler_enabled", eventHandler != "", hostErr),

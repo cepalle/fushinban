@@ -582,3 +582,246 @@ func TestEvaluateSLA_MultiChunkSingleRollupLoadHostSeparationAndPerBatchResume(t
 		}
 	})
 }
+
+func TestEvaluateSLA_PopulatesBurnRateAndRespectsOptInEscalationWithZeroExtraQueries(t *testing.T) {
+	ctx := t.Context()
+	base := memory.New()
+	defer base.Close()
+
+	now := time.Date(2027, 4, 10, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-35 * 24 * time.Hour)
+
+	_ = base.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "pay-01", State: domain.HostUp, LastHardState: domain.HostUp,
+		StateType: domain.StateHard, LastHardStateChange: &started,
+	})
+	for _, svcDesc := range []string{"DefaultOff", "OptInDirective", "OptInCustomVar"} {
+		_ = base.UpsertServiceStatus(ctx, domain.ServiceStatus{
+			HostName: "pay-01", Description: svcDesc,
+			State: domain.ServiceOK, LastHardState: domain.ServiceOK,
+			StateType: domain.StateHard, LastHardStateChange: &started,
+		})
+		// 30d window at 99.9% target (budget = 2592s):
+		// 60s outage in last 1h (16.67x) + 300s outage 3h ago -> 360s in 6h (16.67x).
+		// Overall 30d availability is 99.99% (ComplianceMet!), yet multi-window burn rate is fast_burn!
+		for _, ev := range []struct {
+			at    time.Time
+			state string
+		}{
+			{started, "OK"},
+			{now.Add(-3 * time.Hour), "CRITICAL"},
+			{now.Add(-175 * time.Minute), "OK"},
+			{now.Add(-10 * time.Minute), "CRITICAL"},
+			{now.Add(-9 * time.Minute), "OK"},
+		} {
+			_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+				ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: svcDesc,
+				State: ev.state, StateType: domain.StateHard, OccurredAt: ev.at,
+			})
+		}
+	}
+
+	counter := &slaQueryCounter{Store: base}
+	d := slaDaemon(t, counter, map[string]any{
+		"hosts": []domain.Host{{Name: "pay-01"}},
+		"services": []domain.Service{
+			{
+				HostName: "pay-01", Description: "DefaultOff",
+				SLATarget: 99.9, SLAWarningMargin: 0.05, SLAWindow: "30d",
+			},
+			{
+				HostName: "pay-01", Description: "OptInDirective",
+				SLATarget: 99.9, SLAWarningMargin: 0.05, SLAWindow: "30d",
+				SLABurnRateAlert: true,
+			},
+			{
+				HostName: "pay-01", Description: "OptInCustomVar",
+				SLATarget: 99.9, SLAWarningMargin: 0.05, SLAWindow: "30d",
+				CustomVars: map[string]string{sla.VarSLABurnRateAlert: "1"},
+			},
+		},
+	})
+
+	submitted := make(map[string]rpc.PassiveCheckRequest)
+	res, err := d.EvaluateSLAOnce(ctx, now, func(_ context.Context, req rpc.PassiveCheckRequest) error {
+		submitted[req.ServiceDesc] = req
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("EvaluateSLAOnce: %v", err)
+	}
+	if len(res) != 3 {
+		t.Fatalf("expected 3 compliance items, got %+v", res)
+	}
+	for _, item := range res {
+		if item.BurnRate == nil {
+			t.Fatalf("expected BurnRate on %s", item.ServiceDesc)
+		}
+		if item.Status != sla.ComplianceMet {
+			t.Errorf("%s overall 30d status = %q, want met", item.ServiceDesc, item.Status)
+		}
+		if item.BurnRate.Status != sla.BurnRateStatusFastBurn {
+			t.Errorf("%s BurnRate.Status = %q, want %q", item.ServiceDesc, item.BurnRate.Status, sla.BurnRateStatusFastBurn)
+		}
+	}
+
+	// Default (opt-in OFF): stays OK (exitCode 0) while STILL emitting burn_rate_* perfdata!
+	defSub := submitted["SLA: DefaultOff"]
+	if defSub.ExitCode != 0 || !strings.HasPrefix(defSub.Output, "SLA OK") {
+		t.Fatalf("default BurnRateAlert=false must NOT flip Met SLA CRITICAL: %+v", defSub)
+	}
+	if !strings.Contains(defSub.PerfdataRaw, "burn_rate_1h=16.67;") {
+		t.Errorf("default service missing burn_rate perfdata: %q", defSub.PerfdataRaw)
+	}
+
+	// Opt-in via fushinban_sla_burn_rate_alert AND via _SLA_BURN_RATE_ALERT custom var: escalate to CRITICAL!
+	for _, desc := range []string{"SLA: OptInDirective", "SLA: OptInCustomVar"} {
+		sub := submitted[desc]
+		if sub.ExitCode != 2 || !strings.HasPrefix(sub.Output, "SLA CRITICAL") || !strings.Contains(sub.Output, "[burn: fast_burn") {
+			t.Fatalf("%s opt-in fast_burn must escalate to exitCode=2 CRITICAL, got %+v", desc, sub)
+		}
+		if !strings.Contains(sub.PerfdataRaw, "burn_rate_1h=16.67;") {
+			t.Errorf("%s missing burn_rate_1h perfdata: %q", desc, sub.PerfdataRaw)
+		}
+	}
+
+	// Yesterday backfill + lead + live = 3 history queries for all 3 services, ZERO extra burn-rate queries!
+	if counter.eachCalls > 3 || counter.lastCalls > 3 {
+		t.Errorf("expected <= 3 history queries, got each=%d last=%d", counter.eachCalls, counter.lastCalls)
+	}
+}
+
+// HIGH #2 Broker regression test: after UTC midnight with yesterday's daily rollup
+// persisted, Broker evaluates exact 1h/6h/24h windows via one extended live history
+// read (zero rollup proration, zero false alarms, zero missed fast_burn alarms).
+func TestEvaluateSLA_MidnightUTCNoRollupProration(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("no_false_alarm_at_00_05_utc_after_yesterday_14_00_outage", func(t *testing.T) {
+		base := memory.New()
+		defer base.Close()
+
+		now := time.Date(2027, 4, 10, 0, 5, 0, 0, time.UTC)
+		started := now.Add(-35 * 24 * time.Hour)
+		_ = base.UpsertHostStatus(ctx, domain.HostStatus{
+			Name: "pay-01", State: domain.HostUp, LastHardState: domain.HostUp,
+			StateType: domain.StateHard, LastHardStateChange: &started,
+		})
+		_ = base.UpsertServiceStatus(ctx, domain.ServiceStatus{
+			HostName: "pay-01", Description: "Checkout",
+			State: domain.ServiceOK, LastHardState: domain.ServiceOK,
+			StateType: domain.StateHard, LastHardStateChange: &started,
+		})
+		for _, ev := range []struct {
+			at    time.Time
+			state string
+		}{
+			{started, "OK"},
+			{time.Date(2027, 4, 9, 14, 0, 0, 0, time.UTC), "CRITICAL"},
+			{time.Date(2027, 4, 9, 16, 0, 0, 0, time.UTC), "OK"},
+			{time.Date(2027, 4, 9, 23, 30, 0, 0, time.UTC), "OK"},
+		} {
+			_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+				ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "Checkout",
+				State: ev.state, StateType: domain.StateHard, OccurredAt: ev.at,
+			})
+		}
+		_ = base.UpsertSLADailyRollups(ctx, []store.SLADailyRollup{{
+			Day: time.Date(2027, 4, 9, 0, 0, 0, 0, time.UTC), ObjectType: domain.ObjectService,
+			HostName: "pay-01", ServiceDesc: "Checkout", TotalSeconds: 86400,
+			AvailableSeconds: 79200, UnplannedDowntimeSeconds: 7200,
+		}})
+
+		counter := &slaQueryCounter{Store: base}
+		d := slaDaemon(t, counter, map[string]any{
+			"hosts": []domain.Host{{Name: "pay-01"}},
+			"services": []domain.Service{{
+				HostName: "pay-01", Description: "Checkout",
+				SLATarget: 99.64, SLAWarningMargin: 0.05, SLAWindow: "30d", SLABurnRateAlert: true,
+			}},
+		})
+
+		var submitted []rpc.PassiveCheckRequest
+		res, err := d.EvaluateSLAOnce(ctx, now, func(_ context.Context, req rpc.PassiveCheckRequest) error {
+			submitted = append(submitted, req)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("EvaluateSLAOnce: %v", err)
+		}
+		if len(res) != 1 || res[0].BurnRate == nil {
+			t.Fatalf("expected 1 compliance item with BurnRate, got %+v", res)
+		}
+		if res[0].BurnRate.Status != sla.BurnRateStatusOK || res[0].BurnRate.BurnRate1h != 0 || res[0].BurnRate.BurnRate6h != 0 {
+			t.Fatalf("expected ok (0x 1h/6h) at 00:05 UTC, NOT false fast_burn: %+v", res[0].BurnRate)
+		}
+		if len(submitted) != 1 || submitted[0].ExitCode != 0 {
+			t.Fatalf("expected passive check OK (exitCode 0) with no false fast_burn alarm, got %+v", submitted)
+		}
+		// Lead + Live = 2 history queries (yesterday already rolled up, zero extra burn queries).
+		if counter.eachCalls > 2 || counter.lastCalls > 2 {
+			t.Errorf("expected <= 2 history queries, got each=%d last=%d", counter.eachCalls, counter.lastCalls)
+		}
+	})
+
+	t.Run("no_missed_alarm_at_00_10_utc_when_outage_started_23_40_yesterday", func(t *testing.T) {
+		base := memory.New()
+		defer base.Close()
+
+		now := time.Date(2027, 4, 10, 0, 10, 0, 0, time.UTC)
+		started := now.Add(-35 * 24 * time.Hour)
+		outageStart := time.Date(2027, 4, 9, 23, 40, 0, 0, time.UTC)
+		_ = base.UpsertHostStatus(ctx, domain.HostStatus{
+			Name: "pay-01", State: domain.HostUp, LastHardState: domain.HostUp,
+			StateType: domain.StateHard, LastHardStateChange: &started,
+		})
+		_ = base.UpsertServiceStatus(ctx, domain.ServiceStatus{
+			HostName: "pay-01", Description: "Checkout",
+			State: domain.ServiceCritical, LastHardState: domain.ServiceCritical,
+			StateType: domain.StateHard, LastHardStateChange: &outageStart,
+		})
+		_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "Checkout",
+			State: "OK", StateType: domain.StateHard, OccurredAt: started,
+		})
+		_ = base.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectService, HostName: "pay-01", ServiceDesc: "Checkout",
+			State: "CRITICAL", StateType: domain.StateHard, OccurredAt: outageStart,
+		})
+		_ = base.UpsertSLADailyRollups(ctx, []store.SLADailyRollup{{
+			Day: time.Date(2027, 4, 9, 0, 0, 0, 0, time.UTC), ObjectType: domain.ObjectService,
+			HostName: "pay-01", ServiceDesc: "Checkout", TotalSeconds: 86400,
+			AvailableSeconds: 85200, UnplannedDowntimeSeconds: 1200,
+		}})
+
+		counter := &slaQueryCounter{Store: base}
+		d := slaDaemon(t, counter, map[string]any{
+			"hosts": []domain.Host{{Name: "pay-01"}},
+			"services": []domain.Service{{
+				HostName: "pay-01", Description: "Checkout",
+				SLATarget: 99.5, SLAWindow: "30d", SLABurnRateAlert: true,
+			}},
+		})
+
+		var submitted []rpc.PassiveCheckRequest
+		res, err := d.EvaluateSLAOnce(ctx, now, func(_ context.Context, req rpc.PassiveCheckRequest) error {
+			submitted = append(submitted, req)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("EvaluateSLAOnce: %v", err)
+		}
+		if len(res) != 1 || res[0].BurnRate == nil {
+			t.Fatalf("expected 1 compliance item with BurnRate, got %+v", res)
+		}
+		if res[0].BurnRate.Status != sla.BurnRateStatusFastBurn || res[0].BurnRate.BurnRate6h != 16.67 {
+			t.Fatalf("expected true fast_burn at 00:10 UTC for 23:40 outage, NOT diluted slow_burn: %+v", res[0].BurnRate)
+		}
+		if len(submitted) != 1 || submitted[0].ExitCode != 2 || !strings.Contains(submitted[0].Output, "[burn: fast_burn") {
+			t.Fatalf("expected opt-in fast_burn CRITICAL escalation, got %+v", submitted)
+		}
+		if counter.eachCalls > 2 || counter.lastCalls > 2 {
+			t.Errorf("expected <= 2 history queries, got each=%d last=%d", counter.eachCalls, counter.lastCalls)
+		}
+	})
+}

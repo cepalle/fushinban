@@ -302,7 +302,8 @@ define service {
 		t.Fatalf("expected 1 service without SLA target, got %d", len(cfgNoSLA.Services))
 	}
 
-	// With fushinban_sla_target: synthetic SLA service is generated cleanly.
+	// With fushinban_sla_target: synthetic SLA service is generated cleanly and
+	// burn-rate passive alert escalation defaults to OFF (false).
 	rawSLA, err := ParseText("sla.cfg", base+"\tfushinban_sla_target 99.9\n}\n")
 	if err != nil {
 		t.Fatal(err)
@@ -311,7 +312,34 @@ define service {
 	if err != nil || !resSLA.Valid {
 		t.Fatalf("Compile(with SLA) failed: err=%v errs=%+v", err, resSLA.Errors)
 	}
-	if _, ok := cfgSLA.Services[domain.ServiceKey{HostName: "web-1", Description: "SLA: HTTP"}]; !ok {
+	httpSvc := cfgSLA.Services[domain.ServiceKey{HostName: "web-1", Description: "HTTP"}]
+	if httpSvc.SLABurnRateAlert {
+		t.Fatalf("expected SLABurnRateAlert to default to false")
+	}
+	synth, ok := cfgSLA.Services[domain.ServiceKey{HostName: "web-1", Description: "SLA: HTTP"}]
+	if !ok {
 		t.Fatalf("expected synthetic 'SLA: HTTP' service, got services=%+v", cfgSLA.Services)
+	}
+	if synth.CustomVars["_FUSHINBAN_SLA_BURN_RATE_ALERT"] != "" {
+		t.Fatalf("unexpected _FUSHINBAN_SLA_BURN_RATE_ALERT when opt-in is off: %+v", synth.CustomVars)
+	}
+
+	// With opt-in fushinban_sla_burn_rate_alert 1 on both host and service.
+	rawOptIn, err := ParseText("sla_optin.cfg", strings.Replace(base, "check_command chk\n}", "check_command chk\n\tfushinban_sla_target 99.9\n\tfushinban_sla_burn_rate_alert 1\n}", 1)+"\tfushinban_sla_target 99.9\n\tfushinban_sla_burn_rate_alert 1\n}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgOptIn, resOptIn, err := Compile(rawOptIn)
+	if err != nil || !resOptIn.Valid {
+		t.Fatalf("Compile(opt-in burn rate) failed: err=%v errs=%+v", err, resOptIn.Errors)
+	}
+	if !cfgOptIn.Hosts["web-1"].SLABurnRateAlert {
+		t.Fatalf("expected host SLABurnRateAlert=true")
+	}
+	if !cfgOptIn.Services[domain.ServiceKey{HostName: "web-1", Description: "HTTP"}].SLABurnRateAlert {
+		t.Fatalf("expected service SLABurnRateAlert=true")
+	}
+	if cfgOptIn.Services[domain.ServiceKey{HostName: "web-1", Description: "SLA: HTTP"}].CustomVars["_FUSHINBAN_SLA_BURN_RATE_ALERT"] != "1" {
+		t.Fatalf("expected synthetic SLA service to carry _FUSHINBAN_SLA_BURN_RATE_ALERT=1")
 	}
 }

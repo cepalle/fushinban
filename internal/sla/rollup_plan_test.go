@@ -393,13 +393,14 @@ func TestFormatPassiveCheck(t *testing.T) {
 
 func TestExtractConfiguredTargets(t *testing.T) {
 	hosts := []domain.Host{
-		{Name: "web-02", SLATarget: 99.9, SLAWarningMargin: 0.2, SLAWindow: "30d", SLAPeriod: "workhours"},
+		{Name: "web-02", SLATarget: 99.9, SLAWarningMargin: 0.2, SLAWindow: "30d", SLAPeriod: "workhours", SLABurnRateAlert: true},
 		{Name: "web-01", SLATarget: 0}, // no SLA
 		{Name: "db-01", CustomVars: map[string]string{
-			"_SLA_TARGET":  "99.95",
-			"_SLA_WARNING": "0.1",
-			"_SLA_WINDOW":  "month",
-			"_SLA_PERIOD":  "24x7",
+			"_SLA_TARGET":       "99.95",
+			"_SLA_WARNING":      "0.1",
+			"_SLA_WINDOW":       "month",
+			"_SLA_PERIOD":       "24x7",
+			VarSLABurnRateAlert: "1",
 		}},
 	}
 	services := []domain.Service{
@@ -414,14 +415,14 @@ func TestExtractConfiguredTargets(t *testing.T) {
 		t.Fatalf("len(targets) = %d, want 3: %+v", len(got), got)
 	}
 	// Deterministic order: db-01 (host), web-02 (host), web-02/HTTP (service).
-	if got[0].HostName != "db-01" || got[0].TargetPct != 99.95 || got[0].WarningMargin != 0.1 || got[0].Window != "month" || got[0].Period != "24x7" {
+	if got[0].HostName != "db-01" || got[0].TargetPct != 99.95 || got[0].WarningMargin != 0.1 || got[0].Window != "month" || got[0].Period != "24x7" || !got[0].BurnRateAlert {
 		t.Errorf("got[0] = %+v", got[0])
 	}
-	if got[1].HostName != "web-02" || got[1].ObjectType != domain.ObjectHost || got[1].Period != "workhours" {
+	if got[1].HostName != "web-02" || got[1].ObjectType != domain.ObjectHost || got[1].Period != "workhours" || !got[1].BurnRateAlert {
 		t.Errorf("got[1] = %+v", got[1])
 	}
-	if got[2].HostName != "web-02" || got[2].ServiceDesc != "HTTP" || got[2].ObjectType != domain.ObjectService {
-		t.Errorf("got[2] = %+v", got[2])
+	if got[2].HostName != "web-02" || got[2].ServiceDesc != "HTTP" || got[2].ObjectType != domain.ObjectService || got[2].BurnRateAlert {
+		t.Errorf("got[2] = %+v (expected default BurnRateAlert=false)", got[2])
 	}
 
 	m := TargetMap(got)
