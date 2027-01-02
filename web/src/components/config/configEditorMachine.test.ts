@@ -306,4 +306,59 @@ describe('configEditorMachine', () => {
     expect(deleted.confirmDelete).toBe(false);
     expect(show(deleted.saveSuccess)).toBe('Deleted custom.cfg and reloaded configuration.');
   });
+
+  it('runs dry-run validation with monotonic epoch guarding and clears result on subsequent edits', () => {
+    let m = createInitialConfigEditorModel();
+    m = updateConfigEditor(m, { type: 'select_file', path: 'hosts.cfg' });
+    m = updateConfigEditor(m, {
+      type: 'load_succeeded',
+      epoch: m.epoch,
+      fallbackPath: 'hosts.cfg',
+      entry: {
+        path: 'hosts.cfg',
+        content: 'define host {\n  host_name web-01\n}\n',
+        sha256: 'sha-v1',
+        size: 34,
+        updated_at: '2027-01-01T00:00:00Z',
+      },
+    });
+
+    const validating = updateConfigEditor(m, { type: 'request_validate' });
+    expect(validating.operation).toEqual({
+      kind: 'validating',
+      epoch: m.epoch + 1,
+      filename: 'hosts.cfg',
+      content: 'define host {\n  host_name web-01\n}\n',
+    });
+
+    // Stale validation response is ignored
+    const staleIgnored = updateConfigEditor(validating, {
+      type: 'validate_succeeded',
+      epoch: validating.epoch - 1,
+      result: { valid: false, errors: [{ message: 'stale' }], warnings: [], counts: {} },
+    });
+    expect(staleIgnored).toBe(validating);
+
+    const validated = updateConfigEditor(validating, {
+      type: 'validate_succeeded',
+      epoch: validating.epoch,
+      result: {
+        valid: false,
+        errors: [{ file: 'hosts.cfg', line: 2, message: 'missing address' }],
+        warnings: [],
+        counts: { hosts: 1 },
+      },
+    });
+    expect(validated.operation).toEqual({ kind: 'idle' });
+    expect(validated.validationResult?.valid).toBe(false);
+    expect(validated.validationResult?.errors).toHaveLength(1);
+
+    // Editing content clears previous dry-run validation result
+    const edited = updateConfigEditor(validated, {
+      type: 'set_editor_content',
+      content: 'define host {\n  host_name web-01\n  address 10.0.0.1\n}\n',
+    });
+    expect(edited.validationResult).toBeNull();
+    expect(edited.validationError).toBe('');
+  });
 });

@@ -1,63 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useMemo, useRef } from 'react';
-import { CheckCircle2, ChevronDown, ChevronRight, History, RotateCcw } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, History, RotateCcw } from 'lucide-react';
 import type { ConfigRevision } from '../../api/types';
-import { useVirtualList } from '../../hooks/useVirtualList';
-import { computeLineDiff, diffLinePresentation, type DiffLine } from '../../utils/lineDiff';
+import { computeLineDiff } from '../../utils/lineDiff';
+import { ModalDialog } from '../ModalDialog';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { Timestamp } from '../Timestamp';
+import { VirtualizedDiffViewer } from './VirtualizedDiffViewer';
 import { type DisplayText, show, t } from '../../i18n/i18n';
-
-const VirtualizedDiffViewer: React.FC<{ lines: readonly DiffLine[] }> = ({ lines }) => {
-  const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
-    count: lines.length,
-    estimateSize: 20,
-    overscan: 16,
-  });
-
-  const firstChangedIndex = useMemo(() => lines.findIndex((line) => line.kind !== 'same'), [lines]);
-  const didAutoScrollRef = useRef(false);
-
-  useEffect(() => {
-    if (didAutoScrollRef.current || firstChangedIndex <= 0) return;
-    const el = scrollRef.current;
-    if (!el || typeof el.scrollTo !== 'function') return;
-    didAutoScrollRef.current = true;
-    virtualizer.scrollToIndex(firstChangedIndex, { align: 'center' });
-  }, [firstChangedIndex, scrollRef, virtualizer]);
-
-  if (lines.length === 0) {
-    return <div className="px-3 py-2 text-slate-600 dark:text-slate-400">{t('No line changes detected.')}</div>;
-  }
-
-  return (
-    <div
-      ref={scrollRef}
-      data-testid="config-diff-virtual-scroll"
-      className="max-h-72 overflow-auto"
-    >
-      {paddingTop > 0 && <div aria-hidden="true" style={{ height: `${paddingTop}px` }} />}
-      {virtualItems.map((vItem) => {
-        const line = lines[vItem.index];
-        if (!line) return null;
-        const { className, prefix } = diffLinePresentation(line.kind);
-        return (
-          <div
-            key={vItem.index}
-            data-diff-index={vItem.index}
-            className={`whitespace-pre px-3 py-0.5 ${className}`}
-          >
-            {prefix}
-            {line.text}
-          </div>
-        );
-      })}
-      {paddingBottom > 0 && <div aria-hidden="true" style={{ height: `${paddingBottom}px` }} />}
-    </div>
-  );
-};
 
 interface Props {
   isAdmin: boolean;
@@ -67,6 +19,8 @@ interface Props {
   error: unknown;
   selectedPath: string;
   creatingNew: boolean;
+  currentContent?: string;
+  editorDirty?: boolean;
   filterRevsBySelected: boolean;
   expandedDiffId: number | null;
   rollingBackId: number | null;
@@ -87,6 +41,8 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
   error,
   selectedPath,
   creatingNew,
+  currentContent,
+  editorDirty = false,
   filterRevsBySelected,
   expandedDiffId,
   rollingBackId,
@@ -98,19 +54,39 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
   onRequestRollback,
   onRetry,
 }) => {
+  const [diffMode, setDiffMode] = useState<'previous' | 'current'>('previous');
+  const [confirmRollbackRev, setConfirmRollbackRev] = useState<ConfigRevision | null>(null);
+
+  const expandedRev = useMemo(
+    () => (expandedDiffId === null ? undefined : revisions.find((r) => r.id === expandedDiffId)),
+    [revisions, expandedDiffId],
+  );
+
+  const canDiffVsCurrent = Boolean(
+    expandedRev &&
+      !creatingNew &&
+      selectedPath &&
+      expandedRev.path === selectedPath &&
+      currentContent !== undefined,
+  );
+  const effectiveDiffMode = canDiffVsCurrent ? diffMode : 'previous';
 
   const activeDiffLines = useMemo(() => {
-    if (expandedDiffId === null) return [];
-    const rev = revisions.find((r) => r.id === expandedDiffId);
-    return rev ? computeLineDiff(rev.previous_content, rev.content) : [];
-  }, [revisions, expandedDiffId]);
+    if (!expandedRev) return [];
+    if (effectiveDiffMode === 'current' && currentContent !== undefined) {
+      return computeLineDiff(expandedRev.content, currentContent);
+    }
+    return computeLineDiff(expandedRev.previous_content, expandedRev.content);
+  }, [expandedRev, effectiveDiffMode, currentContent]);
 
   return (
     <div className="border-t border-slate-200 dark:border-slate-800 p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <History className="h-4 w-4 text-indigo-500" aria-hidden="true" />
-          <h3 className="text-sm font-semibold">{t('Revision History ({count})', { count: revisions.length })}</h3>
+          <h3 className="text-sm font-semibold">
+            {t('Revision History ({count})', { count: revisions.length })}
+          </h3>
         </div>
         {selectedPath && !creatingNew && (
           <div className="flex rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-[11px]">
@@ -180,6 +156,12 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
               {revisions.map((rev) => {
                 const isDiffOpen = expandedDiffId === rev.id;
                 const diffLines = isDiffOpen ? activeDiffLines : [];
+                const showVsCurrentToggle =
+                  isDiffOpen &&
+                  !creatingNew &&
+                  Boolean(selectedPath) &&
+                  rev.path === selectedPath &&
+                  currentContent !== undefined;
                 return (
                   <div
                     key={rev.id}
@@ -220,7 +202,7 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
                         <button
                           type="button"
                           disabled={rollingBackId !== null || mutating}
-                          onClick={() => onRequestRollback(rev)}
+                          onClick={() => setConfirmRollbackRev(rev)}
                           className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
                         >
                           <RotateCcw className="h-3 w-3" aria-hidden="true" />
@@ -231,6 +213,41 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
 
                     {isDiffOpen && (
                       <div className="overflow-hidden rounded-lg border border-slate-700 bg-slate-950 font-mono text-[11px]">
+                        {showVsCurrentToggle && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-1.5 font-sans text-[11px]">
+                            <span className="text-slate-400">
+                              {effectiveDiffMode === 'current'
+                                ? t('Comparing revision #{id} against current live file', { id: rev.id })
+                                : t('Comparing revision #{id} against its parent', { id: rev.id })}
+                            </span>
+                            <div className="inline-flex rounded-md border border-slate-700 p-0.5">
+                              <button
+                                type="button"
+                                aria-pressed={effectiveDiffMode === 'previous'}
+                                onClick={() => setDiffMode('previous')}
+                                className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                                  effectiveDiffMode === 'previous'
+                                    ? 'bg-sky-700 text-white'
+                                    : 'text-slate-300 hover:bg-slate-800'
+                                }`}
+                              >
+                                {t('Diff vs parent')}
+                              </button>
+                              <button
+                                type="button"
+                                aria-pressed={effectiveDiffMode === 'current'}
+                                onClick={() => setDiffMode('current')}
+                                className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                                  effectiveDiffMode === 'current'
+                                    ? 'bg-sky-700 text-white'
+                                    : 'text-slate-300 hover:bg-slate-800'
+                                }`}
+                              >
+                                {t('Diff vs current')}
+                              </button>
+                            </div>
+                          </div>
+                        )}
                         <VirtualizedDiffViewer lines={diffLines} />
                       </div>
                     )}
@@ -241,6 +258,66 @@ export const ConfigRevisionHistory: React.FC<Props> = ({
           )}
         </QueryStateGuard>
       )}
+
+      <ModalDialog
+        open={confirmRollbackRev !== null}
+        onClose={() => setConfirmRollbackRev(null)}
+        busy={rollingBackId !== null}
+        maxWidthClass="max-w-md"
+        icon={<AlertTriangle className="h-5 w-5 shrink-0 text-amber-500" aria-hidden="true" />}
+        title={t('Confirm configuration rollback')}
+        subtitle={
+          confirmRollbackRev
+            ? `#${confirmRollbackRev.id} · ${confirmRollbackRev.path}`
+            : undefined
+        }
+      >
+        {confirmRollbackRev && (
+          <div className="space-y-4 text-xs text-slate-700 dark:text-slate-300">
+            <p>
+              {t(
+                'Restore {path} to revision #{id} and hot-reload Arbiter immediately?',
+                { path: confirmRollbackRev.path, id: confirmRollbackRev.id },
+              )}
+            </p>
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 font-mono text-[11px] space-y-1">
+              <div>{confirmRollbackRev.message || t('Config edit')}</div>
+              <div className="text-slate-500 dark:text-slate-400">
+                {t('by {name}', { name: confirmRollbackRev.author })} ·{' '}
+                {confirmRollbackRev.sha256.slice(0, 12)}
+              </div>
+            </div>
+            {editorDirty && (
+              <p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-900 dark:text-amber-200">
+                {t('You have unsaved edits in the editor above; confirming will prompt before discarding them.')}
+              </p>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={rollingBackId !== null}
+                onClick={() => setConfirmRollbackRev(null)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                {t('Cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={rollingBackId !== null || mutating}
+                onClick={() => {
+                  const target = confirmRollbackRev;
+                  setConfirmRollbackRev(null);
+                  onRequestRollback(target);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                {t('Confirm Rollback')}
+              </button>
+            </div>
+          </div>
+        )}
+      </ModalDialog>
     </div>
   );
 };

@@ -1,9 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useState } from 'react';
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, CopyPlus, LayoutGrid, Plus, Settings2, Trash2 } from 'lucide-react';
+import {
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
+  CopyPlus,
+  LayoutGrid,
+  Pause,
+  Play,
+  Plus,
+  Settings2,
+  Trash2,
+  Tv,
+  X,
+} from 'lucide-react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { errorText } from '../api/client';
 import { enterpriseApi, type SavedView } from '../api/enterprise';
@@ -13,16 +26,26 @@ import { HelpLink } from '../components/HelpLink';
 import { ModalDialog } from '../components/ModalDialog';
 import { DashboardForm, type DashboardInput } from '../components/portal/DashboardForm';
 import { BUTTON, PRIMARY_BUTTON } from '../components/portal/formStyles';
+import {
+  createInitialPlaylistModel,
+  currentPlaylistViewId,
+  isPlaylistActive,
+  parsePlaylistQuery,
+  updatePlaylist,
+} from '../components/portal/playlistMachine';
 import { PortalDashboard } from '../components/portal/PortalDashboard';
 import { writeLayout } from '../components/portal/portalWidgets';
 import { SavedViewCard } from '../components/portal/SavedViewCard';
 import { canDeleteView, canEditView, launchPathFor } from '../components/portal/savedViewHelpers';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { isModalOpen } from '../hooks/useFocusTrap';
+import { useWallMode } from '../hooks/useWallMode';
 import { type DisplayText, phrase, show, t } from '../i18n/i18n';
 
 /** The value of `view` that shows them all, even when one of them opens first. */
 const ALL = 'all';
+const HUD_HIDE_DELAY_MS = 4_000;
 
 type Dialog =
   | { readonly kind: 'create' }
@@ -40,38 +63,153 @@ const Section: React.FC<{
       <h2 className="text-sm font-semibold">{title}</h2>
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         {views.map((view) => (
-          <SavedViewCard key={view.id} view={view} canDelete={canDeleteView(view, user)} onDelete={onDelete} />
+          <SavedViewCard
+            key={view.id}
+            view={view}
+            canDelete={canDeleteView(view, user)}
+            onDelete={onDelete}
+          />
         ))}
       </div>
     </section>
   );
 
-/** The dashboards: one of them on screen, or all those one can open. */
+/** The dashboards: one of them on screen, a rotating TV playlist, or all those one can open. */
 export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { wallMode, toggleWallMode } = useWallMode();
   const asked = searchParams.get('view') ?? '';
+  const rawPlaylist = searchParams.get('playlist');
+  const rawEvery = searchParams.get('every');
   const [notice, setNotice] = useState<ToastNotice | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   /** The dashboard just created, which opens ready to be changed. */
   const [freshId, setFreshId] = useState('');
 
-  const query = useQuery({ queryKey: queryKeys.savedViews, queryFn: () => enterpriseApi.listViews() });
+  const query = useQuery({
+    queryKey: queryKeys.savedViews,
+    queryFn: () => enterpriseApi.listViews(),
+  });
   // The server knows which one comes first for whom: that of a group before that of everyone.
   const first = useQuery({
     queryKey: queryKeys.savedViewsDefault,
     queryFn: () => enterpriseApi.defaultView(),
-    enabled: asked === '',
+    enabled: asked === '' && !rawPlaylist,
   });
 
-  const views = query.data ?? [];
-  const dashboards = views.filter(({ kind }) => kind === 'portal').sort((a, b) => a.name.localeCompare(b.name));
-  const openId = asked || (first.data?.view?.kind === 'portal' ? first.data.view.id : '');
+  const views = useMemo(() => query.data ?? [], [query.data]);
+  const dashboards = useMemo(
+    () =>
+      views
+        .filter(({ kind }) => kind === 'portal')
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [views],
+  );
+  const dashboardIds = useMemo(() => dashboards.map((d) => d.id), [dashboards]);
+
+  const parsedPlaylist = useMemo(
+    () => parsePlaylistQuery(rawPlaylist, rawEvery, dashboardIds),
+    [rawPlaylist, rawEvery, dashboardIds],
+  );
+  const [playlist, dispatchPlaylist] = useReducer(
+    updatePlaylist,
+    undefined,
+    () => createInitialPlaylistModel(),
+  );
+
+  useEffect(() => {
+    dispatchPlaylist({
+      type: 'sync',
+      ids: parsedPlaylist.ids,
+      intervalSeconds: parsedPlaylist.intervalSeconds,
+    });
+  }, [parsedPlaylist.ids, parsedPlaylist.intervalSeconds]);
+
+  const playlistActive = isPlaylistActive(playlist);
+
+  const [editingDashboard, setEditingDashboard] = useState(false);
+
+  // 1-second rotation ticker while playlist is active, unpaused, and not editing or in a dialog.
+  useEffect(() => {
+    if (!playlistActive || playlist.paused || editingDashboard || dialog !== null) return;
+    const timer = window.setInterval(() => {
+      if (isModalOpen()) return;
+      dispatchPlaylist({ type: 'tick' });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [playlistActive, playlist.paused, editingDashboard, dialog]);
+
+  // Auto-hide playlist HUD after pointer inactivity (stays visible when paused).
+  const hideTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!playlistActive) return;
+    const clearHideTimer = () => {
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+    };
+    const scheduleHide = () => {
+      clearHideTimer();
+      if (playlist.paused) return;
+      hideTimerRef.current = window.setTimeout(() => {
+        dispatchPlaylist({ type: 'set_hud_visible', visible: false });
+      }, HUD_HIDE_DELAY_MS);
+    };
+    const reveal = () => {
+      dispatchPlaylist({ type: 'set_hud_visible', visible: true });
+      scheduleHide();
+    };
+    scheduleHide();
+    window.addEventListener('pointermove', reveal, { passive: true });
+    return () => {
+      clearHideTimer();
+      window.removeEventListener('pointermove', reveal);
+    };
+  }, [playlistActive, playlist.paused]);
+
+  const stopPlaylist = () => {
+    const activeId = currentPlaylistViewId(playlist);
+    setSearchParams(
+      (previous) => {
+        const next = new URLSearchParams(previous);
+        next.delete('playlist');
+        next.delete('every');
+        if (activeId) next.set('view', activeId);
+        return next;
+      },
+      { replace: true },
+    );
+  };
+
+  const startPlaylist = () => {
+    if (dashboards.length < 2) return;
+    if (!wallMode) toggleWallMode();
+    void navigate(`/portals?playlist=all&every=30`);
+  };
+
+  const playlistViewId = playlistActive ? currentPlaylistViewId(playlist) : null;
+  const openId =
+    playlistViewId ??
+    (asked || (first.data?.view?.kind === 'portal' ? first.data.view.id : ''));
   const view = openId === ALL ? undefined : dashboards.find(({ id }) => id === openId);
 
+  const suggestedGroups = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of views) {
+      for (const g of item.share_groups ?? []) {
+        if (g.trim()) set.add(g.trim());
+      }
+      if (item.team?.trim()) set.add(item.team.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [views]);
+
   const refresh = () => qc.invalidateQueries({ queryKey: queryKeys.savedViews });
-  const fail = (fallback: DisplayText) => (err: unknown) => setNotice({ kind: 'error', message: errorText(err, fallback) });
+  const fail = (fallback: DisplayText) => (err: unknown) =>
+    setNotice({ kind: 'error', message: errorText(err, fallback) });
   const openNew = async (created: SavedView, edit: boolean) => {
     setDialog(null);
     await refresh();
@@ -97,14 +235,16 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     onError: fail(phrase('Save failed')),
   });
   const detailsMutation = useMutation({
-    mutationFn: ({ id, input }: { id: string; input: DashboardInput }) => enterpriseApi.updateView(id, { ...input }),
+    mutationFn: ({ id, input }: { id: string; input: DashboardInput }) =>
+      enterpriseApi.updateView(id, { ...input }),
     onSuccess: () => {
       setDialog(null);
       return refresh();
     },
   });
   const layoutMutation = useMutation({
-    mutationFn: ({ id, layout }: { id: string; layout: Record<string, unknown> }) => enterpriseApi.updateView(id, { layout }),
+    mutationFn: ({ id, layout }: { id: string; layout: Record<string, unknown> }) =>
+      enterpriseApi.updateView(id, { layout }),
     onSuccess: refresh,
   });
   const deleteMutation = useMutation({
@@ -147,7 +287,9 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 topic={t('Dashboards')}
               />
             </div>
-            {view.description && <p className="text-sm text-slate-600 dark:text-slate-400">{view.description}</p>}
+            {view.description && (
+              <p className="text-sm text-slate-600 dark:text-slate-400">{view.description}</p>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {dashboards.length > 1 && (
@@ -161,16 +303,27 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 className="max-w-64 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
               >
                 {dashboards.map(({ id, name }) => (
-                  <option key={id} value={id}>{name}</option>
+                  <option key={id} value={id}>
+                    {name}
+                  </option>
                 ))}
               </select>
             )}
-            <button type="button" disabled={copyMutation.isPending} onClick={() => copyMutation.mutate(view)} className={BUTTON}>
+            <button
+              type="button"
+              disabled={copyMutation.isPending}
+              onClick={() => copyMutation.mutate(view)}
+              className={BUTTON}
+            >
               <CopyPlus className="h-3.5 w-3.5" aria-hidden="true" />
               {t('Duplicate')}
             </button>
             {canEditView(view, user) && (
-              <button type="button" onClick={() => openDialog({ kind: 'details', view })} className={BUTTON}>
+              <button
+                type="button"
+                onClick={() => openDialog({ kind: 'details', view })}
+                className={BUTTON}
+              >
                 <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
                 {t('Name and sharing')}
               </button>
@@ -206,20 +359,32 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               {t('What you want to keep in sight, from one figure to every detail, for you or for your team.')}
             </p>
           </div>
-          <button type="button" onClick={() => openDialog({ kind: 'create' })} className={PRIMARY_BUTTON}>
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            {t('New dashboard')}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {dashboards.length >= 2 && (
+              <button type="button" onClick={startPlaylist} className={BUTTON}>
+                <Tv className="h-3.5 w-3.5" aria-hidden="true" />
+                {t('TV Playlist')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => openDialog({ kind: 'create' })}
+              className={PRIMARY_BUTTON}
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              {t('New dashboard')}
+            </button>
+          </div>
         </div>
       )}
 
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
 
       <QueryStateGuard
-        isLoading={query.isLoading || (asked === '' && first.isLoading)}
+        isLoading={query.isLoading || (asked === '' && !rawPlaylist && first.isLoading)}
         isError={query.isError}
         error={query.error}
-        hasData={query.data !== undefined && !(asked === '' && first.isLoading)}
+        hasData={query.data !== undefined && !(asked === '' && !rawPlaylist && first.isLoading)}
         loadingLabel={t('Loading the dashboards…')}
         title={t('Unable to load the dashboards')}
         onRetry={() => void query.refetch()}
@@ -230,6 +395,7 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             view={view}
             canEdit={canEditView(view, user)}
             startEditing={freshId === view.id}
+            onEditingChange={setEditingDashboard}
             saving={layoutMutation.isPending}
             onSaveLayout={async (layout) => {
               await layoutMutation.mutateAsync({ id: view.id, layout: writeLayout(layout) });
@@ -237,8 +403,19 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           />
         ) : (
           <div className="space-y-6">
+            {rawPlaylist && !playlistActive && (
+              <p
+                role="alert"
+                className="rounded-xl border border-amber-500/45 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300"
+              >
+                {t('TV Playlist requires at least two accessible dashboards matching the playlist parameter.')}
+              </p>
+            )}
             {asked !== '' && asked !== ALL && (
-              <p role="alert" className="rounded-xl border border-amber-500/45 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+              <p
+                role="alert"
+                className="rounded-xl border border-amber-500/45 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300"
+              >
                 {t('This dashboard no longer exists, or is not shared with you.')}
               </p>
             )}
@@ -247,7 +424,11 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 <p className="text-sm text-slate-600 dark:text-slate-400">
                   {t('No dashboard yet: start from a template, then change whatever you want in it.')}
                 </p>
-                <button type="button" onClick={() => openDialog({ kind: 'create' })} className={`mt-4 ${PRIMARY_BUTTON}`}>
+                <button
+                  type="button"
+                  onClick={() => openDialog({ kind: 'create' })}
+                  className={`mt-4 ${PRIMARY_BUTTON}`}
+                >
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   {t('Create the first one')}
                 </button>
@@ -275,6 +456,70 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         )}
       </QueryStateGuard>
 
+      {playlistActive && view && (
+        <div
+          role="region"
+          aria-label={t('TV Playlist controls')}
+          data-testid="playlist-hud"
+          onFocus={() => dispatchPlaylist({ type: 'set_hud_visible', visible: true })}
+          onMouseEnter={() => dispatchPlaylist({ type: 'set_hud_visible', visible: true })}
+          className={`fixed bottom-4 left-4 z-40 flex items-center gap-2 rounded-full border border-slate-300 bg-white/95 px-3 py-1.5 text-xs text-slate-900 shadow-lg backdrop-blur-xs transition-opacity duration-300 dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-100 ${
+            playlist.hudVisible || playlist.paused
+              ? 'opacity-100'
+              : 'opacity-0 focus-within:opacity-100 hover:opacity-100'
+          }`}
+        >
+          <Tv className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+          <span className="max-w-40 truncate font-semibold">{view.name}</span>
+          <span className="font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-400">
+            {playlist.index + 1}/{playlist.ids.length}
+          </span>
+          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+            {playlist.paused ? t('Paused') : `${playlist.remainingSeconds}s`}
+          </span>
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              aria-label={t('Previous dashboard')}
+              onClick={() => dispatchPlaylist({ type: 'prev' })}
+              className="rounded-full p-1 hover:bg-slate-200 dark:hover:bg-slate-800"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              aria-label={playlist.paused ? t('Resume playlist') : t('Pause playlist')}
+              aria-pressed={playlist.paused}
+              onClick={() => dispatchPlaylist({ type: 'toggle_pause' })}
+              className="rounded-full p-1 hover:bg-slate-200 dark:hover:bg-slate-800"
+            >
+              {playlist.paused ? (
+                <Play className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+              ) : (
+                <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              aria-label={t('Next dashboard')}
+              onClick={() => dispatchPlaylist({ type: 'next' })}
+              className="rounded-full p-1 hover:bg-slate-200 dark:hover:bg-slate-800"
+            >
+              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              aria-label={t('Stop playlist')}
+              title={t('Stop playlist')}
+              onClick={stopPlaylist}
+              className="ml-0.5 rounded-full p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
       <ModalDialog
         open={dialog !== null}
         onClose={() => setDialog(null)}
@@ -289,12 +534,18 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         }
       >
         {dialog?.kind === 'create' && (
-          <DashboardForm user={user} pending={isBusy} onSubmit={(input) => createMutation.mutate(input)} />
+          <DashboardForm
+            user={user}
+            suggestedGroups={suggestedGroups}
+            pending={isBusy}
+            onSubmit={(input) => createMutation.mutate(input)}
+          />
         )}
         {dialog?.kind === 'details' && (
           <DashboardForm
             user={user}
             view={dialog.view}
+            suggestedGroups={suggestedGroups}
             pending={isBusy}
             onSubmit={(input) => detailsMutation.mutate({ id: dialog.view.id, input })}
           />
@@ -307,7 +558,12 @@ export const PortalsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 : t('It cannot be brought back, and disappears for everyone it is shared with.')}
             </p>
             <div className="flex justify-end gap-2">
-              <button type="button" disabled={isBusy} onClick={() => setDialog(null)} className={BUTTON}>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => setDialog(null)}
+                className={BUTTON}
+              >
                 {t('Cancel')}
               </button>
               <button

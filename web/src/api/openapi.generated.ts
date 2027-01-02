@@ -2423,6 +2423,8 @@ export interface components {
             /** @default sandbox.cfg */
             filename: string;
             content: string;
+            /** @description When true (admins or delegated config editors only), validate the edited file overlaid onto the live Arbiter configuration bundle. */
+            overlay?: boolean;
         };
         MigrateConfigRequest: {
             /** @default legacy.cfg */
@@ -3671,6 +3673,10 @@ export interface components {
         ImpactRadiusParam: number;
         /** @description Maximum graph nodes returned (1..1000, default 500) */
         ImpactMaxNodesParam: number;
+        /** @description Optional realm name filter restricting graph nodes to a single realm (case-insensitive) */
+        ImpactRealmParam: string;
+        /** @description When true, return only root problems and impacted downstream nodes */
+        ImpactProblemsOnlyParam: boolean;
         /** @description Relative `.cfg` path confined inside the Arbiter configuration directory */
         ConfigPathParam: string;
         /** @description Quoted or unquoted SHA-256 ETag for optimistic concurrency (returns 412 Precondition Failed on mismatch) */
@@ -5066,6 +5072,10 @@ export interface operations {
                 radius?: components["parameters"]["ImpactRadiusParam"];
                 /** @description Maximum graph nodes returned (1..1000, default 500) */
                 max_nodes?: components["parameters"]["ImpactMaxNodesParam"];
+                /** @description Optional realm name filter restricting graph nodes to a single realm (case-insensitive) */
+                realm?: components["parameters"]["ImpactRealmParam"];
+                /** @description When true, return only root problems and impacted downstream nodes */
+                problems_only?: components["parameters"]["ImpactProblemsOnlyParam"];
             };
             header?: never;
             path?: never;
@@ -5211,8 +5221,11 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             413: components["responses"]["PayloadTooLarge"];
             429: components["responses"]["TooManyRequests"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["ServiceUnavailable"];
         };
     };
     migrateConfig: {

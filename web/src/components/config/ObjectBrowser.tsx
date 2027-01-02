@@ -2,10 +2,13 @@
 
 import type React from 'react';
 import { useMemo, useState } from 'react';
-import { Search } from 'lucide-react';
+import { FileCode2, Search } from 'lucide-react';
+import { getErrorMessage } from '../../api/client';
+import { enterpriseApi } from '../../api/enterprise';
 import type { ConfigObjectsResponse } from '../../api/types';
 import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { assertNever } from '../../utils/assertNever';
+import { ToastBanner, type ToastNotice } from '../ToastBanner';
 import { matchesSearch, summarizeTimePeriod, type BrowserTab, type ModulationRow } from './ConfigTabs';
 import { HostsTab } from './tabs/HostsTab';
 import { ServicesTab } from './tabs/ServicesTab';
@@ -21,15 +24,65 @@ import { DepsEscalationsTab } from './tabs/DepsEscalationsTab';
 import { HostGroupsTab, ServiceGroupsTab } from './tabs/GroupsTab';
 import { t, useTranslate } from '../../i18n/i18n';
 
-interface Props {
-  cfg: ConfigObjectsResponse | undefined;
+export interface ProvenanceLookup {
+  readonly type: string;
+  readonly name?: string;
+  readonly host?: string;
+  readonly service?: string;
+  readonly label: string;
 }
 
-export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
+interface Props {
+  cfg: ConfigObjectsResponse | undefined;
+  onOpenSourceFile?: (file: string, line?: number) => void;
+}
+
+export const ObjectBrowser: React.FC<Props> = ({ cfg, onOpenSourceFile }) => {
   const [activeTab, setActiveTab] = useState<BrowserTab>('hosts');
   const [search, setSearch] = useState('');
+  const [locatingKey, setLocatingKey] = useState<string | null>(null);
+  const [provNotice, setProvNotice] = useState<ToastNotice | null>(null);
   const debouncedSearch = useDebouncedValue(search, 200);
   const translate = useTranslate();
+
+  const locateSource = async (lookup: ProvenanceLookup) => {
+    if (!onOpenSourceFile) return;
+    const key = `${lookup.type}:${lookup.host ?? ''}:${lookup.service ?? ''}:${lookup.name ?? ''}`;
+    setLocatingKey(key);
+    setProvNotice(null);
+    try {
+      const prov = await enterpriseApi.configProvenance({
+        type: lookup.type,
+        name: lookup.name,
+        host: lookup.host,
+        service: lookup.service,
+      });
+      if (!prov.file) {
+        setProvNotice({
+          kind: 'error',
+          message: t('Source file not available for {name}.', { name: lookup.label }),
+        });
+        return;
+      }
+      onOpenSourceFile(prov.file, prov.line > 0 ? prov.line : undefined);
+    } catch (err) {
+      setProvNotice({
+        kind: 'error',
+        message: getErrorMessage(
+          err,
+          t('Could not locate source file for {name}.', { name: lookup.label }),
+        ),
+      });
+    } finally {
+      setLocatingKey((cur) => (cur === key ? null : cur));
+    }
+  };
+
+  const handleOpenSource = onOpenSourceFile
+    ? (lookup: ProvenanceLookup) => {
+        void locateSource(lookup);
+      }
+    : undefined;
 
   const hosts = useMemo(() => cfg?.hosts ?? [], [cfg?.hosts]);
   const services = useMemo(() => cfg?.services ?? [], [cfg?.services]);
@@ -418,22 +471,38 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
         id={`object-panel-${activeTab}`}
         aria-labelledby={`object-tab-${activeTab}`}
       >
+        {(provNotice || locatingKey) && (
+          <div className="border-b border-slate-200 dark:border-slate-800 px-4 py-2 space-y-2">
+            {locatingKey && (
+              <div
+                role="status"
+                className="inline-flex items-center gap-1.5 text-xs text-sky-700 dark:text-sky-400"
+              >
+                <FileCode2 className="h-3.5 w-3.5 animate-pulse" aria-hidden="true" />
+                <span>{t('Locating source file…')}</span>
+              </div>
+            )}
+            <ToastBanner notice={provNotice} onDismiss={() => setProvNotice(null)} />
+          </div>
+        )}
         {(() => {
           switch (activeTab) {
             case 'hosts':
-              return <HostsTab items={filteredHosts} />;
+              return <HostsTab items={filteredHosts} onOpenSource={handleOpenSource} />;
             case 'services':
-              return <ServicesTab items={filteredServices} />;
+              return <ServicesTab items={filteredServices} onOpenSource={handleOpenSource} />;
             case 'host_groups':
-              return <HostGroupsTab items={filteredHostGroups} />;
+              return <HostGroupsTab items={filteredHostGroups} onOpenSource={handleOpenSource} />;
             case 'service_groups':
-              return <ServiceGroupsTab items={filteredServiceGroups} />;
+              return (
+                <ServiceGroupsTab items={filteredServiceGroups} onOpenSource={handleOpenSource} />
+              );
             case 'commands':
-              return <CommandsTab items={filteredCommands} />;
+              return <CommandsTab items={filteredCommands} onOpenSource={handleOpenSource} />;
             case 'time_periods':
-              return <TimePeriodsTab items={filteredTimePeriods} />;
+              return <TimePeriodsTab items={filteredTimePeriods} onOpenSource={handleOpenSource} />;
             case 'contacts':
-              return <ContactsTab items={filteredContacts} />;
+              return <ContactsTab items={filteredContacts} onOpenSource={handleOpenSource} />;
             case 'notification_ways':
               return <NotificationWaysTab items={filteredNotificationWays} />;
             case 'triggers':

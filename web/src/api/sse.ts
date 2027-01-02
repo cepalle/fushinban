@@ -42,6 +42,38 @@ import type { HostStatus, PaginatedResponse, ServiceStatus, StreamEvent } from '
 
 export { computeBackoffMs, type StreamStatus };
 
+const DASHBOARD_PAUSED_ROOTS = new Set<string>([
+  queryKeys.explore[0],
+  queryKeys.problemGroups[0],
+  queryKeys.portalProblems[0],
+  queryKeys.portalEvents[0],
+  queryKeys.portalSla[0],
+  queryKeys.portalPerfdataBatch[0],
+]);
+
+let dashboardPauseCount = 0;
+
+/**
+ * Suppresses SSE-driven auto-invalidations for dashboard widget query roots while
+ * a NOC dashboard is explicitly paused, without disabling manual "Refresh All" or
+ * scope/range changes. Returns a release function.
+ */
+export function acquireDashboardPause(): () => void {
+  dashboardPauseCount += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    dashboardPauseCount = Math.max(0, dashboardPauseCount - 1);
+  };
+}
+
+function isPausedDashboardKey(queryKey: readonly string[]): boolean {
+  if (dashboardPauseCount <= 0) return false;
+  const root = queryKey[0];
+  return typeof root === 'string' && DASHBOARD_PAUSED_ROOTS.has(root);
+}
+
 function extractMessageFrame(ev: Event): { data: string; lastEventId: string } | undefined {
   if (ev instanceof MessageEvent) {
     const rawData: unknown = ev.data;
@@ -489,6 +521,7 @@ class LiveStreamStore {
     const now = Date.now();
     const aggregateKeys: (readonly string[])[] = [];
     for (const queryKey of queryKeys) {
+      if (isPausedDashboardKey(queryKey)) continue;
       if (isAggregateKey(queryKey)) {
         aggregateKeys.push(queryKey);
       } else {
@@ -528,6 +561,7 @@ class LiveStreamStore {
       (dirtyAt === 0 || query.state.dataUpdatedAt <= dirtyAt + AGGREGATE_MIN_AGE_MS);
     let earliest = Number.POSITIVE_INFINITY;
     for (const queryKey of queryKeys) {
+      if (isPausedDashboardKey(queryKey)) continue;
       for (const query of qc.getQueryCache().findAll({ queryKey, type: 'active' })) {
         if (query.state.isInvalidated || query.state.dataUpdatedAt <= 0 || !needsRefresh(query)) {
           continue;
@@ -573,6 +607,7 @@ class LiveStreamStore {
     this.queryClient = null;
     this.dispatchQueue = [];
     this.dropUpdates = false;
+    dashboardPauseCount = 0;
     this.dispatch({ type: 'reset' });
   }
 }

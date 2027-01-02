@@ -33,9 +33,15 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, topo)
 }
 
-func parseImpactGraphParams(r *http.Request) (rootParam string, radius, maxNodes int, errMsg string) {
+func parseImpactGraphParams(r *http.Request) (impactGraphQuery, string) {
 	q := r.URL.Query()
-	return parseImpactGraphQueryParams(q.Get("root"), q.Get("radius"), q.Get("max_nodes"))
+	return parseImpactGraphQueryParams(
+		q.Get("root"),
+		q.Get("radius"),
+		q.Get("max_nodes"),
+		q.Get("realm"),
+		q.Get("problems_only"),
+	)
 }
 
 type impactGraphPayload struct {
@@ -44,6 +50,14 @@ type impactGraphPayload struct {
 }
 
 func (s *Server) computeImpactGraph(ctx context.Context, reqID, rootParam string, radius, maxNodes int, scope *catalog.Scope) (impactGraphPayload, error) {
+	return s.computeImpactGraphQuery(ctx, reqID, impactGraphQuery{
+		root:     rootParam,
+		radius:   radius,
+		maxNodes: maxNodes,
+	}, scope)
+}
+
+func (s *Server) computeImpactGraphQuery(ctx context.Context, reqID string, query impactGraphQuery, scope *catalog.Scope) (impactGraphPayload, error) {
 	var edges []graph.Edge
 	if s.topology != nil {
 		if fetched, edgeErr := s.topology.GetEdges(ctx); edgeErr != nil {
@@ -53,42 +67,50 @@ func (s *Server) computeImpactGraph(ctx context.Context, reqID, rootParam string
 		}
 	}
 
-	fetchLimit := maxNodes + 1
 	var (
-		hosts    []domain.HostStatus
-		services []domain.ServiceStatus
-		err      error
+		nodes      []impactNodeDTO
+		totalNodes int
+		truncated  bool
 	)
-	if rootParam == "" && !scope.Unrestricted() {
-		// The most impacted objects of the installation may all be out of reach.
-		hosts, services, err = s.listObjectsInScope(ctx, scope)
+	if query.root == "" && (!scope.Unrestricted() || query.realm != "" || query.problemsOnly) {
+		// Project directly from the cached state view with zero 250k struct copies.
+		snap, err := s.stateCache.load(ctx, s.stateStore, s.nowTime().UTC())
+		if err != nil {
+			return impactGraphPayload{}, err
+		}
+		nodes, totalNodes, truncated = selectImpactNodesFromView(snap.view(scope), query)
 	} else {
-		hosts, services, err = s.store.ListImpactSubgraph(ctx, rootParam, fetchLimit)
-	}
-	if err != nil {
-		return impactGraphPayload{}, err
-	}
-	var adj map[string][]string
-	if rootParam != "" && len(edges) > 0 {
-		adj = buildImpactAdjacency(edges)
-		if len(hosts)+len(services) < fetchLimit {
-			hosts, services, err = s.expandRootedSubgraphFromEdges(ctx, rootParam, radius, fetchLimit, adj, hosts, services)
-			if err != nil {
-				return impactGraphPayload{}, err
+		fetchLimit := query.maxNodes + 1
+		hosts, services, err := s.store.ListImpactSubgraph(ctx, query.root, fetchLimit)
+		if err != nil {
+			return impactGraphPayload{}, err
+		}
+		var adj map[string][]string
+		if query.root != "" && len(edges) > 0 {
+			adj = buildImpactAdjacency(edges)
+			if len(hosts)+len(services) < fetchLimit {
+				hosts, services, err = s.expandRootedSubgraphFromEdges(ctx, query.root, query.radius, fetchLimit, adj, hosts, services)
+				if err != nil {
+					return impactGraphPayload{}, err
+				}
 			}
 		}
-	}
-	hosts, services = hostsInScope(scope, hosts), servicesInScope(scope, services)
+		hosts, services = hostsInScope(scope, hosts), servicesInScope(scope, services)
 
-	nodes, nodeIndex := buildImpactNodeDTOs(hosts, services)
-	totalNodes := len(nodes)
-
-	truncated := false
-	if rootParam != "" {
-		nodes, truncated = selectRootedImpactSubgraph(rootParam, radius, maxNodes, nodes, nodeIndex, adj)
-	} else if len(nodes) > maxNodes {
-		truncated = true
-		nodes = truncateUnrootedImpactGraph(maxNodes, nodes)
+		var nodeIndex map[string]int
+		nodes, nodeIndex = buildImpactNodeDTOs(hosts, services)
+		if query.root != "" {
+			nodes, totalNodes, truncated = selectFilteredRootedImpactSubgraph(
+				query.root, query.radius, query.maxNodes, query.realm, query.problemsOnly, nodes, nodeIndex, adj,
+			)
+		} else {
+			nodes = filterImpactNodes(nodes, query.realm, query.problemsOnly)
+			totalNodes = len(nodes)
+			if len(nodes) > query.maxNodes {
+				truncated = true
+				nodes = truncateUnrootedImpactGraph(query.maxNodes, nodes)
+			}
+		}
 	}
 	edgeList := filterGraphEdgesByNodes(edges, nodes)
 
@@ -107,13 +129,14 @@ func (s *Server) computeImpactGraph(ctx context.Context, reqID, rootParam string
 	return impactGraphPayload{body: body, totalNodes: totalNodes}, nil
 }
 
-func (s *Server) listObjectsInScope(ctx context.Context, scope *catalog.Scope) ([]domain.HostStatus, []domain.ServiceStatus, error) {
-	snap, err := s.stateCache.load(ctx, s.stateStore, s.nowTime().UTC())
-	if err != nil {
-		return nil, nil, err
+func (s *Server) currentConfigHash() string {
+	s.configSnapMu.RLock()
+	snap := s.configSnap
+	s.configSnapMu.RUnlock()
+	if snap == nil {
+		return ""
 	}
-	res := selectScopedObjects(snap.view(scope))
-	return res.hosts, res.services, nil
+	return snap.hash
 }
 
 func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
@@ -121,7 +144,7 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
 		return
 	}
-	rootParam, radius, maxNodes, errMsg := parseImpactGraphParams(r)
+	query, errMsg := parseImpactGraphParams(r)
 	if errMsg != "" {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", errMsg)
 		return
@@ -129,12 +152,14 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 
 	scope := scopeOf(r)
 	sfKey := strings.Join([]string{
+		s.currentConfigHash(),
 		impactGraphRoleBucket(currentRole(r)), strconv.FormatBool(scope.Unrestricted()), scope.Contact(),
-		rootParam, strconv.Itoa(radius), strconv.Itoa(maxNodes),
+		query.root, strconv.Itoa(query.radius), strconv.Itoa(query.maxNodes),
+		strings.ToLower(query.realm), strconv.FormatBool(query.problemsOnly),
 	}, "\x00")
 	reqID := RequestIDFromContext(r.Context())
 	payload, err := doSingleflight(r.Context(), &s.impactGraphSF, sfKey, func(sfCtx context.Context) (impactGraphPayload, error) {
-		return s.computeImpactGraph(sfCtx, reqID, rootParam, radius, maxNodes, scope)
+		return s.computeImpactGraphQuery(sfCtx, reqID, query, scope)
 	})
 	if err != nil {
 		s.writeInternalError(w, r, "impact graph query failed", err)
@@ -377,6 +402,7 @@ func (s *Server) handleValidateConfig(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Filename string `json:"filename"`
 		Content  string `json:"content"`
+		Overlay  bool   `json:"overlay"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
 		writeDecodeError(w, r, err)
@@ -385,7 +411,36 @@ func (s *Server) handleValidateConfig(w http.ResponseWriter, r *http.Request) {
 	if req.Filename == "" {
 		req.Filename = "sandbox.cfg"
 	}
-	res := config.ValidateText(req.Filename, req.Content)
+	var res config.ValidationResult
+	if req.Overlay {
+		delegated := delegatedContact(r)
+		if !isAdminRole(currentRole(r)) && delegated == "" {
+			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "config editing permission required for live overlay validation")
+			return
+		}
+		cf := s.configFileClient()
+		if cf == nil {
+			writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "config file broker is not configured")
+			return
+		}
+		baseFiles, _, err := s.loadAllConfigFileContents(r.Context(), cf, false)
+		if err != nil {
+			s.writeBadGatewayError(w, r, "load live config files for validation failed", err)
+			return
+		}
+		var canRead func(path, content string) bool
+		if delegated != "" {
+			scope := scopeOf(r)
+			canRead = func(path, content string) bool {
+				return canDelegatedReadFile(path, content, scope)
+			}
+		}
+		res, _ = config.ValidateDraftOverlay(baseFiles, []config.DraftFileChange{
+			{Path: req.Filename, Action: "upsert", Content: req.Content},
+		}, delegated, canRead)
+	} else {
+		res = config.ValidateText(req.Filename, req.Content)
+	}
 	res.Errors = nonNilSlice(res.Errors)
 	res.Warnings = nonNilSlice(res.Warnings)
 	if res.Counts == nil {

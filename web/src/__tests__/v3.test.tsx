@@ -539,6 +539,8 @@ describe('ConfigPage v3 (File Editor, Revisions, Notification Ways & Triggers)',
     expect(within(revCard).getByText('+ # updated')).toBeInTheDocument();
 
     fireEvent.click(within(revCard).getByRole('button', { name: 'Rollback' }));
+    const confirmDialog = screen.getByRole('dialog');
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Confirm Rollback' }));
     await waitFor(() => {
       expect(rollbackSpy).toHaveBeenCalledWith(42);
       expect(within(editorRegion).getByText(/Rolled back hosts\.cfg to revision #42/i)).toBeInTheDocument();

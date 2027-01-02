@@ -240,6 +240,8 @@ export interface ImpactGraphParams {
   root?: string;
   radius?: number;
   max_nodes?: number;
+  realm?: string;
+  problems_only?: boolean;
 }
 
 /** What a caller decides of its request: only the timeout interrupts it. */
@@ -576,6 +578,8 @@ export const api = {
       root: params.root,
       radius: params.radius,
       max_nodes: params.max_nodes,
+      realm: params.realm,
+      problems_only: params.problems_only,
     });
     return requestValidated(
       `/api/v1/impact-graph${qs ? `?${qs}` : ''}`,
@@ -588,10 +592,14 @@ export const api = {
     requestValidated('/api/v1/config/contacts', StringArraySchema),
   getFilterValues: (): Promise<ConfigFilterValues> =>
     requestValidated('/api/v1/config/filter-values', ConfigFilterValuesSchema),
-  validateConfig: (content: string, filename = 'sandbox.cfg'): Promise<ValidationResult> =>
+  validateConfig: (
+    content: string,
+    filename = 'sandbox.cfg',
+    overlay = false,
+  ): Promise<ValidationResult> =>
     requestValidated('/api/v1/config/validate', ValidationResultSchema, {
       method: 'POST',
-      body: JSON.stringify({ filename, content }),
+      body: JSON.stringify(overlay ? { filename, content, overlay: true } : { filename, content }),
     }),
   reloadConfig: (): Promise<ReloadResponse> =>
     requestValidated('/api/v1/config/reload', ReloadResponseSchema, {

@@ -15,6 +15,7 @@ import type { AuthUser } from '../../api/types';
 import { assertNever } from '../../utils/assertNever';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { ToastBanner, type ToastNotice } from '../ToastBanner';
+import { UnifiedDiffBlock } from './VirtualizedDiffViewer';
 import { ValidationResultPanel } from './ValidationResultPanel';
 import { t } from '../../i18n/i18n';
 
@@ -282,13 +283,7 @@ export const DraftWorkbench: React.FC<{ user: AuthUser }> = ({ user }) => {
                       />
                       {val.diffs.map((df) =>
                         df.diff ? (
-                          <pre
-                            key={df.path}
-                            tabIndex={0}
-                            className="overflow-x-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-slate-200"
-                          >
-                            {df.diff}
-                          </pre>
+                          <UnifiedDiffBlock key={df.path} path={df.path} diff={df.diff} />
                         ) : null,
                       )}
                     </div>

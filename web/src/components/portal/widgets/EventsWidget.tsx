@@ -16,7 +16,7 @@ import { inspectObject } from '../../inspector/inspectTarget';
 import { QueryStateGuard } from '../../QueryStateGuard';
 import { StateBadge } from '../../StateBadge';
 import { eventsConfig } from '../portalWidgets';
-import type { WidgetProps } from './widgetProps';
+import { resolveWidgetRefetch, type WidgetProps } from './widgetProps';
 
 const EventTime: React.FC<{ readonly value: string }> = ({ value }) => {
   const now = useNow();
@@ -33,9 +33,14 @@ const EventTime: React.FC<{ readonly value: string }> = ({ value }) => {
 };
 
 /** What happened lately, each line opening the object it is about. */
-export const EventsWidget: React.FC<WidgetProps> = ({ config, selection }) => {
+export const EventsWidget: React.FC<WidgetProps> = ({
+  config,
+  selection,
+  refetchInterval: refreshOverride,
+  paused = false,
+}) => {
   const { kind, state, q, unhandled, limit } = eventsConfig(config);
-  const refetchInterval = useFallbackRefetchInterval(15_000);
+  const fallbackInterval = useFallbackRefetchInterval(15_000);
   const params = {
     limit,
     selection,
@@ -48,7 +53,9 @@ export const EventsWidget: React.FC<WidgetProps> = ({ config, selection }) => {
     queryKey: [...queryKeys.portalEvents, params],
     queryFn: () => enterpriseApi.events(params),
     placeholderData: keepPreviousData,
-    refetchInterval,
+    refetchInterval: resolveWidgetRefetch(refreshOverride, fallbackInterval),
+    refetchOnWindowFocus: !paused,
+    refetchOnReconnect: !paused,
   });
   // The console puts every open problem first, however old: here, only time counts.
   const rawEvents = query.data?.events;
