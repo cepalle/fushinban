@@ -80,7 +80,7 @@ All monitoring read routes respect contact scoping and redact sensitive fields f
 | `GET /api/v1/events` | `viewer`+ | Unified event console pinning open root problems above state changes and notifications |
 | `GET /api/v1/weather` | `viewer`+ | Health weather summary grouped by realm, host group, service group or business impact |
 | `GET /api/v1/downtimes`, `GET /api/v1/comments`, `GET /api/v1/acknowledgements`, `GET /api/v1/contact-downtimes` | `viewer`+ | Active and scheduled annotations and contact silences |
-| `GET /api/v1/perfdata`, `POST /api/v1/perfdata/batch` | `viewer`+ | Single-series or multi-target (up to 16) performance measurements and hourly rollups |
+| `GET /api/v1/perfdata`, `POST /api/v1/perfdata/batch` | `viewer`+ | Single-series or multi-target (up to 16) performance measurements and hourly rollups. Accepts `from`, optional RFC3339 `to` (for brush zoom windows), and `points` |
 | `GET /api/v1/history` | `viewer`+ | Keyset-paginated state changes, notifications and (for `admin`) audit log entries |
 | `GET /api/v1/reports/availability`, `/summary`, `/histogram` | `viewer`+ | Nagios-compatible availability, top alert producers and transition histograms |
 | `GET /api/v1/reports/sla-compliance`, `GET /api/v1/reports/sla-trend` | `viewer`+ | SLA target compliance, error budget burn-down and daily availability trends |
@@ -94,7 +94,7 @@ All monitoring read routes respect contact scoping and redact sensitive fields f
 | `GET /api/v1/views/default` | `viewer`+ | Resolve the default dashboard for the current user or their contact group |
 | `GET /api/v1/views/{id}`, `PUT /api/v1/views/{id}`, `DELETE /api/v1/views/{id}` | `viewer`+ | Read, update (owner, shared editor or `admin`) or delete (owner or `admin`) a saved view |
 | `GET /api/v1/topology` | `viewer`+ | Six-daemon cluster status, active/spare roles, `config_hash` sync and ingest lag |
-| `GET /api/v1/impact-graph` | `viewer`+ | Causal dependency and `bp_rule` DAG, filterable by root node, hop radius and node limit |
+| `GET /api/v1/impact-graph` | `viewer`+ | Causal dependency and `bp_rule` DAG. Filterable by `root`, `radius`, `max_nodes`, `realm`, and `problems_only` |
 | `POST /api/v1/bp-rules/preview` | `viewer`+ | Evaluate a `bp_rule` expression against live states and generate its `.cfg` block |
 | `POST /api/v1/livestatus` | `viewer`+ | Execute a Livestatus LQL query under the caller's role and contact scope |
 
@@ -103,8 +103,8 @@ All monitoring read routes respect contact scoping and redact sensitive fields f
 | Method and path | Role | Use |
 | --- | --- | --- |
 | `POST /api/v1/commands/force-check` | `operator`+ | Schedule an immediate forced check on a host or service |
-| `POST /api/v1/commands/acknowledge`, `POST /api/v1/commands/remove-ack` | `operator`+ | Acknowledge a problem (with `sticky`, `persistent`, `notify`, `expire_time`) or clear it |
-| `POST /api/v1/commands/problems` | `operator`+ | Bulk `acknowledge` or `downtime` across all matching root problems (up to 5,000 per call) |
+| `POST /api/v1/commands/acknowledge`, `POST /api/v1/commands/remove-ack` | `operator`+ | Acknowledge a problem (`sticky`, `persistent`, `notify`, optional RFC3339 `expire_time` for timed snoozes) or clear it |
+| `POST /api/v1/commands/problems` | `operator`+ | Bulk `acknowledge`, `downtime`, or `force_check` across all matching root problems (up to 5,000 per call) |
 | `POST /api/v1/commands/downtime`, `DELETE /api/v1/commands/downtime/{id}` | `operator`+ | Schedule or cancel a host/service maintenance window |
 | `POST /api/v1/commands/contact-downtime`, `DELETE /api/v1/commands/contact-downtime/{id}` | `operator`+ | Silence or re-enable notifications for one contact |
 | `POST /api/v1/commands/comment`, `DELETE /api/v1/commands/comment/{id}` | `operator`+ | Add or delete an operator comment |
@@ -117,7 +117,7 @@ All monitoring read routes respect contact scoping and redact sensitive fields f
 | Method and path | Role | Use |
 | --- | --- | --- |
 | `GET /api/v1/config`, `/config/contacts`, `/config/filter-values` | `viewer`+ | Compiled object snapshot, contacts list and filter autocomplete values |
-| `POST /api/v1/config/validate`, `POST /api/v1/config/migrate` | `viewer`+ | Dry-run `.cfg` validation sandbox and Nagios/Shinken auto-converter |
+| `POST /api/v1/config/validate`, `POST /api/v1/config/migrate` | `viewer`+ (`overlay: true`: `admin` / delegated) | Dry-run `.cfg` validation (standalone sandbox or live bundle overlay) and Nagios/Shinken auto-converter |
 | `POST /api/v1/config/reload` | `admin` | Trigger an Arbiter hot reload |
 | `GET /api/v1/config/files`, `GET /api/v1/config/file`, `PUT /api/v1/config/file`, `DELETE /api/v1/config/file` | `admin` / delegated | Browse and edit `.cfg` files with `expected_sha256` optimistic locking and hot reload |
 | `GET /api/v1/config/revisions`, `POST /api/v1/config/revisions/{id}/rollback` | `admin` (rollback: `admin` / delegated) | Inspect line-diff revision history and restore a prior revision |

@@ -83,6 +83,22 @@
       </div>
     </div>
 
+    <div class="lightbox-modal" id="site-lightbox" role="dialog" aria-modal="true" aria-label="{{lightbox_label}}" hidden>
+      <div class="lightbox-backdrop" data-close-lightbox></div>
+      <div class="lightbox-panel" role="document">
+        <div class="lightbox-head">
+          <span class="lightbox-hint">{{lightbox_hint}}</span>
+          <button type="button" class="icon-btn lightbox-close" id="site-lightbox-close" aria-label="{{lightbox_close}}">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
+        <figure class="lightbox-figure">
+          <img class="lightbox-img" id="site-lightbox-img" alt="" width="1600" height="900" />
+          <figcaption class="lightbox-caption" id="site-lightbox-caption"></figcaption>
+        </figure>
+      </div>
+    </div>
+
     <script type="application/json" id="anchor-map">{{{anchor_map}}}</script>
     <script type="application/json" id="texts">{{{texts}}}</script>
     <script src="{{{root}}}assets/app.js" defer></script>

@@ -27,9 +27,9 @@ Lorsqu'une astreinte sonne ou que le compteur de problèmes non traités bondit,
 
 ### Minute 3–4 : Stabiliser et communiquer
 
-1. Pour prendre en charge un symptôme multi-hôtes, cliquez sur *Tout acquitter* (ou *Tout mettre en maintenance* pendant l'intervention) en indiquant le numéro de ticket. Activez `sticky` pour que l'acquittement disparaisse automatiquement au rétablissement.
+1. Pour prendre en charge un symptôme multi-hôtes, cliquez sur *Tout acquitter* (ou *Tout mettre en maintenance* pendant l'intervention) en indiquant le numéro de ticket. Activez `sticky` pour que l'acquittement disparaisse automatiquement au rétablissement. Pour un incident unitaire en cours de correction, cliquez sur *Sourdine* (`30m` / `2h` / `8h`) ou utilisez `a` / `d` / `r` directement au clavier.
 2. Cliquez sur *Copier le résumé* dans l'Inspecteur d'objet pour coller l'état, les indices de diagnostic et le lien direct dans votre salon d'incident ou votre ticket.
-3. Pour les pannes complexes, ouvrez *Topologie et graphe* → *Graphe d’impact* et filtrez par nœud *Racine* pour vérifier quels services métier sont impactés.
+3. Pour les pannes complexes, ouvrez *Topologie et graphe* → *Graphe d’impact* et filtrez par *Racine :*, *Realm :* ou *Problèmes uniquement* pour vérifier quels services métier sont impactés.
 
 ### Minute 4–5 : Vérifier le rétablissement et boucler
 
@@ -43,25 +43,57 @@ Naviguez dans la Console web sans quitter le clavier :
 
 | Contexte | Raccourci | Action |
 | --- | --- | --- |
-| Partout | `Ctrl+K` ou `Cmd+K` | Ouvrir ou fermer la *Recherche rapide* (pages, hôtes et services) |
-| Partout (hors champ texte) | `/` | Ouvrir la *Recherche rapide* |
-| Partout (hors champ texte) | `?` | Ouvrir l'aide-mémoire des raccourcis clavier |
-| Fenêtre de recherche rapide | `ArrowUp` / `ArrowDown` | Parcourir les pages, hôtes et services trouvés |
-| Fenêtre de recherche rapide | `Enter` | Ouvrir le résultat sélectionné |
-| Recherche rapide / boîtes de dialogue | `Esc` | Fermer la fenêtre active et rendre le focus |
-| Panneau de détail (Inspecteur) | `Esc` | Fermer le panneau latéral *Détail* |
+| Partout | `Ctrl+K` ou `Cmd+K` | Ouvrir ou fermer la *Palette de commandes* (*Recherche rapide*) |
+| Partout (hors champ texte) | `/` | Ouvrir la *Palette de commandes* |
+| Partout (hors champ texte) | `?` | Ouvrir l'aide-mémoire des *Raccourcis clavier* |
+| Partout | `Esc` | Fermer la fenêtre active, le panneau *Détail*, un élément en grand ou le *Mode mural* |
+| Palette de commandes | `>` | Filtrer les *Actions rapides* (thème, *Mode mural*, langue, barre latérale, *Actualiser les données*) |
+| Palette de commandes | `!` | Filtrer les *Problèmes non traités* en cours |
+| Palette de commandes | `g:` | Ouvrir *Groupes et domaines* dans l'*Explorateur* |
+| Palette de commandes | `d:` | Aller directement vers les *Tableaux de bord* |
+| Palette de commandes | `ArrowUp` / `ArrowDown` | Parcourir les résultats et les *Récents* |
+| Palette de commandes | `Enter` | Ouvrir la page, l'hôte, le service ou le tableau sélectionné |
+| Palette de commandes | `Shift+Enter` | Ouvrir l'objet ou le groupe trouvé directement dans le panneau *Détail* ancré |
+| *Problèmes racines* et *Console d’événements* | `j` / `k` | Déplacer la sélection active vers le bas ou le haut |
+| *Problèmes racines* et *Console d’événements* | `Enter` | Ouvrir l'élément actif dans le panneau *Détail* |
+| *Problèmes racines* et *Console d’événements* | `a` | Acquitter l'élément actif (`operator`+) |
+| *Problèmes racines* et *Console d’événements* | `d` | Planifier une maintenance pour l'élément actif (`operator`+) |
+| *Problèmes racines* et *Console d’événements* | `r` | Forcer le contrôle de l'élément actif (`operator`+) |
+| Panneau de détail (poignée) | `ArrowLeft` / `ArrowRight` | Redimensionner le panneau *Détail* ancré |
+| Panneau de détail (poignée) | `Home` | Réinitialiser la largeur par défaut du panneau *Détail* |
 | Panneau de détail / Explorateur | *Précédent* du navigateur (`Alt+Left`) | Revenir à l'objet, symptôme ou niveau d'Explorateur précédent |
+| Courbes SRE | Glisser au pointeur | Zoomer sur une plage horaire précise (*Réinitialiser le zoom* annule) |
+| Mesures, tendance SLA et chronologie | `ArrowLeft` / `ArrowRight` / `Home` / `End` / `Esc` | Parcourir les points, barres SLA quotidiennes ou segments de la *Chronologie des états* |
+| Chronologie des états | `Enter` ou `Space` | Surligner et atteindre directement la ligne de transition ciblée |
+| Graphe d'impact (*Chercher un nœud…*) | `Enter` / `Shift+Enter` | Centrer sur le nœud correspondant suivant ou précédent |
+| Graphe d'impact (nœud) | `Ctrl+Click` | Ouvrir la fiche complète de l'hôte ou du service au lieu du panneau *Détail* |
+| Éditeur de tableau de bord | `Ctrl+Z` | Annuler la dernière modification (jusqu'à 30 étapes ; `Cmd+Z` sur macOS) |
+| Éditeur de tableau de bord | `Ctrl+Shift+Z` ou `Ctrl+Y` | Rétablir la modification (`Cmd+Shift+Z` sur macOS) |
 | Éditeur de tableau (coin de taille) | `ArrowLeft` / `ArrowRight` | Réduire ou élargir l'élément ciblé d'une colonne (`2`–`12`) |
 | Éditeur de tableau (coin de taille) | `ArrowUp` / `ArrowDown` | Réduire ou agrandir la hauteur d'un cran (`80px`, `0` = auto) |
+| Éditeur de fichier de config | `Ctrl+S` ou `Cmd+S` | Lancer *Enregistrer et recharger* |
 | Éditeur de fichier de config | `Tab` | Insérer 2 espaces au curseur |
 | Éditeur de fichier de config | `Esc` | Quitter la zone d'édition |
 
 ### Astuces avancées
 
-- **Partager exactement une vue par URL** : *Explorateur*, *Problèmes racines*, *Hôtes*, *Services*, *Configuration* et *Tableaux de bord* (`?scope=...&range=...`) reflètent leur état dans l'URL. Envoyez l'adresse telle quelle.
+- **Partager exactement une vue par URL** : *Explorateur*, *Problèmes racines*, *Hôtes*, *Services*, *Topologie et graphe*, *Rapports et SLA*, *Configuration* et *Tableaux de bord* (`?scope=...&range=...`) reflètent leur état dans l'URL. Envoyez l'adresse telle quelle.
 - **Enregistrer des filtres récurrents** : Utilisez *Filtres enregistrés* sur les listes pour mémoriser les filtres de votre équipe (par exemple `realm=Europe` + `unhandled=true`) en un clic.
 - **Épingler une vue dans un tableau** : Cliquez sur *Ajouter à un tableau de bord* depuis *Explorateur* ou *Problèmes racines* pour transformer le filtre courant en élément dynamique.
-- **Dédier un écran mural** : Activez le *Mode mural* sur *Explorateur*, *Problèmes racines* ou tout *Tableau de bord* pour masquer la navigation sur les écrans NOC.
+- **Dédier un écran mural** : Activez le *Mode mural* sur *Explorateur*, *Problèmes racines*, *Topologie et graphe* ou tout *Tableau de bord* pour masquer la navigation sur les écrans NOC.
+
+## Rotation TV sur écran mural NOC
+
+Transformez n'importe quel écran navigateur en mur NOC rotatif sans script externe :
+
+1. Créez deux tableaux de bord ou plus dans *Tableaux de bord* (par exemple une *Salle de supervision*, un portail d'équipe ou de realm et un tableau *SLA et performance*).
+2. Depuis *Tous les tableaux de bord*, cliquez sur *Rotation TV* pour passer en *Mode mural* et alterner tous les tableaux visibles toutes les 30 secondes (`/portals?playlist=all&every=30`), ou mettez en favori une sélection dédiée avec un délai personnalisé (`5`–`600` secondes) :
+
+```text
+https://monitoring.example.com/portals?playlist=<view-id-1>,<view-id-2>&every=30
+```
+
+3. Bougez la souris lors d'un incident pour faire apparaître le bandeau bas escamotable et cliquez sur *Mettre la rotation en pause* (ou naviguez avec *Tableau de bord précédent* / *Tableau de bord suivant*), puis reprenez la rotation après résolution. Voyez [Tableaux de bord](./dashboards.md#fréquence-dactualisation-et-rotation-tv-en-mode-mural) pour les détails.
 
 ## Réduire la fatigue d'alerte et modéliser l'impact métier
 

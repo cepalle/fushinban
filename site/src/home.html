@@ -21,26 +21,44 @@
             <li><a href="#scale">{{meta_target}}</a></li>
           </ul>
           <div class="console" data-tabs>
-            <div class="tabs" aria-label="{{views_label}}">
-              <button type="button" class="tab-btn active" data-tab="view-problems">{{view_problems}}</button>
-              <button type="button" class="tab-btn" data-tab="view-impact">{{view_impact}}</button>
-              <button type="button" class="tab-btn" data-tab="view-service">{{view_service}}</button>
+            <div class="tabs-wrap">
+              <div class="tabs" role="tablist" aria-label="{{views_label}}">
+                <button type="button" class="tab-btn active" id="tab-view-problems" role="tab" aria-selected="true" aria-controls="view-problems" data-tab="view-problems">{{view_problems}}</button>
+                <button type="button" class="tab-btn" id="tab-view-explorer" role="tab" aria-selected="false" aria-controls="view-explorer" tabindex="-1" data-tab="view-explorer">{{view_explorer}}</button>
+                <button type="button" class="tab-btn" id="tab-view-dashboards" role="tab" aria-selected="false" aria-controls="view-dashboards" tabindex="-1" data-tab="view-dashboards">{{view_dashboards}}</button>
+                <button type="button" class="tab-btn" id="tab-view-impact" role="tab" aria-selected="false" aria-controls="view-impact" tabindex="-1" data-tab="view-impact">{{view_impact}}</button>
+                <button type="button" class="tab-btn" id="tab-view-service" role="tab" aria-selected="false" aria-controls="view-service" tabindex="-1" data-tab="view-service">{{view_service}}</button>
+              </div>
             </div>
-            <div class="tab-panel active" id="view-problems">
+            <div class="tab-panel active" id="view-problems" role="tabpanel" aria-labelledby="tab-view-problems">
               <figure>
-                <img class="only-dark" src="{{{root}}}assets/console/problems-dark.webp" width="1600" height="900" loading="lazy" alt="{{alt_problems}}" />
-                <img class="only-light" src="{{{root}}}assets/console/problems-light.webp" width="1600" height="900" loading="lazy" alt="{{alt_problems}}" />
+                <img class="only-dark" src="{{{root}}}assets/console/problems-dark.webp" width="1600" height="900" loading="eager" alt="{{alt_problems}}" />
+                <img class="only-light" src="{{{root}}}assets/console/problems-light.webp" width="1600" height="900" loading="eager" alt="{{alt_problems}}" />
                 <figcaption>{{cap_problems}}</figcaption>
               </figure>
             </div>
-            <div class="tab-panel" id="view-impact">
+            <div class="tab-panel" id="view-explorer" role="tabpanel" aria-labelledby="tab-view-explorer">
+              <figure>
+                <img class="only-dark" src="{{{root}}}assets/console/explorer-dark.webp" width="1600" height="900" loading="lazy" alt="{{alt_explorer}}" />
+                <img class="only-light" src="{{{root}}}assets/console/explorer-light.webp" width="1600" height="900" loading="lazy" alt="{{alt_explorer}}" />
+                <figcaption>{{cap_explorer}}</figcaption>
+              </figure>
+            </div>
+            <div class="tab-panel" id="view-dashboards" role="tabpanel" aria-labelledby="tab-view-dashboards">
+              <figure>
+                <img class="only-dark" src="{{{root}}}assets/console/dashboards-dark.webp" width="1600" height="900" loading="lazy" alt="{{alt_dashboards}}" />
+                <img class="only-light" src="{{{root}}}assets/console/dashboards-light.webp" width="1600" height="900" loading="lazy" alt="{{alt_dashboards}}" />
+                <figcaption>{{cap_dashboards}}</figcaption>
+              </figure>
+            </div>
+            <div class="tab-panel" id="view-impact" role="tabpanel" aria-labelledby="tab-view-impact">
               <figure>
                 <img class="only-dark" src="{{{root}}}assets/console/impact-dark.webp" width="1600" height="900" loading="lazy" alt="{{alt_impact}}" />
                 <img class="only-light" src="{{{root}}}assets/console/impact-light.webp" width="1600" height="900" loading="lazy" alt="{{alt_impact}}" />
                 <figcaption>{{cap_impact}}</figcaption>
               </figure>
             </div>
-            <div class="tab-panel" id="view-service">
+            <div class="tab-panel" id="view-service" role="tabpanel" aria-labelledby="tab-view-service">
               <figure>
                 <img class="only-dark" src="{{{root}}}assets/console/service-dark.webp" width="1600" height="900" loading="lazy" alt="{{alt_service}}" />
                 <img class="only-light" src="{{{root}}}assets/console/service-light.webp" width="1600" height="900" loading="lazy" alt="{{alt_service}}" />

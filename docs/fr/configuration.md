@@ -331,6 +331,18 @@ Un fichier invalide est refusé avec le code `422`, et un fichier changé par qu
 
 Les fichiers changés sur le disque et dans la Console web sont fusionnés au démarrage. Si le même fichier a changé des deux côtés, la version de la Console web l'emporte et l'autre est gardée dans `.fushinban/backup` (les 20 dernières).
 
+### Atelier de configuration sécurisé
+
+Les onglets *Fichiers*, *Brouillons* et *Objets compilés* de *Configuration* sécurisent chaque modification avant de toucher la supervision en service :
+
+- **Écrire | Aperçu des différences** : basculez entre l'éditeur numéroté *Écrire* et un *Aperçu des différences* colorisé en direct (avec compteurs `+N/-M`) comparant vos modifications non enregistrées au fichier enregistré.
+- **Validation à blanc et sauvegarde clavier** : cliquez sur *Valider* (`POST /api/v1/config/validate`) pour vérifier la syntaxe, le nombre d'objets, les erreurs et avertissements sans rien écrire ni recharger l'Arbiter. Appuyez sur `Ctrl+S` (`Cmd+S` sur macOS) pour lancer *Enregistrer et recharger*.
+- **Saut direct à la ligne en erreur** : chaque erreur de validation ou d'enregistrement portant un numéro de ligne propose un bouton *Ligne* qui repasse en mode *Écrire*, fait défiler jusqu'à la ligne fautive et la sélectionne.
+- **Insertion de blocs Nagios/Shinken** : cliquez sur *Insérer un bloc* pour insérer au curseur un modèle proprement espacé (`host`, `service`, `command`, `contact`, `timeperiod`, `servicedependency` ou `bp_rule`).
+- **Retour arrière confirmé avec Diff. vs actuelle** : dans l'historique des révisions, dépliez *Différences* puis basculez entre *Diff. vs précédente* et *Diff. vs actuelle* pour voir exactement l'impact d'une restauration sur le fichier en service. Cliquer sur *Revenir à cette version* ouvre une boîte de confirmation (*Confirmer le retour arrière*) détaillant la révision avant restauration et rechargement à chaud.
+- **Diffs colorisés dans les brouillons** : les changements préparés dans *Brouillons* s'affichent avec en-têtes, blocs, ajouts et suppressions colorisés pour faciliter la relecture.
+- **Saut vers le fichier source depuis Objets compilés** : depuis *Objets compilés*, cliquez sur *Ouvrir le fichier source* sur un hôte, service, groupe, commande, période ou contact compilé pour résoudre son origine via `GET /api/v1/config/provenance` et ouvrir directement le fichier `.cfg` à la bonne ligne dans *Fichiers*.
+
 ### Brouillons de modification et formulaires
 
 En plus de l'édition directe des fichiers `.cfg` dans *Fichiers*, la page *Configuration* offre des parcours structurés reposant sur des **brouillons de modification** validés :

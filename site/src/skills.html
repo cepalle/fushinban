@@ -17,10 +17,12 @@
           </div>
         </div>
         <div data-tabs>
-          <div class="tabs" aria-label="{{bundle_label}}">
-            <button type="button" class="tab-btn active" data-tab="bundle-bash">{{tab_bash}}</button>
-            <button type="button" class="tab-btn" data-tab="bundle-ps">Windows</button>
-            <button type="button" class="tab-btn" data-tab="bundle-json">plugins.json</button>
+          <div class="tabs-wrap">
+            <div class="tabs" aria-label="{{bundle_label}}">
+              <button type="button" class="tab-btn active" data-tab="bundle-bash">{{tab_bash}}</button>
+              <button type="button" class="tab-btn" data-tab="bundle-ps">Windows</button>
+              <button type="button" class="tab-btn" data-tab="bundle-json">plugins.json</button>
+            </div>
           </div>
           <div class="tab-panel active" id="bundle-bash">
             <div class="code-wrap">
@@ -60,12 +62,14 @@ Remove-Item "fushinban-plugin.zip"</code></pre>
           <p>{{assistants_sub}}</p>
         </div>
         <div class="bundle" data-tabs>
-          <div class="tabs" aria-label="{{assistants_label}}">
-            <button type="button" class="tab-btn active" data-tab="tool-claude">Claude Code</button>
-            <button type="button" class="tab-btn" data-tab="tool-cursor">Cursor</button>
-            <button type="button" class="tab-btn" data-tab="tool-codex">Codex</button>
-            <button type="button" class="tab-btn" data-tab="tool-agy">Antigravity</button>
-            <button type="button" class="tab-btn" data-tab="tool-copilot">GitHub Copilot</button>
+          <div class="tabs-wrap">
+            <div class="tabs" aria-label="{{assistants_label}}">
+              <button type="button" class="tab-btn active" data-tab="tool-claude">Claude Code</button>
+              <button type="button" class="tab-btn" data-tab="tool-cursor">Cursor</button>
+              <button type="button" class="tab-btn" data-tab="tool-codex">Codex</button>
+              <button type="button" class="tab-btn" data-tab="tool-agy">Antigravity</button>
+              <button type="button" class="tab-btn" data-tab="tool-copilot">GitHub Copilot</button>
+            </div>
           </div>
           <div class="tab-panel active" id="tool-claude">
             <p class="meta">{{tool_claude_note}}</p>
