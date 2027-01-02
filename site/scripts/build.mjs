@@ -41,7 +41,7 @@ const HOME = { en: '', fr: 'fr/' };
 const DOCS_MENU = [
   ['', ['index']],
   ['docs_group_start', ['install', 'migration', 'compatibility']],
-  ['docs_group_use', ['configuration', 'checks', 'extend', 'integrations']],
+  ['docs_group_use', ['console', 'configuration', 'checks', 'extend', 'integrations']],
   ['docs_group_run', ['high-availability', 'scaling', 'storage', 'security']],
   ['docs_group_reference', ['reference']],
 ];

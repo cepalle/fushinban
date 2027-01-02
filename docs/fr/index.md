@@ -12,6 +12,7 @@ Fushinban surveille vos serveurs, votre réseau et vos services. Il charge les f
 | Savoir combien de services il peut vérifier | [Volumétrie](./scaling.md) |
 | Ajouter des hôtes et des services | [Configurer](./configuration.md) |
 | Surveiller un site, une base de données ou un compte cloud | [Contrôles](./checks.md) |
+| Trouver un problème et sa cause, ou faire un tableau de bord | [Console web](./console.md) |
 | Survivre à la perte d'un serveur | [Haute disponibilité](./high-availability.md) |
 | Brancher Thruk, NagVis, NSCA ou un script | [Intégrations](./integrations.md) |
 
