@@ -216,6 +216,13 @@ Units depend on the check:
 
 Days left are plain numbers, not ranges.
 
+## Inspect and test checks live
+
+Before editing configuration files, you can verify how Fushinban resolves any host or service check from the *Live Check & Plugin Diagnostics Workbench* (*Operations* → `#check-diagnostics`, or via the *Inspect Check* button on any host or service detail page):
+
+- **Macro provenance & modulation resolution** (`POST /api/v1/checks/inspect`, `viewer`+): shows the effective command after active `checkmodulation` and `macromodulation` rules, the tokenized redacted argv, scheduling/retry metadata, and each expanded macro's provenance (`$USERn$` macros, secret custom variables, and sensitive flags remain `[REDACTED]`). Admins and delegated config editors may test unsaved `command_override` specs without editing `.cfg` files.
+- **One-shot built-in probe testing** (`POST /api/v1/admin/checks/test`, `admin`): runs a single non-mutating `builtin://` probe (`AllowExternal: false`, max-4 concurrency, `<= 15s` timeout, `netguard` SSRF policy) and evaluates Nagios perfdata warn/crit thresholds without writing live state, history, perfdata, or notifications. See the [Operator playbooks](https://cepalle.github.io/fushinban/docs/playbooks/#diagnosing-checks-and-scheduling-recurring-maintenance).
+
 ## Your own plugins
 
 Any program that follows the Nagios rules works: exit code `0` to `3`, one line of text, then `| name=value;warn;crit` for the measurements. For safety, they are refused until you name their directory:

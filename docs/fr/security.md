@@ -76,7 +76,7 @@ Derrière un proxy, listez ses adresses dans `FUSHINBAN_TRUSTED_PROXIES`, pour q
 | NSCA | Cette machine seulement | `FUSHINBAN_NSCA_ALLOWED_CIDRS`, `FUSHINBAN_NSCA_TLS_CERT` |
 | Traps SNMP | Non reçus | `FUSHINBAN_SNMP_TRAP_ADDR`, `FUSHINBAN_SNMP_TRAP_ALLOWED_CIDRS` |
 | Alertes vers des adresses privées | Refusées | `FUSHINBAN_NOTIFIER_ALLOWED_CIDRS` |
-| Découverte d'adresses privées | Refusée | `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` |
+| Découverte et tests de contrôle en direct vers des adresses privées | Refusés | `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` |
 | Contrôles de la machine du Poller | Refusés | `FUSHINBAN_ALLOW_LOOPBACK_PROBES` |
 | `/metrics` de l'API | Ouvert | `FUSHINBAN_PROTECT_METRICS`, `FUSHINBAN_METRICS_TOKEN` |
 
@@ -86,6 +86,8 @@ Les contrôles ne peuvent jamais joindre l'adresse de métadonnées des fourniss
 
 Les programmes externes sont refusés tant que vous ne désignez pas leur dossier. Voyez [vos propres plugins](./checks.md#vos-propres-plugins).
 
+Dans la Console web et l'API, le diagnostic des contrôles en direct applique un cloisonnement strict : `POST /api/v1/checks/inspect` vérifie le périmètre contact *avant* l'existence de l'objet (`403` hors périmètre), masque les macros `$USERn$`, variables personnalisées secrètes, options sensibles et arguments enregistrés hors admin (`[REDACTED]`), et réserve `command_override` aux administrateurs et éditeurs de configuration délégués. `POST /api/v1/admin/checks/test` est réservé aux `admin`, interdit strictement les binaires externes et shells (`AllowExternal: false`, sondes intégrées `builtin://` uniquement), applique la politique SSRF `netguard` du serveur (nécessitant `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` pour les cibles sur réseau privé), limite la concurrence à 4 et le délai à `15s`, n'écrit aucun état et consigne une entrée d'audit `TEST_CHECK` sans secret.
+
 ## Changer un secret
 
 - **JWT** : mettez l'ancienne valeur dans `FUSHINBAN_JWT_PREVIOUS_SECRET` et la nouvelle dans `FUSHINBAN_JWT_SECRET`. Les sessions restent ouvertes. Retirez l'ancienne plus tard.
@@ -93,7 +95,7 @@ Les programmes externes sont refusés tant que vous ne désignez pas leur dossie
 
 ## Chiffrer la base
 
-Avec `FUSHINBAN_DB_ENCRYPTION_KEY`, les données sont chiffrées avant d'être écrites. PostgreSQL chiffre les fichiers de configuration et leurs versions, les brouillons, les commentaires, le journal d'audit et les découvertes, et `FUSHINBAN_DB_ENCRYPT_OUTPUTS` y ajoute le texte des contrôles dans l'historique. L'état en cours, les mesures et les notifications restent en clair. Les autres bases chiffrent tout le contenu des documents, mais pas leurs clés.
+Avec `FUSHINBAN_DB_ENCRYPTION_KEY`, les données sont chiffrées avant d'être écrites. PostgreSQL chiffre les fichiers de configuration et leurs versions, les brouillons, les commentaires (y compris ceux des maintenances et maintenances récurrentes), le journal d'audit et les découvertes, et `FUSHINBAN_DB_ENCRYPT_OUTPUTS` y ajoute le texte des contrôles dans l'historique. L'état en cours, les mesures et les notifications restent en clair. Les autres bases chiffrent tout le contenu des documents, mais pas leurs clés.
 
 > [!CAUTION]
 > Créez une clé avec `openssl rand -hex 32`, et donnez la même à tous les démons. **Gardez-en une copie hors du serveur : sans elle, les données chiffrées sont perdues**, sauvegardes comprises.

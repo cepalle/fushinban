@@ -214,6 +214,13 @@ Les unités dépendent du contrôle :
 
 Les jours restants sont des nombres simples, pas des intervalles.
 
+## Inspecter et tester un contrôle en direct
+
+Avant de modifier vos fichiers de configuration, vous pouvez vérifier comment Fushinban résout le contrôle d'un hôte ou d'un service depuis l'*Atelier de diagnostic des contrôles et plugins* (*Exploitation* → `#check-diagnostics`, ou via le bouton *Inspecter le contrôle* sur chaque fiche hôte ou service) :
+
+- **Provenance des macros et modulations** (`POST /api/v1/checks/inspect`, `viewer`+) : affiche la commande effective après application des règles actives `checkmodulation` et `macromodulation`, les arguments découpés et masqués, les métadonnées d'ordonnancement et de réessai ainsi que la provenance de chaque macro (les macros `$USERn$`, variables personnalisées secrètes et options sensibles restent en `[REDACTED]`). Les administrateurs et éditeurs de configuration délégués peuvent tester une surcharge `command_override` non enregistrée sans éditer les fichiers `.cfg`.
+- **Test ponctuel de sonde intégrée** (`POST /api/v1/admin/checks/test`, `admin`) : exécute une sonde `builtin://` unique sans effet de bord (`AllowExternal: false`, concurrence plafonnée à 4, délai `<= 15s`, politique SSRF `netguard`) et évalue les seuils warn/crit des perfdata Nagios sans écrire d'état en direct, d'historique, de perfdata ni de notification. Voyez les [Guides opérateur](./playbooks.md#diagnostiquer-un-contrôle-et-planifier-une-maintenance-récurrente).
+
 ## Vos propres plugins
 
 Tout programme qui suit les règles de Nagios fonctionne : code de sortie de `0` à `3`, une ligne de texte, puis `| name=value;warn;crit` pour les mesures. Par sécurité, ils sont refusés tant que vous ne désignez pas leur dossier :

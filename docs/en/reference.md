@@ -80,10 +80,12 @@ All monitoring read routes respect contact scoping and redact sensitive fields f
 | `GET /api/v1/events` | `viewer`+ | Unified event console pinning open root problems above state changes and notifications |
 | `GET /api/v1/weather` | `viewer`+ | Health weather summary grouped by realm, host group, service group or business impact |
 | `GET /api/v1/downtimes`, `GET /api/v1/comments`, `GET /api/v1/acknowledgements`, `GET /api/v1/contact-downtimes` | `viewer`+ | Active and scheduled annotations (with DB-level contact-scope pushdown) and contact silences |
+| `GET /api/v1/recurring-downtimes`, `POST /api/v1/recurring-downtimes/preview` | `viewer`+ | List contact-scoped recurring maintenance schedules (with `next_occurrences`) or preview up to 20 upcoming DST-safe windows (default 5) |
 | `GET /api/v1/perfdata`, `POST /api/v1/perfdata/batch` | `viewer`+ | Single-series or multi-target (up to 16) performance measurements and hourly rollups. Accepts `from`, optional RFC3339 `to` (for brush zoom windows), and `points` |
 | `GET /api/v1/history` | `viewer`+ | Keyset-paginated state changes, notifications and (for `admin`) audit log entries; filterable by `state`, `state_type` (`HARD`/`SOFT`), `from`, `to`, `host`, `service`, and `q` |
 | `GET /api/v1/reports/availability`, `/summary`, `/histogram` | `viewer`+ | Nagios-compatible availability, top alert producers and transition histograms |
 | `GET /api/v1/reports/sla-compliance`, `GET /api/v1/reports/sla-trend` | `viewer`+ | SLA target compliance, error budget burn-down, live multi-window `burn_rate` (`ok`/`slow_burn`/`fast_burn`/`exhausted`, `1h`/`6h`/`24h` multipliers & exhaustion forecast), and daily availability trends |
+| `POST /api/v1/checks/inspect` | `viewer`+ (`command_override`: `admin` / delegated) | Resolve effective check command, active `checkmodulation`/`macromodulation` overrides, redacted argv, scheduling metadata, and macro provenance table under strict contact scope (enforced before existence checks; `$USERn$` and secret values redacted) |
 | `POST /api/v1/notifications/simulate` | `viewer`+ | Dry-run alert notification routing, object suppression gates, escalations, contact downtimes, and notification ways under contact scope without mutating live state (command arguments redacted for non-admin) |
 | `POST /api/v1/stream/ticket`, `GET /api/v1/stream` | `viewer`+ | Issue a short-lived SSE ticket and subscribe to the real-time event stream |
 
@@ -109,6 +111,8 @@ All monitoring read routes respect contact scoping and redact sensitive fields f
 | `POST /api/v1/commands/problems` | `operator`+ | Bulk `acknowledge`, `downtime`, or `force_check` across all matching root problems (up to 5,000 per call) |
 | `POST /api/v1/commands/bulk` | `operator`+ | Execute `acknowledge`, `downtime`, `force_check`, `enable_notifications`, `disable_notifications`, `enable_checks`, or `disable_checks` across up to 500 explicit deduplicated targets in one batch (per-target contact scope, single `BULK_COMMAND` audit event) |
 | `POST /api/v1/commands/downtime`, `DELETE /api/v1/commands/downtime/{id}` | `operator`+ | Schedule or cancel a host/service maintenance window |
+| `POST /api/v1/downtimes/group` | `operator`+ | Schedule maintenance for all in-scope objects in a `hostgroup`, `servicegroup`, or `realm` (up to 5,000 targets) with optional `include_services` and cycle-safe parent→child `propagate` (`SCHEDULE_GROUP_DOWNTIME` audit event) |
+| `POST /api/v1/recurring-downtimes`, `PUT /api/v1/recurring-downtimes/{id}`, `DELETE /api/v1/recurring-downtimes/{id}` | `operator`+ | Create, update, or delete first-class recurring maintenance schedules (`daily`/`weekly`/`monthly`, IANA timezone, fixed/flexible, strict contact-scope and 5,000-target ceiling validation on save, immediate 48h materialization, cancels no-longer-planned future materialized windows on update/pause/delete, `CREATE_`/`UPDATE_`/`DELETE_RECURRING_DOWNTIME` audit events) |
 | `POST /api/v1/commands/contact-downtime`, `DELETE /api/v1/commands/contact-downtime/{id}` | `operator`+ | Silence or re-enable notifications for one contact |
 | `POST /api/v1/commands/comment`, `DELETE /api/v1/commands/comment/{id}` | `operator`+ | Add or delete an operator comment |
 | `POST /api/v1/commands/toggle` | `operator`+ | Enable or disable active checks, notifications, passive checks, event handlers or flap detection |
@@ -134,6 +138,7 @@ All monitoring read routes respect contact scoping and redact sensitive fields f
 | `GET /api/v1/sources`, `GET /api/v1/sources/runs`, `POST /api/v1/sources/{name}/run` | `admin` | Inspect scheduled `fushinban_source` collectors, run history and trigger an immediate sync |
 | `GET /api/v1/admin/maintenance/stats`, `POST /api/v1/admin/maintenance/prune`, `DELETE /api/v1/admin/output-dictionaries/{id}` | `admin` | Inspect telemetry row counts (including `output_dictionary`) and server `effective_policy` TTLs, run hourly rollup and TTL pruning, or remove an output dictionary |
 | `POST /api/v1/admin/notifications/test` | `admin` | Dispatch a synthetic `[FUSHINBAN TEST]` alert through a safe compiled built-in channel (`notify_log`, `notify_webhook`, `notify_smtp`, SSRF-filtered via `netguard.SafeDialer`; records `TEST_NOTIFICATION` audit event) |
+| `POST /api/v1/admin/checks/test` | `admin` | Execute a non-mutating one-shot built-in `builtin://` check probe (`AllowExternal: false`, max-4 concurrency semaphore, `timeout_sec <= 15`, `netguard` SSRF policy governed by `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` for private CIDRs, Nagios perfdata threshold evaluation, zero state/history/notification writes, secret-free `TEST_CHECK` audit event) |
 | `GET /healthz`, `GET /readyz`, `GET /metrics` | public (`/metrics` optional token) | Liveness, readiness and Prometheus metrics |
 | `GET /cgi-bin/*json.cgi`, `GET /nagios/cgi-bin/*` | authenticated | Nagios 4 JSON CGIs and classic HTML CGIs governed by `cgi.cfg` |
 
@@ -224,7 +229,7 @@ Variables that start with `SHINKEN_`, the former name of the project, [are no lo
 | `FUSHINBAN_ALLOW_INSECURE_COOKIES` | Sessions over plain HTTP | `false` |
 | `FUSHINBAN_HTPASSWD_FILE`, `FUSHINBAN_HTPASSWD_DEFAULT_ROLE` | Accounts of an Apache file, and their role | `viewer` |
 | `FUSHINBAN_METRICS_TOKEN`, `FUSHINBAN_PROTECT_METRICS` | Protect `/metrics` | |
-| `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` | Private networks open to the discovery | |
+| `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` | Private networks open to discovery and live check tests (`POST /api/v1/admin/checks/test`) | |
 | `FUSHINBAN_NOTIFIER_ALLOWED_CIDRS` | Private networks open to the alerts | |
 | `FUSHINBAN_ALLOW_PRIVATE_NOTIFIERS` | Open all private networks to the alerts | `false` |
 | `FUSHINBAN_ALLOW_LOOPBACK_PROBES` | Let the checks probe the Poller's machine | `false` |

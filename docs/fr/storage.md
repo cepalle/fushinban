@@ -79,7 +79,7 @@ fushinban db-copy \
   --to postgres://fushinban:password@db.example.com:5432/fushinban?sslmode=require
 ```
 
-La commande transfère les comptes (mots de passe hachés et liaisons OIDC compris), les fichiers de configuration et révisions, les états courants, maintenances, acquittements, commentaires, réglages modifiés, l'historique, les notifications, le journal d'audit et les mesures. Ajoutez `--skip-history` ou `--skip-perfdata` pour aller plus vite, et `--force` uniquement pour fusionner dans une base déjà remplie.
+La commande transfère les comptes (mots de passe hachés et liaisons OIDC compris), les fichiers de configuration et révisions, les états courants, maintenances, maintenances récurrentes, acquittements, commentaires, réglages modifiés, l'historique, les notifications, le journal d'audit et les mesures. Ajoutez `--skip-history` ou `--skip-perfdata` pour aller plus vite, et `--force` uniquement pour fusionner dans une base déjà remplie.
 
 ## Sous le capot
 

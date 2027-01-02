@@ -76,7 +76,7 @@ Behind a proxy, list its addresses in `FUSHINBAN_TRUSTED_PROXIES`, so that the r
 | NSCA | This machine only | `FUSHINBAN_NSCA_ALLOWED_CIDRS`, `FUSHINBAN_NSCA_TLS_CERT` |
 | SNMP traps | Not received | `FUSHINBAN_SNMP_TRAP_ADDR`, `FUSHINBAN_SNMP_TRAP_ALLOWED_CIDRS` |
 | Alerts to private addresses | Refused | `FUSHINBAN_NOTIFIER_ALLOWED_CIDRS` |
-| Discovery of private addresses | Refused | `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` |
+| Discovery and live check tests against private addresses | Refused | `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` |
 | Checks of the Poller's own machine | Refused | `FUSHINBAN_ALLOW_LOOPBACK_PROBES` |
 | `/metrics` of the API | Open | `FUSHINBAN_PROTECT_METRICS`, `FUSHINBAN_METRICS_TOKEN` |
 
@@ -86,6 +86,8 @@ Checks can never reach the metadata address of the cloud providers, which gives 
 
 External programs are refused until you name their directory. See [your own plugins](./checks.md#your-own-plugins).
 
+In the Web Console and API, live check diagnostics enforce strict isolation: `POST /api/v1/checks/inspect` validates contact scope *before* checking object existence (`403` on out-of-scope targets), redacts `$USERn$` macros, secret custom variables, sensitive flags, and non-admin saved arguments (`[REDACTED]`), and restricts `command_override` to admins and delegated config editors. `POST /api/v1/admin/checks/test` is `admin`-only, strictly disables external binaries and shells (`AllowExternal: false`, built-in `builtin://` probes only), enforces the server's `netguard` SSRF policy (requiring `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` for private-network targets), caps concurrency at 4 and timeout at `15s`, performs zero state writes, and records a secret-free `TEST_CHECK` audit log entry.
+
 ## Change a secret
 
 - **JWT**: put the old value in `FUSHINBAN_JWT_PREVIOUS_SECRET` and the new one in `FUSHINBAN_JWT_SECRET`. Sessions stay open. Remove the old one later.
@@ -93,7 +95,7 @@ External programs are refused until you name their directory. See [your own plug
 
 ## Encrypt the database
 
-With `FUSHINBAN_DB_ENCRYPTION_KEY`, data is encrypted before it is written. PostgreSQL encrypts the configuration files and their versions, drafts, comments, the audit log and discoveries, and `FUSHINBAN_DB_ENCRYPT_OUTPUTS` adds the text of checks in the history. The current state, metrics and notifications remain in clear. The other databases encrypt the whole content of documents, but not their keys.
+With `FUSHINBAN_DB_ENCRYPTION_KEY`, data is encrypted before it is written. PostgreSQL encrypts the configuration files and their versions, drafts, comments (including downtime and recurring schedule comments), the audit log and discoveries, and `FUSHINBAN_DB_ENCRYPT_OUTPUTS` adds the text of checks in the history. The current state, metrics and notifications remain in clear. The other databases encrypt the whole content of documents, but not their keys.
 
 > [!CAUTION]
 > Create a key with `openssl rand -hex 32`, and give the same one to all daemons. **Keep a copy away from the server: without it, encrypted data is lost**, backups included.
