@@ -322,6 +322,9 @@ describe('computeInvalidationKeys', () => {
       [...queryKeys.topology],
       [...queryKeys.impactGraph],
       [...queryKeys.weather],
+      [...queryKeys.explore],
+      [...queryKeys.problemGroups],
+      [...queryKeys.diagnosis],
       [...queryKeys.portalWeather],
     ]);
 

@@ -134,7 +134,9 @@ describe('sseMachine pure helpers', () => {
     expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.overview);
     expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.weather);
     expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.eventConsole);
-    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.portalWeather);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.explore);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.problemGroups);
+    expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.diagnosis);
     expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.portalProblems);
     expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.portalEvents);
     expect(RESYNC_QUERY_KEYS).toContainEqual(queryKeys.portalPerfdataBatch);
@@ -681,7 +683,9 @@ describe('updateSseModel transitions', () => {
       ['perfdata'],
       ['weather'],
       ['event-console'],
-      ['portal-weather'],
+      ['explore'],
+      ['problem-groups'],
+      ['diagnosis'],
       ['portal-problems'],
       ['portal-events'],
       ['portal-perfdata-batch'],
@@ -887,5 +891,18 @@ describe('updateSseModel transitions', () => {
     expect(reset.model.lastEventId).toBe('');
     expect(reset.model.connectEpoch).toBe(withEvent.connectEpoch + 1);
     expect(reset.effects).toEqual([{ type: 'clear_all_timers' }, { type: 'close_source' }]);
+  });
+
+  it('tells what an event changed in what was just read a little later, unless the stream stopped', () => {
+    const live = connectLive();
+    const deferred = updateSseModel(live, { type: 'aggregates_deferred', delayMs: 1200 });
+    expect(deferred.effects).toEqual([{ type: 'schedule_timer', timer: 'aggregates', delayMs: 1200 }]);
+    expect(updateSseModel(deferred.model, { type: 'aggregates_timer_fired' }).effects).toEqual([
+      { type: 'invalidate_old_aggregates' },
+    ]);
+
+    const stopped = updateSseModel(live, { type: 'reset' }).model;
+    expect(updateSseModel(stopped, { type: 'aggregates_deferred', delayMs: 1200 }).effects).toEqual([]);
+    expect(updateSseModel(stopped, { type: 'aggregates_timer_fired' }).effects).toEqual([]);
   });
 });

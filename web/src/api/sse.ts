@@ -5,11 +5,12 @@ import {
   notifyManager,
   useQueryClient,
   type InfiniteData,
+  type Query,
   type QueryClient,
 } from '@tanstack/react-query';
 import { assertNever } from '../utils/assertNever';
 import { ApiError, api, clearSession } from './client';
-import { queryKeys } from './queryKeys';
+import { AGGREGATE_MIN_AGE_MS, AGGREGATE_QUERY_KEYS, isAggregateKey, queryKeys } from './queryKeys';
 import {
   classifySessionError,
   classifyTicketError,
@@ -189,6 +190,7 @@ class LiveStreamStore {
     debounce: null,
     max_wait: null,
     resync: null,
+    aggregates: null,
     reconnect: null,
     silence: null,
   };
@@ -284,6 +286,9 @@ class LiveStreamStore {
         case 'invalidate_queries':
           this.invalidateQueries(effect.queryKeys);
           break;
+        case 'invalidate_old_aggregates':
+          this.invalidateOldAggregates(AGGREGATE_QUERY_KEYS, Date.now());
+          break;
         case 'handle_unauthorized':
           clearSession();
           window.dispatchEvent(new Event('fushinban:unauthorized'));
@@ -325,6 +330,7 @@ class LiveStreamStore {
     this.cancelTimer('debounce');
     this.cancelTimer('max_wait');
     this.cancelTimer('resync');
+    this.cancelTimer('aggregates');
     this.cancelTimer('reconnect');
     this.cancelTimer('silence');
   }
@@ -342,6 +348,9 @@ class LiveStreamStore {
         break;
       case 'resync':
         this.dispatch({ type: 'resync_timer_fired' });
+        break;
+      case 'aggregates':
+        this.dispatch({ type: 'aggregates_timer_fired' });
         break;
       case 'reconnect':
         this.dispatch({
@@ -468,9 +477,36 @@ class LiveStreamStore {
   private invalidateQueries(queryKeys: readonly (readonly string[])[]): void {
     const qc = this.queryClient;
     if (qc === null) return;
+    const now = Date.now();
     for (const queryKey of queryKeys) {
-      void qc.invalidateQueries({ queryKey, refetchType: 'active' });
+      if (!isAggregateKey(queryKey)) {
+        void qc.invalidateQueries({ queryKey, refetchType: 'active' });
+      }
     }
+    const waitMs = this.invalidateOldAggregates(queryKeys.filter(isAggregateKey), now);
+    if (waitMs > 0) this.dispatch({ type: 'aggregates_deferred', delayMs: waitMs });
+  }
+
+  /** Returns in how long the last of the others is old enough, 0 if there is none. */
+  private invalidateOldAggregates(
+    queryKeys: readonly (readonly string[])[],
+    now: number,
+  ): number {
+    const qc = this.queryClient;
+    if (qc === null) return 0;
+    const waitMs = (query: Query) => query.state.dataUpdatedAt + AGGREGATE_MIN_AGE_MS - now;
+    let longest = 0;
+    for (const queryKey of queryKeys) {
+      for (const query of qc.getQueryCache().findAll({ queryKey })) {
+        longest = Math.max(longest, waitMs(query));
+      }
+      void qc.invalidateQueries({
+        queryKey,
+        refetchType: 'active',
+        predicate: (query) => waitMs(query) <= 0,
+      });
+    }
+    return longest;
   }
 
   /** @internal Schedules a coalesced reconnect via the SSE state machine. */

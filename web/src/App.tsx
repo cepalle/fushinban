@@ -84,6 +84,9 @@ const PortalsPage = lazy(() =>
 const WeatherPage = lazy(() =>
   import('./pages/WeatherPage').then((m) => ({ default: m.WeatherPage })),
 );
+const ExplorerPage = lazy(() =>
+  import('./pages/ExplorerPage').then((m) => ({ default: m.ExplorerPage })),
+);
 const EventConsolePage = lazy(() =>
   import('./pages/EventConsolePage').then((m) => ({ default: m.EventConsolePage })),
 );
@@ -236,6 +239,14 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
           element={
             <RouteGuard>
               <PortalsPage user={user} />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="explore"
+          element={
+            <RouteGuard>
+              <ExplorerPage user={user} />
             </RouteGuard>
           }
         />

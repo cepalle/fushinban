@@ -12,6 +12,7 @@ import { serviceHasProblem, serviceStateName, type AuthUser } from '../api/types
 import { BusinessImpactBar, ImpactTag, StateBadge, StateTypePill } from '../components/StateBadge';
 import { CommandModal, type ModalKind } from '../components/CommandModals';
 import { currentAckOf } from '../components/commands/commandModalMachine';
+import { DiagnosisCard, PlaceLinks } from '../components/diagnosis/DiagnosisCard';
 import { ExtInfoCard } from '../components/ExtInfoCard';
 import { ObjectAnnotationsSection, RuntimeControlsStrip } from '../components/ObjectAnnotations';
 import { QueryStateGuard } from '../components/QueryStateGuard';
@@ -138,6 +139,7 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         </>
                       )}
                     </div>
+                    <PlaceLinks host={s.host_name} service={s.description} />
                     <div className="rounded-lg bg-slate-100 dark:bg-slate-950 px-3 py-2 font-mono text-xs text-slate-800 dark:text-slate-200">
                       {s.output}
                     </div>
@@ -205,6 +207,8 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   />
                 </div>
               </div>
+
+              <DiagnosisCard host={s.host_name} service={s.description} />
 
               <PerfdataPanel
                 metrics={data.metrics}

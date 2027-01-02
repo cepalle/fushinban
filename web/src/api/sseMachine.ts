@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { assertNever } from '../utils/assertNever';
-import { queryKeys } from './queryKeys';
+import { AGGREGATE_QUERY_KEYS, queryKeys } from './queryKeys';
 import type { StreamEvent } from './types';
 
 export type StreamStatus =
@@ -16,6 +16,7 @@ export type SseTimerKind =
   | 'debounce'
   | 'max_wait'
   | 'resync'
+  | 'aggregates'
   | 'reconnect'
   | 'silence';
 
@@ -51,9 +52,8 @@ export const RESYNC_QUERY_KEYS: readonly (readonly string[])[] = [
   queryKeys.config,
   queryKeys.filterValues,
   queryKeys.perfdata(),
-  queryKeys.weather,
+  ...AGGREGATE_QUERY_KEYS,
   queryKeys.eventConsole,
-  queryKeys.portalWeather,
   queryKeys.portalProblems,
   queryKeys.portalEvents,
   queryKeys.portalPerfdataBatch,
@@ -147,6 +147,8 @@ export type SseMsg =
   | { readonly type: 'debounce_timer_fired' }
   | { readonly type: 'max_wait_timer_fired' }
   | { readonly type: 'resync_timer_fired' }
+  | { readonly type: 'aggregates_deferred'; readonly delayMs: number }
+  | { readonly type: 'aggregates_timer_fired' }
   | { readonly type: 'silence_timer_fired' }
   | { readonly type: 'reconnect_timer_fired'; readonly eventSourceSupported?: boolean }
   | { readonly type: 'reconnect_requested' }
@@ -169,6 +171,7 @@ export type SseEffect =
   | { readonly type: 'set_drop_updates'; readonly drop: boolean }
   | { readonly type: 'apply_stream_batch'; readonly events: readonly StreamEvent[] }
   | { readonly type: 'invalidate_queries'; readonly queryKeys: readonly (readonly string[])[] }
+  | { readonly type: 'invalidate_old_aggregates' }
   | { readonly type: 'handle_unauthorized' }
   | { readonly type: 'notify_status' }
   | { readonly type: 'notify_events' };
@@ -985,6 +988,25 @@ function transition(model: SseModel, msg: SseMsg): SseTransition {
         ],
       };
     }
+
+    // What is computed from everything was read a moment ago: what an event has changed since shows
+    // once that is old enough to be read again. Each event arms the timer anew, so that it only
+    // fires after the last one.
+    case 'aggregates_deferred':
+      return {
+        model,
+        effects: model.closed
+          ? []
+          : [{ type: 'schedule_timer', timer: 'aggregates', delayMs: msg.delayMs }],
+      };
+
+    case 'aggregates_timer_fired':
+      return {
+        model,
+        effects: model.closed
+          ? []
+          : [{ type: 'invalidate_old_aggregates' }],
+      };
 
     case 'reconnect_timer_fired': {
       if (model.closed || !model.reconnectTimerActive) {

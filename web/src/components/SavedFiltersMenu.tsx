@@ -10,6 +10,7 @@ import { enterpriseApi } from '../api/enterprise';
 import { queryKeys } from '../api/queryKeys';
 import type { AuthUser } from '../api/types';
 import {
+  hasFilters,
   isViewApplied,
   launchPathFor,
   savedFiltersFor,
@@ -20,7 +21,7 @@ import { t } from '../i18n/i18n';
 
 /**
  * Names the filters and the order of a list, to find them back in one click. They are ordinary
- * saved views, so they also show on the Portals & Views page.
+ * saved views, so they also show with the dashboards.
  */
 export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> = ({
   page,
@@ -152,10 +153,10 @@ export const SavedFiltersMenu: React.FC<{ page: FilteredPage; user: AuthUser }> 
             className="space-y-2 border-t border-slate-200 dark:border-slate-800 pt-3"
             onSubmit={(e) => {
               e.preventDefault();
-              if (canSave && search) saveMutation.mutate();
+              if (canSave && hasFilters(search)) saveMutation.mutate();
             }}
           >
-            {search ? (
+            {hasFilters(search) ? (
               <>
                 <div className="flex gap-2">
                   <input

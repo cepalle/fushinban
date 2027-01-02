@@ -8,6 +8,7 @@ const PAGE_TITLES: Readonly<Record<string, Message>> = {
   '': msg('Overview'),
   login: msg('Sign in'),
   portals: msg('Portals & Views'),
+  explore: msg('Explorer'),
   weather: msg('Service Weather'),
   events: msg('Event Console'),
   problems: msg('Root Problems'),
