@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Clock, UserX, XCircle } from 'lucide-react';
 import { ApiError, api, getErrorMessage } from '../../api/client';
@@ -10,8 +10,11 @@ import { useFallbackRefetchInterval } from '../../api/sse';
 import type { AuthUser } from '../../api/types';
 import { resolveDowntimePreset, toLocalDateTimeInput } from '../../utils/commandBuilder';
 import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
+import { DataTable } from '../DataTable';
+import { FilterCombobox } from '../FilterCombobox';
 import { QueryStateGuard } from '../QueryStateGuard';
 import { DowntimeStatusBadge } from '../StateBadge';
+import { Timestamp } from '../Timestamp';
 import { ToastBanner, type ToastNotice } from '../ToastBanner';
 import {
   DowntimeCustomRangeInputs,
@@ -21,8 +24,6 @@ import {
   CONTACT_DOWNTIME_PRESETS,
   type DowntimePresetId,
 } from '../commands/commandModalMachine';
-import { Timestamp } from '../Timestamp';
-import { DataTable } from '../DataTable';
 import { t } from '../../i18n/i18n';
 
 export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) => {
@@ -30,6 +31,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
   const [dateFormat] = useDateFormat();
   const canOperate = user.role === 'admin' || user.role === 'operator';
   const refetchInterval = useFallbackRefetchInterval(15_000);
+  const contactWrapRef = useRef<HTMLDivElement | null>(null);
 
   const {
     data: contactDowntimes,
@@ -66,6 +68,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
   const [dtComment, setDtComment] = useState('');
   const [dtBusy, setDtBusy] = useState(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [activeOnly, setActiveOnly] = useState(false);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
   const handleScheduleContactDowntime = async (e: React.SubmitEvent<HTMLFormElement>) => {
@@ -73,7 +76,9 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
     if (!canOperate) return;
     setNotice(null);
 
-    const targetContact = contactName.trim();
+    const liveInputValue =
+      contactWrapRef.current?.querySelector('input')?.value.trim() ?? '';
+    const targetContact = liveInputValue || contactName.trim();
     if (!targetContact) {
       setNotice({ kind: 'error', message: t('Contact name is required.') });
       return;
@@ -93,7 +98,11 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
         start_time: windowRes.value.startTime,
         end_time: windowRes.value.endTime,
       });
-      setNotice({ kind: 'success', message: t('Scheduled downtime for contact {name}.', { name: targetContact }) });
+      setNotice({
+        kind: 'success',
+        message: t('Scheduled downtime for contact {name}.', { name: targetContact }),
+      });
+      setContactName(targetContact);
       setDtComment('');
       await qc.invalidateQueries({ queryKey: queryKeys.contactDowntimes });
     } catch (err) {
@@ -123,8 +132,15 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
     }
   };
 
-  const downtimesList = contactDowntimes ?? [];
-  const activeDowntimes = downtimesList.filter((d) => !d.cancelled);
+  const downtimesList = useMemo(() => contactDowntimes ?? [], [contactDowntimes]);
+  const activeDowntimes = useMemo(
+    () => downtimesList.filter((d) => !d.cancelled),
+    [downtimesList],
+  );
+  const visibleDowntimes = useMemo(
+    () => (activeOnly ? downtimesList.filter((d) => !d.cancelled && d.active) : downtimesList),
+    [activeOnly, downtimesList],
+  );
 
   return (
     <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-5">
@@ -135,11 +151,27 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
             {t('Contact Downtimes ({count} active/scheduled)', { count: activeDowntimes.length })}
           </h2>
         </div>
-        {!canOperate && (
-          <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
-            {t('Read-only ({role}): Operator or Admin role required to manage contact downtimes', { role: user.role })}
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            aria-pressed={activeOnly}
+            onClick={() => setActiveOnly((v) => !v)}
+            className={`h-8 rounded-lg border px-3 text-xs font-medium transition-colors ${
+              activeOnly
+                ? 'border-sky-500 bg-sky-500/15 text-sky-800 dark:text-sky-300'
+                : 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+          >
+            {t('Active only')}
+          </button>
+          {!canOperate && (
+            <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+              {t('Read-only ({role}): Operator or Admin role required to manage contact downtimes', {
+                role: user.role,
+              })}
+            </span>
+          )}
+        </div>
       </div>
 
       <form
@@ -150,27 +182,21 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
       >
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
           <div>
-            <label
-              htmlFor="contact-dt-name"
-              className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
-            >
+            <span className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
               {t('Contact Name')}
-            </label>
-            <input
-              id="contact-dt-name"
-              list="fushinban-contacts-datalist"
-              value={contactName}
-              onChange={(e) => setContactName(e.target.value)}
-              placeholder="oncall-sre"
-              disabled={!canOperate}
-              required
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-sm focus:border-sky-500 focus:outline-none disabled:opacity-60"
-            />
-            <datalist id="fushinban-contacts-datalist">
-              {contactSuggestions.map((c) => (
-                <option key={c} value={c} />
-              ))}
-            </datalist>
+            </span>
+            <fieldset disabled={!canOperate} className="min-w-0">
+              <div ref={contactWrapRef}>
+                <FilterCombobox
+                  label={t('Contact Name')}
+                  placeholder="oncall-sre"
+                  value={contactName}
+                  options={contactSuggestions}
+                  onChange={setContactName}
+                  className="h-8 w-full bg-white dark:bg-slate-900"
+                />
+              </div>
+            </fieldset>
           </div>
 
           <div>
@@ -199,7 +225,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
               onChange={(e) => setDtComment(e.target.value)}
               placeholder={t('On-call handoff / PTO window')}
               disabled={!canOperate}
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none disabled:opacity-60"
+              className="h-8 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs focus:border-sky-500 focus:outline-none disabled:opacity-60"
             />
           </div>
         </div>
@@ -222,7 +248,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
           <button
             type="submit"
             disabled={!canOperate || dtBusy}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-amber-700 px-4 text-xs font-semibold text-white hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Clock className="h-3.5 w-3.5" aria-hidden="true" />
             {dtBusy ? t('Scheduling…') : t('Schedule Contact Downtime')}
@@ -244,9 +270,13 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
       >
         <div tabIndex={0} className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
           <DataTable
-            items={downtimesList}
+            items={visibleDowntimes}
             rowKey={(dt) => dt.id}
-            empty={t('No contact downtimes scheduled.')}
+            empty={
+              activeOnly
+                ? t('No active contact downtimes right now.')
+                : t('No contact downtimes scheduled.')
+            }
             columns={[
               {
                 label: t('Contact'),
@@ -288,8 +318,9 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
                 label: t('Actions'),
                 card: 'actions',
                 align: 'right',
-                cell: (dt) => (
-                  canOperate && !dt.cancelled && (
+                cell: (dt) =>
+                  canOperate &&
+                  !dt.cancelled && (
                     <button
                       type="button"
                       disabled={cancellingId === dt.id}
@@ -299,8 +330,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
                       <XCircle className="h-3 w-3" aria-hidden="true" />
                       {cancellingId === dt.id ? t('Cancelling…') : t('Cancel')}
                     </button>
-                  )
-                ),
+                  ),
               },
             ]}
           />

@@ -407,10 +407,11 @@ test.describe('Operations, Packs, Discovery, Livestatus, Users & Audit', () => {
 
     await page.getByRole('button', { name: 'Force Host Check' }).click();
     await page.getByRole('button', { name: 'Execute Command' }).click();
-    await expect(page.getByText('FORCE_CHECK')).toBeVisible();
+    await expect(page.getByText('FORCE_CHECK', { exact: true })).toBeVisible();
 
     await expect(page.getByText('perfdata_points')).toBeVisible();
     await page.getByRole('button', { name: 'Run Rollup & Prune Now' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Confirm Rollup & Prune' }).click();
     await expect(page.getByText(/Maintenance complete/i)).toBeVisible();
 
     // Livestatus

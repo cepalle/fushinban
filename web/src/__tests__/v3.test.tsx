@@ -302,11 +302,22 @@ describe('OperationsPage (Contact Downtimes, Raw Pipe, Retention)', () => {
     pruned_last_run: 5,
     rolled_up_last_run: 12,
     last_run_at: '2026-12-28T12:00:00Z',
+    effective_policy: {
+      perfdata_days: 7,
+      hourly_rollup_days: 90,
+      history_days: 90,
+      notification_days: 90,
+      audit_days: 365,
+      comments_days: 90,
+      output_dict_days: 30,
+    },
   };
 
   it('manages contact downtimes, runs raw Nagios commands, and triggers retention rollup & prune', async () => {
     vi.spyOn(api, 'listContactDowntimes').mockResolvedValue(sampleDowntimes);
     const contactsSpy = vi.spyOn(api, 'getConfigContacts').mockResolvedValue(['oncall-sre']);
+    vi.spyOn(api, 'hostsPage').mockResolvedValue({ items: [], total: 0, limit: 1 });
+    vi.spyOn(api, 'servicesPage').mockResolvedValue({ items: [], total: 0, limit: 1 });
     const cfgSpy = vi.spyOn(api, 'configObjects');
     vi.spyOn(api, 'maintenanceStats').mockResolvedValue(initialStats);
     const schedSpy = vi.spyOn(api, 'scheduleContactDowntime').mockResolvedValue({ ok: true });
@@ -354,10 +365,17 @@ describe('OperationsPage (Contact Downtimes, Raw Pipe, Retention)', () => {
       expect(screen.getByText('ADD_COMMENT')).toBeInTheDocument();
     });
 
-    // Retention stats & Prune
+    // Retention stats & Prune (gated behind confirmation modal)
     expect(screen.getByText('perfdata_points')).toBeInTheDocument();
     expect(screen.getByText('perfdata_hourly')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Run Rollup & Prune Now/i }));
+
+    const confirmDialog = screen.getByRole('dialog');
+    expect(
+      within(confirmDialog).getByRole('heading', { name: 'Confirm Rollup & Prune' }),
+    ).toBeInTheDocument();
+    expect(pruneSpy).not.toHaveBeenCalled();
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: /Confirm Rollup & Prune/i }));
 
     await waitFor(() => {
       expect(pruneSpy).toHaveBeenCalledWith({});
@@ -384,6 +402,8 @@ describe('OperationsPage (Contact Downtimes, Raw Pipe, Retention)', () => {
   it('shows an error alert instead of empty state when contact downtimes fail to load', async () => {
     vi.spyOn(api, 'listContactDowntimes').mockRejectedValue(new Error('broker offline'));
     vi.spyOn(api, 'getConfigContacts').mockResolvedValue([]);
+    vi.spyOn(api, 'hostsPage').mockResolvedValue({ items: [], total: 0, limit: 1 });
+    vi.spyOn(api, 'servicesPage').mockResolvedValue({ items: [], total: 0, limit: 1 });
     vi.spyOn(api, 'maintenanceStats').mockResolvedValue(initialStats);
 
     renderWithProviders(<OperationsPage user={adminUser} />);
@@ -397,6 +417,8 @@ describe('OperationsPage (Contact Downtimes, Raw Pipe, Retention)', () => {
   it('validates TTL override inputs and blocks prune submit on zero, negative, or non-numeric values', async () => {
     vi.spyOn(api, 'listContactDowntimes').mockResolvedValue([]);
     vi.spyOn(api, 'getConfigContacts').mockResolvedValue([]);
+    vi.spyOn(api, 'hostsPage').mockResolvedValue({ items: [], total: 0, limit: 1 });
+    vi.spyOn(api, 'servicesPage').mockResolvedValue({ items: [], total: 0, limit: 1 });
     vi.spyOn(api, 'maintenanceStats').mockResolvedValue(initialStats);
     const pruneSpy = vi.spyOn(api, 'runMaintenancePrune').mockResolvedValue(initialStats);
 

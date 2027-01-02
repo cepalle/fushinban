@@ -791,6 +791,7 @@ export const InstallPackResponseSchema = z.looseObject({
 export const DiscoveryHostResultSchema = z.looseObject({
   address: z.string(),
   hostname: z.string(),
+  config_host_name: z.string().optional(),
   open_ports: z.array(z.number()),
   http_title: z.string().optional(),
   matched_rules: z.array(z.string()).optional(),
@@ -811,6 +812,16 @@ export const DiscoveryRunSchema = z.looseObject({
   generated_cfg: z.string(),
 });
 
+export const EffectiveRetentionPolicySchema = z.looseObject({
+  perfdata_days: z.number(),
+  hourly_rollup_days: z.number(),
+  history_days: z.number(),
+  notification_days: z.number(),
+  audit_days: z.number(),
+  comments_days: z.number(),
+  output_dict_days: z.number(),
+});
+
 export const RetentionStatsSchema = z.looseObject({
   perfdata_rows: z.number(),
   hourly_rollup_rows: z.number(),
@@ -821,6 +832,7 @@ export const RetentionStatsSchema = z.looseObject({
   pruned_last_run: z.number(),
   rolled_up_last_run: z.number(),
   last_run_at: z.string().nullable().optional(),
+  effective_policy: EffectiveRetentionPolicySchema.optional(),
 });
 
 // --- Compiled Config Object Browser (`GET /api/v1/config`) ---

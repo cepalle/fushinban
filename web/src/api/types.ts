@@ -51,9 +51,13 @@ export type CreateUserRequest = Schemas['CreateUserRequest'];
 
 export type UpdateUserRequest = Schemas['UpdateUserRequest'];
 
-export type DiscoveryHostResult = Schemas['DiscoveryHostResult'];
+export type DiscoveryHostResult = Omit<Schemas['DiscoveryHostResult'], 'config_host_name'> & {
+  config_host_name?: string;
+};
 
-export type DiscoveryRun = Schemas['DiscoveryRun'];
+export type DiscoveryRun = Omit<Schemas['DiscoveryRun'], 'results'> & {
+  results: DiscoveryHostResult[];
+};
 
 export type DiscoveryScanRequest = Schemas['DiscoveryScanRequest'];
 
@@ -171,7 +175,19 @@ export type InstallPackRequest = NonNullable<
 
 export type InstallPackResponse = Schemas['InstallPackResponse'];
 
-export type RetentionStats = Schemas['RetentionStats'];
+export interface EffectiveRetentionPolicy {
+  perfdata_days: number;
+  hourly_rollup_days: number;
+  history_days: number;
+  notification_days: number;
+  audit_days: number;
+  comments_days: number;
+  output_dict_days: number;
+}
+
+export type RetentionStats = Omit<Schemas['RetentionStats'], 'effective_policy'> & {
+  effective_policy?: EffectiveRetentionPolicy;
+};
 
 export type RetentionPruneRequest = Schemas['MaintenancePruneRequest'];
 

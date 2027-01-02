@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest';
-import { computeLineDiff, diffLinePresentation } from './lineDiff';
+import { buildUnifiedDiff, computeLineDiff, diffLinePresentation } from './lineDiff';
 
 describe('lineDiff', () => {
   it('handles empty inputs cleanly', () => {
@@ -74,5 +74,25 @@ describe('lineDiff', () => {
       className: 'text-slate-400',
       prefix: '  ',
     });
+  });
+
+  it('builds unified diff hunks for modified and brand-new files, and returns empty string when identical', () => {
+    expect(buildUnifiedDiff('same\nline', 'same\nline', 'hosts.cfg')).toBe('');
+
+    const added = buildUnifiedDiff('', 'define host {\n  host_name web-01\n}', 'packs/pack-http.cfg');
+    expect(added).toContain('--- /dev/null');
+    expect(added).toContain('+++ b/packs/pack-http.cfg');
+    expect(added).toContain('@@ -0,0 +1,3 @@');
+    expect(added).toContain('+define host {');
+
+    const modified = buildUnifiedDiff(
+      'line1\nold\nline3',
+      'line1\nnew\nline3',
+      'packs/pack-http.cfg',
+    );
+    expect(modified).toContain('--- a/packs/pack-http.cfg');
+    expect(modified).toContain('+++ b/packs/pack-http.cfg');
+    expect(modified).toContain('-old');
+    expect(modified).toContain('+new');
   });
 });
