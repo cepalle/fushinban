@@ -11,11 +11,15 @@ import type { AuthUser } from '../api/types';
 import { DiagnosisCard } from '../components/diagnosis/DiagnosisCard';
 import { InspectorPanel } from '../components/inspector/InspectorPanel';
 import { ExplorerPage } from '../pages/ExplorerPage';
+import { ProblemsPage } from '../pages/ProblemsPage';
 import {
   diagnosisOf,
   exploreNode,
   exploreObject,
   exploreResponse,
+  problem,
+  problemGroup,
+  problemGroups,
 } from './exploreFixtures';
 
 const operator: AuthUser = { id: 1, username: 'bob', role: 'operator', display_name: 'Bob' };
@@ -78,6 +82,54 @@ describe('Explorer', () => {
     renderAt(<ExplorerPage user={operator} />, '/explore');
     expect(await screen.findByRole('alert')).toHaveTextContent('Broker unavailable');
     expect(screen.queryByText('All well')).not.toBeInTheDocument();
+  });
+});
+
+describe('Root problems', () => {
+  it('puts thousands of problems in a few lines, and answers all of one with one command', async () => {
+    vi.spyOn(exploreApi, 'problemGroups').mockImplementation(({ groupBy, symptom }) =>
+      Promise.resolve(
+        groupBy === 'hostgroup'
+          ? problemGroups([])
+          : problemGroups(
+              symptom
+                ? [problemGroup('00ab', { total: 1200, unhandled: 1200 })]
+                : [problemGroup('00ab', { total: 1200, unhandled: 1200 }), problemGroup('00cd', { service_desc: 'CPU', total: 1, unhandled: 1, hosts: 1 })],
+            ),
+      ),
+    );
+    vi.spyOn(exploreApi, 'problems').mockResolvedValue({ items: [problem('db-1', 'Disk /')], total: 1200, limit: 50 });
+    const command = vi
+      .spyOn(exploreApi, 'command')
+      .mockResolvedValue({ matched: 1200, succeeded: 1200, failed: 0, skipped: 0, errors: [] });
+
+    renderAt(<ProblemsPage user={operator} />, '/problems?realm=Paris');
+    expect(await screen.findByTestId('problem-groups-summary')).toHaveTextContent('1,201 problems in 2 groups, 1,201 to handle');
+
+    fireEvent.click(screen.getByRole('link', { name: /Disk \// }));
+    const panel = await screen.findByTestId('inspector');
+    expect(where()).toContain('inspect=symptom?key=00ab&realm=Paris');
+    expect(await within(panel).findByText('1,200 problems with the same symptom')).toBeInTheDocument();
+
+    fireEvent.click(within(panel).getByRole('button', { name: 'Acknowledge them all' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'disks ordered' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Apply to/ }));
+    await waitFor(() =>
+      expect(command).toHaveBeenCalledWith(
+        { selection: { realm: 'Paris' }, symptom: '00ab' },
+        expect.objectContaining({ action: 'acknowledge', comment: 'disks ordered' }),
+      ),
+    );
+    expect(command).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens the object itself when nothing else has its symptom', async () => {
+    vi.spyOn(exploreApi, 'problemGroups').mockResolvedValue(
+      problemGroups([problemGroup('00cd', { service_desc: 'CPU', total: 1, unhandled: 1, hosts: 1, samples: [{ host_name: 'db-9', service_desc: 'CPU' }] })]),
+    );
+    renderAt(<ProblemsPage user={operator} />, '/problems');
+    expect(await screen.findByRole('link', { name: /db-9/ })).toHaveAttribute('href', expect.stringContaining('object'));
   });
 });
 

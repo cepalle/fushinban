@@ -1054,6 +1054,34 @@ export const fr = {
   "No tiles available.": "Rien à afficher.",
   "{weather} · {count} root": "{weather} · {count} racine(s)",
 
+  // components/problems/NoProblem.tsx
+  "No root problem matches these filters. There may be others.": "Aucun problème racine ne correspond à ces filtres. Il peut y en avoir d’autres.",
+  "Clear filters": "Effacer les filtres",
+  "Zero root problems detected across the cluster.": "Aucun problème racine sur le cluster.",
+
+  // components/problems/ProblemGroupList.tsx
+  "Analyzing causal graph…": "Recherche des causes…",
+  "Unable to verify root problems — Broker API error": "Problèmes racines inconnus : erreur de l’API du Broker",
+  "{problems} in one group, {unhandled}": "{problems} en un seul groupe, {unhandled}",
+  "{problems} in {groups} groups, {unhandled}": "{problems} en {groups} groupes, {unhandled}",
+  groups: "groupes",
+
+  // components/problems/ProblemList.tsx
+  "Failed to load more root problems": "Impossible de charger plus de problèmes racines",
+  "Forced check scheduled for {label}.": "Contrôle forcé demandé pour {label}.",
+  "root problems": "problèmes racines",
+  "Collapse impacts for {name}": "Replier les impacts de {name}",
+  "Expand impacts for {name}": "Déplier les impacts de {name}",
+  Recheck: "Recontrôler",
+  "Suppressed Downstream Impacts ({count})": "Impacts en aval, sans alerte ({count})",
+
+  // components/problems/problemFilters.ts
+  Symptom: "Symptôme",
+  Check: "Contrôle",
+  "Host group": "Groupe d’hôtes",
+  "Service group": "Groupe de services",
+  "One by one": "Un par un",
+
   // components/reports/AlertSummaryTab.tsx
   "Aggregating alerts…": "Calcul des alertes…",
   "Unable to load alert summary": "Impossible de charger le résumé des alertes",
@@ -1148,9 +1176,6 @@ export const fr = {
   "Service groups": "Groupes de services",
   "Business impacts": "Impacts métier",
   Checks: "Contrôles",
-  "Host group": "Groupe d’hôtes",
-  "Service group": "Groupe de services",
-  Check: "Contrôle",
   "Business impact {value}": "Impact métier {value}",
   "No group": "Sans groupe",
 
@@ -1439,22 +1464,18 @@ export const fr = {
   "No saved views yet. Create your first team portal above.": "Aucune vue enregistrée. Créez votre premier portail d’équipe ci-dessus.",
 
   // pages/ProblemsPage.tsx
-  "Failed to load more root problems": "Impossible de charger plus de problèmes racines",
-  "Forced check scheduled for {label}.": "Contrôle forcé demandé pour {label}.",
-  "Noise-reduced incident triage — downstream impacts are grouped beneath their causal root problem and ranked by effective business impact.": "L’essentiel des incidents : chaque problème racine regroupe ses impacts, les plus graves pour le métier d’abord.",
+  "The problems could not be exported.": "Les problèmes n’ont pas pu être exportés.",
+  "What has to be repaired, the most important first. What only suffers from another problem is counted under it.": "Ce qu’il faut réparer, le plus important d’abord. Ce qui souffre seulement d’un autre problème est compté avec lui.",
+  "Group by": "Regrouper par",
   "Filter root problems": "Filtrer les problèmes racines",
   "Filter root problems by host, service, output…": "Filtrer par hôte, service, sortie…",
   "Filter problems by realm": "Filtrer les problèmes par realm",
-  "Analyzing causal graph…": "Recherche des causes…",
-  "Unable to verify root problems — Broker API error": "Problèmes racines inconnus : erreur de l’API du Broker",
-  "root problems": "problèmes racines",
-  "No root problem matches these filters. There may be others.": "Aucun problème racine ne correspond à ces filtres. Il peut y en avoir d’autres.",
-  "Clear filters": "Effacer les filtres",
-  "Zero root problems detected across the cluster.": "Aucun problème racine sur le cluster.",
-  "Collapse impacts for {name}": "Replier les impacts de {name}",
-  "Expand impacts for {name}": "Déplier les impacts de {name}",
-  Recheck: "Recontrôler",
-  "Suppressed Downstream Impacts ({count})": "Impacts en aval, sans alerte ({count})",
+  "Filter problems by host group": "Filtrer les problèmes par groupe d’hôtes",
+  "Host group…": "Groupe d’hôtes…",
+  "Filter problems by service group": "Filtrer les problèmes par groupe de services",
+  "Service group…": "Groupe de services…",
+  "Filter problems by state": "Filtrer les problèmes par état",
+  "Only what nobody handles": "Seulement ce dont personne ne s’occupe",
 
   // pages/ReportsPage.tsx
   "Last 24h": "24 dernières heures",

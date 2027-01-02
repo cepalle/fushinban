@@ -6,6 +6,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider, type InfiniteData } from '@tanstack/react-query';
 import { ApiError, api, clearSession } from '../api/client';
+import { exploreApi } from '../api/explore';
 import { computeBackoffMs, liveStreamStore, patchCacheFromStreamEvent } from '../api/sse';
 import type { AuthUser, HostStatus, ImpactGraphData, PaginatedResponse, ServiceStatus } from '../api/types';
 import { ErrorBoundary } from '../components/ErrorBoundary';
@@ -643,7 +644,7 @@ describe('ErrorBoundary & ProblemsPage HTTP 500 non-false-green guard', () => {
   });
 
   it('measures dynamic problem cards and toggles expand/collapse cleanly', async () => {
-    vi.spyOn(api, 'problemsPage').mockResolvedValue({
+    vi.spyOn(exploreApi, 'problems').mockResolvedValue({
       items: [
         {
           object_type: 'host',
@@ -664,28 +665,34 @@ describe('ErrorBoundary & ProblemsPage HTTP 500 non-false-green guard', () => {
       limit: 100,
     });
 
-    renderWithProviders(<ProblemsPage user={adminUser} />);
+    renderWithProviders(<ProblemsPage user={adminUser} />, ['/problems?group=none']);
     await waitFor(() => {
       expect(screen.getByText('Suppressed Downstream Impacts (3)')).toBeInTheDocument();
     });
 
     const toggle = screen.getByRole('button', { name: /Collapse impacts for core-gw/i });
+    expect(screen.getByRole('link', { name: 'web-01' })).toBeInTheDocument();
     fireEvent.click(toggle);
-    expect(screen.queryByText('Suppressed Downstream Impacts (3)')).not.toBeInTheDocument();
+    // How many they are stays on screen; only their names fold.
+    expect(screen.queryByRole('link', { name: 'web-01' })).not.toBeInTheDocument();
+    expect(screen.getByText('Suppressed Downstream Impacts (3)')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Expand impacts for core-gw/i })).toBeInTheDocument();
   });
 
-  it('shows a prominent error alert on HTTP 500 instead of false-green "Zero root problems detected"', async () => {
-    vi.spyOn(api, 'problemsPage').mockRejectedValue(
-      new ApiError(500, 'database connection refused', undefined, {
-        status: 500,
-        detail: 'database connection refused',
-        code: 'internal_error',
-        request_id: 'req-500-abc',
-      }),
-    );
+  it.each([
+    ['grouped', '/problems'],
+    ['one by one', '/problems?group=none'],
+  ])('shows a prominent error alert on HTTP 500 instead of a false-green message, %s', async (_, path) => {
+    const failure = new ApiError(500, 'database connection refused', undefined, {
+      status: 500,
+      detail: 'database connection refused',
+      code: 'internal_error',
+      request_id: 'req-500-abc',
+    });
+    vi.spyOn(exploreApi, 'problemGroups').mockRejectedValue(failure);
+    vi.spyOn(exploreApi, 'problems').mockRejectedValue(failure);
 
-    renderWithProviders(<ProblemsPage user={adminUser} />);
+    renderWithProviders(<ProblemsPage user={adminUser} />, [path]);
 
     await waitFor(() => {
       expect(screen.getByTestId('query-error-banner')).toBeInTheDocument();
