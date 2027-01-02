@@ -29,6 +29,7 @@ import {
 } from '../utils/dateFormat';
 import { documentTitle } from '../utils/pageTitle';
 import { GlobalSearchModal } from './GlobalSearchModal';
+import { InspectorPanel } from './inspector/InspectorPanel';
 import { LanguageSelect } from './LanguageSelect';
 import { ModalDialog } from './ModalDialog';
 import { SidebarNav } from './SidebarNav';
@@ -444,6 +445,8 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
           <Outlet />
         </main>
       </div>
+
+      <InspectorPanel user={user} />
 
       {/* Global Quick Search Modal (Ctrl+K / /) */}
       <GlobalSearchModal open={searchOpen} onClose={closeSearch} navItems={searchLinks} />

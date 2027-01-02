@@ -51,6 +51,9 @@ export const queryKeys = {
   savedViews: ['saved-views'] as const,
   savedViewsDefault: ['saved-views', 'default'] as const,
   weather: ['weather'] as const,
+  explore: ['explore'] as const,
+  problemGroups: ['problem-groups'] as const,
+  diagnosis: ['diagnosis'] as const,
   eventConsole: ['event-console'] as const,
   portalWeather: ['portal-weather'] as const,
   portalProblems: ['portal-problems'] as const,
@@ -66,6 +69,28 @@ export const queryKeys = {
   globalSearchServices: ['global-search-services'] as const,
 };
 
+/**
+ * What the server computes from the state of the whole installation, which it reads again every
+ * few seconds at most. Events only refresh these screens once what they show is that old.
+ */
+export const AGGREGATE_QUERY_KEYS: readonly (readonly string[])[] = [
+  queryKeys.weather,
+  queryKeys.explore,
+  queryKeys.problemGroups,
+  queryKeys.diagnosis,
+];
+
+/** How old an aggregate is before an event refreshes it, and how often it refreshes on its own. */
+export const AGGREGATE_MIN_AGE_MS = 5_000;
+export const AGGREGATE_REFRESH_MS = 15_000;
+
+/** How long a command takes to reach the state that aggregates are computed from, and a bit more. */
+export const COMMAND_SETTLES_MS = 2_000;
+
+export function isAggregateKey(queryKey: readonly unknown[]): boolean {
+  return AGGREGATE_QUERY_KEYS.some(([name]) => name === queryKey[0]);
+}
+
 export function invalidateAfterConfigChange(
   qc: QueryClient,
   opts?: { includePacks?: boolean; includeRevisions?: boolean; includeRuntime?: boolean },
@@ -79,7 +104,7 @@ export function invalidateAfterConfigChange(
     qc.invalidateQueries({ queryKey: queryKeys.configObjectSchema }),
     qc.invalidateQueries({ queryKey: queryKeys.discoveryRules }),
     qc.invalidateQueries({ queryKey: queryKeys.collectorSources }),
-    qc.invalidateQueries({ queryKey: queryKeys.weather }),
+    ...invalidateAggregates(qc),
     qc.invalidateQueries({ queryKey: queryKeys.portalWeather }),
   ];
   if (opts?.includeRevisions !== false) {
@@ -98,7 +123,13 @@ export function invalidateAfterConfigChange(
   return Promise.all(tasks);
 }
 
+function invalidateAggregates(qc: QueryClient): Promise<void>[] {
+  return AGGREGATE_QUERY_KEYS.map((queryKey) => qc.invalidateQueries({ queryKey }));
+}
+
+/** Once at once, and once more when the command has taken effect, for what is computed from states. */
 export function invalidateAfterCommand(qc: QueryClient): Promise<unknown[]> {
+  setTimeout(() => void Promise.all(invalidateAggregates(qc)), COMMAND_SETTLES_MS);
   return Promise.all([
     qc.invalidateQueries({ queryKey: queryKeys.overview }),
     qc.invalidateQueries({ queryKey: queryKeys.hosts }),
@@ -107,7 +138,7 @@ export function invalidateAfterCommand(qc: QueryClient): Promise<unknown[]> {
     qc.invalidateQueries({ queryKey: queryKeys.history }),
     qc.invalidateQueries({ queryKey: queryKeys.contactDowntimes }),
     qc.invalidateQueries({ queryKey: queryKeys.eventConsole }),
-    qc.invalidateQueries({ queryKey: queryKeys.weather }),
+    ...invalidateAggregates(qc),
     qc.invalidateQueries({ queryKey: queryKeys.portalWeather }),
     qc.invalidateQueries({ queryKey: queryKeys.portalProblems }),
     qc.invalidateQueries({ queryKey: queryKeys.portalEvents }),
@@ -125,10 +156,12 @@ export function invalidateObject(
     return Promise.all([
       qc.invalidateQueries({ queryKey: queryKeys.service(hostName, serviceDesc) }),
       qc.invalidateQueries({ queryKey: queryKeys.perfdata(hostName, serviceDesc) }),
+      qc.invalidateQueries({ queryKey: queryKeys.diagnosis }),
     ]);
   }
   return Promise.all([
     qc.invalidateQueries({ queryKey: queryKeys.host(hostName) }),
     qc.invalidateQueries({ queryKey: queryKeys.perfdata(hostName) }),
+    qc.invalidateQueries({ queryKey: queryKeys.diagnosis }),
   ]);
 }

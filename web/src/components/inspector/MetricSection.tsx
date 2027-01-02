@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import type React from 'react';
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { api } from '../../api/client';
+import type { DiagnosisMeasure } from '../../api/explore';
+import { queryKeys } from '../../api/queryKeys';
+import { useFallbackRefetchInterval } from '../../api/sse';
+import { DiagnosisSection, MeasureRow } from '../diagnosis/DiagnosisPanel';
+import { PerfdataChart } from '../PerfdataChart';
+import { QueryStateGuard } from '../QueryStateGuard';
+import { t } from '../../i18n/i18n';
+import { inspectObject } from './inspectTarget';
+
+const RANGES = ['1h', '6h', '24h', '7d', '30d'] as const;
+
+/** The measures of an object, and the past of the one that matters: the chosen one, or the worst. */
+export const MetricSection: React.FC<{
+  host: string;
+  service?: string;
+  metric?: string;
+  measures: readonly DiagnosisMeasure[];
+}> = ({ host, service = '', metric, measures }) => {
+  const [range, setRange] = useState<(typeof RANGES)[number]>('6h');
+  const shown = metric ?? measures[0]?.label ?? '';
+  const refetchInterval = useFallbackRefetchInterval(15_000, 60_000);
+  const query = useQuery({
+    queryKey: queryKeys.perfdata(host, service, shown, range),
+    queryFn: () => api.perfdata(host, service, shown, range),
+    enabled: shown !== '',
+    refetchInterval,
+  });
+  if (shown === '') return null;
+
+  return (
+    <DiagnosisSection
+      title={t('Measures')}
+      action={
+        <div className="flex gap-0.5" role="group" aria-label={t('Perfdata time range')}>
+          {RANGES.map((r) => (
+            <button
+              key={r}
+              type="button"
+              aria-pressed={range === r}
+              onClick={() => setRange(r)}
+              className={`rounded px-1.5 py-0.5 font-mono text-[11px] ${
+                range === r ? 'bg-slate-700 text-white' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
+              }`}
+            >
+              {r}
+            </button>
+          ))}
+        </div>
+      }
+    >
+      {measures.length > 0 && (
+        <div className={`grid grid-cols-1 gap-x-2 ${measures.length > 1 ? 'sm:grid-cols-2' : ''}`}>
+          {measures.map((measure) => (
+            <MeasureRow
+              key={measure.label}
+              measure={measure}
+              target={inspectObject(host, service, measure.label)}
+              selected={measures.length > 1 && measure.label === shown}
+            />
+          ))}
+        </div>
+      )}
+      <QueryStateGuard
+        compact
+        isLoading={query.isLoading}
+        isError={query.isError}
+        error={query.error}
+        hasData={query.data !== undefined}
+        onRetry={() => void query.refetch()}
+      >
+        <PerfdataChart points={query.data?.points ?? []} metric={shown} height={180} />
+      </QueryStateGuard>
+    </DiagnosisSection>
+  );
+};

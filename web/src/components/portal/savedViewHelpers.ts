@@ -6,11 +6,31 @@ import type {
   ShareAccess,
   ShareScope,
 } from '../../api/enterprise';
+import type { AuthUser } from '../../api/types';
+import { INSPECT_PARAM } from '../inspector/inspectTarget';
 import { assertNever } from '../../utils/assertNever';
 import { msg, t } from '../../i18n/i18n';
 
 export function isSavedViewKind(value: string): value is SavedViewKind {
   return value === 'portal' || value === 'weather' || value === 'events' || value === 'list';
+}
+
+/** Who sees a view. Those saved before one could choose only say whether they are shared. */
+export function shareScopeOf(view: SavedView): ShareScope {
+  return view.share_scope ?? (view.shared ? 'all' : 'private');
+}
+
+/** Whether a user may change what is in a view, as the server decides it. */
+export function canEditView(view: SavedView, user: Pick<AuthUser, 'username' | 'role'>): boolean {
+  return (
+    view.owner === user.username ||
+    user.role === 'admin' ||
+    (shareScopeOf(view) !== 'private' && view.share_access === 'edit')
+  );
+}
+
+export function canDeleteView(view: SavedView, user: Pick<AuthUser, 'username' | 'role'>): boolean {
+  return view.owner === user.username || user.role === 'admin';
 }
 
 export function isShareScope(value: string): value is ShareScope {
@@ -22,7 +42,7 @@ export function isShareAccess(value: string): value is ShareAccess {
 }
 
 /** Pages whose filters can be saved as a view. */
-export type FilteredPage = 'hosts' | 'services' | 'problems' | 'events';
+export type FilteredPage = 'hosts' | 'services' | 'problems' | 'events' | 'explore';
 
 /**
  * Entry of the filters of a `list` view that says which list it opens. Every view saved before it
@@ -30,9 +50,23 @@ export type FilteredPage = 'hosts' | 'services' | 'problems' | 'events';
  */
 const LIST_KEY = 'list';
 
-function listOf(view: SavedView): 'hosts' | 'services' | 'problems' {
+type ListPage = Exclude<FilteredPage, 'events'>;
+
+function listOf(view: SavedView): ListPage {
   const list = view.filters[LIST_KEY];
-  return list === 'hosts' || list === 'problems' ? list : 'services';
+  return list === 'hosts' || list === 'problems' || list === 'explore' ? list : 'services';
+}
+
+/** The filters in an address. The details open beside the list are not one of them. */
+function filtersIn(search: string): URLSearchParams {
+  const params = new URLSearchParams(search);
+  params.delete(INSPECT_PARAM);
+  return params;
+}
+
+/** Whether an address holds anything worth a name. */
+export function hasFilters(search: string): boolean {
+  return filtersIn(search).size > 0;
 }
 
 function viewQuery(view: SavedView): URLSearchParams {
@@ -48,7 +82,7 @@ export function savedFiltersFor(
   page: FilteredPage,
   search: string,
 ): { readonly kind: SavedViewKind; readonly filters: Record<string, string> } {
-  const filters = Object.fromEntries(new URLSearchParams(search));
+  const filters = Object.fromEntries(filtersIn(search));
   return page === 'events'
     ? { kind: 'events', filters }
     : { kind: 'list', filters: { ...filters, [LIST_KEY]: page } };
@@ -71,7 +105,7 @@ export function savedViewsOf(
 
 /** Whether the filters of `search` are exactly those of a view, in any order. */
 export function isViewApplied(view: SavedView, search: string): boolean {
-  const current = new URLSearchParams(search);
+  const current = filtersIn(search);
   const saved = viewQuery(view);
   current.sort();
   saved.sort();
@@ -82,6 +116,7 @@ const LIST_LABELS = {
   hosts: msg('Hosts'),
   services: msg('Services'),
   problems: msg('Root Problems'),
+  explore: msg('Explorer'),
 } as const;
 
 /** What a view opens, in a few words. */
@@ -129,7 +164,7 @@ function shareAccessLabel(access: ShareAccess): string {
 }
 
 export function shareBadgeText(view: SavedView): string {
-  const scope: ShareScope = view.share_scope ?? (view.shared ? 'all' : 'private');
+  const scope = shareScopeOf(view);
   const access: ShareAccess = view.share_access ?? 'view';
   const accessText = shareAccessLabel(access);
   switch (scope) {

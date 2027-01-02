@@ -1384,6 +1384,184 @@ export const WeatherResponseSchema = z.looseObject({
   tiles: nullishArray(WeatherTileSchema),
 });
 
+export const ExploreAddressSchema = z.looseObject({
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+});
+
+export const ExploreObjectSchema = z.looseObject({
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  display_name: z.string().optional(),
+  realm: z.string(),
+  state: z.string(),
+  state_type: StateTypeSchema,
+  output: z.string(),
+  since: z.string().optional(),
+  last_check: z.string().optional(),
+  acknowledged: z.boolean(),
+  in_downtime: z.boolean(),
+  flapping: z.boolean(),
+  is_problem: z.boolean(),
+  is_impact: z.boolean(),
+});
+
+export const ExploreNodeSchema = z.looseObject({
+  ...WeatherTileSchema.shape,
+  group_by: z.string(),
+  hosts_unreachable: z.number(),
+  unhandled: z.number(),
+  impacts: z.number(),
+  problem_since: z.string().optional(),
+  latest_problem_at: z.string().optional(),
+  object: ExploreObjectSchema.optional(),
+});
+
+export const ExploreLevelSchema = z.enum([
+  'realm',
+  'hostgroup',
+  'servicegroup',
+  'business_impact',
+  'check',
+  'host',
+  'service',
+]);
+
+export const ExploreResponseSchema = z.looseObject({
+  group_by: ExploreLevelSchema,
+  total: z.number(),
+  summary: ExploreNodeSchema,
+  items: z.array(ExploreNodeSchema),
+  limit: z.number(),
+  offset: z.number(),
+  generated_at: z.string(),
+});
+
+export const ProblemGroupBySchema = z.enum([
+  'symptom',
+  'check',
+  'host',
+  'hostgroup',
+  'servicegroup',
+  'realm',
+]);
+
+const ProblemCommonSchema = z.looseObject({
+  realms: z.array(z.string()),
+  host_groups: z.array(z.string()),
+  service_groups: z.array(z.string()),
+});
+
+export const ProblemGroupSchema = z.looseObject({
+  key: z.string(),
+  group_by: z.string(),
+  service_desc: z.string().optional(),
+  state: z.string(),
+  output: z.string(),
+  total: z.number(),
+  unhandled: z.number(),
+  acknowledged: z.number(),
+  in_downtime: z.number(),
+  hosts: z.number(),
+  impacts: z.number(),
+  max_business_impact: z.number(),
+  first_started_at: z.string().optional(),
+  last_started_at: z.string().optional(),
+  common: ProblemCommonSchema,
+  samples: z.array(ExploreAddressSchema),
+});
+
+export const ProblemGroupsResponseSchema = z.looseObject({
+  group_by: ProblemGroupBySchema,
+  total: z.number(),
+  problems: z.number(),
+  unhandled: z.number(),
+  states: z.record(z.string(), z.number()),
+  items: z.array(ProblemGroupSchema),
+  limit: z.number(),
+  offset: z.number(),
+  generated_at: z.string(),
+});
+
+const DiagnosisObjectsSchema = z.looseObject({
+  total: z.number(),
+  items: z.array(ExploreObjectSchema),
+});
+
+export const DiagnosisFindingSchema = z.looseObject({
+  // A newer server may find more: the console leaves out what it has no words for.
+  code: z.string(),
+  level: z.enum(['cause', 'clue', 'fact']),
+  object: ExploreAddressSchema.optional(),
+  state: z.string().optional(),
+  name: z.string().optional(),
+  count: z.number().optional(),
+  value: z.number().optional(),
+  limit: z.number().optional(),
+  unit: z.string().optional(),
+  at: z.string().optional(),
+});
+
+export const DiagnosisMeasureSchema = z.looseObject({
+  label: z.string(),
+  value: z.number(),
+  unit: z.string().optional(),
+  warn: z.number().optional(),
+  crit: z.number().optional(),
+  min: z.number().optional(),
+  max: z.number().optional(),
+  level: z.enum(['critical', 'warning', 'ok']),
+});
+
+export const DiagnosisEventSchema = z.looseObject({
+  at: z.string(),
+  kind: z.enum(['state', 'config']),
+  object: ExploreAddressSchema.optional(),
+  state: z.string().optional(),
+  hard: z.boolean(),
+  text: z.string().optional(),
+  author: z.string().optional(),
+  target: z.boolean(),
+});
+
+export const DiagnosisSchema = z.looseObject({
+  target: z.looseObject({
+    ...ExploreObjectSchema.shape,
+    attempt: z.number(),
+    max_attempts: z.number(),
+    effective_business_impact: z.number(),
+    host_groups: z.array(z.string()),
+    service_groups: z.array(z.string()),
+    check_command: z.string().optional(),
+    bp_rule: z.string().optional(),
+    notes: z.string().optional(),
+    notes_url: z.string().optional(),
+    action_url: z.string().optional(),
+  }),
+  healthy: z.boolean(),
+  since: z.string().optional(),
+  findings: z.array(DiagnosisFindingSchema),
+  chain: z.array(ExploreObjectSchema),
+  measures: z.array(DiagnosisMeasureSchema),
+  impacts: DiagnosisObjectsSchema,
+  similar: z.looseObject({
+    ...DiagnosisObjectsSchema.shape,
+    symptom: z.string().optional(),
+    common: ProblemCommonSchema,
+  }),
+  same_time: DiagnosisObjectsSchema,
+  events: z.array(DiagnosisEventSchema),
+});
+
+/** What became of a command about many problems at once. */
+export const ProblemCommandResponseSchema = z.object({
+  matched: z.number(),
+  succeeded: z.number(),
+  failed: z.number(),
+  skipped: z.number(),
+  errors: z.array(z.string()),
+});
+
 export const ConsoleEventSchema = z.looseObject({
   id: z.string(),
   kind: z.enum(['problem', 'state_change', 'notification']),

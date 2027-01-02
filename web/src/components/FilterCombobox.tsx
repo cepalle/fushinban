@@ -65,7 +65,7 @@ export const FilterCombobox: React.FC<Props> = ({
         onKeyDown={(e) => {
           if (e.key === 'Enter') finish();
         }}
-        className={`${className} rounded-lg border bg-slate-50 px-3 py-1.5 font-mono text-xs focus:outline-none focus-visible:ring-1 focus-visible:ring-sky-500 dark:bg-slate-950 ${
+        className={`${className} rounded-lg border bg-slate-50 px-3 py-1.5 font-mono text-xs placeholder:font-sans focus:outline-none focus-visible:ring-1 focus-visible:ring-sky-500 dark:bg-slate-950 ${
           unknown ? 'border-amber-500' : 'border-slate-300 dark:border-slate-700'
         }`}
       />

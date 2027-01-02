@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   BarChart3,
   Clock,
+  Compass,
   CloudSun,
   FileCode2,
   History,
@@ -44,6 +45,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     items: [
       { to: '/', label: msg('Overview'), icon: LayoutDashboard },
       { to: '/problems', label: msg('Root Problems'), icon: AlertTriangle },
+      { to: '/explore', label: msg('Explorer'), icon: Compass },
       { to: '/events', label: msg('Event Console'), icon: Inbox },
       { to: '/hosts', label: msg('Hosts'), icon: Server },
       { to: '/services', label: msg('Services'), icon: Activity },

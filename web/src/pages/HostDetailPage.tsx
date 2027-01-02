@@ -12,6 +12,7 @@ import { hostHasProblem, hostStateName, serviceStateName, type AuthUser } from '
 import { BusinessImpactBar, ImpactTag, StateBadge, StateTypePill } from '../components/StateBadge';
 import { CommandModal, type ModalKind } from '../components/CommandModals';
 import { currentAckOf } from '../components/commands/commandModalMachine';
+import { DiagnosisCard, PlaceLinks } from '../components/diagnosis/DiagnosisCard';
 import { ExtInfoCard } from '../components/ExtInfoCard';
 import { ObjectAnnotationsSection, RuntimeControlsStrip } from '../components/ObjectAnnotations';
 import { QueryStateGuard } from '../components/QueryStateGuard';
@@ -22,7 +23,13 @@ import { PerfdataPanel, type PerfdataRange } from '../components/detail/Perfdata
 import { StateHistoryCard } from '../components/detail/StateHistoryCard';
 import { StateAge, Timestamp } from '../components/Timestamp';
 import { graphNodePath, listReturnPath } from '../utils/objectLink';
+import { explorePath } from '../explore/selection';
 import { phrase, t } from '../i18n/i18n';
+import { formatCount } from '../utils/numberFormat';
+import { worstFirst } from '../utils/serviceOrder';
+
+/** A host may have thousands of services: its page shows those that matter most. */
+const SHOWN_SERVICES = 50;
 
 export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const { name = '' } = useParams();
@@ -128,6 +135,7 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         </>
                       )}
                     </div>
+                    <PlaceLinks host={h.name} />
                     <div className="rounded-lg bg-slate-100 dark:bg-slate-950 px-3 py-2 font-mono text-xs text-slate-800 dark:text-slate-200">
                       {h.output}
                     </div>
@@ -177,6 +185,8 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 </div>
               </div>
 
+              <DiagnosisCard host={h.name} />
+
               <PerfdataPanel
                 metrics={data.metrics}
                 selectedMetric={metric}
@@ -209,7 +219,7 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     </p>
                   )}
                   <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                    {data.services.map((s) => (
+                    {worstFirst(data.services).slice(0, SHOWN_SERVICES).map((s) => (
                       <div key={s.description} className="flex items-center justify-between gap-3 py-2.5">
                         <div className="min-w-0">
                           <Link
@@ -226,6 +236,17 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       </div>
                     ))}
                   </div>
+                  {data.services.length > SHOWN_SERVICES && (
+                    <Link
+                      to={explorePath({ host: h.name }, { level: 'service' })}
+                      className="mt-3 block text-xs font-semibold text-sky-700 hover:underline dark:text-sky-400"
+                    >
+                      {t('{shown} of {total} shown: see them all', {
+                        shown: formatCount(SHOWN_SERVICES),
+                        total: formatCount(data.services.length),
+                      })}
+                    </Link>
+                  )}
                 </div>
 
                 <StateHistoryCard

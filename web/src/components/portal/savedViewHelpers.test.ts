@@ -3,6 +3,9 @@
 import { describe, expect, it } from 'vitest';
 import type { SavedView } from '../../api/enterprise';
 import {
+  canDeleteView,
+  canEditView,
+  hasFilters,
   isViewApplied,
   launchPathFor,
   savedFiltersFor,
@@ -32,6 +35,7 @@ describe('saved filters', () => {
     ['services', 'Services'],
     ['problems', 'Root Problems'],
     ['events', 'Event Console'],
+    ['explore', 'Explorer'],
   ])('opens %s again with the same filters', (page, label) => {
     const search = '?q=web+01&state=DOWN&sort=name';
     const saved = view(savedFiltersFor(page, search));
@@ -59,5 +63,28 @@ describe('saved filters', () => {
       'other',
     ]);
     expect(savedViewsOf(views, 'services', 'alice').map((v) => v.id)).toEqual(['services']);
+  });
+});
+
+describe('the details open beside a list', () => {
+  it('are not one of its filters', () => {
+    const search = '?q=web&inspect=object%3Fhost%3Dweb-1';
+    expect(savedFiltersFor('hosts', search).filters).toEqual({ q: 'web', list: 'hosts' });
+    expect(isViewApplied(view({ filters: { q: 'web', list: 'hosts' } }), search)).toBe(true);
+    expect(hasFilters('?inspect=object%3Fhost%3Dweb-1')).toBe(false);
+    expect(hasFilters(search)).toBe(true);
+  });
+});
+
+describe('who changes a dashboard', () => {
+  const bob = { username: 'bob', role: 'operator' as const };
+
+  it('is its owner, an administrator, or those it is shared with for that', () => {
+    expect(canEditView(view({ owner: 'bob' }), bob)).toBe(true);
+    expect(canEditView(view({}), { username: 'root', role: 'admin' })).toBe(true);
+    expect(canEditView(view({ share_scope: 'all', share_access: 'edit' }), bob)).toBe(true);
+    expect(canEditView(view({ share_scope: 'all', share_access: 'view' }), bob)).toBe(false);
+    expect(canEditView(view({ share_scope: 'private', share_access: 'edit' }), bob)).toBe(false);
+    expect(canDeleteView(view({ share_scope: 'all', share_access: 'edit' }), bob)).toBe(false);
   });
 });

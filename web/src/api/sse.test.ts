@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
 import { ApiError, api, clearSession } from './client';
-import { invalidateAfterCommand, invalidateAfterConfigChange, queryKeys } from './queryKeys';
+import { AGGREGATE_MIN_AGE_MS, AGGREGATE_QUERY_KEYS, COMMAND_SETTLES_MS, invalidateAfterCommand, invalidateAfterConfigChange, queryKeys } from './queryKeys';
 import { liveStreamStore, patchCacheFromStreamEvent } from './sse';
 import { MAX_PENDING_UPDATES, RESYNC_QUERY_KEYS, SILENCE_TIMEOUT_MS } from './sseMachine';
 import type { HostStatus, ServiceStatus, StreamEvent } from './types';
@@ -50,12 +50,12 @@ class MockEventSource {
 
 describe('patchCacheFromStreamEvent refreshes the lists of the operators', () => {
   it.each([
-    ['downtime', ['downtimes', 'weather', 'event-console', 'portal-weather', 'portal-problems', 'portal-events', 'portal-sla']],
-    ['acknowledgement', ['acknowledgements', 'weather', 'event-console', 'portal-weather', 'portal-problems', 'portal-events', 'portal-sla']],
+    ['downtime', ['downtimes', 'weather', 'explore', 'problem-groups', 'diagnosis', 'event-console', 'portal-problems', 'portal-events', 'portal-sla']],
+    ['acknowledgement', ['acknowledgements', 'weather', 'explore', 'problem-groups', 'diagnosis', 'event-console', 'portal-problems', 'portal-events', 'portal-sla']],
     ['comment', ['comments']],
     ['comment_delete', ['comments']],
     ['contact_downtime', ['contact-downtimes']],
-    ['state_history', ['overview', 'problems', 'history', 'weather', 'event-console', 'portal-weather', 'portal-problems', 'portal-events', 'portal-sla']],
+    ['state_history', ['overview', 'problems', 'history', 'weather', 'explore', 'problem-groups', 'diagnosis', 'event-console', 'portal-problems', 'portal-events', 'portal-sla']],
     ['notification', ['history', 'event-console', 'portal-events']],
     ['perfdata', ['perfdata', 'portal-perfdata-batch']],
     // After a configuration change, this event alone may stand for all the others.
@@ -68,7 +68,9 @@ describe('patchCacheFromStreamEvent refreshes the lists of the operators', () =>
         'contact-downtimes',
         'weather',
         'event-console',
-        'portal-weather',
+        'explore',
+        'problem-groups',
+        'diagnosis',
         'portal-problems',
         'portal-events',
         'portal-perfdata-batch',
@@ -160,7 +162,9 @@ describe('patchCacheFromStreamEvent filtered-view refetch storm guard & enterpri
         ['hosts'],
         ['weather'],
         ['event-console'],
-        ['portal-weather'],
+        ['explore'],
+        ['problem-groups'],
+        ['diagnosis'],
         ['portal-problems'],
         ['portal-events'],
         ['portal-sla'],
@@ -186,7 +190,9 @@ describe('patchCacheFromStreamEvent filtered-view refetch storm guard & enterpri
         ['services'],
         ['weather'],
         ['event-console'],
-        ['portal-weather'],
+        ['explore'],
+        ['problem-groups'],
+        ['diagnosis'],
         ['portal-problems'],
         ['portal-events'],
         ['portal-sla'],
@@ -546,15 +552,17 @@ describe('LiveStreamStore effect interpreter', () => {
     await vi.advanceTimersByTimeAsync(300);
     for (const key of [
       ['weather'],
+      ['explore'],
+      ['problem-groups'],
+      ['diagnosis'],
       ['event-console'],
-      ['portal-weather'],
       ['portal-problems'],
       ['portal-events'],
       ['portal-perfdata-batch'],
       ['portal-sla'],
     ]) {
       expect(RESYNC_QUERY_KEYS).toContainEqual(key);
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: key, refetchType: 'active' });
+      expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: key, refetchType: 'active' }));
     }
   });
 
@@ -610,10 +618,50 @@ describe('LiveStreamStore effect interpreter', () => {
       unsubStatus();
     }
   });
+
+  it('asks again for what is computed from everything only once what is on screen is some seconds old', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, 'createStreamTicket').mockResolvedValue({ ticket: 'tkt-aggregates' });
+    const qc = new QueryClient();
+    const isStale = (key: readonly unknown[]) => qc.getQueryState(key)?.isInvalidated;
+    liveStreamStore.start(qc);
+    await vi.advanceTimersByTimeAsync(0);
+    const change = (id: string) =>
+      MockEventSource.instances[0]?.emit(
+        'update',
+        JSON.stringify({
+          type: 'host_status',
+          source: 'sched-1',
+          timestamp: '2027-01-01T10:00:00Z',
+          data: { name: 'web-01', state: 1, transitioned: true },
+        }),
+        id,
+      );
+
+    const aggregates = [queryKeys.explore, queryKeys.problemGroups, queryKeys.diagnosis];
+    for (const key of [...aggregates, queryKeys.problems]) qc.setQueryData(key, {});
+    change('1');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(isStale(queryKeys.problems)).toBe(true);
+    expect(aggregates.map(isStale)).toEqual([false, false, false]);
+
+    // Nothing else happens: the change is not lost for all that.
+    await vi.advanceTimersByTimeAsync(AGGREGATE_MIN_AGE_MS - 3000);
+    expect(aggregates.map(isStale)).toEqual([true, true, true]);
+
+    // Read again since, they wait for the next change.
+    for (const key of aggregates) qc.setQueryData(key, {});
+    await vi.advanceTimersByTimeAsync(3 * AGGREGATE_MIN_AGE_MS);
+    expect(aggregates.map(isStale)).toEqual([false, false, false]);
+    change('2');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(aggregates.map(isStale)).toEqual([true, true, true]);
+  });
 });
 
 describe('queryKeys centralized invalidation helpers', () => {
   it('invalidates enterprise, weather, event console, and portal keys after commands', async () => {
+    vi.useFakeTimers();
     const qc = new QueryClient();
     const spy = vi.spyOn(qc, 'invalidateQueries').mockResolvedValue(undefined);
     await invalidateAfterCommand(qc);
@@ -627,16 +675,23 @@ describe('queryKeys centralized invalidation helpers', () => {
       queryKeys.contactDowntimes,
       queryKeys.eventConsole,
       queryKeys.weather,
-      queryKeys.portalWeather,
+      queryKeys.explore,
+      queryKeys.problemGroups,
+      queryKeys.diagnosis,
       queryKeys.portalProblems,
       queryKeys.portalEvents,
       queryKeys.portalSla,
     ]) {
       expect(spy).toHaveBeenCalledWith({ queryKey: expectedKey });
     }
+
+    // What is computed from states only shows the command once it has reached them.
+    spy.mockClear();
+    await vi.advanceTimersByTimeAsync(COMMAND_SETTLES_MS);
+    expect(spy.mock.calls.map(([filters]) => filters?.queryKey)).toEqual(AGGREGATE_QUERY_KEYS);
   });
 
-  it('invalidates drafts, schema, discovery rules, collectors, weather, and portal weather after config changes', async () => {
+  it('invalidates drafts, schema, discovery rules, collectors, and what is computed from states after config changes', async () => {
     const qc = new QueryClient();
     const spy = vi.spyOn(qc, 'invalidateQueries').mockResolvedValue(undefined);
     await invalidateAfterConfigChange(qc, { includePacks: true, includeRuntime: true });
@@ -650,7 +705,9 @@ describe('queryKeys centralized invalidation helpers', () => {
       queryKeys.discoveryRules,
       queryKeys.collectorSources,
       queryKeys.weather,
-      queryKeys.portalWeather,
+      queryKeys.explore,
+      queryKeys.problemGroups,
+      queryKeys.diagnosis,
       queryKeys.configRevisions(),
       queryKeys.packs,
       queryKeys.overview,

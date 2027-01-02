@@ -2,7 +2,7 @@
 
 import type { InfiniteData } from '@tanstack/react-query';
 import { z } from 'zod';
-import { queryKeys } from './queryKeys';
+import { AGGREGATE_QUERY_KEYS, queryKeys } from './queryKeys';
 import { PerfMetricSchema } from './schemas';
 import { RESYNC_QUERY_KEYS } from './sseMachine';
 import type {
@@ -392,7 +392,7 @@ export function patchHostDetailServices(
 }
 
 export const ENTERPRISE_TRANSITION_KEYS: readonly (readonly string[])[] = [
-  queryKeys.weather,
+  ...AGGREGATE_QUERY_KEYS,
   queryKeys.eventConsole,
   queryKeys.portalWeather,
   queryKeys.portalProblems,
@@ -538,7 +538,7 @@ export function computeInvalidationKeys(
         [...queryKeys.filterValues],
         [...queryKeys.topology],
         [...queryKeys.impactGraph],
-        [...queryKeys.weather],
+        ...AGGREGATE_QUERY_KEYS.map((k) => [...k]),
         [...queryKeys.portalWeather],
       ];
 
