@@ -451,7 +451,7 @@ func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, h
 	selected := stubs[start:end]
 	out = make([]domain.ServiceStatus, 0, len(selected))
 	var pendingLong []storedLongOutput
-	if !f.OmitLongOutput {
+	if !f.OmitLongOutput && !f.StatesOnly {
 		pendingLong = make([]storedLongOutput, len(selected))
 	}
 	for _, st := range selected {
@@ -459,9 +459,14 @@ func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, h
 		if !ok {
 			continue
 		}
-		cp := *svc.Clone()
+		var cp domain.ServiceStatus
+		if f.StatesOnly {
+			cp = svc.StateSummary()
+		} else {
+			cp = *svc.Clone()
+		}
 		cp.Output = s.materializeServiceOutputLocked(st.key, svc.Output)
-		if f.OmitLongOutput {
+		if f.OmitLongOutput || f.StatesOnly {
 			cp.LongOutput = ""
 		} else if sl, ok := s.svcLongOutputs[st.key]; ok && sl.isStored() {
 			pendingLong[len(out)] = sl
@@ -593,26 +598,6 @@ func (s *Store) GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey,
 	return out, nil
 }
 
-func hostProblemSummary(h *domain.HostStatus) store.ProblemSummary {
-	return store.ProblemSummary{
-		ObjectType: domain.ObjectHost, HostName: h.Name, State: h.State.String(),
-		StateType: h.StateType, Output: h.Output, BusinessImpact: h.BusinessImpact,
-		EffectiveBusinessImpact: h.EffectiveBusinessImpact, Acknowledged: h.Acknowledged,
-		InDowntime: h.InDowntime, Flapping: h.Flapping, Impacts: h.Impacts,
-		ProblemStartedAt: h.ProblemStartedAt, LastCheck: h.LastCheck, Realm: h.Realm,
-	}
-}
-
-func serviceProblemSummary(svc *domain.ServiceStatus) store.ProblemSummary {
-	return store.ProblemSummary{
-		ObjectType: domain.ObjectService, HostName: svc.HostName, ServiceDesc: svc.Description,
-		State: svc.State.String(), StateType: svc.StateType, Output: svc.Output,
-		BusinessImpact: svc.BusinessImpact, EffectiveBusinessImpact: svc.EffectiveBusinessImpact,
-		Acknowledged: svc.Acknowledged, InDowntime: svc.InDowntime, Flapping: svc.Flapping,
-		Impacts: svc.Impacts, ProblemStartedAt: svc.ProblemStartedAt, LastCheck: svc.LastCheck, Realm: svc.Realm,
-	}
-}
-
 func (s *Store) hydrateProblemPageLocked(page []store.ProblemSummary) []store.ProblemSummary {
 	for i := range page {
 		p := &page[i]
@@ -666,7 +651,7 @@ func (s *Store) rootProblemsLocked(f store.ProblemFilter) ([]store.ProblemSummar
 		if query != "" && !f.MatchesText(query, h.Name, "", state, h.Realm, s.materializeHostOutputLocked(h.Name, h.Output)) {
 			continue
 		}
-		add(hostProblemSummary(&h))
+		add(store.HostProblem(&h))
 	}
 	for _, svc := range s.services {
 		state := svc.State.String()
@@ -676,7 +661,7 @@ func (s *Store) rootProblemsLocked(f store.ProblemFilter) ([]store.ProblemSummar
 		if query != "" && !f.MatchesText(query, svc.HostName, svc.Description, state, svc.Realm, s.materializeServiceOutputLocked(svc.Key(), svc.Output)) {
 			continue
 		}
-		add(serviceProblemSummary(&svc))
+		add(store.ServiceProblem(&svc))
 	}
 	if f.Offset >= total {
 		return []store.ProblemSummary{}, total
@@ -724,7 +709,7 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 				if !h.Acknowledged && !h.InDowntime {
 					stats.UnhandledProblems++
 				}
-				top.Add(hostProblemSummary(&h))
+				top.Add(store.HostProblem(&h))
 			}
 		}
 		if h.IsImpact {
@@ -743,7 +728,7 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 				if !svc.Acknowledged && !svc.InDowntime {
 					stats.UnhandledProblems++
 				}
-				top.Add(serviceProblemSummary(&svc))
+				top.Add(store.ServiceProblem(&svc))
 			}
 		}
 		if svc.IsImpact {

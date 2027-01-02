@@ -65,6 +65,9 @@ type HostFilter struct {
 	Problem        bool
 	Unhandled      bool
 	OmitLongOutput bool
+	// StatesOnly reads what StateSummary keeps, and nothing else. ListHosts and ListServices honour
+	// it; the pages, which are short, do not need it. The lists read must not be modified.
+	StatesOnly bool
 	// SkipCount skips the exact total COUNT(*) query in keyset pagination, returning total = -1.
 	SkipCount bool
 	Query     string
@@ -86,6 +89,8 @@ type ServiceFilter struct {
 	Problem         bool
 	Unhandled       bool
 	OmitLongOutput  bool
+	// StatesOnly does for services what it does in HostFilter.
+	StatesOnly bool
 	// SkipCount skips the exact total COUNT(*) query in keyset pagination, returning total = -1.
 	SkipCount bool
 	Query     string

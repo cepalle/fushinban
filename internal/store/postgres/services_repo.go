@@ -855,6 +855,11 @@ func serviceOrderSQL(sortBy string) string {
 
 func (s *Store) ListServices(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
 	where, args, _ := buildServiceFilterWhere(f)
+	if f.StatesOnly {
+		sql, args := appendLimit("SELECT "+serviceSummaryCols+serviceFromSQL+where+serviceOrderSQL(f.Sort), args, f.Limit, f.Offset)
+		out, err := queryRows(ctx, s.pool, scanServiceSummary(), sql, args...)
+		return out, mapPGError(err)
+	}
 	sql, args := appendLimit("SELECT "+serviceCols(f.OmitLongOutput)+serviceFromSQL+where+serviceOrderSQL(f.Sort), args, f.Limit, f.Offset)
 	out, _, err := readPage(ctx, s, pageQuery{sql: sql, args: args, codec: s.outputCodec}, scanServiceRawWithBox(s.crypto), hydrateServicesLongOutputs)
 	return out, err

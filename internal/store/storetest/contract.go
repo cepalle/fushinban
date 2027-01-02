@@ -47,6 +47,9 @@ func RunContractSuite(t *testing.T, factory Factory) {
 	t.Run("RootProblemsPage", func(t *testing.T) {
 		testRootProblemsPage(t, factory(t))
 	})
+	t.Run("StatesOnly", func(t *testing.T) {
+		testStatesOnly(t, factory(t))
+	})
 	t.Run("LeasesAndMonotonicEpoch", func(t *testing.T) {
 		testLeases(t, factory(t))
 	})

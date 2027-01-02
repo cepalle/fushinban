@@ -59,6 +59,28 @@ func (f ProblemFilter) MatchesText(query, host, service, state, realm, output st
 	return strings.Contains(strings.ToLower(output), query)
 }
 
+// HostProblem describes the problem a host has. The list of impacts is shared with the status.
+func HostProblem(h *domain.HostStatus) ProblemSummary {
+	return ProblemSummary{
+		ObjectType: domain.ObjectHost, HostName: h.Name, State: h.State.String(),
+		StateType: h.StateType, Output: h.Output, BusinessImpact: h.BusinessImpact,
+		EffectiveBusinessImpact: h.EffectiveBusinessImpact, Acknowledged: h.Acknowledged,
+		InDowntime: h.InDowntime, Flapping: h.Flapping, Impacts: h.Impacts,
+		ProblemStartedAt: h.ProblemStartedAt, LastCheck: h.LastCheck, Realm: h.Realm,
+	}
+}
+
+// ServiceProblem describes the problem a service has, as HostProblem does.
+func ServiceProblem(svc *domain.ServiceStatus) ProblemSummary {
+	return ProblemSummary{
+		ObjectType: domain.ObjectService, HostName: svc.HostName, ServiceDesc: svc.Description,
+		State: svc.State.String(), StateType: svc.StateType, Output: svc.Output,
+		BusinessImpact: svc.BusinessImpact, EffectiveBusinessImpact: svc.EffectiveBusinessImpact,
+		Acknowledged: svc.Acknowledged, InDowntime: svc.InDowntime, Flapping: svc.Flapping,
+		Impacts: svc.Impacts, ProblemStartedAt: svc.ProblemStartedAt, LastCheck: svc.LastCheck, Realm: svc.Realm,
+	}
+}
+
 // ProblemSeverity ranks the states of problems: the higher, the worse.
 func ProblemSeverity(state string) int {
 	switch state {
