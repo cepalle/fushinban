@@ -3,7 +3,7 @@
 import type React from 'react';
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { ChevronLeft, ChevronRight, Download } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Download, X } from 'lucide-react';
 import { api } from '../api/client';
 import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
@@ -65,6 +65,10 @@ const INITIAL_STACK: HistoryCursorEntry[] = [{ cursor: '', offset: 0 }];
 interface HistoryPaging {
   tab: HistoryTab;
   q: string;
+  host: string;
+  service: string;
+  from: string;
+  to: string;
   stack: HistoryCursorEntry[];
   pageIndex: number;
 }
@@ -81,12 +85,16 @@ function formatAuditDetails(details: AuditEntry['details']): string {
 const HISTORY_URL_SCHEMA = {
   tab: { kind: 'enum', values: ['state', 'notification', 'audit'], defaultValue: 'state' },
   q: { kind: 'string' },
+  host: { kind: 'string' },
+  service: { kind: 'string' },
+  from: { kind: 'string' },
+  to: { kind: 'string' },
 } as const satisfies UrlFilterSchema;
 
 export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const isAdmin = user.role === 'admin';
-  const { filters, setFilter } = useUrlSyncedFilters(HISTORY_URL_SCHEMA);
-  const { tab, q } = filters;
+  const { filters, setFilter, setFilters } = useUrlSyncedFilters(HISTORY_URL_SCHEMA);
+  const { tab, q, host, service, from, to } = filters;
   const effectiveTab = !isAdmin && tab === 'audit' ? 'state' : tab;
   const visibleTabs = isAdmin
     ? (['state', 'notification', 'audit'] as const)
@@ -95,6 +103,10 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [paging, setPaging] = useState<HistoryPaging>({
     tab: effectiveTab,
     q: debouncedQ,
+    host,
+    service,
+    from,
+    to,
     stack: INITIAL_STACK,
     pageIndex: 0,
   });
@@ -102,11 +114,17 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   // A cursor of another log or another search is never sent, whatever changed them: a click, typing
   // once it is debounced, or the Back button.
-  const pagingApplies = paging.tab === effectiveTab && paging.q === debouncedQ;
+  const pagingApplies =
+    paging.tab === effectiveTab &&
+    paging.q === debouncedQ &&
+    paging.host === host &&
+    paging.service === service &&
+    paging.from === from &&
+    paging.to === to;
   const cursorStack = pagingApplies ? paging.stack : INITIAL_STACK;
   const pageIndex = pagingApplies ? paging.pageIndex : 0;
   const goToPage = (stack: HistoryCursorEntry[], index: number) =>
-    setPaging({ tab: effectiveTab, q: debouncedQ, stack, pageIndex: index });
+    setPaging({ tab: effectiveTab, q: debouncedQ, host, service, from, to, stack, pageIndex: index });
 
   const handleTabChange = (nextTab: HistoryTab) => {
     goToPage(INITIAL_STACK, 0);
@@ -124,6 +142,10 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       ...queryKeys.history,
       effectiveTab,
       debouncedQ,
+      host,
+      service,
+      from,
+      to,
       PAGE_SIZE,
       currentEntry.cursor,
       currentEntry.offset,
@@ -132,6 +154,10 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       api.historyPage(effectiveTab, debouncedQ, PAGE_SIZE, {
         cursor: currentEntry.cursor || undefined,
         offset: currentEntry.cursor ? undefined : currentEntry.offset,
+        ...(host ? { host } : {}),
+        ...(service ? { service } : {}),
+        ...(from ? { from } : {}),
+        ...(to ? { to } : {}),
       }),
     enabled: effectiveTab !== 'audit' || isAdmin,
     refetchInterval,
@@ -223,6 +249,57 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           </button>
         </div>
       </div>
+
+      {(host || service || from || to) && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {host && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/10 px-2.5 py-0.5 font-mono text-[11px] text-sky-800 dark:text-sky-300">
+              {t('host:')} {host}
+              <button
+                type="button"
+                aria-label={t('Clear host filter')}
+                onClick={() => setFilter('host', '')}
+                className="rounded-full p-0.5 hover:bg-sky-500/20"
+              >
+                <X className="h-3 w-3" aria-hidden="true" />
+              </button>
+            </span>
+          )}
+          {service && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/10 px-2.5 py-0.5 font-mono text-[11px] text-sky-800 dark:text-sky-300">
+              {t('Service:')} {service}
+              <button
+                type="button"
+                aria-label={t('Clear service filter')}
+                onClick={() => setFilter('service', '')}
+                className="rounded-full p-0.5 hover:bg-sky-500/20"
+              >
+                <X className="h-3 w-3" aria-hidden="true" />
+              </button>
+            </span>
+          )}
+          {(from || to) && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/10 px-2.5 py-0.5 font-mono text-[11px] text-sky-800 dark:text-sky-300">
+              {from || '…'} → {to || '…'}
+              <button
+                type="button"
+                aria-label={t('Clear custom time range')}
+                onClick={() => setFilters({ from: '', to: '' })}
+                className="rounded-full p-0.5 hover:bg-sky-500/20"
+              >
+                <X className="h-3 w-3" aria-hidden="true" />
+              </button>
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setFilters({ host: '', service: '', from: '', to: '' })}
+            className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400"
+          >
+            {t('Clear filters')}
+          </button>
+        </div>
+      )}
 
       <div {...tabPanelProps('history', effectiveTab)}>
       <QueryStateGuard

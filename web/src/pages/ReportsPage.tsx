@@ -3,7 +3,7 @@
 import type React from 'react';
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { BarChart3, RefreshCw } from 'lucide-react';
+import { BarChart3, RefreshCw, X } from 'lucide-react';
 import { api } from '../api/client';
 import { enterpriseApi } from '../api/enterprise';
 import { queryKeys } from '../api/queryKeys';
@@ -14,6 +14,7 @@ import { SlaComplianceTab, type SlaTrendTarget } from '../components/reports/Sla
 import { HelpLink } from '../components/HelpLink';
 import { TabBar } from '../components/TabBar';
 import { tabPanelProps } from '../components/tabBarLogic';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useUrlSyncedFilters, type UrlFilterSchema } from '../hooks/useUrlSyncedFilters';
 import { assertNever } from '../utils/assertNever';
 import { type Message, msg, t } from '../i18n/i18n';
@@ -34,28 +35,88 @@ const SLA_WINDOWS: ReadonlyArray<{ value: string; label: Message }> = [
   { value: 'year', label: msg('This year (calendar)') },
 ];
 
+const DEFAULT_SLA_TARGET_PCT = 99.5;
+
 const REPORTS_URL_SCHEMA = {
   tab: {
     kind: 'enum',
     values: ['availability', 'compliance', 'summary', 'histogram'],
     defaultValue: 'availability',
   },
+  from: { kind: 'string', defaultValue: '24h' },
+  to: { kind: 'string', defaultValue: '' },
+  host: { kind: 'string', defaultValue: '' },
+  service: { kind: 'string', defaultValue: '' },
+  sla_target: { kind: 'string', defaultValue: '' },
+  window: { kind: 'string', defaultValue: '' },
+  include_soft: { kind: 'boolean', defaultValue: false },
+  bucket: { kind: 'enum', values: ['hour', 'day'], defaultValue: 'hour' },
 } as const satisfies UrlFilterSchema;
 
+function parseSlaTarget(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= 100 ? parsed : null;
+}
+
 export const ReportsPage: React.FC = () => {
-  const { filters, setFilter } = useUrlSyncedFilters(REPORTS_URL_SCHEMA);
-  const { tab } = filters;
-  const [range, setRange] = useState('24h');
-  const [includeSoft, setIncludeSoft] = useState(false);
-  const [bucket, setBucket] = useState<HistogramBucketSize>('hour');
-  const [slaWindow, setSlaWindow] = useState('');
-  const [simulateDefaultTarget, setSimulateDefaultTarget] = useState(false);
-  const [slaTargetPct, setSlaTargetPct] = useState(99.5);
+  const { filters, setFilter, setFilters } = useUrlSyncedFilters(REPORTS_URL_SCHEMA);
+  const {
+    tab,
+    from: range,
+    to,
+    host,
+    service,
+    sla_target: rawSlaTarget,
+    window: slaWindow,
+    include_soft: includeSoft,
+    bucket,
+  } = filters;
+
+  const [lastSlaTargetPct, setLastSlaTargetPct] = useState(DEFAULT_SLA_TARGET_PCT);
   const [selectedTrendTarget, setSelectedTrendTarget] = useState<SlaTrendTarget | null>(null);
 
+  const parsedSlaTarget = parseSlaTarget(rawSlaTarget);
+  const simulateDefaultTarget = parsedSlaTarget !== null;
+  const slaTargetPct = parsedSlaTarget ?? lastSlaTargetPct;
+
+  const debouncedHost = useDebouncedValue(host.trim(), 200);
+  const debouncedService = useDebouncedValue(service.trim(), 200);
+  const effectiveTo = to.trim() || undefined;
+  const hasExplicitComplianceRange = Boolean(effectiveTo);
+  const isPresetRange = RANGES.some((r) => r.value === range);
+
+  const handleToggleSimulateDefaultTarget = (checked: boolean) => {
+    if (checked) {
+      setFilter('sla_target', String(lastSlaTargetPct));
+    } else {
+      setFilter('sla_target', '');
+    }
+  };
+
+  const handleChangeSlaTargetPct = (pct: number) => {
+    setLastSlaTargetPct(pct);
+    setFilter('sla_target', String(pct));
+  };
+
   const availQuery = useQuery({
-    queryKey: [...queryKeys.reportAvailability, range, includeSoft],
-    queryFn: () => api.availabilityReport({ from: range, include_soft: includeSoft }),
+    queryKey: [
+      ...queryKeys.reportAvailability,
+      range,
+      effectiveTo ?? '',
+      debouncedHost,
+      debouncedService,
+      includeSoft,
+    ],
+    queryFn: () =>
+      api.availabilityReport({
+        from: range,
+        to: effectiveTo,
+        host: debouncedHost || undefined,
+        service: debouncedService || undefined,
+        include_soft: includeSoft,
+      }),
     enabled: tab === 'availability',
   });
 
@@ -63,6 +124,10 @@ export const ReportsPage: React.FC = () => {
     queryKey: [
       ...queryKeys.slaCompliance,
       slaWindow,
+      hasExplicitComplianceRange ? range : '',
+      effectiveTo ?? '',
+      debouncedHost,
+      debouncedService,
       simulateDefaultTarget,
       slaTargetPct,
       includeSoft,
@@ -70,37 +135,49 @@ export const ReportsPage: React.FC = () => {
     queryFn: () =>
       enterpriseApi.slaCompliance({
         window: slaWindow || undefined,
+        from: hasExplicitComplianceRange ? range : undefined,
+        to: hasExplicitComplianceRange ? effectiveTo : undefined,
+        host: debouncedHost || undefined,
+        service: debouncedService || undefined,
         target_pct: simulateDefaultTarget ? slaTargetPct : undefined,
         include_soft: includeSoft,
       }),
     enabled: tab === 'compliance',
   });
 
+  const trendHost = selectedTrendTarget?.host ?? (debouncedHost || undefined);
+  const trendService =
+    selectedTrendTarget !== null
+      ? selectedTrendTarget.service
+      : debouncedService || undefined;
+
+  const effectiveTrendWindow = slaWindow || (hasExplicitComplianceRange && ['24h', '7d', '30d', '90d'].includes(range) ? range : '30d');
+
   const trendQuery = useQuery({
     queryKey: [
       ...queryKeys.slaTrend,
-      slaWindow || '30d',
-      selectedTrendTarget?.host ?? '',
-      selectedTrendTarget?.service ?? '',
+      effectiveTrendWindow,
+      trendHost ?? '',
+      trendService ?? '',
     ],
     queryFn: () =>
       enterpriseApi.slaTrend({
-        window: slaWindow || '30d',
-        host: selectedTrendTarget?.host,
-        service: selectedTrendTarget?.service,
+        window: effectiveTrendWindow,
+        host: trendHost,
+        service: trendService,
       }),
     enabled: tab === 'compliance',
   });
 
   const summaryQuery = useQuery({
-    queryKey: [...queryKeys.reportSummary, range],
-    queryFn: () => api.alertSummaryReport({ from: range, limit: 50 }),
+    queryKey: [...queryKeys.reportSummary, range, effectiveTo ?? ''],
+    queryFn: () => api.alertSummaryReport({ from: range, to: effectiveTo, limit: 50 }),
     enabled: tab === 'summary',
   });
 
   const histQuery = useQuery({
-    queryKey: [...queryKeys.reportHistogram, range, bucket],
-    queryFn: () => api.histogramReport({ from: range, bucket }),
+    queryKey: [...queryKeys.reportHistogram, range, effectiveTo ?? '', bucket],
+    queryFn: () => api.histogramReport({ from: range, to: effectiveTo, bucket }),
     enabled: tab === 'histogram',
   });
 
@@ -123,6 +200,9 @@ export const ReportsPage: React.FC = () => {
         return assertNever(tab, 'ReportTab');
     }
   };
+
+  const showObjectFilters = tab === 'availability' || tab === 'compliance';
+  const hasScopedFilters = Boolean(host.trim() || service.trim() || effectiveTo);
 
   return (
     <div className="space-y-5">
@@ -162,7 +242,7 @@ export const ReportsPage: React.FC = () => {
             <select
               aria-label={t('SLA window')}
               value={slaWindow}
-              onChange={(e) => setSlaWindow(e.target.value)}
+              onChange={(e) => setFilters({ window: e.target.value, to: '' })}
               className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
             >
               {SLA_WINDOWS.map((w) => (
@@ -175,7 +255,7 @@ export const ReportsPage: React.FC = () => {
             <select
               aria-label={t('Report range')}
               value={range}
-              onChange={(e) => setRange(e.target.value)}
+              onChange={(e) => setFilters({ from: e.target.value, to: '' })}
               className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
             >
               {RANGES.map((r) => (
@@ -183,6 +263,7 @@ export const ReportsPage: React.FC = () => {
                   {t(r.label)}
                 </option>
               ))}
+              {!isPresetRange && <option value={range}>{range}</option>}
             </select>
           )}
 
@@ -196,6 +277,62 @@ export const ReportsPage: React.FC = () => {
         </div>
       </div>
 
+      {(showObjectFilters || effectiveTo) && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {showObjectFilters && (
+            <>
+              <input
+                type="text"
+                aria-label={t('Filter by host')}
+                value={host}
+                onChange={(e) => {
+                  setSelectedTrendTarget(null);
+                  setFilter('host', e.target.value);
+                }}
+                placeholder={t('Filter by host…')}
+                className="h-8 w-44 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 font-mono text-xs focus:border-sky-500 focus:outline-none"
+              />
+              <input
+                type="text"
+                aria-label={t('Filter by service')}
+                value={service}
+                onChange={(e) => {
+                  setSelectedTrendTarget(null);
+                  setFilter('service', e.target.value);
+                }}
+                placeholder={t('Filter by service…')}
+                className="h-8 w-48 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 font-mono text-xs focus:border-sky-500 focus:outline-none"
+              />
+            </>
+          )}
+          {effectiveTo && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 font-mono text-[11px] text-sky-800 dark:text-sky-300">
+              {range} → {effectiveTo}
+              <button
+                type="button"
+                aria-label={t('Clear custom time range')}
+                onClick={() => setFilters({ from: '24h', to: '' })}
+                className="rounded-full p-0.5 hover:bg-sky-500/20"
+              >
+                <X className="h-3 w-3" aria-hidden="true" />
+              </button>
+            </span>
+          )}
+          {hasScopedFilters && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedTrendTarget(null);
+                setFilters({ host: '', service: '', from: '24h', to: '' });
+              }}
+              className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400"
+            >
+              {t('Clear filters')}
+            </button>
+          )}
+        </div>
+      )}
+
       <div {...tabPanelProps('reports', tab)}>
         {(() => {
           switch (tab) {
@@ -204,11 +341,11 @@ export const ReportsPage: React.FC = () => {
                 <SlaComplianceTab
                   slaWindow={slaWindow}
                   simulateDefaultTarget={simulateDefaultTarget}
-                  onToggleSimulateDefaultTarget={setSimulateDefaultTarget}
+                  onToggleSimulateDefaultTarget={handleToggleSimulateDefaultTarget}
                   slaTargetPct={slaTargetPct}
-                  onChangeSlaTargetPct={setSlaTargetPct}
+                  onChangeSlaTargetPct={handleChangeSlaTargetPct}
                   includeSoft={includeSoft}
-                  onToggleIncludeSoft={setIncludeSoft}
+                  onToggleIncludeSoft={(checked) => setFilter('include_soft', checked)}
                   selectedTrendTarget={selectedTrendTarget}
                   onSelectTrendTarget={setSelectedTrendTarget}
                   compliance={{
@@ -232,7 +369,7 @@ export const ReportsPage: React.FC = () => {
                 <AvailabilityTab
                   range={range}
                   includeSoft={includeSoft}
-                  onToggleIncludeSoft={setIncludeSoft}
+                  onToggleIncludeSoft={(checked) => setFilter('include_soft', checked)}
                   data={availQuery.data}
                   isLoading={availQuery.isLoading}
                   isError={availQuery.isError}
@@ -254,7 +391,7 @@ export const ReportsPage: React.FC = () => {
               return (
                 <HistogramTab
                   bucket={bucket}
-                  onChangeBucket={setBucket}
+                  onChangeBucket={(next: HistogramBucketSize) => setFilter('bucket', next)}
                   data={histQuery.data}
                   isLoading={histQuery.isLoading}
                   isError={histQuery.isError}

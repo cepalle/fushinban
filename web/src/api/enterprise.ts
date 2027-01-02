@@ -183,14 +183,20 @@ export type EnterpriseOpenAPITypeCompatibilityVerified = _EnterpriseOpenAPICheck
 export const enterpriseApi = {
   slaCompliance: (params: {
     from?: string;
+    to?: string;
     window?: string;
+    host?: string;
+    service?: string;
     target_pct?: number;
     warning_margin_pct?: number;
     include_soft?: boolean;
   }): Promise<SLAComplianceResponse> => {
     const qs = buildQuery({
       from: params.from,
+      to: params.to,
       window: params.window,
+      host: params.host,
+      service: params.service,
       target_pct: params.target_pct,
       warning_margin_pct: params.warning_margin_pct,
       include_soft: params.include_soft,

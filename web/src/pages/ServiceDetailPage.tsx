@@ -211,6 +211,8 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               <DiagnosisCard host={s.host_name} service={s.description} />
 
               <PerfdataPanel
+                host={s.host_name}
+                service={s.description}
                 metrics={data.metrics}
                 selectedMetric={metric}
                 onSelectMetric={setSelectedMetric}

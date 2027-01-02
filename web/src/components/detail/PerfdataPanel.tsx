@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { Download, ZoomIn, ZoomOut } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { Download, Layers, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import { PerfdataChart } from '../PerfdataChart';
-import { getErrorMessage } from '../../api/client';
+import { SeriesChart } from '../portal/widgets/SeriesChart';
+import { byUnit, readSeries } from '../portal/measureSeries';
+import { api, getErrorMessage } from '../../api/client';
+import { enterpriseApi } from '../../api/enterprise';
+import { queryKeys } from '../../api/queryKeys';
 import type { PerfdataPoint } from '../../api/types';
 import { buildPerfdataCsv, downloadCsvFile } from '../../utils/bulkActions';
+import type { PerfdataTimeWindow } from '../../utils/chartGeometry';
+import { formatNagiosDate, useDateFormat } from '../../utils/dateFormat';
 import { Trans } from '../../i18n/Trans';
 import { msg, t } from '../../i18n/i18n';
 
@@ -22,6 +30,8 @@ interface Props {
   isError: boolean;
   error: unknown;
   onRetry: () => void;
+  host?: string;
+  service?: string;
 }
 
 export const PerfdataPanel: React.FC<Props> = ({
@@ -34,41 +44,213 @@ export const PerfdataPanel: React.FC<Props> = ({
   isError,
   error,
   onRetry,
+  host,
+  service,
 }) => {
+  const [dateFormat] = useDateFormat();
+  const [customRange, setCustomRange] = useState<PerfdataTimeWindow | null>(null);
+  const [overlayExtras, setOverlayExtras] = useState<readonly string[]>([]);
+
+  const effectiveHost = host || points[0]?.host_name || '';
+  const effectiveService = service ?? points[0]?.service_desc ?? '';
+
+  // Clear zoom and overlay selection when switching to a different host or service.
+  useEffect(() => {
+    setCustomRange(null);
+    setOverlayExtras([]);
+  }, [host, service]);
+
+  const activeMetrics = useMemo(() => {
+    const extras = overlayExtras.filter(
+      (m) => m !== selectedMetric && metrics.includes(m),
+    );
+    return selectedMetric ? [selectedMetric, ...extras] : extras;
+  }, [selectedMetric, overlayExtras, metrics]);
+
+  const isMultiMetric = activeMetrics.length > 1 && effectiveHost !== '';
+  const canOverlay = metrics.length > 1 && effectiveHost !== '';
+
+  const zoomedSingleQuery = useQuery({
+    queryKey: [
+      ...queryKeys.perfdata(
+        effectiveHost,
+        effectiveService,
+        selectedMetric,
+        customRange?.from ?? range,
+      ),
+      customRange?.to ?? '',
+    ],
+    queryFn: () =>
+      api.perfdata(
+        effectiveHost,
+        effectiveService,
+        selectedMetric,
+        customRange?.from ?? range,
+        customRange?.to,
+      ),
+    enabled: Boolean(customRange && !isMultiMetric && effectiveHost && selectedMetric),
+  });
+
+  const batchQuery = useQuery({
+    queryKey: [
+      ...queryKeys.portalPerfdataBatch,
+      effectiveHost,
+      effectiveService,
+      customRange?.from ?? range,
+      customRange?.to ?? '',
+      activeMetrics.join(','),
+    ],
+    queryFn: () =>
+      enterpriseApi.perfdataBatch({
+        from: customRange?.from ?? range,
+        ...(customRange ? { to: customRange.to } : {}),
+        points: 180,
+        targets: activeMetrics.map((m) => ({
+          host: effectiveHost,
+          ...(effectiveService ? { service: effectiveService } : {}),
+          metric: m,
+          label: m,
+        })),
+      }),
+    enabled: isMultiMetric,
+  });
+
+  const batchSeries = useMemo(
+    () => readSeries(batchQuery.data?.series ?? []),
+    [batchQuery.data?.series],
+  );
+  const unitGroups = useMemo(() => byUnit(batchSeries), [batchSeries]);
+
   if (metrics.length === 0) return null;
+
+  const displayedPoints =
+    customRange && !isMultiMetric && effectiveHost ? (zoomedSingleQuery.data?.points ?? points) : points;
+  const activeError = isMultiMetric
+    ? batchQuery.isError
+    : customRange && effectiveHost
+      ? zoomedSingleQuery.isError
+      : isError;
+  const activeErrorObj = isMultiMetric
+    ? batchQuery.error
+    : customRange && effectiveHost
+      ? zoomedSingleQuery.error
+      : error;
+
+  const handleRetry = () => {
+    if (isMultiMetric) {
+      void batchQuery.refetch();
+    } else if (customRange && effectiveHost) {
+      void zoomedSingleQuery.refetch();
+    } else {
+      onRetry();
+    }
+  };
 
   const rangeIndex = PERFDATA_RANGES.indexOf(range);
   const canZoomIn = rangeIndex > 0;
   const canZoomOut = rangeIndex >= 0 && rangeIndex < PERFDATA_RANGES.length - 1;
 
+  const handleSelectRangePreset = (nextRange: PerfdataRange) => {
+    setCustomRange(null);
+    onSelectRange(nextRange);
+  };
+
+  const handleToggleOverlayMetric = (metricName: string, checked: boolean) => {
+    if (checked) {
+      if (metricName !== selectedMetric) {
+        setOverlayExtras((prev) => (prev.includes(metricName) ? prev : [...prev, metricName]));
+      }
+      return;
+    }
+    if (metricName === selectedMetric) {
+      const remaining = overlayExtras.filter((m) => m !== metricName && metrics.includes(m));
+      const [promoted, ...rest] = remaining;
+      if (promoted) {
+        onSelectMetric(promoted);
+        setOverlayExtras(rest);
+      }
+      return;
+    }
+    setOverlayExtras((prev) => prev.filter((m) => m !== metricName));
+  };
+
   const handleExportCsv = () => {
-    if (points.length === 0) return;
-    const csv = buildPerfdataCsv(selectedMetric, points);
+    if (displayedPoints.length === 0) return;
+    const csv = buildPerfdataCsv(selectedMetric, displayedPoints);
     const safeMetric = selectedMetric.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'metric';
-    downloadCsvFile(`fushinban-perfdata-${safeMetric}-${range}.csv`, csv);
+    const rangeTag = customRange ? 'zoom' : range;
+    downloadCsvFile(`fushinban-perfdata-${safeMetric}-${rangeTag}.csv`, csv);
   };
 
   return (
     <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap gap-1.5" role="group" aria-label={t('Perfdata metrics')}>
-          {metrics.map((m) => (
+        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t('Perfdata metrics')}>
+          {metrics.map((m) => {
+            const isPrimary = m === selectedMetric;
+            const isActive = activeMetrics.includes(m);
+            return (
+              <div
+                key={m}
+                className={`inline-flex items-center rounded-lg font-mono text-xs ${
+                  isPrimary
+                    ? 'bg-sky-700 text-white'
+                    : isActive
+                      ? 'bg-sky-600/20 text-sky-900 ring-1 ring-sky-500/40 dark:bg-sky-500/20 dark:text-sky-200'
+                      : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                {canOverlay && (
+                  <label className="inline-flex cursor-pointer items-center pl-2 py-1">
+                    <input
+                      type="checkbox"
+                      checked={isActive}
+                      disabled={isActive && activeMetrics.length === 1}
+                      aria-label={t('Overlay {metric}', { metric: m })}
+                      onChange={(e) => handleToggleOverlayMetric(m, e.target.checked)}
+                      className="h-3 w-3 rounded accent-sky-600"
+                    />
+                  </label>
+                )}
+                <button
+                  type="button"
+                  aria-pressed={isPrimary}
+                  onClick={() => {
+                    onSelectMetric(m);
+                    setOverlayExtras([]);
+                  }}
+                  className={`${canOverlay ? 'pl-1.5 pr-2.5' : 'px-2.5'} py-1`}
+                >
+                  {m}
+                </button>
+              </div>
+            );
+          })}
+          {isMultiMetric && (
             <button
-              key={m}
               type="button"
-              aria-pressed={m === selectedMetric}
-              onClick={() => onSelectMetric(m)}
-              className={`rounded-lg px-2.5 py-1 font-mono text-xs ${
-                m === selectedMetric
-                  ? 'bg-sky-700 text-white'
-                  : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
-              }`}
+              onClick={() => setOverlayExtras([])}
+              className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-sky-800 hover:bg-sky-500/20 dark:text-sky-300"
             >
-              {m}
+              <Layers className="h-3 w-3" aria-hidden="true" />
+              {t('Single metric')}
             </button>
-          ))}
+          )}
         </div>
+
         <div className="flex flex-wrap items-center gap-2">
+          {customRange && (
+            <button
+              type="button"
+              data-testid="perfdata-reset-zoom"
+              onClick={() => setCustomRange(null)}
+              title={`${formatNagiosDate(customRange.from, dateFormat)} → ${formatNagiosDate(customRange.to, dateFormat)}`}
+              className="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-medium text-sky-800 hover:bg-sky-500/20 dark:text-sky-300"
+            >
+              <RotateCcw className="h-3 w-3" aria-hidden="true" />
+              {t('Reset zoom')}
+            </button>
+          )}
           <div className="flex items-center gap-1" role="group" aria-label={t('Perfdata zoom controls')}>
             <button
               type="button"
@@ -77,7 +259,7 @@ export const PerfdataPanel: React.FC<Props> = ({
               title={t('Zoom in')}
               onClick={() => {
                 const next = PERFDATA_RANGES[rangeIndex - 1];
-                if (next) onSelectRange(next);
+                if (next) handleSelectRangePreset(next);
               }}
               className="rounded border border-slate-300 dark:border-slate-700 p-1 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
             >
@@ -90,7 +272,7 @@ export const PerfdataPanel: React.FC<Props> = ({
               title={t('Zoom out')}
               onClick={() => {
                 const next = PERFDATA_RANGES[rangeIndex + 1];
-                if (next) onSelectRange(next);
+                if (next) handleSelectRangePreset(next);
               }}
               className="rounded border border-slate-300 dark:border-slate-700 p-1 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
             >
@@ -102,10 +284,12 @@ export const PerfdataPanel: React.FC<Props> = ({
               <button
                 key={r}
                 type="button"
-                aria-pressed={range === r}
-                onClick={() => onSelectRange(r)}
+                aria-pressed={customRange === null && range === r}
+                onClick={() => handleSelectRangePreset(r)}
                 className={`rounded px-2 py-0.5 font-mono text-[11px] ${
-                  range === r ? 'bg-slate-700 text-white' : 'text-slate-600 dark:text-slate-400'
+                  customRange === null && range === r
+                    ? 'bg-slate-700 text-white'
+                    : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
                 {r}
@@ -114,7 +298,7 @@ export const PerfdataPanel: React.FC<Props> = ({
           </div>
           <button
             type="button"
-            disabled={points.length === 0}
+            disabled={displayedPoints.length === 0 || isMultiMetric}
             onClick={handleExportCsv}
             aria-label={t('Export CSV of perfdata')}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
@@ -124,7 +308,8 @@ export const PerfdataPanel: React.FC<Props> = ({
           </button>
         </div>
       </div>
-      {isError ? (
+
+      {activeError ? (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-800 dark:text-rose-300"
@@ -133,21 +318,52 @@ export const PerfdataPanel: React.FC<Props> = ({
             <Trans
               message={msg('Failed to load perfdata for {metric}: {error}')}
               values={{
-                metric: <span className="font-mono font-semibold">{selectedMetric}</span>,
-                error: getErrorMessage(error, t('request error')),
+                metric: (
+                  <span className="font-mono font-semibold">
+                    {isMultiMetric ? activeMetrics.join(', ') : selectedMetric}
+                  </span>
+                ),
+                error: getErrorMessage(activeErrorObj, t('request error')),
               }}
             />
           </span>
           <button
             type="button"
-            onClick={onRetry}
+            onClick={handleRetry}
             className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-semibold hover:bg-rose-500/25"
           >
             {t('Retry')}
           </button>
         </div>
+      ) : isMultiMetric ? (
+        <div className="space-y-4" data-testid="perfdata-multi-overlay">
+          {batchQuery.isLoading && batchSeries.length === 0 ? (
+            <div className="h-44 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800/60" />
+          ) : unitGroups.length > 0 ? (
+            unitGroups.map((group) => (
+              <div
+                key={group[0]?.unit ?? 'unitless'}
+                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-3"
+              >
+                <SeriesChart
+                  series={group}
+                  height={220}
+                  onBrushZoom={setCustomRange}
+                />
+              </div>
+            ))
+          ) : (
+            <div className="flex h-36 items-center justify-center rounded-xl border border-dashed border-slate-300 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
+              {t('No measure in this period')}
+            </div>
+          )}
+        </div>
       ) : (
-        <PerfdataChart points={points} metric={selectedMetric} />
+        <PerfdataChart
+          points={displayedPoints}
+          metric={selectedMetric}
+          onBrushZoom={effectiveHost ? setCustomRange : undefined}
+        />
       )}
     </div>
   );
