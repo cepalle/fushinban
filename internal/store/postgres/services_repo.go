@@ -1199,6 +1199,9 @@ func scanRootProblems(ctx context.Context, q rowQuerier, f store.ProblemFilter, 
 	return rows.Err()
 }
 
+// StorageBackend implements store.StorageBackendProvider.
+func (s *Store) StorageBackend() string { return "SQL Database" }
+
 // GetOverview computes cluster counters directly on the hot single tables (no metadata JOIN)
 // inside a single RepeatableRead read-only snapshot using COUNT(*) FILTER aggregates and
 // guarantees TopImpacts is never nil.
@@ -1206,7 +1209,7 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 	stats := store.OverviewStats{
 		HostsByState:    map[string]int{"UP": 0, "DOWN": 0, "UNREACHABLE": 0, "PENDING": 0},
 		ServicesByState: map[string]int{"OK": 0, "WARNING": 0, "CRITICAL": 0, "UNKNOWN": 0, "PENDING": 0},
-		StorageBackend:  "SQL Database",
+		StorageBackend:  s.StorageBackend(),
 		TopImpacts:      []store.ProblemSummary{},
 	}
 

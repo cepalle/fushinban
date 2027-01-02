@@ -358,17 +358,29 @@ type ContactDowntime struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// EffectiveRetentionPolicy reports the active retention windows (in days) enforced by the server.
+type EffectiveRetentionPolicy struct {
+	PerfdataDays     int `json:"perfdata_days"`
+	HourlyRollupDays int `json:"hourly_rollup_days"`
+	HistoryDays      int `json:"history_days"`
+	NotificationDays int `json:"notification_days"`
+	AuditDays        int `json:"audit_days"`
+	CommentsDays     int `json:"comments_days"`
+	OutputDictDays   int `json:"output_dict_days"`
+}
+
 // RetentionStats summarizes storage counts and retention maintenance runs.
 type RetentionStats struct {
-	PerfdataRows         int64      `json:"perfdata_rows"`
-	HourlyRollupRows     int64      `json:"hourly_rollup_rows"`
-	HistoryRows          int64      `json:"history_rows"`
-	NotificationRows     int64      `json:"notification_rows"`
-	AuditRows            int64      `json:"audit_rows"`
-	OutputDictionaryRows int64      `json:"output_dictionary_rows"`
-	PrunedLastRun        int64      `json:"pruned_last_run"`
-	RolledUpLastRun      int64      `json:"rolled_up_last_run"`
-	LastRunAt            *time.Time `json:"last_run_at,omitempty"`
+	PerfdataRows         int64                     `json:"perfdata_rows"`
+	HourlyRollupRows     int64                     `json:"hourly_rollup_rows"`
+	HistoryRows          int64                     `json:"history_rows"`
+	NotificationRows     int64                     `json:"notification_rows"`
+	AuditRows            int64                     `json:"audit_rows"`
+	OutputDictionaryRows int64                     `json:"output_dictionary_rows"`
+	PrunedLastRun        int64                     `json:"pruned_last_run"`
+	RolledUpLastRun      int64                     `json:"rolled_up_last_run"`
+	LastRunAt            *time.Time                `json:"last_run_at,omitempty"`
+	EffectivePolicy      *EffectiveRetentionPolicy `json:"effective_policy,omitempty"`
 }
 
 // Downtime models scheduled maintenance silencing notifications.

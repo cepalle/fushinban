@@ -61,11 +61,24 @@ type BatchExecutionPlan struct {
 }
 
 // PlanComplianceBatches groups targets by (resolvedWindow, timePeriod) and derives
-// the union rollup range and distinct host/service sets needed for batched queries.
+// the union rollup range and distinct host/service sets needed for batched read-only queries.
 func PlanComplianceBatches(
 	targets []ConfiguredTarget,
 	defaultPeriod Period,
 	explicitRange bool,
+	now time.Time,
+) ComplianceBatchPlan {
+	return PlanComplianceBatchesWithOptions(targets, defaultPeriod, explicitRange, false, now)
+}
+
+// PlanComplianceBatchesWithOptions groups targets by (resolvedWindow, timePeriod) and derives
+// the union rollup range (supporting Broker backfill mode when includeBackfill is true)
+// and distinct host/service sets needed for batched queries.
+func PlanComplianceBatchesWithOptions(
+	targets []ConfiguredTarget,
+	defaultPeriod Period,
+	explicitRange bool,
+	includeBackfill bool,
 	now time.Time,
 ) ComplianceBatchPlan {
 	var plan ComplianceBatchPlan
@@ -116,7 +129,7 @@ func PlanComplianceBatches(
 	})
 
 	for _, b := range plan.Batches {
-		qFrom, qTo, ok := RollupQueryRange(b.Window, now, false)
+		qFrom, qTo, ok := RollupQueryRange(b.Window, now, includeBackfill)
 		if !ok {
 			continue
 		}
@@ -154,8 +167,15 @@ func PlanComplianceBatches(
 }
 
 // PlanBatchSegments partitions every target in batch against stored daily rollups
-// and coalesces identical raw-history segments across all targets in the batch.
+// and coalesces identical raw-history segments across all targets in the batch (read-only mode).
 func PlanBatchSegments(batch ComplianceBatch, now time.Time, stored []DailyRollup) BatchExecutionPlan {
+	return PlanBatchSegmentsWithBackfill(batch, now, stored, false)
+}
+
+// PlanBatchSegmentsWithBackfill partitions every target in batch against stored daily
+// rollups and coalesces identical raw-history segments (including missing daily backfill
+// days when includeBackfill is true) across all targets in the batch.
+func PlanBatchSegmentsWithBackfill(batch ComplianceBatch, now time.Time, stored []DailyRollup, includeBackfill bool) BatchExecutionPlan {
 	byObj := make(map[Object][]DailyRollup)
 	for _, r := range stored {
 		if r.TimePeriod != batch.TimePeriod {
@@ -186,8 +206,11 @@ func PlanBatchSegments(batch ComplianceBatch, now time.Time, stored []DailyRollu
 
 	for _, ct := range batch.Targets {
 		obj := ct.Object()
-		wp := PlanWindowRollups(batch.Window, now, byObj[obj], obj, batch.TimePeriod, false)
+		wp := PlanWindowRollups(batch.Window, now, byObj[obj], obj, batch.TimePeriod, includeBackfill)
 		exec.TargetPlans = append(exec.TargetPlans, TargetWindowPlan{Target: ct, Plan: wp})
+		for _, day := range wp.MissingRollupDays {
+			addSeg(Period{From: day, To: day.Add(fullDay)}, obj)
+		}
 		if wp.LeadSegment != nil {
 			addSeg(*wp.LeadSegment, obj)
 		}
@@ -233,14 +256,48 @@ func AssembleBatchCompliance(
 	measured map[Period]map[Object]Availability,
 	warningMargin float64,
 ) ComplianceResult {
+	res, _ := AssembleBatchComplianceWithRollups(batch, exec, measured, warningMargin)
+	return res
+}
+
+// AssembleBatchComplianceWithRollups merges stored rollups and batched segment
+// measurements into a ComplianceResult and collects every newly computed backfill
+// daily rollup so the Broker evaluator can persist them in batches.
+func AssembleBatchComplianceWithRollups(
+	batch ComplianceBatch,
+	exec BatchExecutionPlan,
+	measured map[Period]map[Object]Availability,
+	warningMargin float64,
+) (ComplianceResult, []DailyRollup) {
+	return AssembleBatchComplianceWithFailures(batch, exec, measured, nil, warningMargin)
+}
+
+// AssembleBatchComplianceWithFailures merges stored rollups and batched segment
+// measurements into a ComplianceResult while skipping every target that depends on
+// any segment present in failed (so transient store errors never emit partial-window
+// false SLA breaches). Completed backfill rollups from unaffected segments are still
+// collected for persistence.
+func AssembleBatchComplianceWithFailures(
+	batch ComplianceBatch,
+	exec BatchExecutionPlan,
+	measured map[Period]map[Object]Availability,
+	failed map[Period]error,
+	warningMargin float64,
+) (ComplianceResult, []DailyRollup) {
 	availabilities := make([]Availability, 0, len(exec.TargetPlans))
 	targetMap := make(map[Object]Target, len(exec.TargetPlans))
+	var newRollups []DailyRollup
 
 	for _, tp := range exec.TargetPlans {
 		obj := tp.Target.Object()
 		targetMap[obj] = tp.Target.Target()
-		avail, _, err := ExecuteRollupPlan(obj, batch.TimePeriod, tp.Plan, func(seg Period) (*Availability, error) {
+		avail, backfilled, err := ExecuteRollupPlan(obj, batch.TimePeriod, tp.Plan, func(seg Period) (*Availability, error) {
 			norm := Period{From: seg.From.UTC(), To: seg.To.UTC()}
+			if failed != nil {
+				if segErr := failed[norm]; segErr != nil {
+					return nil, segErr
+				}
+			}
 			if byObj := measured[norm]; byObj != nil {
 				if a, ok := byObj[obj]; ok {
 					cp := a
@@ -249,10 +306,13 @@ func AssembleBatchCompliance(
 			}
 			return nil, nil
 		})
+		if len(backfilled) > 0 {
+			newRollups = append(newRollups, backfilled...)
+		}
 		if err != nil || avail == nil {
 			continue
 		}
 		availabilities = append(availabilities, *avail)
 	}
-	return EvaluateCompliance(batch.Window, availabilities, targetMap, 0, warningMargin)
+	return EvaluateCompliance(batch.Window, availabilities, targetMap, 0, warningMargin), newRollups
 }

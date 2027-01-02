@@ -116,6 +116,45 @@ func BuildScopedTopology(
 	return NewTopology(slices.Values(scopedHosts), slices.Values(scopedSvcs), hGroups, sGroups)
 }
 
+// ResolveReferences expands every RefNode in node against lookup (binding hostless
+// ",service" references to bound), returning a non-nil map keyed by each reference's
+// canonical string (ref.String()) to its deduplicated concrete NodeIDs. It covers
+// all bp_rule selectors (g:, h:, l:, t:, r:), glob wildcards (*, ?, [...], \), and
+// exact host/service references.
+func ResolveReferences(bound string, node Node, lookup StateLookup) map[string][]NodeID {
+	out := make(map[string][]NodeID)
+	if node == nil || lookup == nil {
+		return out
+	}
+	var hosts []string
+	var hostsLoaded bool
+	hostsFn := func() []string {
+		if !hostsLoaded {
+			hosts = lookup.Hosts()
+			hostsLoaded = true
+		}
+		return hosts
+	}
+	for _, ref := range References(node) {
+		key := ref.String()
+		if _, done := out[key]; done {
+			continue
+		}
+		raw := expandRef(ref, lookup, bound, hostsFn)
+		dedup := make([]NodeID, 0, len(raw))
+		seen := make(map[NodeID]struct{}, len(raw))
+		for _, id := range raw {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			dedup = append(dedup, id)
+		}
+		out[key] = dedup
+	}
+	return out
+}
+
 // RenderServiceConfig renders a Nagios/Shinken `define service` block for a
 // bp_rule business indicator, applying sensible defaults when hostName,
 // serviceDesc, businessImpact, or checkInterval are unset or out of bounds.

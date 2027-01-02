@@ -412,3 +412,245 @@ func TestGetOverviewMatchesListDaemonsAndNoRace(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+type scanCountingEngine struct {
+	docstore.Engine
+	mu          sync.Mutex
+	historyDocs int
+}
+
+func (e *scanCountingEngine) Scan(ctx context.Context, t docstore.Table, r docstore.Range) ([]docstore.Doc, error) {
+	docs, err := e.Engine.Scan(ctx, t, r)
+	if t.Name == "state_history" {
+		e.mu.Lock()
+		e.historyDocs += len(docs)
+		e.mu.Unlock()
+	}
+	return docs, err
+}
+
+// LastStateChanges must bound reverse history lookback so healthy objects that never
+// transitioned before `before` never trigger a scan back to epoch 0.
+func TestLastStateChanges_BoundedLookbackSkipsAncientHistory(t *testing.T) {
+	ctx := t.Context()
+	open := openSQLite(t)
+	eng := &scanCountingEngine{Engine: open()}
+	st := enginetest.Open(t, eng)
+
+	before := time.Date(2027, 4, 1, 12, 0, 0, 0, time.UTC)
+	ancient := before.Add(-500 * 24 * time.Hour)
+	recent := before.Add(-2 * time.Hour)
+
+	if err := st.UpsertHostStatus(ctx, domain.HostStatus{Name: "h-quiet", UpdatedAt: before}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertServiceStatus(ctx, domain.ServiceStatus{HostName: "h-quiet", Description: "Healthy", UpdatedAt: before}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertServiceStatus(ctx, domain.ServiceStatus{HostName: "h-quiet", Description: "Active", UpdatedAt: before}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed 250 ancient entries (older than 366d lookback) plus 1 recent entry for Active.
+	for i := range 250 {
+		if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType:  domain.ObjectService,
+			HostName:    "h-quiet",
+			ServiceDesc: "Active",
+			State:       "CRITICAL",
+			StateType:   domain.StateHard,
+			Output:      fmt.Sprintf("ancient-%d", i),
+			OccurredAt:  ancient.Add(time.Duration(i) * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType:  domain.ObjectService,
+		HostName:    "h-quiet",
+		ServiceDesc: "Active",
+		State:       "OK",
+		StateType:   domain.StateHard,
+		Output:      "recent-ok",
+		OccurredAt:  recent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := st.LastStateChanges(ctx, store.HistoryFilter{HostName: "h-quiet"}, before)
+	if err != nil {
+		t.Fatalf("LastStateChanges: %v", err)
+	}
+	if len(got) != 1 || got[0].ServiceDesc != "Active" || got[0].Output != "recent-ok" {
+		t.Fatalf("unexpected LastStateChanges result: %+v", got)
+	}
+	eng.mu.Lock()
+	scanned := eng.historyDocs
+	eng.mu.Unlock()
+	if scanned > 10 {
+		t.Fatalf("LastStateChanges scanned %d history docs (should skip 250 ancient entries beyond lookback)", scanned)
+	}
+
+	// Explicit From older than the default lookback must still find ancient entries (never silently dropped).
+	explicitFrom := ancient.Add(-time.Hour)
+	gotAncient, err := st.LastStateChanges(ctx, store.HistoryFilter{HostName: "h-quiet", ServiceDesc: "Active", From: &explicitFrom}, ancient.Add(250*time.Minute))
+	if err != nil {
+		t.Fatalf("LastStateChanges explicit From: %v", err)
+	}
+	if len(gotAncient) != 1 || gotAncient[0].Output != "ancient-249" {
+		t.Fatalf("expected ancient-249 with explicit From, got %+v", gotAncient)
+	}
+}
+
+func TestLastStateChanges_NoisySiblingDoesNotDropPriorState(t *testing.T) {
+	ctx := t.Context()
+	open := openSQLite(t)
+	st := enginetest.Open(t, open())
+
+	before := time.Date(2027, 4, 1, 12, 0, 0, 0, time.UTC)
+	if err := st.UpsertHostStatus(ctx, domain.HostStatus{Name: "h-noisy", UpdatedAt: before}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertServiceStatus(ctx, domain.ServiceStatus{HostName: "h-noisy", Description: "Quiet", UpdatedAt: before}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertServiceStatus(ctx, domain.ServiceStatus{HostName: "h-noisy", Description: "Flappy", UpdatedAt: before}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType:  domain.ObjectService,
+		HostName:    "h-noisy",
+		ServiceDesc: "Quiet",
+		State:       "CRITICAL",
+		StateType:   domain.StateHard,
+		Output:      "quiet-prior-critical",
+		OccurredAt:  before.Add(-24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 300 {
+		if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType:  domain.ObjectService,
+			HostName:    "h-noisy",
+			ServiceDesc: "Flappy",
+			State:       "WARNING",
+			StateType:   domain.StateSoft,
+			Output:      fmt.Sprintf("flappy-soft-%d", i),
+			OccurredAt:  before.Add(-12*time.Hour + time.Duration(i)*time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := st.LastStateChanges(ctx, store.HistoryFilter{
+		HostName:    "h-noisy",
+		ServiceDesc: "Quiet",
+		StateType:   "hard",
+	}, before)
+	if err != nil {
+		t.Fatalf("LastStateChanges past noisy sibling: %v", err)
+	}
+	if len(got) != 1 || got[0].ServiceDesc != "Quiet" || got[0].Output != "quiet-prior-critical" {
+		t.Fatalf("noisy sibling dropped Quiet prior state: got %+v", got)
+	}
+}
+
+func TestLastStateChangesBounded_NoisySiblingFallbackAndTruncationError(t *testing.T) {
+	ctx := t.Context()
+	open := openSQLite(t)
+	st := enginetest.Open(t, open())
+
+	before := time.Date(2027, 4, 1, 12, 0, 0, 0, time.UTC)
+	const lookback = 366 * 24 * time.Hour
+
+	// Seed 55 hosts (> maxHostScans=50) to exercise table-wide scan + targeted per-host fallback.
+	for i := range 55 {
+		h := fmt.Sprintf("h-%02d", i)
+		if err := st.UpsertHostStatus(ctx, domain.HostStatus{Name: h, UpdatedAt: before}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectHost,
+			HostName:   h,
+			State:      "DOWN",
+			StateType:  domain.StateHard,
+			Output:     "quiet-" + h,
+			OccurredAt: before.Add(-10*time.Hour + time.Duration(i)*time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed noisy sibling services on h-00: 40 recent rows (both HARD and SOFT) after the quiet host transition.
+	if err := st.UpsertServiceStatus(ctx, domain.ServiceStatus{HostName: "h-00", Description: "Flappy", UpdatedAt: before}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertServiceStatus(ctx, domain.ServiceStatus{HostName: "h-00", Description: "Quiet", UpdatedAt: before}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType:  domain.ObjectService,
+		HostName:    "h-00",
+		ServiceDesc: "Quiet",
+		State:       "CRITICAL",
+		StateType:   domain.StateHard,
+		Output:      "quiet-svc-prior",
+		OccurredAt:  before.Add(-9 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 40 {
+		stType := domain.StateSoft
+		if i%2 == 0 {
+			stType = domain.StateHard
+		}
+		if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType:  domain.ObjectService,
+			HostName:    "h-00",
+			ServiceDesc: "Flappy",
+			State:       "WARNING",
+			StateType:   stType,
+			Output:      fmt.Sprintf("flappy-%d", i),
+			OccurredAt:  before.Add(-2*time.Hour + time.Duration(i)*time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Table-wide scan hits maxTableRows=15 on h-00's noisy rows -> targeted per-host fallback
+	// MUST still resolve every single quiet host h-01..h-54 (never silently drop prior state!).
+	gotWide, err := st.LastStateChangesBoundedForTest(ctx, store.HistoryFilter{HostsOnly: true, StateType: "hard"}, before, lookback, 15, 10)
+	if err != nil {
+		t.Fatalf("table-wide fallback failed: %v", err)
+	}
+	if len(gotWide) != 55 {
+		t.Fatalf("expected all 55 hosts resolved via table-wide + per-host fallback, got %d", len(gotWide))
+	}
+
+	// 2. Per-host scan counts MATCHING rows only: 40 Flappy rows do NOT match ServiceDesc="Quiet",
+	// so maxHostRows=5 must STILL resolve Quiet without error or dropping it!
+	gotQuiet, err := st.LastStateChangesBoundedForTest(ctx, store.HistoryFilter{HostName: "h-00", ServiceDesc: "Quiet", StateType: "hard"}, before, lookback, 15, 5)
+	if err != nil {
+		t.Fatalf("targeted service lookup failed past noisy sibling: %v", err)
+	}
+	if len(gotQuiet) != 1 || gotQuiet[0].Output != "quiet-svc-prior" {
+		t.Fatalf("expected quiet-svc-prior, got %+v", gotQuiet)
+	}
+
+	// 3. Per-host HostsOnly scan counts MATCHING rows only: 40 Flappy service rows do NOT match
+	// HostsOnly=true, so maxHostRows=5 must STILL resolve host h-00!
+	gotHost, err := st.LastStateChangesBoundedForTest(ctx, store.HistoryFilter{HostName: "h-00", HostsOnly: true, StateType: "hard"}, before, lookback, 15, 5)
+	if err != nil {
+		t.Fatalf("HostsOnly lookup failed past noisy sibling: %v", err)
+	}
+	if len(gotHost) != 1 || gotHost[0].Output != "quiet-h-00" {
+		t.Fatalf("expected quiet-h-00, got %+v", gotHost)
+	}
+
+	// 4. When matching rows on the same host truly exceed maxHostRows while another matching
+	// object (Quiet) is still unresolved, LastStateChanges MUST return ErrLastStateChangesTruncated
+	// instead of silently dropping Quiet's prior state!
+	_, err = st.LastStateChangesBoundedForTest(ctx, store.HistoryFilter{HostName: "h-00", StateType: "hard"}, before, lookback, 15, 5)
+	if !errors.Is(err, docstore.ErrLastStateChangesTruncated) {
+		t.Fatalf("expected ErrLastStateChangesTruncated when matching rows exceed budget with unresolved siblings, got %v", err)
+	}
+}

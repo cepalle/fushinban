@@ -91,21 +91,34 @@ func (s *Store) overridesLocked(keep func(*domain.RuntimeOverride) bool) []domai
 }
 
 func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Downtime, error) {
+	return s.ListDowntimesFiltered(ctx, store.DowntimeFilter{
+		HostName:    hostName,
+		ServiceDesc: serviceDesc,
+		ActiveOnly:  activeOnly,
+	})
+}
+
+func (s *Store) ListDowntimesFiltered(ctx context.Context, f store.DowntimeFilter) ([]domain.Downtime, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
+	visible := store.VisibilityOf(f.AllowedHosts, f.AllowedServices)
+	limit := store.ClampOperationalListLimit(f.Limit)
 	s.opsMu.RLock()
 	defer s.opsMu.RUnlock()
 	now := time.Now().UTC()
 	var out []domain.Downtime
 	for _, d := range s.downtimes {
-		if hostName != "" && d.HostName != hostName {
+		if f.HostName != "" && d.HostName != f.HostName {
 			continue
 		}
-		if serviceDesc != "" && d.ServiceDesc != serviceDesc {
+		if f.ServiceDesc != "" && d.ServiceDesc != f.ServiceDesc {
 			continue
 		}
-		if activeOnly && (d.Cancelled || !d.ExpiresAt().After(now)) {
+		if f.ActiveOnly && (d.Cancelled || !d.ExpiresAt().After(now)) {
+			continue
+		}
+		if !visible.Allows(d.HostName, d.ServiceDesc) {
 			continue
 		}
 		out = append(out, d)
@@ -116,8 +129,8 @@ func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string,
 		}
 		return out[i].ID < out[j].ID
 	})
-	if len(out) > store.DefaultMaxOperationalListRows {
-		out = out[:store.DefaultMaxOperationalListRows]
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return copySlice(out), nil
 }
@@ -142,21 +155,34 @@ func (s *Store) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgem
 }
 
 func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Acknowledgement, error) {
+	return s.ListAcknowledgementsFiltered(ctx, store.AckFilter{
+		HostName:    hostName,
+		ServiceDesc: serviceDesc,
+		ActiveOnly:  activeOnly,
+	})
+}
+
+func (s *Store) ListAcknowledgementsFiltered(ctx context.Context, f store.AckFilter) ([]domain.Acknowledgement, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
+	visible := store.VisibilityOf(f.AllowedHosts, f.AllowedServices)
+	limit := store.ClampOperationalListLimit(f.Limit)
 	s.opsMu.RLock()
 	defer s.opsMu.RUnlock()
 	now := time.Now().UTC()
 	var out []domain.Acknowledgement
 	for _, a := range s.acks {
-		if hostName != "" && a.HostName != hostName {
+		if f.HostName != "" && a.HostName != f.HostName {
 			continue
 		}
-		if serviceDesc != "" && a.ServiceDesc != serviceDesc {
+		if f.ServiceDesc != "" && a.ServiceDesc != f.ServiceDesc {
 			continue
 		}
-		if activeOnly && (!a.Active || (a.ExpiresAt != nil && !a.ExpiresAt.After(now))) {
+		if f.ActiveOnly && (!a.Active || (a.ExpiresAt != nil && !a.ExpiresAt.After(now))) {
+			continue
+		}
+		if !visible.Allows(a.HostName, a.ServiceDesc) {
 			continue
 		}
 		out = append(out, a)
@@ -167,8 +193,8 @@ func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc 
 		}
 		return out[i].ID < out[j].ID
 	})
-	if len(out) > store.DefaultMaxOperationalListRows {
-		out = out[:store.DefaultMaxOperationalListRows]
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	if len(out) == 0 {
 		return nil, nil
@@ -211,17 +237,29 @@ func (s *Store) DeleteComment(ctx context.Context, id string) error {
 }
 
 func (s *Store) ListComments(ctx context.Context, hostName, serviceDesc string) ([]domain.Comment, error) {
+	return s.ListCommentsFiltered(ctx, store.CommentFilter{
+		HostName:    hostName,
+		ServiceDesc: serviceDesc,
+	})
+}
+
+func (s *Store) ListCommentsFiltered(ctx context.Context, f store.CommentFilter) ([]domain.Comment, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
+	visible := store.VisibilityOf(f.AllowedHosts, f.AllowedServices)
+	limit := store.ClampOperationalListLimit(f.Limit)
 	s.opsMu.RLock()
 	defer s.opsMu.RUnlock()
 	var out []domain.Comment
 	for _, c := range s.comments {
-		if hostName != "" && c.HostName != hostName {
+		if f.HostName != "" && c.HostName != f.HostName {
 			continue
 		}
-		if serviceDesc != "" && c.ServiceDesc != serviceDesc {
+		if f.ServiceDesc != "" && c.ServiceDesc != f.ServiceDesc {
+			continue
+		}
+		if !visible.Allows(c.HostName, c.ServiceDesc) {
 			continue
 		}
 		out = append(out, c)
@@ -232,8 +270,8 @@ func (s *Store) ListComments(ctx context.Context, hostName, serviceDesc string) 
 		}
 		return out[i].ID < out[j].ID
 	})
-	if len(out) > store.DefaultMaxOperationalListRows {
-		out = out[:store.DefaultMaxOperationalListRows]
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return copySlice(out), nil
 }

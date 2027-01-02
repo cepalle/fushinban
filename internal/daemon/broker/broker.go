@@ -121,6 +121,8 @@ type Daemon struct {
 	client          *rpc.Client
 	startedAt       time.Time
 	slaNext         sla.ConfiguredTarget // where EvaluateSLAOnce goes on; it does not run twice at the same time
+	slaCfg          slaConfigCache       // parsed SLA targets cached by config_hash
+	slaChunkSize    int                  // optional override for tests (0 = defaultSLAEvalChunkSize)
 
 	mu                sync.RWMutex
 	active            bool

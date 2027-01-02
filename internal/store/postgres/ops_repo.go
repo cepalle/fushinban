@@ -81,28 +81,18 @@ func scanDowntimes(rows pgx.Rows, box *cryptobox.Box, out []domain.Downtime) ([]
 }
 
 func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Downtime, error) {
-	var conds []string
-	var args []any
-	arg := func(v any) string {
-		args = append(args, v)
-		return fmt.Sprintf("$%d", len(args))
-	}
-	pg := textenc.SanitizeUTF8
-	if hostName != "" {
-		conds = append(conds, "host_name = "+arg(pg(hostName)))
-	}
-	if serviceDesc != "" {
-		conds = append(conds, "service_desc = "+arg(pg(serviceDesc)))
-	}
-	if activeOnly {
-		conds = append(conds, downtimePendingSQL)
-	}
-	sql := downtimeSelectSQL
-	if len(conds) > 0 {
-		sql += " WHERE " + strings.Join(conds, " AND ")
-	}
-	sql += " ORDER BY start_time DESC, id ASC LIMIT " + arg(store.DefaultMaxOperationalListRows)
+	return s.ListDowntimesFiltered(ctx, store.DowntimeFilter{
+		HostName:    hostName,
+		ServiceDesc: serviceDesc,
+		ActiveOnly:  activeOnly,
+	})
+}
 
+func (s *Store) ListDowntimesFiltered(ctx context.Context, f store.DowntimeFilter) ([]domain.Downtime, error) {
+	sql, args, empty := buildDowntimesQuery(f)
+	if empty {
+		return nil, nil
+	}
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, mapPGError(err)
@@ -133,28 +123,18 @@ func upsertAcknowledgementExec(ctx context.Context, execFn execFunc, box *crypto
 }
 
 func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Acknowledgement, error) {
-	var conds []string
-	var args []any
-	arg := func(v any) string {
-		args = append(args, v)
-		return fmt.Sprintf("$%d", len(args))
-	}
-	pg := textenc.SanitizeUTF8
-	if hostName != "" {
-		conds = append(conds, "host_name = "+arg(pg(hostName)))
-	}
-	if serviceDesc != "" {
-		conds = append(conds, "service_desc = "+arg(pg(serviceDesc)))
-	}
-	if activeOnly {
-		conds = append(conds, "active = TRUE AND (expires_at IS NULL OR expires_at > NOW())")
-	}
-	sql := "SELECT id, object_type, host_name, service_desc, author, comment, sticky, persistent, notify, active, created_at, expires_at FROM acknowledgements"
-	if len(conds) > 0 {
-		sql += " WHERE " + strings.Join(conds, " AND ")
-	}
-	sql += " ORDER BY created_at DESC, id ASC LIMIT " + arg(store.DefaultMaxOperationalListRows)
+	return s.ListAcknowledgementsFiltered(ctx, store.AckFilter{
+		HostName:    hostName,
+		ServiceDesc: serviceDesc,
+		ActiveOnly:  activeOnly,
+	})
+}
 
+func (s *Store) ListAcknowledgementsFiltered(ctx context.Context, f store.AckFilter) ([]domain.Acknowledgement, error) {
+	sql, args, empty := buildAcknowledgementsQuery(f)
+	if empty {
+		return nil, nil
+	}
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, mapPGError(err)
@@ -202,25 +182,17 @@ func (s *Store) DeleteComment(ctx context.Context, id string) error {
 }
 
 func (s *Store) ListComments(ctx context.Context, hostName, serviceDesc string) ([]domain.Comment, error) {
-	var conds []string
-	var args []any
-	arg := func(v any) string {
-		args = append(args, v)
-		return fmt.Sprintf("$%d", len(args))
-	}
-	pg := textenc.SanitizeUTF8
-	if hostName != "" {
-		conds = append(conds, "host_name = "+arg(pg(hostName)))
-	}
-	if serviceDesc != "" {
-		conds = append(conds, "service_desc = "+arg(pg(serviceDesc)))
-	}
-	sql := "SELECT id, object_type, host_name, service_desc, author, content, persistent, created_at FROM comments"
-	if len(conds) > 0 {
-		sql += " WHERE " + strings.Join(conds, " AND ")
-	}
-	sql += " ORDER BY created_at DESC, id ASC LIMIT " + arg(store.DefaultMaxOperationalListRows)
+	return s.ListCommentsFiltered(ctx, store.CommentFilter{
+		HostName:    hostName,
+		ServiceDesc: serviceDesc,
+	})
+}
 
+func (s *Store) ListCommentsFiltered(ctx context.Context, f store.CommentFilter) ([]domain.Comment, error) {
+	sql, args, empty := buildCommentsQuery(f)
+	if empty {
+		return nil, nil
+	}
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, mapPGError(err)

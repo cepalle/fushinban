@@ -5982,6 +5982,32 @@ components:
         message:
           type: string
 
+    EffectiveRetentionPolicy:
+      type: object
+      required:
+        - perfdata_days
+        - hourly_rollup_days
+        - history_days
+        - notification_days
+        - audit_days
+        - comments_days
+        - output_dict_days
+      properties:
+        perfdata_days:
+          type: integer
+        hourly_rollup_days:
+          type: integer
+        history_days:
+          type: integer
+        notification_days:
+          type: integer
+        audit_days:
+          type: integer
+        comments_days:
+          type: integer
+        output_dict_days:
+          type: integer
+
     RetentionStats:
       type: object
       required:
@@ -6023,6 +6049,8 @@ components:
             - string
             - "null"
           format: date-time
+        effective_policy:
+          $ref: "#/components/schemas/EffectiveRetentionPolicy"
 
     MaintenancePruneRequest:
       type: object
@@ -6556,6 +6584,8 @@ components:
         address:
           type: string
         hostname:
+          type: string
+        config_host_name:
           type: string
         open_ports:
           type: array
@@ -8198,6 +8228,12 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/BPRuleDependency"
+        resolved_refs:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              $ref: "#/components/schemas/BPRuleDependency"
         generated_cfg:
           type: string
 

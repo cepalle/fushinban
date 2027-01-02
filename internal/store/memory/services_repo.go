@@ -688,6 +688,9 @@ func (s *Store) ListRootProblemsPage(ctx context.Context, f store.ProblemFilter)
 	return page, total, nil
 }
 
+// StorageBackend implements store.StorageBackendProvider.
+func (s *Store) StorageBackend() string { return "In-Memory" }
+
 func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 	if err := checkCtx(ctx); err != nil {
 		return store.OverviewStats{}, err
@@ -695,7 +698,7 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 	stats := store.OverviewStats{
 		HostsByState:    map[string]int{"UP": 0, "DOWN": 0, "UNREACHABLE": 0, "PENDING": 0},
 		ServicesByState: map[string]int{"OK": 0, "WARNING": 0, "CRITICAL": 0, "UNKNOWN": 0, "PENDING": 0},
-		StorageBackend:  "In-Memory",
+		StorageBackend:  s.StorageBackend(),
 	}
 	top := store.NewTopProblems(store.MaxTopImpacts)
 	s.stateMu.RLock()

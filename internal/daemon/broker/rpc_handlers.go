@@ -79,7 +79,8 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	d.active = req.Active
 	d.configPushed = true
 	d.configHash = req.ConfigHash
-	if d.configHash != prevHash || !d.active {
+	configInvalidated := d.configHash != prevHash || !d.active
+	if configInvalidated {
 		d.cfgCache = nil
 		d.cfgCacheHash = ""
 		d.edgesCache = nil
@@ -118,6 +119,9 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		d.hostRoutes = maps.Clone(req.Peers.HostRoutes)
 	}
 	d.mu.Unlock()
+	if configInvalidated {
+		d.slaCfg.reset()
+	}
 
 	if len(req.Modules) > 0 {
 		if err := d.EnableModules(req.Modules); err != nil { //nolint:contextcheck // modules live as long as the Broker

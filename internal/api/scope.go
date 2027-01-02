@@ -4,7 +4,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -183,7 +182,12 @@ func (s *Server) authorize(ctx context.Context, scope *catalog.Scope, cmd *domai
 		if s.opStore == nil {
 			return errOutOfScope
 		}
-		comments, err := s.opStore.ListComments(ctx, cmd.HostName, cmd.ServiceDesc)
+		comments, err := s.opStore.ListCommentsFiltered(ctx, store.CommentFilter{
+			HostName:        cmd.HostName,
+			ServiceDesc:     cmd.ServiceDesc,
+			AllowedHosts:    scope.Hosts(),
+			AllowedServices: scope.Services(),
+		})
 		if err != nil {
 			return err
 		}
@@ -198,7 +202,13 @@ func (s *Server) authorize(ctx context.Context, scope *catalog.Scope, cmd *domai
 		if s.opStore == nil {
 			return errOutOfScope
 		}
-		downtimes, err := s.opStore.ListDowntimes(ctx, cmd.HostName, cmd.ServiceDesc, false)
+		downtimes, err := s.opStore.ListDowntimesFiltered(ctx, store.DowntimeFilter{
+			HostName:        cmd.HostName,
+			ServiceDesc:     cmd.ServiceDesc,
+			ActiveOnly:      false,
+			AllowedHosts:    scope.Hosts(),
+			AllowedServices: scope.Services(),
+		})
 		if err != nil {
 			return err
 		}
@@ -229,45 +239,4 @@ func (s *Server) authorize(ctx context.Context, scope *catalog.Scope, cmd *domai
 		return errOutOfScope
 	}
 	return nil
-}
-
-// eventInScope reports whether an event of the live stream may be sent to the caller. Events that
-// do not tell what they are about are held back.
-func eventInScope(scope *catalog.Scope, eventType string, raw []byte) bool {
-	if scope.Unrestricted() {
-		return true
-	}
-	kind := domain.BrokType(eventType)
-	switch kind {
-	case domain.BrokInitialSync, domain.BrokDaemonStatus, domain.BrokConfigSnapshot, resyncObjectEvent:
-		return true // about the installation, not about what it monitors
-	default:
-	}
-	var event struct {
-		Data struct {
-			Name        string            `json:"name"`
-			HostName    string            `json:"host_name"`
-			Description string            `json:"description"`
-			ServiceDesc string            `json:"service_desc"`
-			ObjectType  domain.ObjectType `json:"object_type"`
-			ContactName string            `json:"contact_name"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &event); err != nil {
-		return false
-	}
-	d := &event.Data
-	switch kind {
-	case domain.BrokHostStatus:
-		return scope.AllowsHost(d.Name)
-	case domain.BrokServiceStatus:
-		return scope.AllowsService(d.HostName, d.Description)
-	case domain.BrokStateHistory, domain.BrokPerfdata, domain.BrokDowntime, domain.BrokAcknowledgement,
-		domain.BrokComment, domain.BrokNotification, domain.BrokRuntimeOverride:
-		return scope.Allows(d.ObjectType, d.HostName, d.ServiceDesc)
-	case domain.BrokContactDowntime:
-		return d.ContactName != "" && d.ContactName == scope.Contact()
-	default:
-		return false
-	}
 }

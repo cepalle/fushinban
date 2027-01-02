@@ -14,6 +14,21 @@ import (
 	"github.com/cepalle/fushinban/internal/domain"
 )
 
+type bpRuleDepDTO struct {
+	HostName    string `json:"host_name"`
+	ServiceDesc string `json:"service_desc"`
+	State       string `json:"state"`
+}
+
+type bpRulePreviewResponse struct {
+	Normalized   string                    `json:"normalized"`
+	State        string                    `json:"state"`
+	Explanation  string                    `json:"explanation"`
+	Dependencies []bpRuleDepDTO            `json:"dependencies"`
+	ResolvedRefs map[string][]bpRuleDepDTO `json:"resolved_refs"`
+	GeneratedCfg string                    `json:"generated_cfg"`
+}
+
 func (s *Server) handleBPRulePreview(w http.ResponseWriter, r *http.Request) {
 	if s.stateStore == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
@@ -52,8 +67,7 @@ func (s *Server) handleBPRulePreview(w http.ResponseWriter, r *http.Request) {
 
 	cfg := bprule.RenderServiceConfig(hostName, req.ServiceDescription, expr, req.BusinessImpact, req.CheckInterval)
 
-	deps := make([]map[string]any, 0, len(eval.Dependencies))
-	for _, d := range eval.Dependencies {
+	toDepDTO := func(d bprule.NodeID) bpRuleDepDTO {
 		state := "UNKNOWN"
 		if d.IsService() {
 			if st, ok := lookup.ServiceState(d.HostName, d.ServiceDesc); ok {
@@ -62,19 +76,35 @@ func (s *Server) handleBPRulePreview(w http.ResponseWriter, r *http.Request) {
 		} else if st, ok := lookup.HostState(d.HostName); ok {
 			state = st.String()
 		}
-		deps = append(deps, map[string]any{
-			"host_name":    d.HostName,
-			"service_desc": d.ServiceDesc,
-			"state":        state,
-		})
+		return bpRuleDepDTO{
+			HostName:    d.HostName,
+			ServiceDesc: d.ServiceDesc,
+			State:       state,
+		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"normalized":    node.String(),
-		"state":         eval.State.String(),
-		"explanation":   eval.Explanation,
-		"dependencies":  deps,
-		"generated_cfg": cfg,
+	deps := make([]bpRuleDepDTO, 0, len(eval.Dependencies))
+	for _, d := range eval.Dependencies {
+		deps = append(deps, toDepDTO(d))
+	}
+
+	rawResolved := bprule.ResolveReferences(hostName, node, lookup)
+	resolvedRefs := make(map[string][]bpRuleDepDTO, len(rawResolved))
+	for refKey, members := range rawResolved {
+		items := make([]bpRuleDepDTO, 0, len(members))
+		for _, m := range members {
+			items = append(items, toDepDTO(m))
+		}
+		resolvedRefs[refKey] = items
+	}
+
+	writeJSON(w, http.StatusOK, bpRulePreviewResponse{
+		Normalized:   node.String(),
+		State:        eval.State.String(),
+		Explanation:  eval.Explanation,
+		Dependencies: deps,
+		ResolvedRefs: resolvedRefs,
+		GeneratedCfg: cfg,
 	})
 }
 

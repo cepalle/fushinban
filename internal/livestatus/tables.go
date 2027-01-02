@@ -685,6 +685,9 @@ func queryReferencesColumn(q parsedQuery, match func(string) bool) bool {
 			return true
 		}
 	}
+	if slices.ContainsFunc(q.statsGroupBy, match) {
+		return true
+	}
 	var checkNode func(n filterNode) bool
 	checkNode = func(n filterNode) bool {
 		switch v := n.(type) {
@@ -702,7 +705,18 @@ func queryReferencesColumn(q parsedQuery, match func(string) bool) bool {
 	if slices.ContainsFunc(q.filters, checkNode) {
 		return true
 	}
-	return slices.ContainsFunc(q.stats, checkNode)
+	if slices.ContainsFunc(q.stats, checkNode) {
+		return true
+	}
+	for _, sp := range q.statsSpecs {
+		if sp.fn != "" && match(sp.column) {
+			return true
+		}
+		if sp.filter != nil && checkNode(sp.filter) {
+			return true
+		}
+	}
+	return false
 }
 
 func queryNeedsLongOutput(q parsedQuery) bool {

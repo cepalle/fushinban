@@ -402,6 +402,129 @@ func testVisibilityFilters(t *testing.T, st FullStore) {
 			t.Errorf("services, %s: got %d, %d, %d (%v), want %d", tc.name, len(list), total, len(keyset), err, tc.want)
 		}
 	}
+
+	testScopedOperationalLists(t, st)
+}
+
+// testScopedOperationalLists verifies contact-scope pushdown on ListDowntimesFiltered,
+// ListCommentsFiltered, and ListAcknowledgementsFiltered, including proving that Limit is
+// applied AFTER visibility filtering so scoped tenants are never truncated behind other tenants.
+func testScopedOperationalLists(t *testing.T, st FullStore) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	pg := domain.ServiceKey{HostName: "db-1", Description: "PG"}
+
+	// Seed older entries for tenant A (web-1 host, web-1/HTTP service, db-1/PG service)
+	// and newer entries for tenant B (db-1 host, db-1/Disk service, tenant-b hosts) so
+	// an unfiltered LIMIT 3 would return only tenant B and silently drop tenant A.
+	dts := []domain.Downtime{
+		{ID: "scope-dt-a-host", ObjectType: domain.ObjectHost, HostName: "web-1", Author: "alice", StartTime: now.Add(-10 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+		{ID: "scope-dt-a-svc", ObjectType: domain.ObjectService, HostName: "web-1", ServiceDesc: "HTTP", Author: "alice", StartTime: now.Add(-9 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+		{ID: "scope-dt-a-pg", ObjectType: domain.ObjectService, HostName: "db-1", ServiceDesc: "PG", Author: "alice", StartTime: now.Add(-8 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+		{ID: "scope-dt-b-host", ObjectType: domain.ObjectHost, HostName: "db-1", Author: "bob", StartTime: now.Add(-4 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+		{ID: "scope-dt-b-disk", ObjectType: domain.ObjectService, HostName: "db-1", ServiceDesc: "Disk", Author: "bob", StartTime: now.Add(-3 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+		{ID: "scope-dt-b-1", ObjectType: domain.ObjectHost, HostName: "other-1", Author: "bob", StartTime: now.Add(-2 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+		{ID: "scope-dt-b-2", ObjectType: domain.ObjectHost, HostName: "other-2", Author: "bob", StartTime: now.Add(-1 * time.Minute), EndTime: now.Add(time.Hour), Fixed: true},
+	}
+	for _, d := range dts {
+		if err := st.UpsertDowntime(ctx, d); err != nil {
+			t.Fatalf("UpsertDowntime(%s): %v", d.ID, err)
+		}
+	}
+
+	cmts := []domain.Comment{
+		{ID: "scope-c-a-host", ObjectType: domain.ObjectHost, HostName: "web-1", Author: "alice", Content: "a1", CreatedAt: now.Add(-10 * time.Minute)},
+		{ID: "scope-c-a-svc", ObjectType: domain.ObjectService, HostName: "web-1", ServiceDesc: "HTTP", Author: "alice", Content: "a2", CreatedAt: now.Add(-9 * time.Minute)},
+		{ID: "scope-c-a-pg", ObjectType: domain.ObjectService, HostName: "db-1", ServiceDesc: "PG", Author: "alice", Content: "a3", CreatedAt: now.Add(-8 * time.Minute)},
+		{ID: "scope-c-b-host", ObjectType: domain.ObjectHost, HostName: "db-1", Author: "bob", Content: "b1", CreatedAt: now.Add(-4 * time.Minute)},
+		{ID: "scope-c-b-disk", ObjectType: domain.ObjectService, HostName: "db-1", ServiceDesc: "Disk", Author: "bob", Content: "b2", CreatedAt: now.Add(-3 * time.Minute)},
+		{ID: "scope-c-b-1", ObjectType: domain.ObjectHost, HostName: "other-1", Author: "bob", Content: "b3", CreatedAt: now.Add(-2 * time.Minute)},
+		{ID: "scope-c-b-2", ObjectType: domain.ObjectHost, HostName: "other-2", Author: "bob", Content: "b4", CreatedAt: now.Add(-1 * time.Minute)},
+	}
+	for _, c := range cmts {
+		if err := st.UpsertComment(ctx, c); err != nil {
+			t.Fatalf("UpsertComment(%s): %v", c.ID, err)
+		}
+	}
+
+	acks := []domain.Acknowledgement{
+		{ID: "scope-ack-a-host", ObjectType: domain.ObjectHost, HostName: "web-1", Author: "alice", Comment: "a1", Active: true, CreatedAt: now.Add(-10 * time.Minute)},
+		{ID: "scope-ack-a-svc", ObjectType: domain.ObjectService, HostName: "web-1", ServiceDesc: "HTTP", Author: "alice", Comment: "a2", Active: true, CreatedAt: now.Add(-9 * time.Minute)},
+		{ID: "scope-ack-a-pg", ObjectType: domain.ObjectService, HostName: "db-1", ServiceDesc: "PG", Author: "alice", Comment: "a3", Active: true, CreatedAt: now.Add(-8 * time.Minute)},
+		{ID: "scope-ack-b-host", ObjectType: domain.ObjectHost, HostName: "db-1", Author: "bob", Comment: "b1", Active: true, CreatedAt: now.Add(-4 * time.Minute)},
+		{ID: "scope-ack-b-disk", ObjectType: domain.ObjectService, HostName: "db-1", ServiceDesc: "Disk", Author: "bob", Comment: "b2", Active: true, CreatedAt: now.Add(-3 * time.Minute)},
+		{ID: "scope-ack-b-1", ObjectType: domain.ObjectHost, HostName: "other-1", Author: "bob", Comment: "b3", Active: true, CreatedAt: now.Add(-2 * time.Minute)},
+		{ID: "scope-ack-b-2", ObjectType: domain.ObjectHost, HostName: "other-2", Author: "bob", Comment: "b4", Active: true, CreatedAt: now.Add(-1 * time.Minute)},
+	}
+	for _, a := range acks {
+		if err := st.UpsertAcknowledgement(ctx, a); err != nil {
+			t.Fatalf("UpsertAcknowledgement(%s): %v", a.ID, err)
+		}
+	}
+
+	// Empty restricted scope returns 0 rows.
+	if got, err := st.ListDowntimesFiltered(ctx, store.DowntimeFilter{AllowedHosts: []string{}, AllowedServices: []domain.ServiceKey{}}); err != nil || len(got) != 0 {
+		t.Errorf("downtimes empty scope: got %d (%v), want 0", len(got), err)
+	}
+	if got, err := st.ListCommentsFiltered(ctx, store.CommentFilter{AllowedHosts: []string{}, AllowedServices: []domain.ServiceKey{}}); err != nil || len(got) != 0 {
+		t.Errorf("comments empty scope: got %d (%v), want 0", len(got), err)
+	}
+	if got, err := st.ListAcknowledgementsFiltered(ctx, store.AckFilter{ActiveOnly: true, AllowedHosts: []string{}, AllowedServices: []domain.ServiceKey{}}); err != nil || len(got) != 0 {
+		t.Errorf("acks empty scope: got %d (%v), want 0", len(got), err)
+	}
+
+	// Service-only scope returns ONLY db-1/PG (never db-1 host or db-1/Disk) even under tight Limit=3.
+	if got, err := st.ListDowntimesFiltered(ctx, store.DowntimeFilter{ActiveOnly: true, AllowedHosts: []string{}, AllowedServices: []domain.ServiceKey{pg}, Limit: 3}); err != nil || !slices.Equal(downtimeIDs(got), []string{"scope-dt-a-pg"}) {
+		t.Errorf("downtimes service-only scope: got %v (%v), want [scope-dt-a-pg]", downtimeIDs(got), err)
+	}
+	if got, err := st.ListCommentsFiltered(ctx, store.CommentFilter{AllowedHosts: []string{}, AllowedServices: []domain.ServiceKey{pg}, Limit: 3}); err != nil || len(got) != 1 || got[0].ID != "scope-c-a-pg" {
+		t.Errorf("comments service-only scope: got %+v (%v), want [scope-c-a-pg]", got, err)
+	}
+	if got, err := st.ListAcknowledgementsFiltered(ctx, store.AckFilter{ActiveOnly: true, AllowedHosts: []string{}, AllowedServices: []domain.ServiceKey{pg}, Limit: 3}); err != nil || len(got) != 1 || got[0].ID != "scope-ack-a-pg" {
+		t.Errorf("acks service-only scope: got %+v (%v), want [scope-ack-a-pg]", got, err)
+	}
+
+	// Host + service scope under tight Limit=3 MUST return all 3 older tenant-A rows instead of truncating behind tenant B!
+	wantDT := []string{"scope-dt-a-host", "scope-dt-a-pg", "scope-dt-a-svc"}
+	if got, err := st.ListDowntimesFiltered(ctx, store.DowntimeFilter{ActiveOnly: true, AllowedHosts: []string{"web-1"}, AllowedServices: []domain.ServiceKey{pg}, Limit: 3}); err != nil || !slices.Equal(downtimeIDs(got), wantDT) {
+		t.Errorf("downtimes scoped anti-truncation: got %v (%v), want %v", downtimeIDs(got), err, wantDT)
+	}
+	gotCmts, err := st.ListCommentsFiltered(ctx, store.CommentFilter{AllowedHosts: []string{"web-1"}, AllowedServices: []domain.ServiceKey{pg}, Limit: 3})
+	if err != nil {
+		t.Fatalf("ListCommentsFiltered: %v", err)
+	}
+	cmtIDs := make([]string, len(gotCmts))
+	for i := range gotCmts {
+		cmtIDs[i] = gotCmts[i].ID
+	}
+	slices.Sort(cmtIDs)
+	if want := []string{"scope-c-a-host", "scope-c-a-pg", "scope-c-a-svc"}; !slices.Equal(cmtIDs, want) {
+		t.Errorf("comments scoped anti-truncation: got %v, want %v", cmtIDs, want)
+	}
+	gotAcks, err := st.ListAcknowledgementsFiltered(ctx, store.AckFilter{ActiveOnly: true, AllowedHosts: []string{"web-1"}, AllowedServices: []domain.ServiceKey{pg}, Limit: 3})
+	if err != nil {
+		t.Fatalf("ListAcknowledgementsFiltered: %v", err)
+	}
+	ackIDs := make([]string, len(gotAcks))
+	for i := range gotAcks {
+		ackIDs[i] = gotAcks[i].ID
+	}
+	slices.Sort(ackIDs)
+	if want := []string{"scope-ack-a-host", "scope-ack-a-pg", "scope-ack-a-svc"}; !slices.Equal(ackIDs, want) {
+		t.Errorf("acks scoped anti-truncation: got %v, want %v", ackIDs, want)
+	}
+
+	// Verify StorageBackendProvider matches GetOverview().StorageBackend.
+	if sbp, ok := any(st).(store.StorageBackendProvider); ok {
+		ov, ovErr := st.GetOverview(ctx)
+		if ovErr != nil {
+			t.Fatalf("GetOverview: %v", ovErr)
+		}
+		if got := sbp.StorageBackend(); got == "" || got != ov.StorageBackend {
+			t.Errorf("StorageBackendProvider=%q vs GetOverview.StorageBackend=%q", got, ov.StorageBackend)
+		}
+	}
 }
 
 // testWholeHistory reads the history testHistoryFilters wrote, plus more than a list may return.

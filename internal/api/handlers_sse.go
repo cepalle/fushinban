@@ -28,6 +28,7 @@ type sseRecord struct {
 	ID             uint64
 	Type           string
 	Raw            []byte
+	target         sseEventTarget
 	hub            *sseHub
 	inRing         bool // guarded by hub.mu
 	accountedBytes int  // guarded by hub.mu
@@ -199,7 +200,7 @@ func (h *sseHub) Record(ev domain.StreamEvent) uint64 {
 	if perf && h.perfdataClients.Load() == 0 {
 		return 0
 	}
-	ev, raw, err := marshalBoundedSSEEvent(ev)
+	ev, raw, target, err := prepareSSEEvent(ev)
 	if err != nil {
 		return 0
 	}
@@ -212,13 +213,15 @@ func (h *sseHub) Record(ev domain.StreamEvent) uint64 {
 		rec = &sseRecord{
 			Type:     ev.Type,
 			Raw:      raw,
+			target:   target,
 			Perfdata: true,
 		}
 	} else {
 		rec = &sseRecord{
-			Type: ev.Type,
-			Raw:  raw,
-			hub:  h,
+			Type:   ev.Type,
+			Raw:    raw,
+			target: target,
+			hub:    h,
 		}
 		h.record(rec)
 	}
@@ -386,7 +389,7 @@ func (sess *sseStreamSession) emitPending(rec *sseRecord) (wrote, ok bool) {
 	if !rec.Perfdata && rec.ID <= sess.lastEmitted {
 		return false, true
 	}
-	if eventInScope(sess.scope, rec.Type, rec.Raw) {
+	if eventInScope(sess.scope, rec.target) {
 		if !sess.writeRecordNoFlush(rec) {
 			return false, false
 		}
@@ -432,7 +435,7 @@ func (sess *sseStreamSession) replaySince(lastIDHeader string) bool {
 		return sess.writeFrame("event: resync\ndata: {\"reason\":%q,\"oldest_id\":%d,\"latest_id\":%d}\n\n", reason, oldestID, latestID)
 	}
 	for _, rec := range replayed {
-		if !eventInScope(sess.scope, rec.Type, rec.Raw) {
+		if !eventInScope(sess.scope, rec.target) {
 			sess.lastEmitted = rec.ID
 			continue
 		}

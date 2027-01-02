@@ -143,25 +143,18 @@ func (s *Store) EachStateChange(ctx context.Context, f store.HistoryFilter, fn f
 	return mapPGError(rows.Err())
 }
 
-// LastStateChanges implements store.HistoryStore. It looks each object up in the index on
-// (host_name, service_desc, occurred_at) rather than reading the whole history.
+// LastStateChanges implements store.HistoryStore. It narrows host_states and service_states
+// BEFORE the lateral probe so targeted or scoped queries never scan the whole fleet.
 func (s *Store) LastStateChanges(ctx context.Context, f store.HistoryFilter, before time.Time) ([]domain.StateHistoryEntry, error) {
-	conds, args := buildStateHistoryWhere(f)
-	args = append(args, before.UTC())
-	conds = append(conds, "host_name = o.host", "service_desc = o.service", fmt.Sprintf("occurred_at < $%d", len(args)))
-	out, err := queryRows(ctx, s.pool, scanStateHistory, `
-		SELECT `+stateHistoryColumns+`
-		FROM (
-			SELECT name AS host, '' AS service FROM host_states
-			UNION ALL
-			SELECT host_name, description FROM service_states
-		) o CROSS JOIN LATERAL (
-			SELECT `+stateHistoryColumns+` FROM state_history
-			WHERE `+strings.Join(conds, " AND ")+`
-			ORDER BY occurred_at DESC, id DESC LIMIT 1
-		) last
-		ORDER BY host_name, service_desc`, args...)
-	return out, mapPGError(err)
+	sql, args, empty := buildLastStateChangesQuery(f, before)
+	if empty {
+		return nil, nil
+	}
+	out, err := queryRows(ctx, s.pool, scanStateHistory, sql, args...)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return s.decryptHistoryOutputs(out), nil
 }
 
 // historyTable reads one of the tables of history, latest entry first.

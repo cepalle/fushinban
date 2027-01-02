@@ -149,7 +149,9 @@ type Server struct {
 	logger               *slog.Logger
 	nowFunc              func() time.Time
 	mux                  *http.ServeMux
+	storageBackend       string
 	overviewSF           singleflight.Group
+	daemonSummarySF      singleflight.Group
 	impactGraphSF        singleflight.Group
 	configSF             singleflight.Group
 	slaComplianceSF      singleflight.Group
@@ -159,6 +161,8 @@ type Server struct {
 	programIDMu          sync.RWMutex
 	programIDStarted     time.Time
 	programIDVersion     string
+	programIDTotal       int
+	programIDHealthy     int
 	programIDExp         time.Time
 	httpMetrics          httpRequestMetrics
 	basicAuth            basicAuthCache
@@ -417,6 +421,9 @@ func NewServer(opts Options) *Server {
 		s.slaRollupStore = st
 		s.configDraftStore = st
 		s.collectorRunStore = st
+		if sbp, ok := st.(store.StorageBackendProvider); ok {
+			s.storageBackend = sbp.StorageBackend()
+		}
 	}
 	if authSt != nil {
 		if ds, ok := authSt.(store.UserDelegationStore); ok {

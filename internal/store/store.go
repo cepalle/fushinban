@@ -222,15 +222,56 @@ type PerfdataStore interface {
 	ListPerfdataMetrics(ctx context.Context, hostName, serviceDesc string) ([]string, error)
 }
 
+// DowntimeFilter filters downtime listings, pushing contact-scope visibility
+// predicates into the store before any row limit is applied.
+type DowntimeFilter struct {
+	HostName        string
+	ServiceDesc     string
+	ActiveOnly      bool
+	AllowedHosts    []string            // nil = no restriction (unless AllowedServices non-nil)
+	AllowedServices []domain.ServiceKey // nil = no restriction (unless AllowedHosts non-nil)
+	Limit           int                 // 0 defaults to DefaultMaxOperationalListRows
+}
+
+// CommentFilter filters comment listings, pushing contact-scope visibility
+// predicates into the store before any row limit is applied.
+type CommentFilter struct {
+	HostName        string
+	ServiceDesc     string
+	AllowedHosts    []string
+	AllowedServices []domain.ServiceKey
+	Limit           int
+}
+
+// AckFilter filters acknowledgement listings, pushing contact-scope visibility
+// predicates into the store before any row limit is applied.
+type AckFilter struct {
+	HostName        string
+	ServiceDesc     string
+	ActiveOnly      bool
+	AllowedHosts    []string
+	AllowedServices []domain.ServiceKey
+	Limit           int
+}
+
 // OperationStore manages downtimes, acknowledgements, and comments.
 type OperationStore interface {
 	UpsertDowntime(ctx context.Context, d domain.Downtime) error
 	ListDowntimes(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Downtime, error)
+	ListDowntimesFiltered(ctx context.Context, f DowntimeFilter) ([]domain.Downtime, error)
 	UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error
 	ListAcknowledgements(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Acknowledgement, error)
+	ListAcknowledgementsFiltered(ctx context.Context, f AckFilter) ([]domain.Acknowledgement, error)
 	UpsertComment(ctx context.Context, c domain.Comment) error
 	DeleteComment(ctx context.Context, id string) error
 	ListComments(ctx context.Context, hostName, serviceDesc string) ([]domain.Comment, error)
+	ListCommentsFiltered(ctx context.Context, f CommentFilter) ([]domain.Comment, error)
+}
+
+// StorageBackendProvider reports the backend display name without running a
+// fleet-wide overview query.
+type StorageBackendProvider interface {
+	StorageBackend() string
 }
 
 // DaemonStore tracks live Fushinban daemon topology.

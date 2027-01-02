@@ -4,6 +4,7 @@ package bprule
 
 import (
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -791,5 +792,57 @@ func TestParse_MalformedThresholdHeadersRejected(t *testing.T) {
 		if _, err := Parse(good); err != nil {
 			t.Errorf("expected valid threshold header %q to parse, got %v", good, err)
 		}
+	}
+}
+
+func TestParsePrintRoundTrip(t *testing.T) {
+	cases := []string{
+		"(50% of: a & b) & c",
+		"(50% of: a & b) | c",
+		"c & (50% of: a & b)",
+		"c | (50% of: a & b)",
+		"(2 of: web, db) & gw",
+		"(2 of: web, db) | (1 of: app, api)",
+		"2 of: (1 of: a & b) & (1 of: c & d)",
+		"2 of: (1 of: a, b), c",
+		"2 of: a, (1 of: b, c)",
+		"2 of: (a & b), (c | d)",
+		"2 of: (a & b) & (c | d)",
+		"1,2,3 of: web-1,HTTP & web-2,HTTP & web-3,HTTP",
+		"-1 of: web-1,HTTP & web-2,HTTP",
+		"-10% of: a & b & c",
+		"0 of: a & b",
+		"!(50% of: a & b) & !(c | d)",
+		"(a & b) | (c & d)",
+		"a & (b | c)",
+		"a & (b & c)",
+		"a | (b | c)",
+		"!!a",
+		"2 of: (,HTTP), (,SSH)",
+		"1 of: ,HTTP & ,SSH",
+		"1 of: web,HTTP, db,PG",
+		"1 of: web,HTTP, db",
+		"1 of: web, db,HTTP",
+		"g:web & h:prod & l:env=prod & t:linux-server & web-[1-2],HTTP",
+	}
+
+	for _, expr := range cases {
+		t.Run(expr, func(t *testing.T) {
+			ast1, err := Parse(expr)
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", expr, err)
+			}
+			printed := ast1.String()
+			ast2, err := Parse(printed)
+			if err != nil {
+				t.Fatalf("re-Parse(%q) from %q: %v", printed, expr, err)
+			}
+			if !reflect.DeepEqual(ast1, ast2) {
+				t.Fatalf("round-trip AST mismatch for %q:\n printed: %q\n ast1: %#v\n ast2: %#v", expr, printed, ast1, ast2)
+			}
+			if printed2 := ast2.String(); printed2 != printed {
+				t.Fatalf("printed form not idempotent for %q: %q != %q", expr, printed2, printed)
+			}
+		})
 	}
 }

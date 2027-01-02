@@ -5,6 +5,8 @@ package docstore
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -14,6 +16,11 @@ import (
 	"github.com/cepalle/fushinban/internal/store"
 	"github.com/cepalle/fushinban/internal/store/memory"
 )
+
+// ErrLastStateChangesTruncated is returned by LastStateChanges when a host's
+// matching state_history scan reaches its safety budget while objects remain
+// unresolved, preventing silent loss of prior state.
+var ErrLastStateChangesTruncated = errors.New("docstore: last state changes scan truncated")
 
 // logTable is one of the histories: state changes, notifications or audit. The key of an entry is
 // its time followed by its identifier, and its group is its host.
@@ -296,6 +303,21 @@ func (s *Store) EachStateChange(ctx context.Context, f store.HistoryFilter, fn f
 
 // LastStateChanges implements store.HistoryStore.
 func (s *Store) LastStateChanges(ctx context.Context, f store.HistoryFilter, before time.Time) ([]domain.StateHistoryEntry, error) {
+	return s.lastStateChangesBounded(
+		ctx, f, before,
+		defaultLastStateChangesLookback,
+		maxLastStateChangesTableScanRows,
+		maxLastStateChangesHostScanRows,
+	)
+}
+
+func (s *Store) lastStateChangesBounded(
+	ctx context.Context,
+	f store.HistoryFilter,
+	before time.Time,
+	lookback time.Duration,
+	maxTableRows, maxHostRows int,
+) ([]domain.StateHistoryEntry, error) {
 	match := store.MatchStateChange(f)
 	if match == nil {
 		return nil, nil
@@ -304,41 +326,85 @@ func (s *Store) LastStateChanges(ctx context.Context, f store.HistoryFilter, bef
 	if err != nil {
 		return nil, err
 	}
-	visible := store.VisibilityOf(f.AllowedHosts, f.AllowedServices)
-	missing := mem.ObjectsByHost(func(host, desc string) bool {
-		return f.Concerns(host, desc) && visible.Allows(host, desc)
-	})
-	rng := span(f)
-	rng.Reverse = true
-	rng.To = min(rng.To, logKey(store.HistoryCursor{OccurredAt: before}))
+	missing := mem.MatchingObjectsByHost(f)
+	plan := planLastStateChangesScan(f, before, len(missing), lookback, maxTableRows, maxHostRows)
+	if plan.empty {
+		return nil, nil
+	}
+	rng := plan.rng
 
 	var out []domain.StateHistoryEntry
-	// take keeps an entry if it is the first one of an object, and tells whether any is missing.
-	take := func(e *domain.StateHistoryEntry) {
-		if left := missing[e.HostName]; left[e.ServiceDesc] && match(e) {
+	// take keeps an entry if it is the first matching one of an unresolved object.
+	// It returns whether the entry matched f so callers count matching rows only.
+	take := func(e *domain.StateHistoryEntry) bool {
+		if !match(e) {
+			return false
+		}
+		if left := missing[e.HostName]; left[e.ServiceDesc] {
 			out = append(out, *e)
 			if delete(left, e.ServiceDesc); len(left) == 0 {
 				delete(missing, e.HostName)
 			}
 		}
+		return true
 	}
-	if len(missing) > maxHostScans {
+
+	needPerHost := !plan.tableWide
+	if plan.tableWide {
+		scanned := 0
+		tableTruncated := false
 		err = stateLog.read(ctx, s.eng, rng, func(e *domain.StateHistoryEntry) (bool, error) {
+			scanned++
 			take(e)
-			return len(missing) > 0, nil
+			if len(missing) == 0 {
+				return false, nil
+			}
+			if plan.maxRows > 0 && scanned >= plan.maxRows {
+				tableTruncated = true
+				return false, nil
+			}
+			return true, nil
 		})
-	} else {
+		if err != nil {
+			return nil, err
+		}
+		// Never silently drop unresolved hosts when a noisy sibling consumed the
+		// table-wide scan budget: fall back to targeted per-host group lookups.
+		if tableTruncated && len(missing) > 0 {
+			needPerHost = true
+		}
+	}
+
+	if needPerHost && len(missing) > 0 {
 		hosts := make([]string, 0, len(missing))
 		for h := range missing {
 			hosts = append(hosts, h)
 		}
+		slices.Sort(hosts)
 		for _, h := range hosts {
-			rng.Group = hostGroup(h)
-			if err = stateLog.read(ctx, s.eng, rng, func(e *domain.StateHistoryEntry) (bool, error) {
-				take(e)
-				return missing[h] != nil, nil
+			hostRng := rng
+			hostRng.Group = hostGroup(h)
+			matched := 0
+			truncated := false
+			if err = stateLog.read(ctx, s.eng, hostRng, func(e *domain.StateHistoryEntry) (bool, error) {
+				isMatch := take(e)
+				if missing[h] == nil {
+					return false, nil
+				}
+				if isMatch {
+					matched++
+					if plan.maxHostRows > 0 && matched > plan.maxHostRows {
+						truncated = true
+						return false, nil
+					}
+				}
+				return true, nil
 			}); err != nil {
-				break
+				return nil, err
+			}
+			if truncated && len(missing[h]) > 0 {
+				return nil, fmt.Errorf("%w: host %q exceeded %d matching rows with %d unresolved object(s)",
+					ErrLastStateChangesTruncated, h, plan.maxHostRows, len(missing[h]))
 			}
 		}
 	}
@@ -348,5 +414,5 @@ func (s *Store) LastStateChanges(ctx context.Context, f store.HistoryFilter, bef
 		}
 		return strings.Compare(a.ServiceDesc, b.ServiceDesc)
 	})
-	return out, err
+	return out, nil
 }

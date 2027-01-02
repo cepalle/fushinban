@@ -1015,3 +1015,218 @@ func TestAPI_MaintenancePruneUsesConfiguredRetentionPolicy(t *testing.T) {
 		t.Fatalf("expected 10d-old history pruned by configured memory policy, got %+v", hist)
 	}
 }
+
+func TestAPI_MaintenanceStatsAndPruneExposeEffectivePolicy(t *testing.T) {
+	t.Run("default_policy_when_zero", func(t *testing.T) {
+		st := memory.New()
+		defer st.Close()
+		srv := NewServer(Options{
+			Store:     st,
+			JWTSecret: strings.Repeat("p", 32),
+			OIDC:      &OIDCConfig{},
+		})
+		defer srv.Close()
+		adminTok, _, _ := seedTestUsers(t, srv, st)
+		h := srv.Handler()
+
+		def := store.DefaultRetentionPolicy()
+		want := domain.EffectiveRetentionPolicy{
+			PerfdataDays:     def.PerfdataDays,
+			HourlyRollupDays: def.HourlyRollupDays,
+			HistoryDays:      def.HistoryDays,
+			NotificationDays: def.NotificationDays,
+			AuditDays:        def.AuditDays,
+			CommentsDays:     def.CommentsDays,
+			OutputDictDays:   def.OutputDictDays,
+		}
+
+		for _, tc := range []struct {
+			method, path string
+			body         any
+		}{
+			{http.MethodGet, "/api/v1/admin/maintenance/stats", nil},
+			{http.MethodPost, "/api/v1/admin/maintenance/prune", map[string]any{}},
+		} {
+			rec := doAPIReq(h, tc.method, tc.path, adminTok, tc.body)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s failed: %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+			var stats domain.RetentionStats
+			if err := json.Unmarshal(rec.Body.Bytes(), &stats); err != nil {
+				t.Fatalf("decode %s: %v", tc.path, err)
+			}
+			if stats.EffectivePolicy == nil || *stats.EffectivePolicy != want {
+				t.Fatalf("%s effective_policy = %+v, want %+v", tc.path, stats.EffectivePolicy, want)
+			}
+		}
+	})
+
+	t.Run("custom_server_policy_preserved_across_stats_and_prune_override", func(t *testing.T) {
+		st := memory.New()
+		defer st.Close()
+		custom := store.RetentionPolicy{
+			PerfdataDays:     14,
+			HourlyRollupDays: 180,
+			HistoryDays:      400,
+			NotificationDays: 120,
+			AuditDays:        730,
+			CommentsDays:     60,
+			OutputDictDays:   45,
+		}
+		srv := NewServer(Options{
+			Store:           st,
+			RetentionPolicy: custom,
+			JWTSecret:       strings.Repeat("q", 32),
+			OIDC:            &OIDCConfig{},
+		})
+		defer srv.Close()
+		adminTok, _, _ := seedTestUsers(t, srv, st)
+		h := srv.Handler()
+
+		want := domain.EffectiveRetentionPolicy{
+			PerfdataDays:     14,
+			HourlyRollupDays: 180,
+			HistoryDays:      400,
+			NotificationDays: 120,
+			AuditDays:        730,
+			CommentsDays:     60,
+			OutputDictDays:   45,
+		}
+
+		statsRec := doAPIReq(h, http.MethodGet, "/api/v1/admin/maintenance/stats", adminTok, nil)
+		if statsRec.Code != http.StatusOK {
+			t.Fatalf("stats failed: %d %s", statsRec.Code, statsRec.Body.String())
+		}
+		var stats domain.RetentionStats
+		if err := json.Unmarshal(statsRec.Body.Bytes(), &stats); err != nil {
+			t.Fatal(err)
+		}
+		if stats.EffectivePolicy == nil || *stats.EffectivePolicy != want {
+			t.Fatalf("stats effective_policy = %+v, want %+v", stats.EffectivePolicy, want)
+		}
+
+		pruneRec := doAPIReq(h, http.MethodPost, "/api/v1/admin/maintenance/prune", adminTok, map[string]int{"history_days": 30})
+		if pruneRec.Code != http.StatusOK {
+			t.Fatalf("prune failed: %d %s", pruneRec.Code, pruneRec.Body.String())
+		}
+		var pruned domain.RetentionStats
+		if err := json.Unmarshal(pruneRec.Body.Bytes(), &pruned); err != nil {
+			t.Fatal(err)
+		}
+		if pruned.EffectivePolicy == nil || *pruned.EffectivePolicy != want {
+			t.Fatalf("prune effective_policy = %+v, want server baseline %+v", pruned.EffectivePolicy, want)
+		}
+	})
+}
+
+func TestAPI_BPRulePreviewResolvedRefsAndRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	defer st.Close()
+
+	_ = st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "web-1", State: domain.HostUp, LastHardState: domain.HostUp, StateType: domain.StateHard,
+		HostGroups: []string{"web"},
+	})
+	_ = st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "web-2", State: domain.HostDown, LastHardState: domain.HostDown, StateType: domain.StateHard,
+		HostGroups: []string{"web"},
+	})
+	_ = st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "app*1", State: domain.HostUp, LastHardState: domain.HostUp, StateType: domain.StateHard,
+	})
+	_ = st.UpsertServiceStatus(ctx, domain.ServiceStatus{
+		HostName: "web-1", Description: "HTTP",
+		State: domain.ServiceCritical, LastHardState: domain.ServiceOK, StateType: domain.StateSoft, // HARD state is OK!
+		ServiceGroups: []string{"frontend"},
+	})
+	_ = st.UpsertServiceStatus(ctx, domain.ServiceStatus{
+		HostName: "web-2", Description: "HTTP",
+		State: domain.ServiceCritical, LastHardState: domain.ServiceCritical, StateType: domain.StateHard,
+		ServiceGroups: []string{"frontend"},
+	})
+	_ = st.UpsertServiceStatus(ctx, domain.ServiceStatus{
+		HostName: "app*1", Description: "API",
+		State: domain.ServiceOK, LastHardState: domain.ServiceOK, StateType: domain.StateHard,
+	})
+
+	brk := &stubBroker{
+		cfgObjs: map[string]any{
+			"hosts": []domain.Host{
+				{Name: "web-1", HostGroups: []string{"web"}, Labels: []string{"tier=front"}, Templates: []string{"linux-host"}},
+				{Name: "web-2", HostGroups: []string{"web"}, Labels: []string{"tier=front"}, Templates: []string{"linux-host"}},
+				{Name: "app*1"},
+			},
+			"services": []domain.Service{
+				{HostName: "web-1", Description: "HTTP", ServiceGroups: []string{"frontend"}},
+				{HostName: "web-2", Description: "HTTP", ServiceGroups: []string{"frontend"}},
+				{HostName: "app*1", Description: "API"},
+			},
+			"host_groups": []domain.HostGroup{
+				{Name: "web", Members: []string{"web-1", "web-2"}},
+			},
+			"service_groups": []domain.ServiceGroup{
+				{Name: "frontend", Members: []domain.ServiceKey{
+					{HostName: "web-1", Description: "HTTP"},
+					{HostName: "web-2", Description: "HTTP"},
+				}},
+			},
+		},
+	}
+
+	srv := NewServer(Options{
+		Broker:    brk,
+		Store:     st,
+		JWTSecret: strings.Repeat("b", 32),
+		OIDC:      &OIDCConfig{},
+	})
+	defer srv.Close()
+	adminTok, _, _ := seedTestUsers(t, srv, st)
+	h := srv.Handler()
+
+	rec := doAPIReq(h, http.MethodPost, "/api/v1/bp-rules/preview", adminTok, map[string]any{
+		"host_name":           "biz",
+		"service_description": "Checkout",
+		"expression":          `(50% of: g:web & h:web) & l:tier=front & t:linux-host & web-[1-2],HTTP & app\*1,API & g:empty`,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bp-rule preview failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), `"resolved_refs":null`) || strings.Contains(rec.Body.String(), `"g:empty":null`) {
+		t.Fatalf("resolved_refs must not contain nulls: %s", rec.Body.String())
+	}
+
+	var resp bpRulePreviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode bp-rule preview: %v", err)
+	}
+	// Normalized expression must parenthesize nested ThresholdNode so it round-trips cleanly.
+	if !strings.Contains(resp.Normalized, "(50% of: g:web & h:web)") {
+		t.Fatalf("expected parenthesized threshold in normalized expression, got %q", resp.Normalized)
+	}
+	if resp.ResolvedRefs == nil {
+		t.Fatal("expected non-nil resolved_refs")
+	}
+	if got := resp.ResolvedRefs["g:web"]; len(got) != 2 || got[0].HostName != "web-1" || got[0].State != "UP" || got[1].HostName != "web-2" || got[1].State != "DOWN" {
+		t.Fatalf("unexpected resolved_refs[g:web]: %+v", got)
+	}
+	if got := resp.ResolvedRefs["h:web"]; len(got) != 2 {
+		t.Fatalf("unexpected resolved_refs[h:web]: %+v", got)
+	}
+	if got := resp.ResolvedRefs["l:tier=front"]; len(got) != 2 {
+		t.Fatalf("unexpected resolved_refs[l:tier=front]: %+v", got)
+	}
+	if got := resp.ResolvedRefs["t:linux-host"]; len(got) != 2 {
+		t.Fatalf("unexpected resolved_refs[t:linux-host]: %+v", got)
+	}
+	// web-1,HTTP is SOFT CRITICAL with HARD OK -> must report HARD state "OK"!
+	if got := resp.ResolvedRefs["web-[1-2],HTTP"]; len(got) != 2 || got[0].HostName != "web-1" || got[0].ServiceDesc != "HTTP" || got[0].State != "OK" || got[1].State != "CRITICAL" {
+		t.Fatalf("unexpected resolved_refs[web-[1-2],HTTP]: %+v", got)
+	}
+	if got := resp.ResolvedRefs[`app\*1,API`]; len(got) != 1 || got[0].HostName != "app*1" || got[0].ServiceDesc != "API" || got[0].State != "OK" {
+		t.Fatalf("unexpected resolved_refs[app\\*1,API]: %+v", got)
+	}
+	if got, ok := resp.ResolvedRefs["g:empty"]; !ok || got == nil || len(got) != 0 {
+		t.Fatalf("expected non-nil empty slice for g:empty, got ok=%v val=%#v", ok, got)
+	}
+}

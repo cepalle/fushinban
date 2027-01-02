@@ -118,6 +118,7 @@ var (
 	_ store.LeaseLister               = (*Store)(nil)
 	_ store.FencingEpochAdvancer      = (*Store)(nil)
 	_ store.RawPerfdataReader         = (*Store)(nil)
+	_ store.StorageBackendProvider    = (*Store)(nil)
 	_ store.HourlyPerfdataCopier      = (*Store)(nil)
 )
 

@@ -5,6 +5,8 @@ package api
 import (
 	"net/http"
 	"strings"
+
+	"github.com/cepalle/fushinban/internal/store"
 )
 
 func (s *Server) handleListDowntimes(w http.ResponseWriter, r *http.Request) {
@@ -16,13 +18,20 @@ func (s *Server) handleListDowntimes(w http.ResponseWriter, r *http.Request) {
 	host := strings.TrimSpace(q.Get("host"))
 	svc := strings.TrimSpace(q.Get("service"))
 	activeOnly := q.Get("active") == "true" || q.Get("active") == "1"
+	scope := scopeOf(r)
 
-	items, err := s.opStore.ListDowntimes(r.Context(), host, svc, activeOnly)
+	items, err := s.opStore.ListDowntimesFiltered(r.Context(), store.DowntimeFilter{
+		HostName:        host,
+		ServiceDesc:     svc,
+		ActiveOnly:      activeOnly,
+		AllowedHosts:    scope.Hosts(),
+		AllowedServices: scope.Services(),
+	})
 	if err != nil {
 		s.writeInternalError(w, r, "list downtimes failed", err)
 		return
 	}
-	items = downtimesInScope(scopeOf(r), items)
+	items = downtimesInScope(scope, items)
 	items = redactDowntimesForRole(items, currentRole(r))
 	writeJSON(w, http.StatusOK, nonNilSlice(items))
 }
@@ -35,13 +44,19 @@ func (s *Server) handleListComments(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	host := strings.TrimSpace(q.Get("host"))
 	svc := strings.TrimSpace(q.Get("service"))
+	scope := scopeOf(r)
 
-	items, err := s.opStore.ListComments(r.Context(), host, svc)
+	items, err := s.opStore.ListCommentsFiltered(r.Context(), store.CommentFilter{
+		HostName:        host,
+		ServiceDesc:     svc,
+		AllowedHosts:    scope.Hosts(),
+		AllowedServices: scope.Services(),
+	})
 	if err != nil {
 		s.writeInternalError(w, r, "list comments failed", err)
 		return
 	}
-	items = commentsInScope(scopeOf(r), items)
+	items = commentsInScope(scope, items)
 	items = redactCommentsForRole(items, currentRole(r))
 	writeJSON(w, http.StatusOK, nonNilSlice(items))
 }
@@ -58,13 +73,20 @@ func (s *Server) handleListAcknowledgements(w http.ResponseWriter, r *http.Reque
 	if raw := strings.ToLower(strings.TrimSpace(q.Get("active"))); raw == "false" || raw == "0" {
 		activeOnly = false
 	}
+	scope := scopeOf(r)
 
-	items, err := s.opStore.ListAcknowledgements(r.Context(), host, svc, activeOnly)
+	items, err := s.opStore.ListAcknowledgementsFiltered(r.Context(), store.AckFilter{
+		HostName:        host,
+		ServiceDesc:     svc,
+		ActiveOnly:      activeOnly,
+		AllowedHosts:    scope.Hosts(),
+		AllowedServices: scope.Services(),
+	})
 	if err != nil {
 		s.writeInternalError(w, r, "list acknowledgements failed", err)
 		return
 	}
-	items = acknowledgementsInScope(scopeOf(r), items)
+	items = acknowledgementsInScope(scope, items)
 	items = redactAcknowledgementsForRole(items, currentRole(r))
 	writeJSON(w, http.StatusOK, nonNilSlice(items))
 }

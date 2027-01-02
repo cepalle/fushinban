@@ -3,6 +3,7 @@
 package sla
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -426,5 +427,63 @@ func TestExtractConfiguredTargets(t *testing.T) {
 	m := TargetMap(got)
 	if len(m) != 3 || m[Object{Type: domain.ObjectService, HostName: "web-02", ServiceDesc: "HTTP"}].TargetPct != 99.5 {
 		t.Fatalf("TargetMap unexpected: %+v", m)
+	}
+}
+
+func TestExecuteRollupPlan_StopsOnNilOrErrorSegment(t *testing.T) {
+	obj := Object{Type: domain.ObjectService, HostName: "pay-01", ServiceDesc: "Checkout"}
+	lead := Period{From: time.Date(2027, 3, 12, 12, 0, 0, 0, time.UTC), To: utcDay(2027, 3, 13)}
+	gap := Period{From: utcDay(2027, 3, 14), To: utcDay(2027, 3, 15)}
+	live := Period{From: utcDay(2027, 3, 16), To: time.Date(2027, 3, 16, 12, 0, 0, 0, time.UTC)}
+	plan := WindowPlan{
+		WindowFullStart: utcDay(2027, 3, 13),
+		WindowFullEnd:   utcDay(2027, 3, 16),
+		LeadSegment:     &lead,
+		CoveredRollups:  []DailyRollup{rollupFor(obj, "", utcDay(2027, 3, 13)), rollupFor(obj, "", utcDay(2027, 3, 15))},
+		GapSegments:     []Period{gap},
+		LiveSegment:     &live,
+	}
+
+	okAvail := func(seg Period) *Availability {
+		secs := seg.To.Sub(seg.From).Seconds()
+		return &Availability{
+			ObjectType:      obj.Type,
+			HostName:        obj.HostName,
+			ServiceDesc:     obj.ServiceDesc,
+			TotalSeconds:    secs,
+			StateSeconds:    map[string]float64{"OK": secs},
+			AvailabilityPct: 100,
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		missing Period
+		retErr  error
+	}{
+		{"nil_lead_segment", lead, nil},
+		{"err_lead_segment", lead, errors.New("lead store error")},
+		{"nil_gap_segment", gap, nil},
+		{"err_gap_segment", gap, errors.New("gap store error")},
+		{"nil_live_segment", live, nil},
+		{"err_live_segment", live, errors.New("live store error")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			avail, _, err := ExecuteRollupPlan(obj, "", plan, func(seg Period) (*Availability, error) {
+				if equalPeriod(seg, tc.missing) {
+					return nil, tc.retErr
+				}
+				return okAvail(seg), nil
+			})
+			if tc.retErr != nil && !errors.Is(err, tc.retErr) {
+				t.Fatalf("expected error %v, got %v", tc.retErr, err)
+			}
+			if tc.retErr == nil && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if avail != nil {
+				t.Fatalf("expected nil Availability when segment %v is missing/failed, got %+v", tc.missing, avail)
+			}
+		})
 	}
 }

@@ -28,8 +28,8 @@ type operatorLivestatusStore struct {
 
 func (o operatorLivestatusStore) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
 	hosts, err := o.QueryStore.ListHosts(ctx, f)
-	if err != nil {
-		return nil, err
+	if err != nil || f.StatesOnly {
+		return hosts, err
 	}
 	return redactHostsForRole(hosts, "operator"), nil
 }
@@ -53,8 +53,8 @@ func (o operatorLivestatusStore) GetHostsByNames(ctx context.Context, names []st
 
 func (o operatorLivestatusStore) ListServices(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
 	svcs, err := o.QueryStore.ListServices(ctx, f)
-	if err != nil {
-		return nil, err
+	if err != nil || f.StatesOnly {
+		return svcs, err
 	}
 	return redactServicesForRole(svcs, "operator"), nil
 }
@@ -86,6 +86,20 @@ type livestatusStore struct {
 // Catalog implements livestatus.CatalogProvider.
 func (l livestatusStore) Catalog(ctx context.Context) (*catalog.Catalog, error) {
 	return l.server.configCatalog(ctx)
+}
+
+// apiStateSnapshotReader bridges Server.stateCache to livestatus.StateSnapshotReader
+// so summary-only Livestatus queries reuse the cached fleet StateSummary snapshot.
+type apiStateSnapshotReader struct {
+	server *Server
+}
+
+func (r apiStateSnapshotReader) StateSnapshot(ctx context.Context) ([]domain.HostStatus, []domain.ServiceStatus, error) {
+	snap, err := r.server.stateCache.load(ctx, r.server.stateStore, r.server.nowTime().UTC())
+	if err != nil {
+		return nil, nil, err
+	}
+	return snap.hosts, snap.services, nil
 }
 
 // livestatusStore returns what the queries of a role run against.

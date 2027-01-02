@@ -272,8 +272,8 @@ func (s *Server) preloadSLABatchState(
 	if len(plan.HostNames) > 0 {
 		g.Go(func() (err error) {
 			hosts, err = s.stateStore.ListHosts(gCtx, store.HostFilter{
-				AllowedHosts:   plan.HostNames,
-				OmitLongOutput: true,
+				AllowedHosts: plan.HostNames,
+				StatesOnly:   true,
 			})
 			return err
 		})
@@ -284,7 +284,7 @@ func (s *Server) preloadSLABatchState(
 				HostName:        target.host,
 				AllowedHosts:    []string{},
 				AllowedServices: plan.ServiceKeys,
-				OmitLongOutput:  true,
+				StatesOnly:      true,
 			})
 			return err
 		})

@@ -60,7 +60,18 @@ func (t ThresholdNode) nodeMarker() {}
 func (t ThresholdNode) String() string {
 	parts := make([]string, len(t.Items))
 	for i, it := range t.Items {
-		parts[i] = it.String()
+		switch v := it.(type) {
+		case ThresholdNode:
+			parts[i] = "(" + v.String() + ")"
+		case RefNode:
+			if t.List && v.HostPattern == "" && v.ServicePattern != "" {
+				parts[i] = "(" + v.String() + ")"
+			} else {
+				parts[i] = v.String()
+			}
+		default:
+			parts[i] = it.String()
+		}
 	}
 	sep := " & "
 	if t.List {
@@ -217,6 +228,7 @@ func (t *ThresholdNode) checkCount() error {
 func (p *parser) itemsAreList() bool {
 	depth, commas, cuts := 0, 0, 0
 	loose := false // a comma that cannot be the one of a "host,service"
+	hasSpaceComma := false
 	most := 0
 scan:
 	for i := p.pos; i < len(p.src); i++ {
@@ -237,7 +249,7 @@ scan:
 				commas++
 				most = max(most, commas)
 				if i+1 < len(p.src) && (p.src[i+1] == ' ' || p.src[i+1] == '\t') {
-					loose = loose || cuts == 0 && !strings.ContainsAny(p.src[i:], "&|")
+					hasSpaceComma = true
 				}
 				next := strings.TrimLeft(p.src[i+1:], " \t")
 				if strings.HasPrefix(next, "(") || strings.HasPrefix(next, "!") {
@@ -250,6 +262,9 @@ scan:
 				commas = 0
 			}
 		}
+	}
+	if hasSpaceComma && cuts == 0 {
+		loose = true
 	}
 	return loose || most > 1
 }
