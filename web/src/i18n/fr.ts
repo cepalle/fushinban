@@ -2220,4 +2220,202 @@ export const fr = {
   'Cancel {count} downtime(s)': 'Annuler {count} maintenance(s)',
   'Remove {count} comment(s)': 'Supprimer {count} commentaire(s)',
   'Remove {count} acknowledgement(s)': 'Retirer {count} acquittement(s)',
+
+  // Cycle 4 Track C+D: History Forensics, Service Weather, LQL Workbench, Packs, Discovery, Operations, Users RBAC
+  // pages/HistoryPage.tsx
+  'History time range': 'Plage temporelle de l’historique',
+  'Filter history by state': 'Filtrer l’historique par état',
+  'Filter history by state type': 'Filtrer l’historique par type d’état',
+  'Filter audit log by actor': 'Filtrer le journal d’audit par acteur',
+  'Actor…': 'Acteur…',
+  'Filter audit log by action': 'Filtrer le journal d’audit par action',
+  'Action…': 'Action…',
+  'Clear state filter': 'Effacer le filtre d’état',
+  'Clear state type filter': 'Effacer le filtre de type d’état',
+  'Clear actor filter': 'Effacer le filtre d’acteur',
+  'Clear action filter': 'Effacer le filtre d’action',
+  'Attempt {attempt}': 'Tentative {attempt}',
+  Delivered: 'Livrée',
+  Failed: 'Échec',
+  Command: 'Commande',
+
+  // pages/WeatherPage.tsx & utils/weatherView.ts
+  'BI 5 — Critical': 'BI 5 — Critique',
+  'BI 4 — High': 'BI 4 — Élevé',
+  'BI 3 — Medium': 'BI 3 — Moyen',
+  'BI 2 — Low': 'BI 2 — Faible',
+  'BI 1 — Minimal': 'BI 1 — Minimal',
+  'BI 0 — None': 'BI 0 — Aucun',
+  'BI {tier}': 'BI {tier}',
+  'Root causes': 'Causes racines',
+  'Health %': 'Santé %',
+  'Filter weather tiles by condition': 'Filtrer les tuiles météo par état',
+  'Filter weather tiles': 'Filtrer les tuiles météo',
+  'Filter by name…': 'Filtrer par nom…',
+  'Sort weather tiles': 'Trier les tuiles météo',
+  'Weather tile density': 'Densité des tuiles météo',
+  'No weather tiles match the active filters.': 'Aucune tuile météo ne correspond aux filtres actifs.',
+
+  // pages/LivestatusPage.tsx
+  'LQL Schema Assist': 'Aide au schéma LQL',
+  'Query History ({count})': 'Historique ({count})',
+  'Tables:': 'Tables :',
+  'Columns (click to append):': 'Colonnes (cliquer pour ajouter) :',
+  'Snippets (Filter / Stats):': 'Extraits (Filter / Stats) :',
+  'Recent LQL Queries': 'Requêtes LQL récentes',
+  'Clear history': 'Effacer l’historique',
+  'No recent queries yet. Run a query to record it here.':
+    'Aucune requête récente. Exécutez une requête pour l’enregistrer ici.',
+  '{count} rows · {ms}ms': '{count} lignes · {ms} ms',
+  'Press Ctrl+Enter to execute': 'Appuyez sur Ctrl+Entrée pour exécuter',
+  'Export JSON': 'Exporter en JSON',
+  'Filter query results': 'Filtrer les résultats de la requête',
+  'Filter returned rows…': 'Filtrer les lignes retournées…',
+  'Showing {shown} of {total} rows': '{shown} sur {total} lignes affichées',
+
+  // pages/PacksPage.tsx
+  'Unable to load installed pack file for diff':
+    'Impossible de charger le fichier du pack installé pour le diff',
+  'Open in Config Editor': 'Ouvrir dans l’éditeur de configuration',
+  'Go to Discovery': 'Aller à la découverte',
+  'Filter packs by install status': 'Filtrer les packs par statut d’installation',
+  'All categories': 'Toutes catégories',
+  '{count} command': '{count} commande',
+  '{count} commands': '{count} commandes',
+  '{count} template': '{count} modèle',
+  '{count} templates': '{count} modèles',
+  '{count} discovery rule': '{count} règle de découverte',
+  '{count} discovery rules': '{count} règles de découverte',
+  '{count} trigger': '{count} déclencheur',
+  '{count} triggers': '{count} déclencheurs',
+  '{count} object': '{count} objet',
+  '{count} objects': '{count} objets',
+  'Reinstall Monitoring Pack': 'Réinstaller le pack de supervision',
+  'Reinstalling will overwrite the installed pack file with the built-in pack definition and trigger an Arbiter hot reload.':
+    'La réinstallation écrasera le fichier du pack installé par sa définition intégrée et déclenchera un rechargement à chaud de l’Arbiter.',
+  'Comparing installed file against pack definition…':
+    'Comparaison du fichier installé avec la définition du pack…',
+  'Diff against currently installed file': 'Différences par rapport au fichier actuellement installé',
+  'Target file does not currently exist; will be created':
+    'Le fichier cible n’existe pas encore ; il sera créé',
+  'No line changes detected — installed file already matches this pack.':
+    'Aucune différence détectée — le fichier installé correspond déjà à ce pack.',
+  'Confirm Reinstall': 'Confirmer la réinstallation',
+
+  // pages/DiscoveryPage.tsx & components/discovery/*
+  Web: 'Web',
+  'Linux / Infra': 'Linux / Infra',
+  Databases: 'Bases de données',
+  'Discovery workflow sections': 'Sections de découverte',
+  'Network Scan': 'Analyse réseau',
+  'Scheduled Sources': 'Sources planifiées',
+  'Host Analyzer': 'Analyseur d’hôte',
+  'Rules & JSON Import': 'Règles et import JSON',
+  'TCP port profile presets': 'Profils de ports TCP',
+  'Port profiles:': 'Profils de ports :',
+  'Select all discovered hosts': 'Sélectionner tous les hôtes découverts',
+  'Include host {name} in generated config': 'Inclure l’hôte {name} dans la configuration générée',
+  '{selected} / {total} selected': '{selected} / {total} sélectionné(s)',
+  'Unable to load existing config file for diff':
+    'Impossible de charger le fichier de configuration existant pour le diff',
+  'Discovery scan {id} ({targets})': 'Analyse de découverte {id} ({targets})',
+  'Filtered to {selected} of {total} hosts': 'Filtré sur {selected} sur {total} hôtes',
+  'Hide Diff': 'Masquer le diff',
+  'Staging…': 'Préparation…',
+  'Stage to Change Draft': 'Préparer en brouillon',
+  'Staged change draft': 'Brouillon préparé',
+  'Comparing against existing {path}…': 'Comparaison avec le fichier existant {path}…',
+  'Diff against existing file {path}': 'Différences par rapport au fichier existant {path}',
+  'New file preview ({path} does not exist yet)':
+    'Aperçu du nouveau fichier ({path} n’existe pas encore)',
+  Enabled: 'Activé',
+  Disabled: 'Désactivé',
+
+  // components/operations/*
+  'Output Dictionary': 'Dictionnaire de sorties',
+  'Storage Row Distribution': 'Répartition des lignes en base',
+  '{total} total rows': '{total} lignes au total',
+  'Proportional row distribution across telemetry tables':
+    'Répartition proportionnelle des lignes entre les tables de télémétrie',
+  'Confirm Rollup & Prune': 'Confirmer la consolidation et la purge',
+  'This will downsample pending raw perfdata into hourly rollups and permanently delete expired rows older than the TTLs below.':
+    'Cette opération consolidera les métriques brutes en agrégats horaires et supprimera définitivement les lignes expirées au-delà des durées ci-dessous.',
+  'One or more TTL overrides are shorter than the server default and will delete additional historical rows immediately.':
+    'Une ou plusieurs durées personnalisées sont plus courtes que la valeur par défaut du serveur et supprimeront immédiatement davantage d’historique.',
+  '{days}d': '{days} j',
+  Override: 'Personnalisé',
+  'Command Catalog': 'Catalogue des commandes',
+  'Search external commands': 'Rechercher des commandes externes',
+  'Search Nagios/Shinken command syntax…': 'Rechercher la syntaxe d’une commande Nagios/Shinken…',
+  'No external commands match your search.': 'Aucune commande externe ne correspond à votre recherche.',
+  'Click to load into command editor': 'Cliquer pour charger dans l’éditeur de commande',
+  'Force an immediate active check on a host': 'Forcer un contrôle actif immédiat sur un hôte',
+  'Force an immediate active check on a service': 'Forcer un contrôle actif immédiat sur un service',
+  'Acknowledge a host problem and silence repeat alerts':
+    'Acquitter un problème d’hôte et suspendre les alertes répétées',
+  'Acknowledge a service problem and silence repeat alerts':
+    'Acquitter un problème de service et suspendre les alertes répétées',
+  'Clear an active acknowledgement on a host': 'Retirer un acquittement actif sur un hôte',
+  'Clear an active acknowledgement on a service': 'Retirer un acquittement actif sur un service',
+  'Attach an operator comment to a host': 'Ajouter un commentaire opérateur à un hôte',
+  'Attach an operator comment to a service': 'Ajouter un commentaire opérateur à un service',
+  'Schedule a maintenance window for a host': 'Planifier une fenêtre de maintenance pour un hôte',
+  'Schedule a maintenance window for a service': 'Planifier une fenêtre de maintenance pour un service',
+  'Silence alert deliveries for a contact during a window':
+    'Suspendre l’envoi d’alertes à un contact pendant une période',
+  'Submit a passive check result for a host': 'Soumettre un résultat de contrôle passif pour un hôte',
+  'Submit a passive check result for a service':
+    'Soumettre un résultat de contrôle passif pour un service',
+  'Disable notifications for a host': 'Désactiver les notifications pour un hôte',
+  'Re-enable notifications for a host': 'Réactiver les notifications pour un hôte',
+  'Disable notifications for a service': 'Désactiver les notifications pour un service',
+  'Re-enable notifications for a service': 'Réactiver les notifications pour un service',
+  'Send a one-off custom notification for a host':
+    'Envoyer une notification ponctuelle personnalisée pour un hôte',
+  'Send a one-off custom notification for a service':
+    'Envoyer une notification ponctuelle personnalisée pour un service',
+  'No active contact downtimes right now.': 'Aucune absence de contact active en ce moment.',
+
+  // pages/UsersPage.tsx, components/users/* & utils/userScopeSummary.ts
+  'Filter users by role': 'Filtrer les utilisateurs par rôle',
+  'Search users': 'Rechercher des utilisateurs',
+  'Filter by username, name, or contact…': 'Filtrer par identifiant, nom ou contact…',
+  'Showing {shown} of {total} users': '{shown} sur {total} utilisateurs affichés',
+  'No users match the active filters.': 'Aucun utilisateur ne correspond aux filtres actifs.',
+  'Config Editing': 'Édition config',
+  'Full (Admin)': 'Complet (Admin)',
+  'Config Editor': 'Éditeur config',
+  'Contact "{name}" is not listed in compiled config contacts. Verify spelling before saving.':
+    'Le contact « {name} » ne figure pas dans les contacts compilés. Vérifiez l’orthographe avant d’enregistrer.',
+  'Effective Scope': 'Périmètre effectif',
+  'Unrestricted administrator access (contact scope "{contact}" does not restrict admin actions).':
+    'Accès administrateur complet (le contact « {contact} » ne restreint pas les actions administrateur).',
+  'Unrestricted administrator access across all hosts, services, users, and cluster settings.':
+    'Accès administrateur complet sur tous les hôtes, services, utilisateurs et réglages du cluster.',
+  'Full configuration editing, hot reload, packs, discovery, and retention control.':
+    'Édition complète de la configuration, rechargement à chaud, packs, découverte et rétention.',
+  'Admins already have full configuration editing access.':
+    'Les administrateurs disposent déjà de l’accès complet à l’édition de la configuration.',
+  'Operator commands (recheck, ack, downtime, comments) scoped to hosts/services assigned to contact "{contact}".':
+    'Commandes opérateur (recontrôle, acquittement, maintenance, commentaires) limitées aux hôtes/services du contact « {contact} ».',
+  'Operator commands (recheck, ack, downtime, comments) across all monitored hosts and services.':
+    'Commandes opérateur (recontrôle, acquittement, maintenance, commentaires) sur tous les hôtes et services supervisés.',
+  'Delegated config editing enabled for host/service files within contact "{contact}" scope.':
+    'Édition déléguée de la configuration activée pour les fichiers hôtes/services du contact « {contact} ».',
+  'Read-only configuration visibility (no .cfg editing rights).':
+    'Consultation de la configuration en lecture seule (aucun droit d’édition .cfg).',
+  'Assign a contact scope first to enable delegated config editing.':
+    'Attribuez d’abord un périmètre de contact pour activer l’édition déléguée de la configuration.',
+  'Read-only monitoring visibility scoped to hosts/services assigned to contact "{contact}".':
+    'Consultation de la supervision en lecture seule, limitée aux hôtes/services du contact « {contact} ».',
+  'Read-only monitoring visibility across all hosts, services, topology, and history.':
+    'Consultation en lecture seule de tous les hôtes, services, de la topologie et de l’historique.',
+  'No operational commands and no configuration editing rights.':
+    'Aucune commande opérationnelle ni droit d’édition de la configuration.',
+
+  // Cycle 4 Layer 3 polish (retention policy loading & audit page filter clarity)
+  'Loading policy…': 'Chargement de la politique…',
+  'Filters current page only': 'Filtre la page actuelle uniquement',
+  'Page {page} · {shown} of {total} rows': 'Page {page} · {shown} sur {total} lignes',
+  'No matching entries on this page.': 'Aucune entrée correspondante sur cette page.',
 } as const satisfies Catalog;

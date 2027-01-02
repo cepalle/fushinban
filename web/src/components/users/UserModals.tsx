@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { Shield, Users } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Shield, ShieldCheck, Users } from 'lucide-react';
 import type { UserRole } from '../../api/types';
 import { assertNever } from '../../utils/assertNever';
+import { matchFilterValue } from '../../utils/filterValue';
+import { describeEffectiveScope } from '../../utils/userScopeSummary';
 import {
   isUserRole,
   type UsersModalModel,
   type UsersModalMsg,
 } from '../../pages/usersModalMachine';
+import { FilterCombobox } from '../FilterCombobox';
 import { ModalDialog } from '../ModalDialog';
 import { Trans } from '../../i18n/Trans';
-import { msg, t } from '../../i18n/i18n';
+import { msg, show, t } from '../../i18n/i18n';
 
 interface UserFormFieldsProps {
   mode: 'create' | 'edit';
@@ -19,6 +23,8 @@ interface UserFormFieldsProps {
   displayName: string;
   role: UserRole;
   contactName: string;
+  contactOptions: readonly string[];
+  contactWrapRef: React.RefObject<HTMLDivElement | null>;
   canManageConfig: boolean;
   password: string;
   busy: boolean;
@@ -31,12 +37,29 @@ const UserFormFields: React.FC<UserFormFieldsProps> = ({
   displayName,
   role,
   contactName,
+  contactOptions,
+  contactWrapRef,
   canManageConfig,
   password,
   busy,
   dispatch,
 }) => {
   const prefix = mode === 'create' ? 'new' : 'edit';
+  const [liveContactDraft, setLiveContactDraft] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLiveContactDraft(null);
+  }, [contactName, mode]);
+
+  const displayedContact = liveContactDraft !== null ? liveContactDraft : contactName;
+  const trimmedContact = displayedContact.trim();
+  const unknownContact =
+    trimmedContact !== '' &&
+    contactOptions.length > 0 &&
+    matchFilterValue(trimmedContact, contactOptions) === undefined;
+
+  const scope = describeEffectiveScope(role, trimmedContact, canManageConfig);
+
   return (
     <>
       {mode === 'create' && (
@@ -102,43 +125,84 @@ const UserFormFields: React.FC<UserFormFieldsProps> = ({
       </div>
 
       <div>
-        <label
-          htmlFor={`${prefix}-contact-name`}
-          className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
-        >
+        <span className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
           {t('Contact scope (optional)')}
-        </label>
-        <input
-          id={`${prefix}-contact-name`}
-          value={contactName}
-          disabled={busy}
-          onChange={(e) => dispatch({ type: 'set_contact_name', value: e.target.value })}
-          maxLength={128}
-          placeholder={
-            mode === 'create' ? 'oncall-sre' : t('oncall-sre (leave blank for unrestricted)')
-          }
-          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-sm focus:border-sky-500 focus:outline-none"
-        />
+        </span>
+        <fieldset disabled={busy} className="min-w-0">
+          <div
+            ref={contactWrapRef}
+            onInput={(e) => {
+              if (e.target instanceof HTMLInputElement) {
+                setLiveContactDraft(e.target.value);
+              }
+            }}
+          >
+            <FilterCombobox
+              label={t('Contact scope (optional)')}
+              placeholder={
+                mode === 'create' ? 'oncall-sre' : t('oncall-sre (leave blank for unrestricted)')
+              }
+              value={contactName}
+              options={contactOptions}
+              onChange={(next) => {
+                setLiveContactDraft(null);
+                dispatch({ type: 'set_contact_name', value: next });
+              }}
+              className="w-full py-2"
+            />
+          </div>
+        </fieldset>
         <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
           {t('Restrict visibility to hosts/services assigned to this contact.')}
         </p>
+        {unknownContact && (
+          <div
+            role="note"
+            className="mt-1.5 flex items-start gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
+          >
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              {t('Contact "{name}" is not listed in compiled config contacts. Verify spelling before saving.', {
+                name: trimmedContact,
+              })}
+            </span>
+          </div>
+        )}
       </div>
 
-      <label className="flex items-start gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs">
+      <label
+        className={`flex items-start gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs ${
+          scope.delegationDisabled ? 'opacity-65' : ''
+        }`}
+      >
         <input
           type="checkbox"
-          checked={canManageConfig}
-          disabled={busy}
+          checked={!scope.delegationDisabled && canManageConfig}
+          disabled={busy || scope.delegationDisabled}
           onChange={(e) => dispatch({ type: 'set_can_manage_config', value: e.target.checked })}
           className="mt-0.5"
         />
         <span>
           <span className="font-semibold">{t('Delegated config editing')}</span>
           <span className="block text-[11px] text-slate-600 dark:text-slate-400">
-            {t('Allows this contact-scoped user to edit host and service .cfg files within their own contact scope.')}
+            {scope.delegationReason
+              ? show(scope.delegationReason)
+              : t('Allows this contact-scoped user to edit host and service .cfg files within their own contact scope.')}
           </span>
         </span>
       </label>
+
+      <div
+        data-testid="effective-scope-preview"
+        className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-3 text-xs space-y-1"
+      >
+        <div className="flex items-center gap-1.5 font-semibold text-sky-800 dark:text-sky-300">
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>{t('Effective Scope')}</span>
+        </div>
+        <p className="text-[11px] text-slate-700 dark:text-slate-300">{show(scope.scopeSummary)}</p>
+        <p className="text-[11px] text-slate-600 dark:text-slate-400">{show(scope.configSummary)}</p>
+      </div>
 
       <div>
         <label
@@ -170,21 +234,28 @@ const UserFormFields: React.FC<UserFormFieldsProps> = ({
 
 interface UserModalsProps {
   modal: UsersModalModel;
+  contactOptions: readonly string[];
   dispatch: React.Dispatch<UsersModalMsg>;
   onClose: () => void;
-  onCreate: (e: React.SubmitEvent<HTMLFormElement>) => void;
-  onUpdate: (e: React.SubmitEvent<HTMLFormElement>) => void;
+  onCreate: (e: React.SubmitEvent<HTMLFormElement>, resolvedContactName?: string) => void;
+  onUpdate: (e: React.SubmitEvent<HTMLFormElement>, resolvedContactName?: string) => void;
   onDelete: () => void;
 }
 
 export const UserModals: React.FC<UserModalsProps> = ({
   modal,
+  contactOptions,
   dispatch,
   onClose,
   onCreate,
   onUpdate,
   onDelete,
 }) => {
+  const contactWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const readLiveContact = () =>
+    contactWrapRef.current?.querySelector('input')?.value;
+
   switch (modal.tag) {
     case 'closed':
       return null;
@@ -197,13 +268,18 @@ export const UserModals: React.FC<UserModalsProps> = ({
           title={t('New User')}
           icon={<Users className="h-4 w-4 text-sky-500" aria-hidden="true" />}
         >
-          <form onSubmit={onCreate} className="space-y-4">
+          <form
+            onSubmit={(e) => onCreate(e, readLiveContact())}
+            className="space-y-4"
+          >
             <UserFormFields
               mode="create"
               username={modal.username}
               displayName={modal.displayName}
               role={modal.role}
               contactName={modal.contactName}
+              contactOptions={contactOptions}
+              contactWrapRef={contactWrapRef}
               canManageConfig={modal.canManageConfig}
               password={modal.password}
               busy={modal.busy}
@@ -249,12 +325,17 @@ export const UserModals: React.FC<UserModalsProps> = ({
           subtitle={modal.target.username}
           icon={<Shield className="h-4 w-4 text-sky-500" aria-hidden="true" />}
         >
-          <form onSubmit={onUpdate} className="space-y-4">
+          <form
+            onSubmit={(e) => onUpdate(e, readLiveContact())}
+            className="space-y-4"
+          >
             <UserFormFields
               mode="edit"
               displayName={modal.displayName}
               role={modal.role}
               contactName={modal.contactName}
+              contactOptions={contactOptions}
+              contactWrapRef={contactWrapRef}
               canManageConfig={modal.canManageConfig}
               password={modal.password}
               busy={modal.busy}

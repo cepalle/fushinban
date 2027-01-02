@@ -105,13 +105,14 @@ export type DiscoveryMsg =
   | { readonly type: 'copy_succeeded' }
   | { readonly type: 'copy_failed'; readonly message: string }
   | { readonly type: 'copy_reset' }
-  | { readonly type: 'request_validate'; readonly run: DiscoveryRun | null }
+  | { readonly type: 'request_validate'; readonly run: DiscoveryRun | null; readonly contentOverride?: string }
+  | { readonly type: 'clear_validation' }
   | { readonly type: 'validate_succeeded'; readonly epoch: number; readonly result: ValidationResult }
   | { readonly type: 'validate_failed'; readonly epoch: number; readonly message: string }
   | { readonly type: 'toggle_apply_form'; readonly run: DiscoveryRun | null }
   | { readonly type: 'close_apply_form' }
   | { readonly type: 'set_apply_path'; readonly path: string }
-  | { readonly type: 'submit_apply'; readonly isAdmin: boolean; readonly run: DiscoveryRun | null }
+  | { readonly type: 'submit_apply'; readonly isAdmin: boolean; readonly run: DiscoveryRun | null; readonly contentOverride?: string }
   | { readonly type: 'apply_validated'; readonly epoch: number; readonly result: ValidationResult }
   | {
       readonly type: 'apply_existing_checked';
@@ -322,7 +323,8 @@ export function updateDiscoveryModel(
       return model.copy.kind === 'copied' ? { ...model, copy: { kind: 'idle' } } : model;
 
     case 'request_validate': {
-      if (!msg.run?.generated_cfg) return model;
+      const cfg = msg.contentOverride !== undefined ? msg.contentOverride : msg.run?.generated_cfg;
+      if (!msg.run || !cfg) return model;
       const nextValidateEpoch = model.validateEpoch + 1;
       return {
         ...model,
@@ -330,11 +332,18 @@ export function updateDiscoveryModel(
         validation: {
           kind: 'validating',
           epoch: nextValidateEpoch,
-          content: msg.run.generated_cfg,
+          content: cfg,
           filename: `discovery-${msg.run.id}.cfg`,
         },
       };
     }
+
+    case 'clear_validation':
+      return {
+        ...model,
+        validateEpoch: model.validateEpoch + 1,
+        validation: { kind: 'idle' },
+      };
 
     case 'validate_succeeded': {
       if (model.validation.kind !== 'validating' || model.validation.epoch !== msg.epoch) {
@@ -390,7 +399,8 @@ export function updateDiscoveryModel(
       };
 
     case 'submit_apply': {
-      if (!msg.isAdmin || !msg.run?.generated_cfg || isApplyingConfig(model.apply.op)) {
+      const cfg = msg.contentOverride !== undefined ? msg.contentOverride : msg.run?.generated_cfg;
+      if (!msg.isAdmin || !msg.run || !cfg || isApplyingConfig(model.apply.op)) {
         return model;
       }
       const targetPath = model.apply.path.trim();
@@ -415,7 +425,7 @@ export function updateDiscoveryModel(
             step: 'validating',
             epoch: nextApplyEpoch,
             path: targetPath,
-            content: msg.run.generated_cfg,
+            content: cfg,
             runId: msg.run.id,
             runTargets: msg.run.targets,
           },

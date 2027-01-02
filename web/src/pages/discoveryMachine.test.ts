@@ -115,6 +115,34 @@ describe('discoveryMachine', () => {
     ).toBe(m);
   });
 
+  it('clears completed and in-flight sandbox validation via clear_validation when host selection changes', () => {
+    let m = createInitialDiscoveryModel();
+    m = updateDiscoveryModel(m, { type: 'request_validate', run: sampleRun });
+    const firstEpoch = m.validateEpoch;
+    m = updateDiscoveryModel(m, {
+      type: 'validate_succeeded',
+      epoch: firstEpoch,
+      result: { valid: true, hash: 'h-valid' },
+    });
+    expect(m.validation).toEqual({ kind: 'done', result: { valid: true, hash: 'h-valid' } });
+
+    m = updateDiscoveryModel(m, { type: 'clear_validation' });
+    expect(m.validation).toEqual({ kind: 'idle' });
+    expect(m.validateEpoch).toBe(firstEpoch + 1);
+
+    // Also invalidates an in-flight validation request
+    m = updateDiscoveryModel(m, { type: 'request_validate', run: sampleRun });
+    const inFlightEpoch = m.validateEpoch;
+    m = updateDiscoveryModel(m, { type: 'clear_validation' });
+    expect(
+      updateDiscoveryModel(m, {
+        type: 'validate_succeeded',
+        epoch: inFlightEpoch,
+        result: { valid: true, hash: 'stale' },
+      }),
+    ).toBe(m);
+  });
+
   it('steps through 3-step apply (validating -> checking_existing -> saving) and handles failures', () => {
     let m = createInitialDiscoveryModel();
     m = updateDiscoveryModel(m, { type: 'toggle_apply_form', run: sampleRun });

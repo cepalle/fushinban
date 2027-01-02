@@ -120,3 +120,86 @@ export function computeLineDiff(before: string, after: string): DiffLine[] {
   }
   return [...out, ...suffixLines];
 }
+
+/**
+ * Renders a standard unified diff string (`---`/`+++`/`@@` hunks) from `before` and `after`
+ * suitable for `UnifiedDiffBlock`. Returns an empty string when there are no line changes.
+ */
+export function buildUnifiedDiff(
+  before: string,
+  after: string,
+  path: string,
+  contextLines = 3,
+): string {
+  const diff = computeLineDiff(before, after);
+  if (!diff.some((line) => line.kind !== 'same')) {
+    return '';
+  }
+
+  const ctx = Math.max(0, Math.floor(contextLines));
+  const changedIndices: number[] = [];
+  for (let i = 0; i < diff.length; i += 1) {
+    if (diff[i]?.kind !== 'same') changedIndices.push(i);
+  }
+  if (changedIndices.length === 0) return '';
+
+  // Precompute 1-based line numbers in old (a) and new (b) at each diff position.
+  const oldLineAt = new Array<number>(diff.length + 1);
+  const newLineAt = new Array<number>(diff.length + 1);
+  let oldCursor = 1;
+  let newCursor = 1;
+  for (let i = 0; i < diff.length; i += 1) {
+    oldLineAt[i] = oldCursor;
+    newLineAt[i] = newCursor;
+    const kind = diff[i]?.kind;
+    if (kind === 'same' || kind === 'del') oldCursor += 1;
+    if (kind === 'same' || kind === 'add') newCursor += 1;
+  }
+  oldLineAt[diff.length] = oldCursor;
+  newLineAt[diff.length] = newCursor;
+
+  // Group nearby changed indices into hunks separated by > 2*ctx unchanged lines.
+  const hunks: Array<{ start: number; end: number }> = [];
+  for (const idx of changedIndices) {
+    const start = Math.max(0, idx - ctx);
+    const end = Math.min(diff.length - 1, idx + ctx);
+    const prev = hunks[hunks.length - 1];
+    if (prev && start <= prev.end + 1) {
+      prev.end = Math.max(prev.end, end);
+    } else {
+      hunks.push({ start, end });
+    }
+  }
+
+  const lines: string[] = [
+    `--- ${before ? `a/${path}` : '/dev/null'}`,
+    `+++ ${after ? `b/${path}` : '/dev/null'}`,
+  ];
+
+  for (const hunk of hunks) {
+    let oldCount = 0;
+    let newCount = 0;
+    const body: string[] = [];
+    for (let i = hunk.start; i <= hunk.end; i += 1) {
+      const entry = diff[i];
+      if (!entry) continue;
+      if (entry.kind === 'same') {
+        oldCount += 1;
+        newCount += 1;
+        body.push(` ${entry.text}`);
+      } else if (entry.kind === 'del') {
+        oldCount += 1;
+        body.push(`-${entry.text}`);
+      } else {
+        newCount += 1;
+        body.push(`+${entry.text}`);
+      }
+    }
+    const oldStart = oldCount === 0 ? Math.max(0, (oldLineAt[hunk.start] ?? 1) - 1) : (oldLineAt[hunk.start] ?? 1);
+    const newStart = newCount === 0 ? Math.max(0, (newLineAt[hunk.start] ?? 1) - 1) : (newLineAt[hunk.start] ?? 1);
+    lines.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+    lines.push(...body);
+  }
+
+  return `${lines.join('\n')}\n`;
+}

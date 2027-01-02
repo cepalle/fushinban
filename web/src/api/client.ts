@@ -561,6 +561,8 @@ export const api = {
       offset?: number;
       host?: string;
       service?: string;
+      state?: string;
+      state_type?: string;
       from?: string;
       to?: string;
     } = {},
@@ -578,6 +580,8 @@ export const api = {
     if (q) qs.set('q', q);
     if (params.host) qs.set('host', params.host);
     if (params.service) qs.set('service', params.service);
+    if (params.state) qs.set('state', params.state);
+    if (params.state_type) qs.set('state_type', params.state_type);
     if (params.from) qs.set('from', params.from);
     if (params.to) qs.set('to', params.to);
 
