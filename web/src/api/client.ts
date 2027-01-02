@@ -12,6 +12,8 @@ import {
   AuthUserSchema,
   AvailabilityReportSchema,
   BulkCommandResponseSchema,
+  CheckInspectResponseSchema,
+  CheckTestResponseSchema,
   CommandOkResponseSchema,
   CommentListSchema,
   ConfigFileEntrySchema,
@@ -68,6 +70,10 @@ import type {
   AvailabilityReport,
   BulkCommandRequest,
   BulkCommandResponse,
+  CheckInspectRequest,
+  CheckInspectResponse,
+  CheckTestRequest,
+  CheckTestResponse,
   CommandOkResponse,
   Comment,
   ConfigFileEntry,
@@ -726,6 +732,16 @@ export const api = {
     }),
   testNotification: (payload: NotificationTestRequest): Promise<NotificationTestResponse> =>
     requestValidated('/api/v1/admin/notifications/test', NotificationTestResponseSchema, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  inspectCheck: (payload: CheckInspectRequest): Promise<CheckInspectResponse> =>
+    requestValidated('/api/v1/checks/inspect', CheckInspectResponseSchema, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  testCheck: (payload: CheckTestRequest): Promise<CheckTestResponse> =>
+    requestValidated('/api/v1/admin/checks/test', CheckTestResponseSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

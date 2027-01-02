@@ -148,6 +148,74 @@ export type NotificationTestRequest = Schemas['NotificationTestRequest'];
 
 export type NotificationTestResponse = Schemas['NotificationTestResponse'];
 
+export interface CheckInspectRequest {
+  host_name: string;
+  service_desc?: string;
+  command_override?: string;
+}
+
+export interface CheckMacroResolution {
+  token: string;
+  source: string;
+  value: string;
+  redacted: boolean;
+}
+
+export interface CheckInspectResponse {
+  host_name: string;
+  service_desc?: string;
+  object_type: ObjectType;
+  command_name: string;
+  command_line_redacted: string;
+  resolved_argv_redacted: string[];
+  macros: CheckMacroResolution[];
+  is_builtin: boolean;
+  builtin_plugin?: string;
+  can_test_builtin: boolean;
+  check_interval: string;
+  retry_interval: string;
+  max_check_attempts: number;
+  check_period: string;
+  active_checks_enabled: boolean;
+  passive_checks_enabled: boolean;
+  poller_tag?: string;
+  realm: string;
+}
+
+export interface CheckTestRequest {
+  host_name: string;
+  service_desc?: string;
+  command_override?: string;
+  timeout_sec?: number;
+}
+
+export type CheckPerfdataStatus = 'ok' | 'warning' | 'critical';
+
+export interface CheckPerfdataMetric {
+  label: string;
+  value: number;
+  uom?: string;
+  warn?: number;
+  crit?: number;
+  min?: number;
+  max?: number;
+  status: CheckPerfdataStatus;
+}
+
+export interface CheckTestResponse {
+  ok: boolean;
+  exit_code: number;
+  state: string;
+  blocked_by_policy?: boolean;
+  duration_ms: number;
+  output: string;
+  long_output: string;
+  resolved_argv: string[];
+  command_name: string;
+  builtin_plugin: string;
+  perfdata: CheckPerfdataMetric[];
+}
+
 export type ImpactGraphNode = Schemas['ImpactGraphNode'];
 
 export type ImpactGraphEdge = Schemas['ImpactGraphEdge'];

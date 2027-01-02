@@ -948,7 +948,7 @@ export interface paths {
         };
         /**
          * Inspect compiled configuration objects
-         * @description Returns compiled Shinken objects grouped by type. Secret flags, passwords, tokens, webhook URLs, and `user_macros` are automatically redacted for non-admin users.
+         * @description Returns compiled Shinken objects grouped by type. Secret flags, passwords, tokens, and webhook URLs are automatically redacted for non-admin users. Raw `user_macros` (`$USERn$` credentials) are always omitted from responses for all roles.
          */
         get: operations["getConfig"];
         put?: never;
@@ -1393,6 +1393,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/checks/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run a non-mutating one-shot built-in check probe (admin)
+         * @description Executes a single non-mutating one-shot built-in (`builtin://check_*`) check probe for a configured host or service (with optional unsaved `command_override`). External OS binaries and shells are strictly disabled (`AllowExternal: false`), network dials obey the server's `netguard` SSRF policy, probe timeouts are clamped to `<= 15s`, concurrency is bounded, all outputs/arguments are redacted, and zero writes are performed against live state, state history, perfdata, or notifications. Records a secret-free `TEST_CHECK` audit log event.
+         */
+        post: operations["testAdminCheck"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/commands/force-check": {
         parameters: {
             query?: never;
@@ -1830,6 +1850,26 @@ export interface paths {
          * @description Evaluates object-level suppression gates, timeperiods, escalations, contact downtimes, business impact thresholds, and notification ways for a host or service without mutating live state. Strictly enforces contact visibility scope and strips private contact details and command arguments for non-admin callers.
          */
         post: operations["simulateNotification"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/checks/inspect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Inspect effective check command, macro provenance, and redacted argv
+         * @description Resolves the effective check command, tokenized & redacted argv, macro provenance table, scheduling/retry parameters, and built-in testability for an in-scope host or service without mutating any state. Enforces contact scope before existence checks (403 on out-of-scope targets). Only admins or delegated config editors on in-scope objects may supply `command_override`. Secret custom variables, `$USERn$` macros, and sensitive arguments are strictly redacted.
+         */
+        post: operations["inspectCheck"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3962,6 +4002,77 @@ export interface components {
             config_hash?: string;
             message?: string;
             error?: string;
+        };
+        CheckInspectRequest: {
+            /** @description Monitored host name to inspect */
+            host_name: string;
+            /** @description Optional service description on host_name */
+            service_desc?: string;
+            /** @description Optional unsaved Nagios check_command spec (e.g. check_http!-p 443 -S) or inline builtin:// command line (admin or delegated editor only) */
+            command_override?: string;
+        };
+        CheckMacroResolution: {
+            /** @description Macro token as referenced in the command line or argument */
+            token: string;
+            /** @description Provenance source (host, service, host_custom_var, service_custom_var, contact_custom_var, macro_modulation, arg, user_macro, global, hostgroup, servicegroup, contact, contactgroup, on_demand, unresolved) */
+            source: string;
+            /** @description Resolved value or [REDACTED] when sensitive */
+            value: string;
+            /** @description Whether the value was redacted for secret protection */
+            redacted: boolean;
+        };
+        CheckInspectResponse: {
+            host_name: string;
+            service_desc?: string;
+            /** @enum {string} */
+            object_type: "host" | "service";
+            command_name: string;
+            command_line_redacted: string;
+            resolved_argv_redacted: string[];
+            macros: components["schemas"]["CheckMacroResolution"][];
+            is_builtin: boolean;
+            builtin_plugin?: string;
+            can_test_builtin: boolean;
+            check_interval: string;
+            retry_interval: string;
+            max_check_attempts: number;
+            check_period: string;
+            active_checks_enabled: boolean;
+            passive_checks_enabled: boolean;
+            poller_tag?: string;
+            realm: string;
+        };
+        CheckTestRequest: {
+            host_name: string;
+            service_desc?: string;
+            command_override?: string;
+            /** @description Optional probe timeout in seconds (clamped to <= 15s) */
+            timeout_sec?: number;
+        };
+        CheckPerfdataMetric: {
+            label: string;
+            value: number;
+            uom?: string;
+            warn?: number;
+            crit?: number;
+            min?: number;
+            max?: number;
+            /** @enum {string} */
+            status: "ok" | "warning" | "critical";
+        };
+        CheckTestResponse: {
+            ok: boolean;
+            exit_code: number;
+            state: string;
+            /** @description Whether the probe target was blocked by the server's netguard SSRF network policy */
+            blocked_by_policy?: boolean;
+            duration_ms: number;
+            output: string;
+            long_output: string;
+            resolved_argv: string[];
+            command_name: string;
+            builtin_plugin: string;
+            perfdata: components["schemas"]["CheckPerfdataMetric"][];
         };
     };
     responses: {
@@ -6809,6 +6920,39 @@ export interface operations {
             503: components["responses"]["ServiceUnavailable"];
         };
     };
+    testAdminCheck: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckTestRequest"];
+            };
+        };
+        responses: {
+            /** @description Redacted one-shot built-in check execution outcome and parsed perfdata */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CheckTestResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["InternalError"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
     forceCheck: {
         parameters: {
             query?: never;
@@ -7495,6 +7639,39 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             429: components["responses"]["TooManyRequests"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    inspectCheck: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckInspectRequest"];
+            };
+        };
+        responses: {
+            /** @description Effective check execution summary and macro provenance table */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CheckInspectResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["InternalError"];
             502: components["responses"]["BadGateway"];
             503: components["responses"]["ServiceUnavailable"];
         };

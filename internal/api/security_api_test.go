@@ -757,8 +757,11 @@ func TestSecurity_CommandSafetyRedactionConcurrencyAndReadyz(t *testing.T) {
 		}
 	}
 	aCfg := doAPIReq(h, http.MethodGet, "/api/v1/config", adminTok, nil)
-	if !strings.Contains(aCfg.Body.String(), "super-secret-db-pass") {
-		t.Fatalf("admin GET /config should retain unredacted config (must not mutate cache): %s", aCfg.Body.String())
+	if !strings.Contains(aCfg.Body.String(), "TopSecret123") {
+		t.Fatalf("admin GET /config should retain unredacted commands (must not mutate cache): %s", aCfg.Body.String())
+	}
+	if strings.Contains(aCfg.Body.String(), "super-secret-db-pass") || strings.Contains(aCfg.Body.String(), `"user_macros"`) {
+		t.Fatalf("admin GET /config must NEVER expose raw user_macros: %s", aCfg.Body.String())
 	}
 
 	// 5. Optimistic concurrency on PUT /api/v1/config/file (expected_sha256 -> 409, If-Match -> 412).

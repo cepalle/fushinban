@@ -5,6 +5,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { RefreshCw } from 'lucide-react';
 import { queryKeys } from '../api/queryKeys';
 import type { AuthUser } from '../api/types';
+import { CheckDiagnosticsSection } from '../components/operations/CheckDiagnosticsSection';
 import { ContactDowntimesSection } from '../components/operations/ContactDowntimesSection';
 import { RawCommandPipeSection } from '../components/operations/RawCommandPipeSection';
 import { NotificationDiagnosticsSection } from '../components/operations/NotificationDiagnosticsSection';
@@ -39,6 +40,7 @@ export const OperationsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       <RawCommandPipeSection user={user} />
       <RetentionMaintenanceSection user={user} />
       <NotificationDiagnosticsSection user={user} />
+      <CheckDiagnosticsSection user={user} />
     </div>
   );
 };
