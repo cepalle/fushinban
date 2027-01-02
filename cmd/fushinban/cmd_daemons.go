@@ -487,6 +487,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	rpcSec, apiCfg := addRPCAndAPIFlags(fs)
 	retCfg := addRetentionFlags(fs)
 	lsCfg := addLivestatusFlags(fs)
+	notifierCfg := addNotifierFlags(fs)
 	querySocket := fs.String("query-socket", envStr("FUSHINBAN_QUERY_SOCKET", ""), "optional Nagios 4 Query Handler Unix socket path (nagios.qh)")
 	plugCfg := addExternalProgramFlags(fs)
 	pprofCfg := addPprofFlags(fs)
@@ -513,6 +514,14 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	lsAllowedCIDRs, lsTLS, err := lsCfg.prepareWithLogger(rt.logger)
 	if err != nil {
 		return err
+	}
+	notifierPolicy, notifierConfigured, err := notifierCfg.buildPolicy()
+	if err != nil {
+		return err
+	}
+	var notifierNetPolicy *netguard.Policy
+	if notifierConfigured {
+		notifierNetPolicy = &notifierPolicy
 	}
 	if err := memCfg.validate(); err != nil {
 		return err
@@ -574,7 +583,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		return err
 	}
 
-	apiSrv := apiCfg.buildServer(brk, st, trustedProxies, packReg, retPolicy, rt.logger)
+	apiSrv := apiCfg.buildServer(brk, st, trustedProxies, packReg, retPolicy, notifierNetPolicy, rt.logger)
 	defer apiSrv.Close()
 	if err := apiCfg.seedAdmin(ctx, apiSrv, st, rt.logger); err != nil {
 		return err

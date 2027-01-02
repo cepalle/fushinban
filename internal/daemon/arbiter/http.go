@@ -24,6 +24,7 @@ func (d *Daemon) Handler() http.Handler {
 	mux.Handle("GET /rpc/ping", anyAuth(http.HandlerFunc(d.handlePing)))
 	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("GET /rpc/topology", roleAuth(http.HandlerFunc(d.handleTopology)))
+	mux.Handle("POST /rpc/daemons/{name}/resync", roleAuth(http.HandlerFunc(d.handleResyncDaemon)))
 	mux.Handle("POST /rpc/reload", roleAuth(http.HandlerFunc(d.handleReload)))
 	mux.Handle("POST /rpc/command", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions,
 		append(arbiterOrBroker, string(domain.RoleReceiver))...)(http.HandlerFunc(d.handleCommand)))
@@ -150,6 +151,25 @@ func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
 
 func (d *Daemon) handleTopology(w http.ResponseWriter, _ *http.Request) {
 	rpc.WriteJSON(w, http.StatusOK, d.Topology())
+}
+
+func (d *Daemon) handleResyncDaemon(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	resp, err := d.ResyncDaemon(r.Context(), name)
+	if err != nil {
+		status := http.StatusBadGateway
+		switch {
+		case errors.Is(err, ErrDaemonNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, ErrDaemonNotResyncable), errors.Is(err, ErrValidation):
+			status = http.StatusBadRequest
+		case errors.Is(err, errNotActiveLeader):
+			status = http.StatusServiceUnavailable
+		}
+		rpc.WriteJSON(w, status, resp)
+		return
+	}
+	rpc.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {

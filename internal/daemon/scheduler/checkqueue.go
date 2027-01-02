@@ -9,7 +9,10 @@ import (
 	"github.com/cepalle/fushinban/internal/domain"
 )
 
-const shrinkThreshold = 4096
+const (
+	shrinkThreshold         = 4096
+	overdueCheckGracePeriod = 5 * time.Second
+)
 
 // checkQueue holds the checks waiting for their due time, per route, and those leased to
 // Pollers. It is guarded by Daemon.mu.
@@ -269,4 +272,37 @@ func (q *checkQueue) requeueExpiredCheckLeasesLocked(now time.Time) {
 		}
 		q.scheduleItemLocked(lease.key(), lease.route, now, false)
 	}
+}
+
+// countOverdueLocked counts queued checks whose dueAt is strictly before cutoff.
+// Because each route queue is a binary min-heap ordered by dueAt, it executes in O(1)
+// per route when no checks are overdue and performs zero heap allocations.
+func (q *checkQueue) countOverdueLocked(cutoff time.Time) int64 {
+	var total int64
+	var stack [64]int
+	for _, h := range q.heaps {
+		items := *h
+		n := len(items)
+		if n == 0 || !items[0].dueAt.Before(cutoff) {
+			continue
+		}
+		sp := 1
+		stack[0] = 0
+		for sp > 0 {
+			sp--
+			idx := stack[sp]
+			total++
+			left := 2*idx + 1
+			right := left + 1
+			if right < n && items[right].dueAt.Before(cutoff) && sp < len(stack) {
+				stack[sp] = right
+				sp++
+			}
+			if left < n && items[left].dueAt.Before(cutoff) && sp < len(stack) {
+				stack[sp] = left
+				sp++
+			}
+		}
+	}
+	return total
 }

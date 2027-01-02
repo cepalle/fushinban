@@ -25,6 +25,12 @@ type TopologyBroker interface {
 	GetEdges(ctx context.Context) ([]graph.Edge, error)
 }
 
+// DaemonResyncBroker is an optional interface implemented by brokers (such as *broker.Daemon)
+// that support triggering an immediate targeted config push to a single satellite daemon.
+type DaemonResyncBroker interface {
+	ResyncDaemon(ctx context.Context, name string) (rpc.ResyncDaemonResponse, error)
+}
+
 // ConfigBroker reads compiled configuration objects and triggers Arbiter reloads.
 type ConfigBroker interface {
 	ConfigObjectsJSON(ctx context.Context) ([]byte, error)

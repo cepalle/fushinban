@@ -55,6 +55,11 @@ func (d *Daemon) LeaseChecksForRealmAndTags(pollerName, realm string, tags []str
 		if !ok {
 			continue
 		}
+		lagMs := float64(fx.now.Sub(item.dueAt).Microseconds()) / 1000.0
+		if lagMs < 0 {
+			lagMs = 0
+		}
+		d.latencyWin.Record(fx.now, lagMs)
 		d.addLeaseLocked(&inflightLease{
 			req:        req,
 			route:      item.route,

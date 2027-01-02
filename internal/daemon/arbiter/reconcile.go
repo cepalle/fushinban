@@ -4,6 +4,8 @@ package arbiter
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -24,6 +26,13 @@ const (
 	minFailoverDrainDelay   = 400 * time.Millisecond
 	minPushTimeout          = 20 * time.Second
 	maxPushTimeout          = 60 * time.Second
+)
+
+var (
+	// ErrDaemonNotFound is returned when a targeted resync names an unknown daemon.
+	ErrDaemonNotFound = errors.New("daemon not found")
+	// ErrDaemonNotResyncable is returned when a targeted resync targets a non-satellite daemon (e.g. arbiter).
+	ErrDaemonNotResyncable = errors.New("daemon cannot be resynced via config push")
 )
 
 func (d *Daemon) peerURLConfig() peerURLConfig {
@@ -241,33 +250,62 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 	if !active {
 		return
 	}
+	_ = d.reconcileActiveLocked(ctx, promotedToLeader)
+}
+
+type targetPushOutcome struct {
+	pushed     bool
+	ok         bool
+	deferred   bool
+	deferredBy string
+	role       domain.DaemonRole
+	configHash string
+	err        error
+}
+
+type reconcileRunReport struct {
+	pingErrs map[string]error
+	pushes   map[string]targetPushOutcome
+}
+
+func (d *Daemon) reconcileActiveLocked(ctx context.Context, promotedToLeader bool) reconcileRunReport {
+	report := reconcileRunReport{}
 	recCtx, stopRenewer := d.startLeaseRenewer(ctx, d.leaderEpoch.Load())
 	defer stopRenewer()
 
 	if !d.syncCanonicalIfPending(recCtx, promotedToLeader) {
-		return
+		return report
 	}
 
 	outcomes := d.pingPeers(recCtx)
+	for _, oc := range outcomes {
+		if !oc.isArbiter && oc.err != nil {
+			if report.pingErrs == nil {
+				report.pingErrs = make(map[string]error)
+			}
+			report.pingErrs[oc.name] = oc.err
+		}
+	}
 	if recCtx.Err() != nil {
-		return
+		return report
 	}
 	leaderEpoch, failover, demoteJobs := d.applyPingOutcomes(outcomes)
 	if !d.executePhase1Demotions(recCtx, demoteJobs, leaderEpoch) {
-		return
+		return report
 	}
 	if recCtx.Err() != nil {
-		return
+		return report
 	}
 
 	plan := d.planPhase2Pushes(leaderEpoch, failover)
 	if recCtx.Err() != nil {
-		return
+		return report
 	}
 	if len(plan.phase2a) == 0 && len(plan.phase2b) == 0 && len(plan.brokerPushes) == 0 {
-		return
+		return report
 	}
-	d.executePhase2Pushes(recCtx, leaderEpoch, plan)
+	report.pushes = d.executePhase2Pushes(recCtx, leaderEpoch, plan)
+	return report
 }
 
 func (d *Daemon) reconcileLeadership(ctx context.Context) (active, promotedToLeader bool) {
@@ -752,6 +790,7 @@ func (d *Daemon) planPhase2Pushes(leaderEpoch int64, failover failoverTransition
 			activeScheds:   activeScheds,
 			prevHostOwners: snap.prevHostOwners,
 			newHostOwners:  nextPlacement.owners,
+			newHostHashes:  nextPlacement.hostHashes,
 			peers:          peers,
 			hbLeaseTTL:     hbLeaseTTL,
 			leaderEpoch:    leaderEpoch,
@@ -788,24 +827,33 @@ func (d *Daemon) planPhase2Pushes(leaderEpoch int64, failover failoverTransition
 	}
 }
 
-func (d *Daemon) executePhase2Pushes(ctx context.Context, leaderEpoch int64, plan phase2Plan) {
+func (d *Daemon) executePhase2Pushes(ctx context.Context, leaderEpoch int64, plan phase2Plan) map[string]targetPushOutcome {
 	failedGainers := make(map[string]bool)
+	outcomes := make(map[string]targetPushOutcome, len(plan.phase2a)+len(plan.phase2b)+len(plan.brokerPushes))
 	allOK := true
 
 	// Phase 2a: push FIRST to Schedulers that are gaining hosts so they hydrate
 	// retained state from Broker before any losing Scheduler issues a Postgres DELETE.
 	if len(plan.phase2a) > 0 {
 		if ctx.Err() != nil || !d.verifyLeaderLeaseBeforePush(ctx, leaderEpoch) {
-			return
+			return outcomes
 		}
-		ok2a, _ := d.executePushJobs(ctx, plan.phase2a)
+		ok2a, errs2a := d.executePushJobs(ctx, plan.phase2a)
 		if ctx.Err() != nil {
-			return
+			return outcomes
 		}
-		d.recordSucceededPushes(plan.phase2a, ok2a)
+		d.recordPushOutcomes(plan.phase2a, ok2a, errs2a)
 		for i, ok := range ok2a {
+			job := plan.phase2a[i]
+			outcomes[job.name] = targetPushOutcome{
+				pushed:     true,
+				ok:         ok,
+				role:       job.role,
+				configHash: job.req.ConfigHash,
+				err:        errs2a[i],
+			}
 			if !ok {
-				failedGainers[plan.phase2a[i].name] = true
+				failedGainers[job.name] = true
 				allOK = false
 			}
 		}
@@ -816,20 +864,42 @@ func (d *Daemon) executePhase2Pushes(ctx context.Context, leaderEpoch int64, pla
 	// receiving its hosts failed in Phase 2a so state is not dropped prematurely.
 	if len(plan.phase2b) > 0 {
 		runnable2b, deferred := filterRunnablePhase2b(plan.phase2b, plan.lostTo, failedGainers)
-		for _, def := range deferred {
-			d.logger.Warn("deferring scheduler push because gaining scheduler failed in phase 2a",
-				"scheduler", def.scheduler, "gainer", def.gainer)
-			allOK = false
+		if len(deferred) > 0 {
+			jobsByName := make(map[string]pushJob, len(plan.phase2b))
+			for _, job := range plan.phase2b {
+				jobsByName[job.name] = job
+			}
+			for _, def := range deferred {
+				d.logger.Warn("deferring scheduler push because gaining scheduler failed in phase 2a",
+					"scheduler", def.scheduler, "gainer", def.gainer)
+				job := jobsByName[def.scheduler]
+				outcomes[def.scheduler] = targetPushOutcome{
+					deferred:   true,
+					deferredBy: def.gainer,
+					role:       job.role,
+					configHash: job.req.ConfigHash,
+				}
+				allOK = false
+			}
 		}
 		if len(runnable2b) > 0 {
 			if ctx.Err() != nil || !d.verifyLeaderLeaseBeforePush(ctx, leaderEpoch) {
-				return
+				return outcomes
 			}
-			ok2b, _ := d.executePushJobs(ctx, runnable2b)
+			ok2b, errs2b := d.executePushJobs(ctx, runnable2b)
 			if ctx.Err() != nil {
-				return
+				return outcomes
 			}
-			d.recordSucceededPushes(runnable2b, ok2b)
+			d.recordPushOutcomes(runnable2b, ok2b, errs2b)
+			for i, job := range runnable2b {
+				outcomes[job.name] = targetPushOutcome{
+					pushed:     true,
+					ok:         ok2b[i],
+					role:       job.role,
+					configHash: job.req.ConfigHash,
+					err:        errs2b[i],
+				}
+			}
 			if !allSucceeded(ok2b) {
 				allOK = false
 			}
@@ -840,16 +910,39 @@ func (d *Daemon) executePhase2Pushes(ctx context.Context, leaderEpoch int64, pla
 	if len(plan.brokerPushes) > 0 {
 		if len(failedGainers) > 0 {
 			d.logger.Warn("deferring broker push until failed phase 2a scheduler(s) sync")
-			return
+			var firstGainer string
+			for g := range failedGainers {
+				if firstGainer == "" || g < firstGainer {
+					firstGainer = g
+				}
+			}
+			for _, job := range plan.brokerPushes {
+				outcomes[job.name] = targetPushOutcome{
+					deferred:   true,
+					deferredBy: firstGainer,
+					role:       job.role,
+					configHash: job.req.ConfigHash,
+				}
+			}
+			return outcomes
 		}
 		if ctx.Err() != nil || !d.verifyLeaderLeaseBeforePush(ctx, leaderEpoch) {
-			return
+			return outcomes
 		}
-		okBrk, _ := d.executePushJobs(ctx, plan.brokerPushes)
+		okBrk, errsBrk := d.executePushJobs(ctx, plan.brokerPushes)
 		if ctx.Err() != nil {
-			return
+			return outcomes
 		}
-		d.recordSucceededPushes(plan.brokerPushes, okBrk)
+		d.recordPushOutcomes(plan.brokerPushes, okBrk, errsBrk)
+		for i, job := range plan.brokerPushes {
+			outcomes[job.name] = targetPushOutcome{
+				pushed:     true,
+				ok:         okBrk[i],
+				role:       job.role,
+				configHash: job.req.ConfigHash,
+				err:        errsBrk[i],
+			}
+		}
 		if !allSucceeded(okBrk) {
 			allOK = false
 		}
@@ -862,9 +955,10 @@ func (d *Daemon) executePhase2Pushes(ctx context.Context, leaderEpoch int64, pla
 		}
 		d.mu.Unlock()
 	}
+	return outcomes
 }
 
-func (d *Daemon) recordSucceededPushes(jobs []pushJob, succeeded []bool) {
+func (d *Daemon) recordPushOutcomes(jobs []pushJob, succeeded []bool, errs []error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.active {
@@ -872,6 +966,13 @@ func (d *Daemon) recordSucceededPushes(jobs []pushJob, succeeded []bool) {
 	}
 	for i, p := range jobs {
 		if !succeeded[i] {
+			if sat, ok := d.satellites[p.name]; ok {
+				var errMsg string
+				if i < len(errs) && errs[i] != nil {
+					errMsg = errs[i].Error()
+				}
+				*sat = applyPushFailed(*sat, errMsg)
+			}
 			continue
 		}
 		if sat, ok := d.satellites[p.name]; ok {
@@ -894,6 +995,146 @@ func (d *Daemon) recordSucceededPushes(jobs []pushJob, succeeded []bool) {
 			}
 		}
 	}
+}
+
+// ResyncDaemon marks a single configured satellite daemon for immediate config resync
+// and executes the normal ordered reconcile cycle (Phase 1 demotions, Phase 2a gaining
+// Schedulers before Phase 2b losing Schedulers, Phase 2c Brokers) so host ownership
+// handoff invariants and pushedHostOwners ordering are never violated.
+func (d *Daemon) ResyncDaemon(ctx context.Context, name string) (rpc.ResyncDaemonResponse, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return rpc.ResyncDaemonResponse{OK: false, Error: "daemon name is required"}, fmt.Errorf("%w: daemon name is required", ErrValidation)
+	}
+
+	d.reconcileMu.Lock()
+	defer d.reconcileMu.Unlock()
+
+	if !d.Active() {
+		return rpc.ResyncDaemonResponse{OK: false, Daemon: name, Error: errNotActiveLeader.Error()}, errNotActiveLeader
+	}
+	leaderEpoch := d.leaderEpoch.Load()
+	if !d.verifyLeaderLeaseBeforePush(ctx, leaderEpoch) {
+		return rpc.ResyncDaemonResponse{OK: false, Daemon: name, Error: errNotActiveLeader.Error()}, errNotActiveLeader
+	}
+
+	d.mu.Lock()
+	if !d.active {
+		d.mu.Unlock()
+		return rpc.ResyncDaemonResponse{OK: false, Daemon: name, Error: errNotActiveLeader.Error()}, errNotActiveLeader
+	}
+	if name == d.opts.Name {
+		d.mu.Unlock()
+		return rpc.ResyncDaemonResponse{OK: false, Daemon: name, Role: domain.RoleArbiter, Error: ErrDaemonNotResyncable.Error()}, ErrDaemonNotResyncable
+	}
+	if _, isPeerArb := d.arbiters[name]; isPeerArb {
+		d.mu.Unlock()
+		return rpc.ResyncDaemonResponse{OK: false, Daemon: name, Role: domain.RoleArbiter, Error: ErrDaemonNotResyncable.Error()}, ErrDaemonNotResyncable
+	}
+	satPtr, ok := d.satellites[name]
+	if !ok {
+		d.mu.Unlock()
+		return rpc.ResyncDaemonResponse{OK: false, Daemon: name, Error: ErrDaemonNotFound.Error()}, ErrDaemonNotFound
+	}
+	targetCfg := satPtr.cfg
+	cfgHash := ""
+	if d.cfg != nil {
+		cfgHash = d.cfg.Hash
+	}
+	*satPtr = prepareTargetResync(*satPtr)
+	d.mu.Unlock()
+
+	if targetCfg.Passive {
+		return rpc.ResyncDaemonResponse{
+			OK:         true,
+			Daemon:     name,
+			Role:       targetCfg.Role,
+			ConfigHash: cfgHash,
+			Message:    "passive satellite marked for resync on next outbound check-in",
+		}, nil
+	}
+
+	report := d.reconcileActiveLocked(ctx, false)
+	if out, exists := report.pushes[name]; exists {
+		if out.deferred {
+			errMsg := fmt.Sprintf("resync deferred for %s: gaining scheduler %s failed to sync", name, out.deferredBy)
+			return rpc.ResyncDaemonResponse{
+				OK:         false,
+				Daemon:     name,
+				Role:       out.role,
+				ConfigHash: out.configHash,
+				Error:      errMsg,
+			}, errors.New(errMsg)
+		}
+		if out.pushed && !out.ok {
+			errMsg := "targeted config push failed"
+			if out.err != nil {
+				errMsg = sanitizePushError(out.err.Error())
+			}
+			return rpc.ResyncDaemonResponse{
+				OK:         false,
+				Daemon:     name,
+				Role:       out.role,
+				ConfigHash: out.configHash,
+				Error:      errMsg,
+			}, out.err
+		}
+		if out.pushed && out.ok {
+			return rpc.ResyncDaemonResponse{
+				OK:         true,
+				Daemon:     name,
+				Role:       out.role,
+				ConfigHash: out.configHash,
+				Message:    fmt.Sprintf("config %s pushed to %s", out.configHash, name),
+			}, nil
+		}
+	}
+
+	if !d.Active() {
+		return rpc.ResyncDaemonResponse{OK: false, Daemon: name, Role: targetCfg.Role, Error: errNotActiveLeader.Error()}, errNotActiveLeader
+	}
+	if err := ctx.Err(); err != nil {
+		return rpc.ResyncDaemonResponse{OK: false, Daemon: name, Role: targetCfg.Role, ConfigHash: cfgHash, Error: sanitizePushError(err.Error())}, err
+	}
+
+	d.mu.RLock()
+	if d.cfg != nil {
+		cfgHash = d.cfg.Hash
+	}
+	healthy := false
+	if cur, exists := d.satellites[name]; exists {
+		healthy = cur.healthy
+	}
+	d.mu.RUnlock()
+
+	if pingErr := report.pingErrs[name]; pingErr != nil {
+		errMsg := sanitizePushError(pingErr.Error())
+		return rpc.ResyncDaemonResponse{
+			OK:         false,
+			Daemon:     name,
+			Role:       targetCfg.Role,
+			ConfigHash: cfgHash,
+			Error:      errMsg,
+		}, pingErr
+	}
+	if !healthy {
+		err := fmt.Errorf("daemon %s is unreachable and could not be resynced", name)
+		return rpc.ResyncDaemonResponse{
+			OK:         false,
+			Daemon:     name,
+			Role:       targetCfg.Role,
+			ConfigHash: cfgHash,
+			Error:      err.Error(),
+		}, err
+	}
+	err := fmt.Errorf("no config push executed for %s", name)
+	return rpc.ResyncDaemonResponse{
+		OK:         false,
+		Daemon:     name,
+		Role:       targetCfg.Role,
+		ConfigHash: cfgHash,
+		Error:      err.Error(),
+	}, err
 }
 
 func (d *Daemon) executePushJobs(ctx context.Context, jobs []pushJob) ([]bool, []error) {

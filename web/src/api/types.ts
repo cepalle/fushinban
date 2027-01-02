@@ -81,6 +81,18 @@ export type DaemonInfo = Schemas['DaemonInfo'];
 
 export type TopologySnapshot = Schemas['TopologySnapshot'];
 
+export type ResyncDaemonResponse = Schemas['ResyncDaemonResponse'];
+
+export type NotificationSimulateRequest = Schemas['NotificationSimulateRequest'];
+
+export type SimulatedContactRoute = Schemas['SimulatedContactRoute'];
+
+export type NotificationSimulationResult = Schemas['NotificationSimulationResult'];
+
+export type NotificationTestRequest = Schemas['NotificationTestRequest'];
+
+export type NotificationTestResponse = Schemas['NotificationTestResponse'];
+
 export type ImpactGraphNode = Schemas['ImpactGraphNode'];
 
 export type ImpactGraphEdge = Schemas['ImpactGraphEdge'];
@@ -582,6 +594,23 @@ type _OpenAPICompatibilityChecks = [
   _AssertKey<UpdateUserRequest, 'can_manage_config'>,
   _AssertAssignable<Schemas['DiscoveryRule'], DiscoveryRule>,
   _AssertAssignable<ConfigObjectsResponse, _OpenAPIConfig200>,
+  _AssertKey<DaemonStats, 'exec_p95_ms'>,
+  _AssertKey<DaemonStats, 'exec_p95_5m_ms'>,
+  _AssertKey<DaemonStats, 'latency_p95_ms'>,
+  _AssertKey<DaemonStats, 'latency_p95_5m_ms'>,
+  _AssertKey<DaemonStats, 'timeouts_1m'>,
+  _AssertKey<DaemonStats, 'max_slots'>,
+  _AssertKey<DaemonStats, 'external_in_flight'>,
+  _AssertKey<DaemonStats, 'overdue_checks'>,
+  _AssertKey<DaemonInfo, 'last_push_error'>,
+  _AssertKey<DaemonInfo, 'needs_config_streak'>,
+  _AssertAssignable<Schemas['ResyncDaemonResponse'], ResyncDaemonResponse>,
+  _AssertAssignable<Schemas['NotificationSimulateRequest'], NotificationSimulateRequest>,
+  _AssertKey<NotificationSimulateRequest, 'problem_duration_sec'>,
+  _AssertAssignable<Schemas['SimulatedContactRoute'], SimulatedContactRoute>,
+  _AssertAssignable<Schemas['NotificationSimulationResult'], NotificationSimulationResult>,
+  _AssertAssignable<Schemas['NotificationTestRequest'], NotificationTestRequest>,
+  _AssertAssignable<Schemas['NotificationTestResponse'], NotificationTestResponse>,
 ];
 export type OpenAPITypeCompatibilityVerified = _OpenAPICompatibilityChecks;
 

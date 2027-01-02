@@ -68,6 +68,9 @@ import type {
   MigrationItem,
   MigrationReport,
   NotificationLogEntry,
+  NotificationSimulateRequest,
+  NotificationSimulationResult,
+  NotificationTestResponse,
   OIDCConfigResponse,
   OverviewStats,
   PackManifest,
@@ -80,12 +83,14 @@ import type {
   ProblemSummary,
   RawCommandResponse,
   ReloadResponse,
+  ResyncDaemonResponse,
   RetentionStats,
   RollbackRevisionResponse,
   SaveConfigFileResponse,
   ServiceDetailResponse,
   ServiceStatus,
   SessionResponse,
+  SimulatedContactRoute,
   StateHistoryEntry,
   StreamEvent,
   StreamTicketResponse,
@@ -602,6 +607,7 @@ export const DaemonStatsSchema = z.looseObject({
   checks_scheduled: z.number().optional(),
   checks_executed: z.number().optional(),
   checks_in_flight: z.number().optional(),
+  external_in_flight: z.number().optional(),
   actions_queued: z.number().optional(),
   actions_sent: z.number().optional(),
   alerts_held: z.number().optional(),
@@ -613,6 +619,13 @@ export const DaemonStatsSchema = z.looseObject({
   host_count: z.number().optional(),
   service_count: z.number().optional(),
   avg_exec_ms: z.number().optional(),
+  exec_p95_ms: z.number().optional(),
+  exec_p95_5m_ms: z.number().optional(),
+  latency_p95_ms: z.number().optional(),
+  latency_p95_5m_ms: z.number().optional(),
+  timeouts_1m: z.number().optional(),
+  max_slots: z.number().optional(),
+  overdue_checks: z.number().optional(),
   errors: z.number().optional(),
   missed_heartbeats: z.number().optional(),
   output_dict_count: z.number().optional(),
@@ -638,6 +651,75 @@ export const DaemonInfoSchema = z.looseObject({
   last_heartbeat: z.string(),
   started_at: z.string(),
   stats: DaemonStatsSchema,
+  last_push_error: z.string().optional(),
+  needs_config_streak: z.number().optional(),
+});
+
+export const ResyncDaemonResponseSchema = z.looseObject({
+  ok: z.boolean(),
+  daemon: z.string(),
+  role: DaemonRoleSchema.optional(),
+  config_hash: z.string().optional(),
+  message: z.string().optional(),
+  error: z.string().optional(),
+});
+
+export const SimulatedContactRouteSchema = z.looseObject({
+  contact_name: z.string(),
+  eligible: z.boolean(),
+  commands: z
+    .array(z.string())
+    .nullish()
+    .transform((v) => v ?? []),
+  notification_ways: z
+    .array(z.string())
+    .nullish()
+    .transform((v) => v ?? []),
+  suppressed_reason: z.string().optional(),
+  from_escalation: z.boolean().optional(),
+});
+
+export const NotificationSimulateRequestSchema = z.looseObject({
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  state: z.string().optional(),
+  notification_type: z.string().optional(),
+  notification_number: z.number().int().optional(),
+  problem_duration_sec: z.number().int().min(0).max(2592000).optional(),
+  timestamp: z.string().optional(),
+});
+
+export const NotificationSimulationResultSchema = z.looseObject({
+  object_type: ObjectTypeSchema,
+  host_name: z.string(),
+  service_desc: z.string().optional(),
+  state: z.string(),
+  notification_type: z.string(),
+  notification_number: z.number(),
+  timestamp: z.string(),
+  would_notify: z.boolean(),
+  suppression_reasons: z
+    .array(z.string())
+    .nullish()
+    .transform((v) => v ?? []),
+  matched_escalations: z
+    .array(z.string())
+    .nullish()
+    .transform((v) => v ?? []),
+  contacts: z
+    .array(SimulatedContactRouteSchema)
+    .nullish()
+    .transform((v) => v ?? []),
+});
+
+export const NotificationTestResponseSchema = z.looseObject({
+  ok: z.boolean(),
+  contact_name: z.string(),
+  command: z.string(),
+  channel: z.string(),
+  latency_ms: z.number(),
+  output: z.string(),
+  error: z.string().optional(),
 });
 
 export const TopologySnapshotSchema = z.looseObject({
@@ -1824,6 +1906,33 @@ type _SchemaTypeAlignment = [
   _AssertAssignable<z.output<typeof PerfdataPointSchema>, PerfdataPoint>,
   _AssertAssignable<z.output<typeof PerfdataResponseSchema>, PerfdataResponse>,
   _AssertAssignable<z.output<typeof DaemonInfoSchema>, DaemonInfo>,
+  _AssertAssignable<z.output<typeof ResyncDaemonResponseSchema>, ResyncDaemonResponse>,
+  _AssertAssignable<
+    z.output<typeof ResyncDaemonResponseSchema>,
+    _OpenAPISchemas['ResyncDaemonResponse']
+  >,
+  _AssertAssignable<z.output<typeof SimulatedContactRouteSchema>, SimulatedContactRoute>,
+  _AssertAssignable<
+    z.output<typeof NotificationSimulateRequestSchema>,
+    NotificationSimulateRequest
+  >,
+  _AssertAssignable<
+    z.output<typeof NotificationSimulateRequestSchema>,
+    _OpenAPISchemas['NotificationSimulateRequest']
+  >,
+  _AssertAssignable<
+    z.output<typeof NotificationSimulationResultSchema>,
+    NotificationSimulationResult
+  >,
+  _AssertAssignable<
+    z.output<typeof NotificationSimulationResultSchema>,
+    _OpenAPISchemas['NotificationSimulationResult']
+  >,
+  _AssertAssignable<z.output<typeof NotificationTestResponseSchema>, NotificationTestResponse>,
+  _AssertAssignable<
+    z.output<typeof NotificationTestResponseSchema>,
+    _OpenAPISchemas['NotificationTestResponse']
+  >,
   _AssertAssignable<z.output<typeof TopologySnapshotSchema>, TopologySnapshot>,
   _AssertAssignable<z.output<typeof ImpactGraphNodeSchema>, ImpactGraphNode>,
   _AssertAssignable<z.output<typeof ImpactGraphEdgeSchema>, ImpactGraphEdge>,

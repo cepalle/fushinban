@@ -319,7 +319,7 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
           path="topology"
           element={
             <RouteGuard>
-              <TopologyPage />
+              <TopologyPage user={user} />
             </RouteGuard>
           }
         />

@@ -4,7 +4,7 @@ import type React from 'react';
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation, useParams } from 'react-router-dom';
-import { ArrowLeft } from 'lucide-react';
+import { ArrowLeft, BellRing } from 'lucide-react';
 import { api, errorText } from '../api/client';
 import { invalidateObject, queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
@@ -18,6 +18,7 @@ import { ObjectAnnotationsSection, RuntimeControlsStrip } from '../components/Ob
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { ObjectCommandBar } from '../components/detail/ObjectCommandBar';
+import { buildNotifySimulatorLink } from '../components/operations/notifyDiagPure';
 import { LongOutputPanel } from '../components/detail/LongOutputPanel';
 import { PerfdataPanel, type PerfdataRange } from '../components/detail/PerfdataPanel';
 import { StateHistoryCard } from '../components/detail/StateHistoryCard';
@@ -158,14 +159,23 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     )}
                   </div>
 
-                  {canOperate && (
-                    <ObjectCommandBar
-                      hasProblem={hostHasProblem(h.state)}
-                      isForceCheckPending={forceCheckMutation.isPending}
-                      onForceCheck={() => forceCheckMutation.mutate()}
-                      onOpenModal={(kind) => setModal(kind)}
-                    />
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {canOperate && (
+                      <ObjectCommandBar
+                        hasProblem={hostHasProblem(h.state)}
+                        isForceCheckPending={forceCheckMutation.isPending}
+                        onForceCheck={() => forceCheckMutation.mutate()}
+                        onOpenModal={(kind) => setModal(kind)}
+                      />
+                    )}
+                    <Link
+                      to={buildNotifySimulatorLink(h.name)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <BellRing className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+                      {t('Simulate Alerts')}
+                    </Link>
+                  </div>
                 </div>
 
                 <div className="border-t border-slate-200 dark:border-slate-800 pt-3 space-y-3">

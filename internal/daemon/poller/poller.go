@@ -80,10 +80,13 @@ type Daemon struct {
 	peers   satellite.PeerState
 	flusher atomic.Pointer[schedulerResultHub]
 
-	executed atomic.Int64
-	inFlight atomic.Int64
-	errors   atomic.Int64
-	totalNs  atomic.Int64
+	executed         atomic.Int64
+	inFlight         atomic.Int64
+	externalInFlight atomic.Int64
+	errors           atomic.Int64
+	totalNs          atomic.Int64
+	execWin          domain.DualLatencyWindow
+	timeoutWin       domain.CounterWindow
 }
 
 func New(opts Options) (*Daemon, error) {
@@ -414,6 +417,10 @@ func (d *Daemon) isExternal(j job) bool {
 func (d *Daemon) executeJob(execCtx context.Context, j job, flusher *schedulerResultHub) {
 	d.inFlight.Add(1)
 	defer d.inFlight.Add(-1)
+	if d.isExternal(j) {
+		d.externalInFlight.Add(1)
+		defer d.externalInFlight.Add(-1)
+	}
 
 	start := d.clk.Now()
 	res := d.runCheck(execCtx, j.req)
@@ -426,7 +433,17 @@ func (d *Daemon) executeJob(execCtx context.Context, j job, flusher *schedulerRe
 		return
 	}
 	res.PollerName = d.opts.Name
-	d.totalNs.Add(d.clk.Now().Sub(start).Nanoseconds())
+	now := d.clk.Now()
+	elapsedNs := now.Sub(start).Nanoseconds()
+	execMs := res.ExecutionTimeMs
+	if execMs <= 0 && elapsedNs > 0 {
+		execMs = float64(elapsedNs) / 1e6
+	}
+	d.totalNs.Add(elapsedNs)
+	d.execWin.Record(now, execMs)
+	if res.TimedOut {
+		d.timeoutWin.Inc(now)
+	}
 	d.executed.Add(1)
 	flusher.enqueue(j.schedURL, res)
 }
@@ -505,6 +522,7 @@ func (d *Daemon) leaseFrom(ctx context.Context, schedURL string, most int) []job
 
 func (d *Daemon) Info() domain.DaemonInfo {
 	active, configHash := d.peers.Snapshot()
+	now := d.clk.Now()
 	execCount := d.executed.Load()
 	var avgMs float64
 	if execCount > 0 {
@@ -521,17 +539,22 @@ func (d *Daemon) Info() domain.DaemonInfo {
 		Healthy:       true,
 		ConfigHash:    configHash,
 		Version:       d.opts.Version,
-		LastHeartbeat: d.clk.Now(),
+		LastHeartbeat: now,
 		StartedAt:     d.startedAt,
 		Stats: domain.DaemonStats{
-			ChecksExecuted: execCount,
-			ChecksInFlight: d.inFlight.Load(),
-			AvgExecMs:      avgMs,
-			Errors:         d.errors.Load(),
-			BytesSent:      bytesSent,
-			BytesReceived:  bytesRecv,
-			RawBytesSent:   rawSent,
-			SpoolPending:   d.spool.Pending(),
+			ChecksExecuted:   execCount,
+			ChecksInFlight:   d.inFlight.Load(),
+			ExternalInFlight: int(d.externalInFlight.Load()),
+			AvgExecMs:        avgMs,
+			ExecP95Ms:        domain.RoundMillis(d.execWin.P951m(now)),
+			ExecP955mMs:      domain.RoundMillis(d.execWin.P955m(now)),
+			Timeouts1m:       d.timeoutWin.Sum(now),
+			MaxSlots:         d.opts.MaxPlugins,
+			Errors:           d.errors.Load(),
+			BytesSent:        bytesSent,
+			BytesReceived:    bytesRecv,
+			RawBytesSent:     rawSent,
+			SpoolPending:     d.spool.Pending(),
 		},
 	}
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/cepalle/fushinban/internal/memlimit"
 	"github.com/cepalle/fushinban/internal/netguard"
 	"github.com/cepalle/fushinban/internal/packs"
+	"github.com/cepalle/fushinban/internal/plugins"
 	"github.com/cepalle/fushinban/internal/rpc"
 	"github.com/cepalle/fushinban/internal/runtimemetrics"
 	"github.com/cepalle/fushinban/internal/store"
@@ -53,6 +54,8 @@ type Options struct {
 	DeleteConfigFileReq  DeleteConfigFileRequestBroker
 	SHAConfigFiles       SHAProtectedConfigFileBroker
 	DiscoveryRules       DiscoveryRuleProvider
+	ResyncDaemon         DaemonResyncBroker
+	TestNotifier         plugins.Notifier
 	Readiness            BrokerReadiness
 	DropMetrics          BrokerDropMetrics
 	Store                store.Store
@@ -70,6 +73,7 @@ type Options struct {
 	MaxSSEGlobal         int
 	MaxConcurrentScans   int
 	DiscoveryPolicy      *netguard.Policy
+	NotifierPolicy       *netguard.Policy
 	DiscoveryScanner     *discovery.Scanner
 	Logger               *slog.Logger
 	LoginRateLimit       *RateLimiter
@@ -90,6 +94,9 @@ type Server struct {
 	deleteConfigFileReq DeleteConfigFileRequestBroker
 	shaConfigFiles      SHAProtectedConfigFileBroker
 	discoveryRules      DiscoveryRuleProvider
+	daemonResync        DaemonResyncBroker
+	testNotifier        plugins.Notifier
+	ownsTestNotifier    bool
 	events              EventSubscriber
 	readyChecker        BrokerReadiness
 	dropMetrics         BrokerDropMetrics
@@ -368,12 +375,34 @@ func NewServer(opts Options) *Server {
 	}
 	sseTickets.previousSecretFn = authMgr.previousSecretCopy
 
+	notifierPolicy := netguard.DefaultStrictPolicy()
+	if opts.NotifierPolicy != nil {
+		notifierPolicy = *opts.NotifierPolicy
+	}
+
+	var (
+		testNotifier     plugins.Notifier
+		ownsTestNotifier bool
+	)
+	if !isNilInterface(opts.TestNotifier) {
+		testNotifier = opts.TestNotifier
+	} else {
+		testNotifier = plugins.NewMultiNotifier(
+			opts.Logger,
+			plugins.WithNotifierAllowExternal(false),
+			plugins.WithNotifierNetPolicy(notifierPolicy),
+		)
+		ownsTestNotifier = true
+	}
+
 	s := &Server{
 		store:                st,
 		authStore:            authSt,
 		retentionPolicy:      retPolicy,
 		packs:                packReg,
 		auth:                 authMgr,
+		testNotifier:         testNotifier,
+		ownsTestNotifier:     ownsTestNotifier,
 		oidc:                 NewOIDCProvider(oidcCfg, authSt, authMgr, opts.Logger),
 		htpasswd:             htpasswd,
 		htpasswdDefaultRole:  htpasswdRole,
@@ -448,6 +477,9 @@ func NewServer(opts Options) *Server {
 		if dr, ok := opts.Broker.(DiscoveryRuleProvider); ok {
 			s.discoveryRules = dr
 		}
+		if rs, ok := opts.Broker.(DaemonResyncBroker); ok {
+			s.daemonResync = rs
+		}
 		if rc, ok := opts.Broker.(BrokerReadiness); ok {
 			s.readyChecker = rc
 		}
@@ -460,6 +492,9 @@ func NewServer(opts Options) *Server {
 	}
 	if !isNilInterface(opts.DiscoveryRules) {
 		s.discoveryRules = opts.DiscoveryRules
+	}
+	if !isNilInterface(opts.ResyncDaemon) {
+		s.daemonResync = opts.ResyncDaemon
 	}
 	if !isNilInterface(opts.Readiness) {
 		s.readyChecker = opts.Readiness
@@ -521,6 +556,11 @@ func (s *Server) Close() {
 	if reg != nil && reg.HTTPClient != nil {
 		reg.HTTPClient.CloseIdleConnections()
 	}
+	if s.ownsTestNotifier {
+		if closer, ok := s.testNotifier.(interface{ Close() }); ok {
+			closer.Close()
+		}
+	}
 }
 
 func (s *Server) routes() {
@@ -578,6 +618,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/weather", s.scoped(s.handleWeather))
 	m.HandleFunc("GET /api/v1/events", s.scoped(s.handleEventConsole))
 	m.HandleFunc("POST /api/v1/bp-rules/preview", s.configReadLimiter.Middleware(s.scoped(s.handleBPRulePreview)))
+	m.HandleFunc("POST /api/v1/notifications/simulate", s.configReadLimiter.Middleware(s.scoped(s.handleSimulateNotification)))
 
 	// Nagios Core 4 compatible JSON CGIs (authenticated, contact-scoped, role-redacted).
 	m.HandleFunc("GET /cgi-bin/statusjson.cgi", s.nagiosJSON(statusJSON))
@@ -595,6 +636,7 @@ func (s *Server) routes() {
 	// Topology, impact graph & config.
 	adminOnly := []string{"admin"}
 	m.HandleFunc("GET /api/v1/topology", s.unscoped(s.handleTopology))
+	m.HandleFunc("POST /api/v1/topology/daemons/{name}/resync", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleResyncDaemon)))
 	m.HandleFunc("GET /api/v1/impact-graph", s.impactLimiter.Middleware(s.scoped(s.handleImpactGraph)))
 	m.HandleFunc("GET /api/v1/config", s.configReadLimiter.Middleware(s.scoped(s.handleGetConfig)))
 	m.HandleFunc("GET /api/v1/config/contacts", s.configReadLimiter.Middleware(s.scoped(s.handleListConfigContacts)))
@@ -630,6 +672,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/admin/maintenance/stats", s.requireRole(adminOnly, s.handleMaintenanceStats))
 	m.HandleFunc("POST /api/v1/admin/maintenance/prune", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleMaintenancePrune)))
 	m.HandleFunc("DELETE /api/v1/admin/output-dictionaries/{id}", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleDeleteOutputDictionary)))
+	m.HandleFunc("POST /api/v1/admin/notifications/test", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleTestNotification)))
 
 	// Operator commands (operator+, rate limited).
 	opRoles := []string{"operator", "admin"}
@@ -995,7 +1038,7 @@ func (s *Server) writeProcessMetrics(b *strings.Builder) {
 func (s *Server) writeDaemonMetrics(ctx context.Context, b *strings.Builder) {
 	if s.store != nil {
 		if daemons, dErr := s.store.ListDaemons(ctx); dErr == nil && len(daemons) > 0 {
-			var checksScheduled, checksExecuted, passiveReceived, broksEmitted, broksProcessed, daemonErrors int64
+			var checksScheduled, checksExecuted, passiveReceived, broksEmitted, broksProcessed, daemonErrors, overdueChecks, timeouts1m int64
 			for _, d := range daemons {
 				checksScheduled += d.Stats.ChecksScheduled
 				checksExecuted += d.Stats.ChecksExecuted
@@ -1003,6 +1046,8 @@ func (s *Server) writeDaemonMetrics(ctx context.Context, b *strings.Builder) {
 				broksEmitted += d.Stats.BroksEmitted
 				broksProcessed += d.Stats.BroksProcessed
 				daemonErrors += d.Stats.Errors
+				overdueChecks += d.Stats.OverdueChecks
+				timeouts1m += d.Stats.Timeouts1m
 			}
 			b.WriteString("# HELP fushinban_daemon_checks_scheduled_total Aggregated checks scheduled across known daemons.\n# TYPE fushinban_daemon_checks_scheduled_total counter\n")
 			fmt.Fprintf(b, "fushinban_daemon_checks_scheduled_total %d\n", checksScheduled)
@@ -1016,6 +1061,10 @@ func (s *Server) writeDaemonMetrics(ctx context.Context, b *strings.Builder) {
 			fmt.Fprintf(b, "fushinban_daemon_broks_processed_total %d\n", broksProcessed)
 			b.WriteString("# HELP fushinban_daemon_errors_total Aggregated runtime errors across known daemons.\n# TYPE fushinban_daemon_errors_total counter\n")
 			fmt.Fprintf(b, "fushinban_daemon_errors_total %d\n", daemonErrors)
+			b.WriteString("# HELP fushinban_daemon_overdue_checks Aggregated overdue active checks across schedulers.\n# TYPE fushinban_daemon_overdue_checks gauge\n")
+			fmt.Fprintf(b, "fushinban_daemon_overdue_checks %d\n", overdueChecks)
+			b.WriteString("# HELP fushinban_daemon_timeouts_1m Aggregated check timeouts over the last 1 minute across pollers.\n# TYPE fushinban_daemon_timeouts_1m gauge\n")
+			fmt.Fprintf(b, "fushinban_daemon_timeouts_1m %d\n", timeouts1m)
 		}
 	}
 }

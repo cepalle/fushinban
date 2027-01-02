@@ -21,12 +21,13 @@ const (
 
 // DaemonStats reports live throughput and health counters for a daemon.
 type DaemonStats struct {
-	ChecksScheduled int64 `json:"checks_scheduled,omitempty"`
-	ChecksExecuted  int64 `json:"checks_executed,omitempty"`
-	ChecksInFlight  int64 `json:"checks_in_flight,omitempty"`
-	ActionsQueued   int64 `json:"actions_queued,omitempty"`
-	ActionsSent     int64 `json:"actions_sent,omitempty"`
-	PassiveReceived int64 `json:"passive_received,omitempty"`
+	ChecksScheduled  int64 `json:"checks_scheduled,omitempty"`
+	ChecksExecuted   int64 `json:"checks_executed,omitempty"`
+	ChecksInFlight   int64 `json:"checks_in_flight,omitempty"`
+	ExternalInFlight int   `json:"external_in_flight,omitempty"`
+	ActionsQueued    int64 `json:"actions_queued,omitempty"`
+	ActionsSent      int64 `json:"actions_sent,omitempty"`
+	PassiveReceived  int64 `json:"passive_received,omitempty"`
 	// AlertsHeld counts queued alerts that wait because another Scheduler could send them too.
 	AlertsHeld int64 `json:"alerts_held,omitempty"`
 	// AlertsUnconfirmed counts alerts that may not have been sent, and were not sent again.
@@ -38,6 +39,13 @@ type DaemonStats struct {
 	HostCount                   int     `json:"host_count,omitempty"`
 	ServiceCount                int     `json:"service_count,omitempty"`
 	AvgExecMs                   float64 `json:"avg_exec_ms,omitempty"`
+	ExecP95Ms                   float64 `json:"exec_p95_ms,omitempty"`
+	ExecP955mMs                 float64 `json:"exec_p95_5m_ms,omitempty"`
+	LatencyP95Ms                float64 `json:"latency_p95_ms,omitempty"`
+	LatencyP955mMs              float64 `json:"latency_p95_5m_ms,omitempty"`
+	Timeouts1m                  int64   `json:"timeouts_1m,omitempty"`
+	MaxSlots                    int     `json:"max_slots,omitempty"`
+	OverdueChecks               int64   `json:"overdue_checks,omitempty"`
 	Errors                      int64   `json:"errors,omitempty"`
 	BytesSent                   int64   `json:"bytes_sent,omitempty"`
 	BytesReceived               int64   `json:"bytes_received,omitempty"`
@@ -55,19 +63,21 @@ type DaemonStats struct {
 
 // DaemonInfo captures metadata and live state for a Fushinban daemon.
 type DaemonInfo struct {
-	Name          string      `json:"name"`
-	Role          DaemonRole  `json:"role"`
-	Realm         string      `json:"realm"`
-	Address       string      `json:"address"`
-	Port          int         `json:"port"`
-	Spare         bool        `json:"spare"`
-	Active        bool        `json:"active"`
-	Healthy       bool        `json:"healthy"`
-	ConfigHash    string      `json:"config_hash"`
-	Version       string      `json:"version"`
-	LastHeartbeat time.Time   `json:"last_heartbeat"`
-	StartedAt     time.Time   `json:"started_at"`
-	Stats         DaemonStats `json:"stats"`
+	Name              string      `json:"name"`
+	Role              DaemonRole  `json:"role"`
+	Realm             string      `json:"realm"`
+	Address           string      `json:"address"`
+	Port              int         `json:"port"`
+	Spare             bool        `json:"spare"`
+	Active            bool        `json:"active"`
+	Healthy           bool        `json:"healthy"`
+	ConfigHash        string      `json:"config_hash"`
+	Version           string      `json:"version"`
+	LastHeartbeat     time.Time   `json:"last_heartbeat"`
+	StartedAt         time.Time   `json:"started_at"`
+	Stats             DaemonStats `json:"stats"`
+	LastPushError     string      `json:"last_push_error,omitempty"`
+	NeedsConfigStreak int         `json:"needs_config_streak,omitempty"`
 }
 
 // ProgramIdentity sums up the cluster as the single program that monitoring tools expect: running

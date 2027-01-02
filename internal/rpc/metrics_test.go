@@ -69,3 +69,43 @@ func TestMetricsHandler(t *testing.T) {
 		t.Errorf("no metrics token configured: got %d, want 401", rec.Code)
 	}
 }
+
+func TestFormatMetrics_SlidingWindowTelemetry(t *testing.T) {
+	pollerOut := FormatMetrics(domain.DaemonInfo{
+		Name: "p1", Role: domain.RolePoller, Realm: "All", Active: true,
+		Stats: domain.DaemonStats{
+			ExecP95Ms:   42.5,
+			ExecP955mMs: 55.25,
+			Timeouts1m:  2,
+			MaxSlots:    64,
+		},
+	})
+	for _, want := range []string{
+		`fushinban_check_exec_p95_ms{role="poller"} 42.5`,
+		`fushinban_check_exec_p95_5m_ms{role="poller"} 55.25`,
+		`fushinban_check_timeouts_1m{role="poller"} 2`,
+		`fushinban_poller_max_slots{role="poller"} 64`,
+	} {
+		if !strings.Contains(pollerOut, want+"\n") {
+			t.Errorf("missing poller metric %q in:\n%s", want, pollerOut)
+		}
+	}
+
+	schedOut := FormatMetrics(domain.DaemonInfo{
+		Name: "s1", Role: domain.RoleScheduler, Realm: "All", Active: true,
+		Stats: domain.DaemonStats{
+			LatencyP95Ms:   18.75,
+			LatencyP955mMs: 22.5,
+			OverdueChecks:  7,
+		},
+	})
+	for _, want := range []string{
+		`fushinban_check_latency_p95_ms{role="scheduler"} 18.75`,
+		`fushinban_check_latency_p95_5m_ms{role="scheduler"} 22.5`,
+		`fushinban_overdue_checks{role="scheduler"} 7`,
+	} {
+		if !strings.Contains(schedOut, want+"\n") {
+			t.Errorf("missing scheduler metric %q in:\n%s", want, schedOut)
+		}
+	}
+}

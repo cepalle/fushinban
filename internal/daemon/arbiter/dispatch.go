@@ -19,6 +19,7 @@ type hostPlacement struct {
 	cfg          *config.CompiledConfig
 	schedulers   []string // name and realm
 	owners       map[string]string
+	hostHashes   map[string]string   // scheduler name -> SHA-256 digest of its sorted assigned hosts
 	hostedRealms map[string][]string // scheduler name -> sorted, deduped realms of its assigned hosts
 }
 
@@ -46,6 +47,7 @@ func computeHostPlacement(cfg *config.CompiledConfig, prev hostPlacement, active
 		cfg:          cfg,
 		schedulers:   schedulers,
 		owners:       owners,
+		hostHashes:   computeSchedulerHostHashes(owners),
 		hostedRealms: hostedRealms,
 	}, cfg.DispatchWarnings(active), false
 }

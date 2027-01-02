@@ -200,16 +200,35 @@ func memoized[T any](m *resultMemo, key memoKey, compute func() T) T {
 // immutable configSnapshot so handlers (SLA, BP rule preview, collector sources,
 // object schema) never re-unmarshal snap.adminBody on every HTTP request.
 type parsedConfigObjects struct {
-	Hosts            []domain.Host            `json:"hosts"`
-	Services         []domain.Service         `json:"services"`
-	HostGroups       []domain.HostGroup       `json:"host_groups"`
-	ServiceGroups    []domain.ServiceGroup    `json:"service_groups"`
-	TimePeriods      []domain.TimePeriod      `json:"time_periods"`
-	Realms           []domain.Realm           `json:"realms"`
-	CollectorSources []domain.CollectorSource `json:"collector_sources"`
-	DiscoveryRules   []domain.DiscoveryRule   `json:"discovery_rules"`
+	Settings         domain.GlobalSettings      `json:"settings"`
+	Hosts            []domain.Host              `json:"hosts"`
+	Services         []domain.Service           `json:"services"`
+	Commands         []domain.Command           `json:"commands"`
+	Contacts         []domain.Contact           `json:"contacts"`
+	ContactGroups    []domain.ContactGroup      `json:"contact_groups"`
+	NotificationWays []domain.NotificationWay   `json:"notification_ways"`
+	HostGroups       []domain.HostGroup         `json:"host_groups"`
+	ServiceGroups    []domain.ServiceGroup      `json:"service_groups"`
+	HostDeps         []domain.HostDependency    `json:"host_dependencies"`
+	ServiceDeps      []domain.ServiceDependency `json:"service_dependencies"`
+	HostEscs         []domain.HostEscalation    `json:"host_escalations"`
+	ServiceEscs      []domain.ServiceEscalation `json:"service_escalations"`
+	TimePeriods      []domain.TimePeriod        `json:"time_periods"`
+	Realms           []domain.Realm             `json:"realms"`
+	CollectorSources []domain.CollectorSource   `json:"collector_sources"`
+	DiscoveryRules   []domain.DiscoveryRule     `json:"discovery_rules"`
 
 	tpEval *timeperiod.Evaluator
+
+	// Lazily built immutable lookup indexes populated once inside configSnapshot.parsedObjects().
+	hostsByName    map[string]*domain.Host
+	servicesByKey  map[domain.ServiceKey]*domain.Service
+	commandsByName map[string]domain.Command
+	contactsByName map[string]domain.Contact
+	cgsByName      map[string]*domain.ContactGroup
+	waysByName     map[string]domain.NotificationWay
+	hostEscsByHost map[string][]domain.HostEscalation
+	svcEscsByKey   map[domain.ServiceKey][]domain.ServiceEscalation
 }
 
 func (c *configSnapshot) parsedObjects() (*parsedConfigObjects, error) {
@@ -223,6 +242,45 @@ func (c *configSnapshot) parsedObjects() (*parsedConfigObjects, error) {
 			return
 		}
 		parsed.tpEval = timeperiod.NewEvaluator(parsed.TimePeriods)
+		parsed.hostsByName = make(map[string]*domain.Host, len(parsed.Hosts))
+		for i := range parsed.Hosts {
+			parsed.hostsByName[parsed.Hosts[i].Name] = &parsed.Hosts[i]
+		}
+		parsed.servicesByKey = make(map[domain.ServiceKey]*domain.Service, len(parsed.Services))
+		for i := range parsed.Services {
+			svc := &parsed.Services[i]
+			parsed.servicesByKey[domain.ServiceKey{HostName: svc.HostName, Description: svc.Description}] = svc
+		}
+		parsed.commandsByName = make(map[string]domain.Command, len(parsed.Commands))
+		for _, cmd := range parsed.Commands {
+			parsed.commandsByName[cmd.Name] = cmd
+		}
+		parsed.contactsByName = make(map[string]domain.Contact, len(parsed.Contacts))
+		for _, contact := range parsed.Contacts {
+			parsed.contactsByName[contact.Name] = contact
+		}
+		parsed.cgsByName = make(map[string]*domain.ContactGroup, len(parsed.ContactGroups))
+		for i := range parsed.ContactGroups {
+			cg := &parsed.ContactGroups[i]
+			parsed.cgsByName[cg.Name] = cg
+		}
+		parsed.waysByName = make(map[string]domain.NotificationWay, len(parsed.NotificationWays))
+		for _, way := range parsed.NotificationWays {
+			parsed.waysByName[way.Name] = way
+		}
+		if len(parsed.HostEscs) > 0 {
+			parsed.hostEscsByHost = make(map[string][]domain.HostEscalation)
+			for _, esc := range parsed.HostEscs {
+				parsed.hostEscsByHost[esc.HostName] = append(parsed.hostEscsByHost[esc.HostName], esc)
+			}
+		}
+		if len(parsed.ServiceEscs) > 0 {
+			parsed.svcEscsByKey = make(map[domain.ServiceKey][]domain.ServiceEscalation)
+			for _, esc := range parsed.ServiceEscs {
+				k := domain.ServiceKey{HostName: esc.HostName, Description: esc.ServiceDescription}
+				parsed.svcEscsByKey[k] = append(parsed.svcEscsByKey[k], esc)
+			}
+		}
 		c.objects = &parsed
 	})
 	return c.objects, c.objectsErr
