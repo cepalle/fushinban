@@ -13,6 +13,7 @@ import (
 const (
 	actionAcknowledge = "acknowledge"
 	actionDowntime    = "downtime"
+	actionForceCheck  = "force_check"
 	// maxProblemTargets bounds one command: past it, the group is to be narrowed down.
 	maxProblemTargets      = 5000
 	defaultDowntimeMinutes = 120
@@ -67,8 +68,8 @@ func (r *ProblemCommandRequest) query(redact func(string) string) problemQuery {
 
 // validate refuses what would act on more than meant, or cannot be carried out.
 func (r *ProblemCommandRequest) validate(now time.Time) error {
-	if r.Action != actionAcknowledge && r.Action != actionDowntime {
-		return fmt.Errorf("%w: action must be acknowledge or downtime", domain.ErrValidation)
+	if r.Action != actionAcknowledge && r.Action != actionDowntime && r.Action != actionForceCheck {
+		return fmt.Errorf("%w: action must be acknowledge, downtime, or force_check", domain.ErrValidation)
 	}
 	q := r.query(nil)
 	if !q.beyondStore() && q.Realm == "" && strings.TrimSpace(q.Search) == "" {
@@ -104,9 +105,12 @@ func (r *ProblemCommandRequest) commands(found []foundProblem, now time.Time) (o
 			ObjectType: p.ObjectType, HostName: p.HostName, ServiceDesc: p.ServiceDesc,
 			Comment: r.Comment, Timestamp: now,
 		}
-		if r.Action == actionDowntime {
+		switch r.Action {
+		case actionDowntime:
 			cmd.Kind, cmd.StartTime, cmd.EndTime = domain.CmdScheduleDowntime, &start, &end
-		} else {
+		case actionForceCheck:
+			cmd.Kind = domain.CmdForceCheck
+		default:
 			if p.Acknowledged && !r.IncludeAcknowledged {
 				skipped++
 				continue

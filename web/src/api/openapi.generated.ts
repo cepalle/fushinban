@@ -2597,7 +2597,7 @@ export interface components {
         };
         ProblemCommandRequest: {
             /** @enum {string} */
-            action: "acknowledge" | "downtime";
+            action: "acknowledge" | "downtime" | "force_check";
             realm?: string;
             hostgroup?: string;
             servicegroup?: string;

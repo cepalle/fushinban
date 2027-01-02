@@ -29,6 +29,7 @@ import { isModalOpen, useFocusTrap } from '../hooks/useFocusTrap';
 import { docsUrl } from '../utils/docsUrl';
 import { documentTitle } from '../utils/pageTitle';
 import { useDarkTheme } from '../utils/theme';
+import { PALETTE_RECENT_STORAGE_KEY, recentStorageKey } from './commandPalette';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { InspectorPanel } from './inspector/InspectorPanel';
 import { ModalDialog } from './ModalDialog';
@@ -241,6 +242,12 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
   const handleLogout = async () => {
     setLoggingOut(true);
     try {
+      try {
+        localStorage.removeItem(recentStorageKey(user.username));
+        localStorage.removeItem(PALETTE_RECENT_STORAGE_KEY);
+      } catch {
+        // ignore storage failures
+      }
       await onLogout();
     } finally {
       setLoggingOut(false);
@@ -501,7 +508,19 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
       <WallModeHud streamStatus={streamStatus} />
 
       {/* Global Quick Search Modal (Ctrl+K / /) */}
-      <GlobalSearchModal open={searchOpen} onClose={closeSearch} navItems={searchLinks} />
+      <GlobalSearchModal
+        open={searchOpen}
+        onClose={closeSearch}
+        navItems={searchLinks}
+        username={user.username}
+        shellActions={{
+          isDark: dark,
+          onToggleTheme: toggleDark,
+          sidebarCollapsed,
+          onToggleSidebar: handleToggleSidebarCollapsed,
+          onOpenShortcuts: () => setShortcutsOpen(true),
+        }}
+      />
 
       {/* Keyboard Shortcuts Cheat-Sheet Modal (?) */}
       <ShortcutsModal open={shortcutsOpen} onClose={closeShortcuts} />

@@ -294,7 +294,8 @@ describe('HostsPage & ServicesPage filters and bulk actions', () => {
 });
 
 describe('CommandModal & RuntimeControlsStrip extended controls', () => {
-  it('supports expiring ack via ACKNOWLEDGE_SVC_PROBLEM_EXPIRE', async () => {
+  it('supports expiring ack via typed api.acknowledge with expire_time', async () => {
+    const ackSpy = vi.spyOn(api, 'acknowledge').mockResolvedValue({ ok: true });
     const rawSpy = vi.spyOn(api, 'sendRawCommand').mockResolvedValue({
       ok: true,
       parsed_kind: 'ACKNOWLEDGE',
@@ -320,10 +321,21 @@ describe('CommandModal & RuntimeControlsStrip extended controls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
 
     await waitFor(() => {
-      expect(rawSpy).toHaveBeenCalledTimes(1);
+      expect(ackSpy).toHaveBeenCalledTimes(1);
     });
-    const cmd = rawSpy.mock.calls[0]?.[0] ?? '';
-    expect(cmd).toMatch(/ACKNOWLEDGE_SVC_PROBLEM_EXPIRE;web-01;HTTP;2;1;0;\d+;alice;Fix soon$/);
+    expect(rawSpy).not.toHaveBeenCalled();
+    expect(ackSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        object_type: 'service',
+        host_name: 'web-01',
+        service_desc: 'HTTP',
+        comment: 'Fix;soon',
+        sticky: true,
+        persistent: false,
+        notify: true,
+        expire_time: new Date(Date.parse(futureIso)).toISOString(),
+      }),
+    );
     expect(onSuccess).toHaveBeenCalled();
   });
 

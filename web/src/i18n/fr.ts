@@ -100,24 +100,50 @@ export const fr = {
   // components/FilterCombobox.tsx
   '"{value}" is not in the configuration': '« {value} » n’est pas dans la configuration',
 
-  // components/GlobalSearchModal.tsx
+  // components/GlobalSearchModal.tsx & components/commandPalette.ts
+  Recent: 'Récents',
+  'Unhandled Problems': 'Problèmes non traités',
+  'Quick Actions': 'Actions rapides',
+  Pages: 'Pages',
+  'Groups & Realms': 'Groupes et realms',
+  action: 'action',
+  problem: 'problème',
+  page: 'page',
+  dashboard: 'tableau de bord',
+  realm: 'realm',
+  hostgroup: 'groupe d’hôtes',
+  servicegroup: 'groupe de services',
+  host: 'hôte',
+  service: 'service',
+  'Toggle Dark / Light Theme': 'Basculer le thème clair / sombre',
+  'Toggle full-screen NOC Wall Mode': 'Basculer le mode mural plein écran',
+  'Switch language to English': 'Passer la langue en anglais',
+  'Switch language to French': 'Passer la langue en français',
+  'Switch EN / FR': 'Basculer EN / FR',
+  'Toggle sidebar rail': 'Replier ou déplier la barre latérale',
+  'Refresh Data': 'Actualiser les données',
+  'Reload active monitoring queries': 'Recharger les vues de supervision actives',
   'Host search failed': 'Échec de la recherche d’hôtes',
   'Service search failed': 'Échec de la recherche de services',
+  'Problem search failed': 'Échec de la recherche de problèmes',
+  'Group search failed': 'Échec de la recherche de groupes',
+  'Dashboard search failed': 'Échec de la recherche de tableaux de bord',
   'Global quick search': 'Recherche rapide',
   'Search pages, hosts, and services': 'Chercher une page, un hôte ou un service',
-  'Jump to page, host, or service…': 'Aller à une page, un hôte ou un service…',
+  'Jump to page, host, service, or type >, !, g:, d:…':
+    'Aller à une page, un hôte, un service, ou taper >, !, g:, d:…',
   'Searching…': 'Recherche…',
   'Close global search': 'Fermer la recherche',
   'Live object search failed: {error}': 'Échec de la recherche d’objets : {error}',
   'Quick search results': 'Résultats de la recherche rapide',
+  'No unhandled root problems match.': 'Aucun problème racine non traité ne correspond.',
   'No pages, hosts, or services matching "{query}".':
     'Aucune page, aucun hôte ni service pour « {query} ».',
   'Type to search pages, hosts, and services.':
     'Tapez pour chercher une page, un hôte ou un service.',
-  '↑↓ navigate · Enter open · Esc close': '↑↓ parcourir · Entrée ouvrir · Échap fermer',
-  page: 'page',
-  host: 'hôte',
-  service: 'service',
+  'Open in details panel (Shift+Enter)': 'Ouvrir dans le panneau de détails (Maj+Entrée)',
+  '↑↓ navigate · Enter open · Shift+Enter inspect · Esc close':
+    '↑↓ parcourir · Entrée ouvrir · Maj+Entrée inspecter · Échap fermer',
 
   // components/HelpLink.tsx
   'Documentation: {topic}': 'Documentation : {topic}',
@@ -325,6 +351,23 @@ export const fr = {
   'Show keyboard shortcuts': 'Afficher les raccourcis clavier',
   Esc: 'Échap',
   'Close modal, details panel, or Wall Mode': 'Fermer la fenêtre, le panneau de détails ou le mode mural',
+  'Command Palette': 'Palette de commandes',
+  'Run quick actions (theme, wall mode, language, sidebar, refresh)':
+    'Lancer une action rapide (thème, mode mural, langue, barre latérale, actualiser)',
+  'Filter unhandled root problems': 'Filtrer les problèmes racines non traités',
+  'Jump to realms, host groups, or service groups':
+    'Aller à un realm, un groupe d’hôtes ou de services',
+  'Jump to dashboards': 'Aller à un tableau de bord',
+  'Shift+Enter': 'Maj+Entrée',
+  'Open matched object or group in details panel':
+    'Ouvrir l’objet ou le groupe trouvé dans le panneau de détails',
+  'Incident Triage': 'Tri d’incidents',
+  'Move active highlight on Root Problems & Event Console':
+    'Déplacer la sélection dans Problèmes racines et Console d’événements',
+  'Open active item in details panel': 'Ouvrir l’élément actif dans le panneau de détails',
+  'Acknowledge active item': 'Acquitter l’élément actif',
+  'Schedule downtime for active item': 'Planifier une maintenance pour l’élément actif',
+  'Force recheck on active item': 'Forcer le contrôle de l’élément actif',
   'Details Panel': 'Panneau de détails',
   'Resize docked details panel (when handle is focused)':
     'Redimensionner le panneau ancré (poignée sélectionnée)',
@@ -347,6 +390,15 @@ export const fr = {
 
   // components/SidebarNav.tsx
   'Primary navigation': 'Navigation principale',
+
+  // components/SnoozeMenu.tsx
+  'Quick snooze {name}': 'Mettre en sourdine {name}',
+  'Snoozing…': 'Mise en sourdine…',
+  Snooze: 'Sourdine',
+  'Quick snooze duration': 'Durée de mise en sourdine',
+  'Snooze {duration}': 'Sourdine {duration}',
+  'Snoozed {label} for {duration}.': '{label} mis en sourdine pendant {duration}.',
+  'Quick snooze failed': 'Échec de la mise en sourdine',
 
   // components/SortableHeader.tsx
   'Sorted: {order}': 'Trié : {order}',
@@ -1248,10 +1300,17 @@ export const fr = {
   // components/portal/widgets/WeatherWidget.tsx
   'Unable to load service weather': 'Impossible de charger la météo des services',
 
-  // components/problems/ProblemGroupList.tsx
+  // components/problems/ProblemGroupList.tsx & ProblemList.tsx
   '{problems} in one group, {unhandled}': '{problems} en un seul groupe, {unhandled}',
   '{problems} in {groups} groups, {unhandled}': '{problems} en {groups} groupes, {unhandled}',
   groups: 'groupes',
+  'Bulk problem actions': 'Actions groupées sur les problèmes',
+  'Select all visible problems': 'Sélectionner tous les problèmes visibles',
+  'Select all visible': 'Tout sélectionner',
+  'j/k navigate · Enter inspect · a ack · d downtime · r recheck':
+    'j/k parcourir · Entrée inspecter · a acquitter · d maintenance · r recontrôler',
+  Less: 'Moins',
+  More: 'Plus',
 
   // components/problems/problemFilters.ts
   Symptom: 'Symptôme',
@@ -1484,7 +1543,8 @@ export const fr = {
   'Failed to load older events': 'Impossible de charger les événements plus anciens',
   'Bulk acknowledge': 'Acquittement groupé',
   'event(s)': 'événement(s)',
-  'Bulk ack failed': 'Échec de l’acquittement groupé',
+  'Bulk event actions': 'Actions groupées sur les événements',
+  'Select all visible events': 'Sélectionner tous les événements visibles',
   'Unified event tray pinning open root problems above paginated state transitions and notifications.':
     'Tous les événements : les problèmes racines en cours restent en haut, suivis des changements d’état et des notifications.',
   'Filter host, service, message…': 'Filtrer par hôte, service, message…',
@@ -1500,9 +1560,6 @@ export const fr = {
   'Unhandled only': 'Non traités seulement',
   '{count} open root problem(s) pinned at top — never hidden behind recent log noise':
     '{count} problème(s) racine(s) en cours maintenu(s) en haut, devant les événements récents',
-  '{count} selected problem(s)': '{count} problème(s) sélectionné(s)',
-  'Acknowledgement comment': 'Commentaire de l’acquittement',
-  'Acknowledge Selected': 'Acquitter la sélection',
   'Loading event console…': 'Chargement de la console d’événements…',
   'Unable to load event console': 'Impossible de charger la console d’événements',
   Select: 'Sélection',

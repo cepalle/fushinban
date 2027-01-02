@@ -75,6 +75,9 @@ export type ProblemCommand =
       readonly comment: string;
       readonly start_time: string;
       readonly end_time: string;
+    }
+  | {
+      readonly action: 'force_check';
     };
 
 function problemQuery({ selection, symptom, state, unhandled, q, limit }: ProblemSearch) {

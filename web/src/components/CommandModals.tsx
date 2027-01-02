@@ -7,8 +7,8 @@ import type { ObjectType } from '../api/types';
 import { api, getErrorMessage } from '../api/client';
 import { assertNever } from '../utils/assertNever';
 import {
-  buildAcknowledgeExpireCommand,
   buildCustomNotificationCommand,
+  validateFutureTimestamp,
 } from '../utils/commandBuilder';
 import { ModalDialog } from './ModalDialog';
 import { AckOptionsFields } from './commands/AckOptionsFields';
@@ -83,25 +83,13 @@ export const CommandModal: React.FC<Props> = ({
       const nowMs = Date.now();
       switch (submission.kind) {
         case 'ack': {
+          let expireTime: string | undefined;
           if (submission.expireAt) {
-            const cmd = buildAcknowledgeExpireCommand(
-              {
-                objectType,
-                hostName,
-                serviceDesc,
-                sticky: submission.sticky,
-                notify: submission.notify,
-                persistent: submission.persistent,
-                expireAt: submission.expireAt,
-                author,
-                comment: submission.comment,
-              },
-              nowMs,
-            );
-            if (!cmd.ok) {
-              throw new Error(show(cmd.error));
+            const expireRes = validateFutureTimestamp(submission.expireAt, nowMs);
+            if (!expireRes.ok) {
+              throw new Error(show(expireRes.error));
             }
-            return api.sendRawCommand(cmd.value);
+            expireTime = new Date(expireRes.value).toISOString();
           }
           return api.acknowledge({
             object_type: objectType,
@@ -111,6 +99,7 @@ export const CommandModal: React.FC<Props> = ({
             sticky: submission.sticky,
             persistent: submission.persistent,
             notify: submission.notify,
+            ...(expireTime ? { expire_time: expireTime } : {}),
           });
         }
         case 'downtime':

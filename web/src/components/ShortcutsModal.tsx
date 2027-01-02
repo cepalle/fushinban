@@ -26,6 +26,26 @@ const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     ],
   },
   {
+    title: msg('Command Palette'),
+    items: [
+      { keys: ['>'], description: msg('Run quick actions (theme, wall mode, language, sidebar, refresh)') },
+      { keys: ['!'], description: msg('Filter unhandled root problems') },
+      { keys: ['g:'], description: msg('Jump to realms, host groups, or service groups') },
+      { keys: ['d:'], description: msg('Jump to dashboards') },
+      { keys: [phrase('Shift+Enter')], description: msg('Open matched object or group in details panel') },
+    ],
+  },
+  {
+    title: msg('Incident Triage'),
+    items: [
+      { keys: ['j', 'k'], description: msg('Move active highlight on Root Problems & Event Console') },
+      { keys: [phrase('Enter')], description: msg('Open active item in details panel') },
+      { keys: ['a'], description: msg('Acknowledge active item') },
+      { keys: ['d'], description: msg('Schedule downtime for active item') },
+      { keys: ['r'], description: msg('Force recheck on active item') },
+    ],
+  },
+  {
     title: msg('Details Panel'),
     items: [
       { keys: ['←', '→'], description: msg('Resize docked details panel (when handle is focused)') },
@@ -61,7 +81,7 @@ export const ShortcutsModal: React.FC<Props> = ({ open, onClose }) => (
     title={t('Keyboard Shortcuts')}
     subtitle={t('Navigate Fushinban without leaving the keyboard.')}
     closeLabel={t('Close keyboard shortcuts')}
-    maxWidthClass="max-w-lg"
+    maxWidthClass="max-w-xl"
     panelClassName="p-6 space-y-5"
     icon={
       <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-700 dark:text-sky-400">
@@ -69,7 +89,7 @@ export const ShortcutsModal: React.FC<Props> = ({ open, onClose }) => (
       </div>
     }
   >
-    <div className="space-y-4">
+    <div className="max-h-[65vh] space-y-4 overflow-y-auto pr-1">
       {SHORTCUT_GROUPS.map((group) => (
         <section key={group.title} className="space-y-2">
           <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">

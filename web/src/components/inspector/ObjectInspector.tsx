@@ -25,6 +25,7 @@ import { useDiagnosis } from '../diagnosis/useDiagnosis';
 import { ObjectRow } from '../explore/ObjectRow';
 import { ExtInfoCard } from '../ExtInfoCard';
 import { QueryStateGuard } from '../QueryStateGuard';
+import { SnoozeMenu } from '../SnoozeMenu';
 import { BusinessImpactBar, ImpactTag, ObjectFlagPills, StateBadge, StateTypePill } from '../StateBadge';
 import { StateAge, Timestamp } from '../Timestamp';
 import { ToastBanner, type ToastNotice } from '../ToastBanner';
@@ -108,7 +109,7 @@ export const ObjectInspector: React.FC<{
           <div className="flex flex-wrap items-center gap-2">
             <StateBadge state={target.state} />
             <StateTypePill stateType={target.state_type} />
-            <StateAge since={data.since ?? target.since} />
+            <StateAge since={data.since ?? target.since} problem={!data.healthy} />
             <ImpactTag isProblem={target.is_problem} isImpact={target.is_impact} isBP={Boolean(target.bp_rule)} />
             <ObjectFlagPills
               acknowledged={target.acknowledged}
@@ -152,10 +153,34 @@ export const ObjectInspector: React.FC<{
                     {t('Check now')}
                   </button>
                   {!data.healthy && (
-                    <button type="button" onClick={() => setModal('ack')} className={PANEL_BUTTON}>
-                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                      {t('Acknowledge')}
-                    </button>
+                    <>
+                      <button type="button" onClick={() => setModal('ack')} className={PANEL_BUTTON}>
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        {t('Acknowledge')}
+                      </button>
+                      <SnoozeMenu
+                        objectType={objectType}
+                        hostName={host}
+                        serviceDesc={service}
+                        buttonClassName={PANEL_BUTTON}
+                        onSuccess={(preset) => {
+                          setNotice({
+                            kind: 'success',
+                            message: phrase('Snoozed {label} for {duration}.', {
+                              label: objectLabel(host, service),
+                              duration: preset.label,
+                            }),
+                          });
+                          refresh();
+                        }}
+                        onError={(err) => {
+                          setNotice({
+                            kind: 'error',
+                            message: errorText(err, phrase('Quick snooze failed')),
+                          });
+                        }}
+                      />
+                    </>
                   )}
                   <button type="button" onClick={() => setModal('downtime')} className={PANEL_BUTTON}>
                     <Clock className="h-3.5 w-3.5" aria-hidden="true" />
