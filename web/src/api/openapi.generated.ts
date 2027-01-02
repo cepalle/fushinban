@@ -338,6 +338,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/problems/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Root problems grouped by what they have in common
+         * @description By default, groups the problems with the same symptom: the same check, in the same state, with the same message once numbers and host names are taken out.
+         */
+        get: operations["listProblemGroups"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/explore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * One level of the installation within a selection, the worst first
+         * @description Every level counts the hosts and services of each element: realms, groups, business impacts, checks, hosts, and services at last. The same selection goes from one level to the next.
+         */
+        get: operations["explore"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/diagnosis": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What helps to repair a host or a service
+         * @description Probable causes, what happened around the start of the problem, the same symptom elsewhere, the measures beyond their thresholds, and what suffers from it.
+         */
+        get: operations["getDiagnosis"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/perfdata": {
         parameters: {
             query?: never;
@@ -1199,6 +1259,26 @@ export interface paths {
         put?: never;
         /** Acknowledge a host or service problem (operator+) */
         post: operations["acknowledgeProblem"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/commands/problems": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Acknowledge, or put in downtime, every root problem a search finds (operator+)
+         * @description The criteria are those of `GET /api/v1/problems`. At least one of them is required, and the command is refused past 5,000 problems. Only the problems the caller may see are concerned.
+         */
+        post: operations["commandProblems"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2515,6 +2595,40 @@ export interface components {
             /** Format: date-time */
             expire_time?: string | null;
         };
+        ProblemCommandRequest: {
+            /** @enum {string} */
+            action: "acknowledge" | "downtime";
+            realm?: string;
+            hostgroup?: string;
+            servicegroup?: string;
+            host?: string;
+            check?: string;
+            business_impact?: string;
+            /** @description Key of a group of the same symptom, as `/api/v1/problems/groups` gives it */
+            symptom?: string;
+            state?: string;
+            q?: string;
+            unhandled?: boolean;
+            comment?: string;
+            sticky?: boolean;
+            persistent?: boolean;
+            notify?: boolean;
+            /** @description Also acknowledge the problems that already are */
+            include_acknowledged?: boolean;
+            /** Format: date-time */
+            start_time?: string | null;
+            /** Format: date-time */
+            end_time?: string | null;
+        };
+        ProblemCommandResponse: {
+            matched: number;
+            succeeded: number;
+            failed: number;
+            /** @description Problems already acknowledged, left as they were */
+            skipped: number;
+            /** @description The first failures, at most 20 */
+            errors: string[];
+        };
         ScheduleDowntimeRequest: {
             object_type?: components["schemas"]["ObjectType"];
             host_name: string;
@@ -2949,7 +3063,7 @@ export interface components {
             /** @enum {string} */
             share_access?: "view" | "edit";
             default_for_team?: boolean;
-            /** @description Query parameters of the page the view opens, by name. In a `list` view, `list` says which list: `hosts`, `problems` or `services` (the default). */
+            /** @description Query parameters of the page the view opens, by name. In a `list` view, `list` says which list: `hosts`, `problems`, `explore` or `services` (the default). */
             filters: {
                 [key: string]: unknown;
             };
@@ -2974,7 +3088,7 @@ export interface components {
             /** @enum {string} */
             share_access?: "view" | "edit";
             default_for_team?: boolean;
-            /** @description Query parameters of the page the view opens, by name. In a `list` view, `list` says which list: `hosts`, `problems` or `services` (the default). */
+            /** @description Query parameters of the page the view opens, by name. In a `list` view, `list` says which list: `hosts`, `problems`, `explore` or `services` (the default). */
             filters?: {
                 [key: string]: unknown;
             };
@@ -2995,7 +3109,7 @@ export interface components {
             /** @enum {string} */
             share_access?: "view" | "edit";
             default_for_team?: boolean;
-            /** @description Query parameters of the page the view opens, by name. In a `list` view, `list` says which list: `hosts`, `problems` or `services` (the default). */
+            /** @description Query parameters of the page the view opens, by name. In a `list` view, `list` says which list: `hosts`, `problems`, `explore` or `services` (the default). */
             filters?: {
                 [key: string]: unknown;
             };
@@ -3005,6 +3119,201 @@ export interface components {
         };
         DefaultSavedViewResponse: {
             view: components["schemas"]["SavedView"] | null;
+        };
+        ExploreAddress: {
+            host_name: string;
+            service_desc?: string;
+        };
+        ExploreObject: {
+            host_name: string;
+            service_desc?: string;
+            display_name?: string;
+            realm: string;
+            state: string;
+            state_type: components["schemas"]["StateType"];
+            output: string;
+            /** Format: date-time */
+            since?: string;
+            /** Format: date-time */
+            last_check?: string;
+            acknowledged: boolean;
+            in_downtime: boolean;
+            flapping: boolean;
+            is_problem: boolean;
+            is_impact: boolean;
+        };
+        ExploreNode: {
+            key: string;
+            group_by: string;
+            /** @enum {string} */
+            weather: "sun" | "partly_cloudy" | "cloudy" | "storm" | "pending";
+            worst_state: string;
+            health_pct: number;
+            hosts_total: number;
+            hosts_up: number;
+            hosts_down: number;
+            hosts_pending: number;
+            services_total: number;
+            services_ok: number;
+            services_warning: number;
+            services_critical: number;
+            services_unknown: number;
+            services_pending: number;
+            root_problems: number;
+            unhandled_critical: number;
+            unhandled_warning: number;
+            handled_problems: number;
+            acknowledged: number;
+            in_downtime: number;
+            max_business_impact: number;
+            hosts_unreachable: number;
+            unhandled: number;
+            impacts: number;
+            /** Format: date-time */
+            problem_since?: string;
+            /** Format: date-time */
+            latest_problem_at?: string;
+            object?: components["schemas"]["ExploreObject"];
+        };
+        ExploreResponse: {
+            /** @enum {string} */
+            group_by: "realm" | "hostgroup" | "servicegroup" | "business_impact" | "check" | "host" | "service";
+            total: number;
+            summary: components["schemas"]["ExploreNode"];
+            items: components["schemas"]["ExploreNode"][];
+            limit: number;
+            offset: number;
+            /** Format: date-time */
+            generated_at: string;
+        };
+        ProblemCommon: {
+            realms: string[];
+            host_groups: string[];
+            service_groups: string[];
+        };
+        ProblemGroup: {
+            key: string;
+            group_by: string;
+            service_desc?: string;
+            state: string;
+            output: string;
+            total: number;
+            unhandled: number;
+            acknowledged: number;
+            in_downtime: number;
+            hosts: number;
+            impacts: number;
+            max_business_impact: number;
+            /** Format: date-time */
+            first_started_at?: string;
+            /** Format: date-time */
+            last_started_at?: string;
+            common: components["schemas"]["ProblemCommon"];
+            samples: components["schemas"]["ExploreAddress"][];
+        };
+        ProblemGroupsResponse: {
+            /** @enum {string} */
+            group_by: "symptom" | "check" | "host" | "hostgroup" | "servicegroup" | "realm";
+            total: number;
+            problems: number;
+            unhandled: number;
+            states: {
+                [key: string]: number;
+            };
+            items: components["schemas"]["ProblemGroup"][];
+            limit: number;
+            offset: number;
+            /** Format: date-time */
+            generated_at: string;
+        };
+        DiagnosisTarget: {
+            host_name: string;
+            service_desc?: string;
+            display_name?: string;
+            realm: string;
+            state: string;
+            state_type: components["schemas"]["StateType"];
+            output: string;
+            /** Format: date-time */
+            since?: string;
+            /** Format: date-time */
+            last_check?: string;
+            acknowledged: boolean;
+            in_downtime: boolean;
+            flapping: boolean;
+            is_problem: boolean;
+            is_impact: boolean;
+            attempt: number;
+            max_attempts: number;
+            effective_business_impact: number;
+            host_groups: string[];
+            service_groups: string[];
+            check_command?: string;
+            bp_rule?: string;
+            notes?: string;
+            notes_url?: string;
+            action_url?: string;
+        };
+        DiagnosisFinding: {
+            /** @enum {string} */
+            code: "caused_by" | "caused_by_hidden" | "host_down" | "parent_down" | "business_rule" | "shared_symptom" | "same_host" | "same_time" | "config_changed" | "check_failed" | "threshold" | "recurrent" | "flapping" | "not_confirmed" | "checks_off";
+            /** @enum {string} */
+            level: "cause" | "clue" | "fact";
+            object?: components["schemas"]["ExploreAddress"];
+            state?: string;
+            name?: string;
+            count?: number;
+            value?: number;
+            limit?: number;
+            unit?: string;
+            /** Format: date-time */
+            at?: string;
+        };
+        DiagnosisMeasure: {
+            label: string;
+            value: number;
+            unit?: string;
+            warn?: number;
+            crit?: number;
+            min?: number;
+            max?: number;
+            /** @enum {string} */
+            level: "critical" | "warning" | "ok";
+        };
+        DiagnosisObjects: {
+            total: number;
+            items: components["schemas"]["ExploreObject"][];
+        };
+        DiagnosisSimilar: {
+            total: number;
+            items: components["schemas"]["ExploreObject"][];
+            symptom?: string;
+            common: components["schemas"]["ProblemCommon"];
+        };
+        DiagnosisEvent: {
+            /** Format: date-time */
+            at: string;
+            /** @enum {string} */
+            kind: "state" | "config";
+            object?: components["schemas"]["ExploreAddress"];
+            state?: string;
+            hard: boolean;
+            text?: string;
+            author?: string;
+            target: boolean;
+        };
+        Diagnosis: {
+            target: components["schemas"]["DiagnosisTarget"];
+            healthy: boolean;
+            /** Format: date-time */
+            since?: string;
+            findings: components["schemas"]["DiagnosisFinding"][];
+            chain: components["schemas"]["ExploreObject"][];
+            measures: components["schemas"]["DiagnosisMeasure"][];
+            impacts: components["schemas"]["DiagnosisObjects"];
+            similar: components["schemas"]["DiagnosisSimilar"];
+            same_time: components["schemas"]["DiagnosisObjects"];
+            events: components["schemas"]["DiagnosisEvent"][];
         };
         WeatherTile: {
             key: string;
@@ -4001,6 +4310,22 @@ export interface operations {
                 realm?: string;
                 /** @description Free-text search filter across host, service description, state, realm, and output */
                 q?: string;
+                /** @description Only what is in this state, letter case ignored */
+                state?: string;
+                /** @description Leaves out the problems acknowledged or in downtime */
+                unhandled?: boolean;
+                /** @description Host group name; `ungrouped` for what belongs to none */
+                hostgroup?: string;
+                /** @description Service group name; hosts are then left out */
+                servicegroup?: string;
+                /** @description Exact host name */
+                host?: string;
+                /** @description Exact service description; hosts are then left out */
+                check?: string;
+                /** @description Effective business impact, from 0 to 5 */
+                business_impact?: string;
+                /** @description Key of a group of the same symptom, as `/api/v1/problems/groups` gives it */
+                symptom?: string;
                 /** @description Maximum items per page (1..5000, default 1000) */
                 limit?: components["parameters"]["LimitParam"];
                 /** @description Opaque base64url pagination cursor returned by `X-Next-Cursor` or `next_cursor` */
@@ -4029,6 +4354,140 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    listProblemGroups: {
+        parameters: {
+            query?: {
+                /** @description What the problems of a group share */
+                group_by?: "symptom" | "check" | "host" | "hostgroup" | "servicegroup" | "realm";
+                /** @description Realm name, letter case ignored */
+                realm?: string;
+                /** @description Free-text search filter across host, service description, state, realm, and output */
+                q?: string;
+                /** @description Only what is in this state, letter case ignored */
+                state?: string;
+                /** @description Leaves out the problems acknowledged or in downtime */
+                unhandled?: boolean;
+                /** @description Host group name; `ungrouped` for what belongs to none */
+                hostgroup?: string;
+                /** @description Service group name; hosts are then left out */
+                servicegroup?: string;
+                /** @description Exact host name */
+                host?: string;
+                /** @description Exact service description; hosts are then left out */
+                check?: string;
+                /** @description Effective business impact, from 0 to 5 */
+                business_impact?: string;
+                /** @description Key of a group of the same symptom, as `/api/v1/problems/groups` gives it */
+                symptom?: string;
+                /** @description Maximum items per page (1..5000, default 1000) */
+                limit?: components["parameters"]["LimitParam"];
+                /** @description Opaque base64url pagination cursor returned by `X-Next-Cursor` or `next_cursor` */
+                cursor?: components["parameters"]["CursorParam"];
+                /** @description Zero-based row offset (ignored when `cursor` is provided) */
+                offset?: components["parameters"]["OffsetParam"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of groups, those to handle first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProblemGroupsResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    explore: {
+        parameters: {
+            query?: {
+                /** @description The level to list */
+                group_by?: "realm" | "hostgroup" | "servicegroup" | "business_impact" | "check" | "host" | "service";
+                /** @description Realm name, letter case ignored */
+                realm?: string;
+                /** @description Host group name; `ungrouped` for what belongs to none */
+                hostgroup?: string;
+                /** @description Service group name; hosts are then left out */
+                servicegroup?: string;
+                /** @description Exact host name */
+                host?: string;
+                /** @description Exact service description; hosts are then left out */
+                check?: string;
+                /** @description Effective business impact, from 0 to 5 */
+                business_impact?: string;
+                /** @description Keeps what has problems, or problems nobody handles */
+                show?: "all" | "problems" | "unhandled";
+                /** @description Keeps what has at least one object in this state, letter case ignored */
+                state?: string;
+                /** @description Found in the name; also in the output at the level of services */
+                q?: string;
+                /** @description Order of the elements */
+                sort?: "severity" | "problems" | "size" | "name";
+                /** @description Maximum items per page (1..5000, default 1000) */
+                limit?: components["parameters"]["LimitParam"];
+                /** @description Opaque base64url pagination cursor returned by `X-Next-Cursor` or `next_cursor` */
+                cursor?: components["parameters"]["CursorParam"];
+                /** @description Zero-based row offset (ignored when `cursor` is provided) */
+                offset?: components["parameters"]["OffsetParam"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of the level, and the count of the whole selection */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExploreResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    getDiagnosis: {
+        parameters: {
+            query: {
+                /** @description Host name */
+                host: string;
+                /** @description Service description; the host itself when missing */
+                service?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The diagnosis, with no finding when all is well */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Diagnosis"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalError"];
         };
     };
@@ -5541,6 +6000,36 @@ export interface operations {
             503: components["responses"]["ServiceUnavailable"];
         };
     };
+    commandProblems: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProblemCommandRequest"];
+            };
+        };
+        responses: {
+            /** @description What became of the command, problem by problem */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProblemCommandResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
     removeAcknowledgement: {
         parameters: {
             query?: never;
@@ -6023,7 +6512,36 @@ export interface operations {
     };
     getEventConsole: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Only one kind of events */
+                kind?: "problem" | "state_change" | "notification";
+                /** @description Only what went to this state, letter case ignored */
+                state?: string;
+                /** @description Free-text search filter across host, service description, state, realm, and output */
+                q?: string;
+                /** @description Only the problems nobody has taken care of */
+                unhandled?: boolean;
+                /** @description Realm name, letter case ignored */
+                realm?: string;
+                /** @description Host group name; `ungrouped` for what belongs to none */
+                hostgroup?: string;
+                /** @description Service group name; hosts are then left out */
+                servicegroup?: string;
+                /** @description Exact host name */
+                host?: string;
+                /** @description Exact service description; hosts are then left out */
+                check?: string;
+                /** @description Effective business impact, from 0 to 5 */
+                business_impact?: string;
+                /** @description Start of the period, as a date or as a duration before its end such as `24h` */
+                from?: string;
+                /** @description End of the period */
+                to?: string;
+                /** @description Maximum items per page (1..5000, default 1000) */
+                limit?: components["parameters"]["LimitParam"];
+                /** @description Opaque base64url pagination cursor returned by `X-Next-Cursor` or `next_cursor` */
+                cursor?: components["parameters"]["CursorParam"];
+            };
             header?: never;
             path?: never;
             cookie?: never;

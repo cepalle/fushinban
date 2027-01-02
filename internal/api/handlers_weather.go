@@ -22,13 +22,12 @@ func (s *Server) handleWeather(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := scopeOf(r)
-	hosts := hostsInScope(scope, snap.hosts)
-	svcs := servicesInScope(scope, snap.services)
-
-	out := ComputeWeatherTiles(hosts, svcs, WeatherOptions{
-		GroupBy:     groupBy,
-		FilterRealm: r.URL.Query().Get("realm"),
-		FilterQuery: r.URL.Query().Get("q"),
+	out := memoized(&snap.results, resultKey(r, "weather", currentRole(r)), func() []WeatherTile {
+		return ComputeWeatherTiles(hostsInScope(scope, snap.hosts), servicesInScope(scope, snap.services), WeatherOptions{
+			GroupBy:     groupBy,
+			FilterRealm: r.URL.Query().Get("realm"),
+			FilterQuery: r.URL.Query().Get("q"),
+		})
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"group_by":     groupBy,

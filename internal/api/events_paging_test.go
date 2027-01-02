@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -177,6 +178,76 @@ func TestEventConsole_FindsProblemsBeyondAFullPage(t *testing.T) {
 			if got.Count != want || len(got.Events) != min(want, store.MaxProblemPage) {
 				t.Errorf("%s, %q: %d problems, %d shown; want %d", role, query, got.Count, len(got.Events), want)
 			}
+		}
+	}
+}
+
+// A place keeps its own problems and its own past, whatever the history knows about groups.
+func TestEventConsole_KeepsToAPlace(t *testing.T) {
+	st := memory.New()
+	defer st.Close()
+	now := time.Now().UTC()
+	hosts := []domain.HostStatus{
+		{Name: "web-1", Realm: "Paris", HostGroups: []string{"web"}, State: domain.HostDown, IsProblem: true, EffectiveBusinessImpact: 4},
+		{Name: "db-1", Realm: "Lyon", HostGroups: []string{"db"}, EffectiveBusinessImpact: 2},
+	}
+	services := []domain.ServiceStatus{
+		{HostName: "web-1", Description: "HTTP", Realm: "Paris", State: domain.ServiceOK, EffectiveBusinessImpact: 2},
+		{HostName: "db-1", Description: "SQL", Realm: "Lyon", ServiceGroups: []string{"data"}, State: domain.ServiceCritical, IsProblem: true, EffectiveBusinessImpact: 2},
+	}
+	if err := st.SyncSchedulerState(t.Context(), "scheduler-1", hosts, services); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []domain.StateHistoryEntry{
+		{ObjectType: domain.ObjectHost, HostName: "web-1", State: "DOWN", OccurredAt: now.Add(-time.Minute)},
+		{ObjectType: domain.ObjectService, HostName: "web-1", ServiceDesc: "HTTP", State: "OK", OccurredAt: now.Add(-2 * time.Minute)},
+		{ObjectType: domain.ObjectHost, HostName: "db-1", State: "UP", OccurredAt: now.Add(-3 * time.Minute)},
+		{ObjectType: domain.ObjectService, HostName: "db-1", ServiceDesc: "SQL", State: "CRITICAL", OccurredAt: now.Add(-4 * time.Minute)},
+	} {
+		if err := st.AppendStateHistory(t.Context(), e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := NewServer(Options{Broker: &stubEnterpriseBroker{}, Store: st, JWTSecret: "0123456789abcdef0123456789abcdef"})
+	defer srv.Close()
+	user, err := st.CreateUser(t.Context(), store.User{Username: "admin", Role: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := srv.Auth().IssueToken(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for query, want := range map[string][]string{
+		"":                             {"problem web-1/", "problem db-1/SQL", "state_change web-1/", "state_change web-1/HTTP", "state_change db-1/", "state_change db-1/SQL"},
+		"realm=paris":                  {"problem web-1/", "state_change web-1/", "state_change web-1/HTTP"},
+		"hostgroup=db":                 {"problem db-1/SQL", "state_change db-1/", "state_change db-1/SQL"},
+		"servicegroup=data":            {"problem db-1/SQL", "state_change db-1/SQL"},
+		"check=HTTP":                   {"state_change web-1/HTTP"},
+		"host=web-1":                   {"problem web-1/", "state_change web-1/", "state_change web-1/HTTP"},
+		"business_impact=4":            {"problem web-1/", "state_change web-1/"},
+		"hostgroup=web&realm=Lyon":     {},
+		"realm=Lyon&kind=problem":      {"problem db-1/SQL"},
+		"realm=Lyon&kind=state_change": {"state_change db-1/", "state_change db-1/SQL"},
+	} {
+		rec := doAPIReq(srv.Handler(), http.MethodGet, "/api/v1/events?"+query, token, nil)
+		var body struct {
+			Count  int            `json:"open_problems_count"`
+			Events []ConsoleEvent `json:"events"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("%q: status %d: %v", query, rec.Code, err)
+		}
+		got, problems := []string{}, 0
+		for _, e := range body.Events {
+			got = append(got, e.Kind+" "+e.HostName+"/"+e.ServiceDesc)
+			if e.Kind == "problem" {
+				problems++
+			}
+		}
+		if !slices.Equal(got, want) || body.Count != problems {
+			t.Errorf("%q: got %q (%d problems), want %q", query, got, body.Count, want)
 		}
 	}
 }

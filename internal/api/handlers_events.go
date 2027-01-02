@@ -28,7 +28,7 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	stateFilter := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("state")))
 	kindFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
-	realmFilter := strings.TrimSpace(r.URL.Query().Get("realm"))
+	place := objectFilterOf(r.URL.Query())
 	unhandledOnly := queryFlag(r, "unhandled")
 
 	switch kindFilter {
@@ -85,15 +85,25 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 		Query:         q,
 		State:         stateFilter,
 		Kind:          kindFilter,
-		Realm:         realmFilter,
 		UnhandledOnly: unhandledOnly,
 		Limit:         limit,
 	}
 
+	hosts, services := scope.Hosts(), scope.Services()
+	var view *stateView
+	if place != (objectFilter{}) {
+		// Histories only know names: the live state tells which ones belong to the place.
+		var ok bool
+		if view, _, ok = s.liveView(w, r); !ok {
+			return
+		}
+		hosts, services = view.reach(&place)
+	}
+
 	nextCur := eventConsoleCursor{Page: cur.Page + 1}
 	histFilter := store.HistoryFilter{
-		AllowedHosts:    scope.Hosts(),
-		AllowedServices: scope.Services(),
+		AllowedHosts:    hosts,
+		AllowedServices: services,
 		State:           stateFilter,
 		From:            fromPtr,
 		To:              toPtr,
@@ -116,8 +126,11 @@ func (s *Server) handleEventConsole(w http.ResponseWriter, r *http.Request) {
 
 	if cur.Page == 0 && (kindFilter == "" || kindFilter == "problem") {
 		g.Go(func() error {
+			if view != nil {
+				openProblems, openTotal = problemsOfPlace(view, place, filter, role, now)
+				return nil
+			}
 			f := store.ProblemFilter{
-				Realm:           filter.Realm,
 				Query:           filter.Query,
 				State:           filter.State,
 				UnhandledOnly:   filter.UnhandledOnly,

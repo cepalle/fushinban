@@ -71,6 +71,109 @@ func weatherRank(weather string) int {
 	}
 }
 
+// addHost counts a host in the tile.
+func (t *WeatherTile) addHost(h *domain.HostStatus) {
+	t.HostsTotal++
+	handled := h.Acknowledged || h.InDowntime
+	switch h.State {
+	case domain.HostUp:
+		t.HostsUp++
+	case domain.HostPending:
+		t.HostsPending++
+	default:
+		t.HostsDown++
+		if h.IsProblem {
+			t.RootProblems++
+		}
+		if handled {
+			t.HandledProblems++
+		} else {
+			t.UnhandledCritical++
+		}
+	}
+	t.addFlags(h.Acknowledged, h.InDowntime, h.EffectiveBusinessImpact)
+}
+
+// addService counts a service in the tile.
+func (t *WeatherTile) addService(svc *domain.ServiceStatus) {
+	t.ServicesTotal++
+	handled := svc.Acknowledged || svc.InDowntime
+	switch svc.State {
+	case domain.ServiceOK:
+		t.ServicesOK++
+	case domain.ServicePending:
+		t.ServicesPending++
+	case domain.ServiceWarning:
+		t.ServicesWarn++
+		if svc.IsProblem {
+			t.RootProblems++
+		}
+		if handled {
+			t.HandledProblems++
+		} else {
+			t.UnhandledWarning++
+		}
+	case domain.ServiceCritical:
+		t.ServicesCrit++
+		if svc.IsProblem {
+			t.RootProblems++
+		}
+		if handled {
+			t.HandledProblems++
+		} else {
+			t.UnhandledCritical++
+		}
+	default:
+		t.ServicesUnk++
+		if handled {
+			t.HandledProblems++
+		}
+	}
+	t.addFlags(svc.Acknowledged, svc.InDowntime, svc.EffectiveBusinessImpact)
+}
+
+func (t *WeatherTile) addFlags(acknowledged, inDowntime bool, impact domain.BusinessImpact) {
+	if acknowledged {
+		t.Acknowledged++
+	}
+	if inDowntime {
+		t.InDowntime++
+	}
+	t.MaxImpact = max(t.MaxImpact, int(impact))
+}
+
+// conclude works out the health and the weather of the tile from its counts. Only UNHANDLED
+// critical or down problems make a storm: those acknowledged or in downtime count as partly
+// cloudy, so that operators see maintenance without false storms.
+func (t *WeatherTile) conclude() {
+	checked := (t.HostsTotal - t.HostsPending) + (t.ServicesTotal - t.ServicesPending)
+	t.HealthPct = 100
+	if checked > 0 {
+		healthy := t.HostsUp + t.ServicesOK
+		t.HealthPct = float64(int(float64(healthy)/float64(checked)*10000+0.5)) / 100
+	}
+	switch {
+	case checked == 0:
+		t.Weather, t.WorstState = "pending", "PENDING"
+	case t.UnhandledCritical > 0 && t.HostsDown > 0:
+		t.Weather, t.WorstState = "storm", "DOWN"
+	case t.UnhandledCritical > 0:
+		t.Weather, t.WorstState = "storm", "CRITICAL"
+	case t.ServicesUnk > 0:
+		t.Weather, t.WorstState = "cloudy", "UNKNOWN"
+	case t.UnhandledWarning > 0:
+		t.Weather, t.WorstState = "partly_cloudy", "WARNING"
+	case t.HandledProblems > 0 && t.HostsDown > 0:
+		t.Weather, t.WorstState = "partly_cloudy", "DOWN (HANDLED)"
+	case t.HandledProblems > 0 && t.ServicesCrit > 0:
+		t.Weather, t.WorstState = "partly_cloudy", "CRITICAL (HANDLED)"
+	case t.HandledProblems > 0:
+		t.Weather, t.WorstState = "partly_cloudy", "WARNING (HANDLED)"
+	default:
+		t.Weather, t.WorstState = "sun", "OK"
+	}
+}
+
 // ComputeWeatherTiles aggregates scoped host and service statuses into sorted weather tiles.
 func ComputeWeatherTiles(hosts []domain.HostStatus, services []domain.ServiceStatus, opts WeatherOptions) []WeatherTile {
 	groupBy, ok := normalizeWeatherGroupBy(opts.GroupBy)
@@ -92,81 +195,8 @@ func ComputeWeatherTiles(hosts []domain.HostStatus, services []domain.ServiceSta
 		}
 		return t
 	}
-	addHost := func(key string, h *domain.HostStatus) {
-		t := tileFor(key)
-		t.HostsTotal++
-		handled := h.Acknowledged || h.InDowntime
-		switch h.State {
-		case domain.HostUp:
-			t.HostsUp++
-		case domain.HostPending:
-			t.HostsPending++
-		default:
-			t.HostsDown++
-			if h.IsProblem {
-				t.RootProblems++
-			}
-			if handled {
-				t.HandledProblems++
-			} else {
-				t.UnhandledCritical++
-			}
-		}
-		if h.Acknowledged {
-			t.Acknowledged++
-		}
-		if h.InDowntime {
-			t.InDowntime++
-		}
-		if int(h.EffectiveBusinessImpact) > t.MaxImpact {
-			t.MaxImpact = int(h.EffectiveBusinessImpact)
-		}
-	}
-	addService := func(key string, svc *domain.ServiceStatus) {
-		t := tileFor(key)
-		t.ServicesTotal++
-		handled := svc.Acknowledged || svc.InDowntime
-		switch svc.State {
-		case domain.ServiceOK:
-			t.ServicesOK++
-		case domain.ServicePending:
-			t.ServicesPending++
-		case domain.ServiceWarning:
-			t.ServicesWarn++
-			if svc.IsProblem {
-				t.RootProblems++
-			}
-			if handled {
-				t.HandledProblems++
-			} else {
-				t.UnhandledWarning++
-			}
-		case domain.ServiceCritical:
-			t.ServicesCrit++
-			if svc.IsProblem {
-				t.RootProblems++
-			}
-			if handled {
-				t.HandledProblems++
-			} else {
-				t.UnhandledCritical++
-			}
-		default:
-			t.ServicesUnk++
-			if handled {
-				t.HandledProblems++
-			}
-		}
-		if svc.Acknowledged {
-			t.Acknowledged++
-		}
-		if svc.InDowntime {
-			t.InDowntime++
-		}
-		if int(svc.EffectiveBusinessImpact) > t.MaxImpact {
-			t.MaxImpact = int(svc.EffectiveBusinessImpact)
-		}
-	}
+	addHost := func(key string, h *domain.HostStatus) { tileFor(key).addHost(h) }
+	addService := func(key string, svc *domain.ServiceStatus) { tileFor(key).addService(svc) }
 
 	hostGroupsByHost := make(map[string][]string, len(hosts))
 	for i := range hosts {
@@ -225,44 +255,7 @@ func ComputeWeatherTiles(hosts []domain.HostStatus, services []domain.ServiceSta
 		if filterQuery != "" && !strings.Contains(strings.ToLower(t.Key), filterQuery) {
 			continue
 		}
-		checked := (t.HostsTotal - t.HostsPending) + (t.ServicesTotal - t.ServicesPending)
-		healthy := t.HostsUp + t.ServicesOK
-		if checked > 0 {
-			t.HealthPct = float64(int(float64(healthy)/float64(checked)*10000+0.5)) / 100
-		} else {
-			t.HealthPct = 100
-		}
-		// Only UNHANDLED critical/down problems trigger storm; acknowledged or in-downtime
-		// problems downgrade to partly_cloudy so operators see maintenance without false storms.
-		switch {
-		case checked == 0:
-			t.Weather = "pending"
-			t.WorstState = "PENDING"
-		case t.UnhandledCritical > 0:
-			t.Weather = "storm"
-			if t.HostsDown > 0 {
-				t.WorstState = "DOWN"
-			} else {
-				t.WorstState = "CRITICAL"
-			}
-		case t.ServicesUnk > 0:
-			t.Weather = "cloudy"
-			t.WorstState = "UNKNOWN"
-		case t.UnhandledWarning > 0 || t.HandledProblems > 0:
-			t.Weather = "partly_cloudy"
-			if t.UnhandledWarning > 0 {
-				t.WorstState = "WARNING"
-			} else if t.HostsDown > 0 {
-				t.WorstState = "DOWN (HANDLED)"
-			} else if t.ServicesCrit > 0 {
-				t.WorstState = "CRITICAL (HANDLED)"
-			} else {
-				t.WorstState = "WARNING (HANDLED)"
-			}
-		default:
-			t.Weather = "sun"
-			t.WorstState = "OK"
-		}
+		t.conclude()
 		out = append(out, *t)
 	}
 	slices.SortFunc(out, func(a, b WeatherTile) int {
