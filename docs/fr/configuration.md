@@ -248,6 +248,8 @@ define service {
 
 `maintenance_retry_interval` change le rythme pendant une maintenance, et `maintenance_check_period` limite les heures où la commande tourne.
 
+Pour les fenêtres de maintenance gérées par les opérateurs sans modifier les fichiers `.cfg`, utilisez *Maintenances et commentaires* (ou l'API) afin de planifier des maintenances ponctuelles par groupe ou propagées aux hôtes enfants (`POST /api/v1/downtimes/group`) ainsi que des *Maintenances récurrentes* natives (`/api/v1/recurring-downtimes`, avec cadences `daily`, `weekly` et `monthly`, fuseaux horaires IANA sûrs face aux changements d'heure et modes `fixed`/flexible matérialisés automatiquement 48 heures à l'avance par le Broker actif sur les 6 bases de données). Voyez la [Console web](./console.md#maintenances-et-commentaires--frise-gantt-maintenances-groupées-et-récurrentes).
+
 ## Captures
 
 `snapshot_command` lance une commande quand un objet a un problème, par exemple pour noter ce qui tournait :

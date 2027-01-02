@@ -27,8 +27,8 @@ Lorsqu'une astreinte sonne ou que le compteur de problèmes non traités bondit,
 
 ### Minute 3–4 : Stabiliser et communiquer
 
-1. Pour prendre en charge un symptôme multi-hôtes, cliquez sur *Tout acquitter* (ou *Tout mettre en maintenance* pendant l'intervention) en indiquant le numéro de ticket. Activez `sticky` pour que l'acquittement disparaisse automatiquement au rétablissement. Pour un incident unitaire en cours de correction, cliquez sur *Sourdine* (`30m` / `2h` / `8h`) ou utilisez `a` / `d` / `r` directement au clavier.
-2. Cliquez sur *Copier le résumé* dans l'Inspecteur d'objet pour coller l'état, les indices de diagnostic et le lien direct dans votre salon d'incident ou votre ticket.
+1. Pour prendre en charge un symptôme multi-hôtes, utilisez dans l'Inspecteur de symptôme *Tout acquitter*, *Tout mettre en sourdine*, *Tout recontrôler* ou *Tout mettre en maintenance* (en indiquant le numéro de ticket ; activez `sticky` pour que l'acquittement disparaisse automatiquement au rétablissement). Depuis un périmètre d'Explorateur, l'Inspecteur de groupe propose directement *Acquitter les non traités*, *Forcer le contrôle* et *Planifier une maintenance*. Pour un incident unitaire en cours de correction, utilisez *Sourdine* en un clic (`30m` / `2h` / `8h`) ou appuyez sur `a` / `s` / `d` / `r` au clavier.
+2. Ouvrez *Exporter la fiche* dans l'Inspecteur d'objet, de groupe ou de symptôme (ou sur la carte *Diagnostic* des pages complètes) pour *Copier en Markdown* (prêt pour Slack/GitHub/Jira), *Copier en texte brut* ou *Télécharger le postmortem (.md)* avec rayon d'impact, éléments de diagnostic, chronologie, annotations et liste de suivi, ou cliquez sur *Copier le lien* dans l'en-tête *Détail* pour partager la vue exacte du panneau.
 3. Pour les pannes complexes, ouvrez *Topologie et graphe* → *Graphe d’impact* et filtrez par *Racine :*, *Realm :* ou *Problèmes uniquement* pour vérifier quels services métier sont impactés.
 
 ### Minute 4–5 : Vérifier le rétablissement et boucler
@@ -50,14 +50,17 @@ Naviguez dans la Console web sans quitter le clavier :
 | Palette de commandes | `>` | Filtrer les *Actions rapides* (thème, *Mode mural*, langue, barre latérale, *Actualiser les données*) |
 | Palette de commandes | `!` | Filtrer les *Problèmes non traités* en cours |
 | Palette de commandes | `g:` | Ouvrir *Groupes et domaines* dans l'*Explorateur* |
-| Palette de commandes | `d:` | Aller directement vers les *Tableaux de bord* |
+| Palette de commandes | `d:` ou `v:` | Aller directement vers les *Tableaux de bord* (les tableaux enregistrés remontent aussi dans la recherche globale) |
 | Palette de commandes | `ArrowUp` / `ArrowDown` | Parcourir les résultats et les *Récents* |
 | Palette de commandes | `Enter` | Ouvrir la page, l'hôte, le service ou le tableau sélectionné |
 | Palette de commandes | `Shift+Enter` | Ouvrir l'objet ou le groupe trouvé directement dans le panneau *Détail* ancré |
+| *Explorateur* | `j` / `k` | Déplacer la sélection sur les nœuds visibles (*Carrés*, *Cartes*, *Lignes*) |
+| *Explorateur* | `Enter` / `i` | Descendre ou ouvrir le nœud actif (`Enter`), ou l'inspecter dans le panneau *Détail* (`i`) |
 | *Problèmes racines*, *Console d’événements*, *Hôtes* et *Services* | `j` / `k` | Déplacer la sélection active vers le bas ou le haut |
 | *Hôtes* et *Services* | `Space` | Cocher ou décocher la ligne active pour les actions groupées |
 | *Problèmes racines*, *Console d’événements*, *Hôtes* et *Services* | `Enter` | Ouvrir l'élément actif dans le panneau *Détail* |
 | *Problèmes racines*, *Console d’événements*, *Hôtes* et *Services* | `a` | Acquitter l'élément en problème actif (`operator`+) |
+| *Console d’événements* | `s` | Ouvrir le menu *Sourdine* en un clic sur le problème actif (`operator`+) |
 | *Problèmes racines*, *Console d’événements*, *Hôtes* et *Services* | `d` | Planifier une maintenance pour l'élément actif (`operator`+) |
 | *Problèmes racines*, *Console d’événements*, *Hôtes* et *Services* | `r` | Forcer le contrôle de l'élément actif (`operator`+) |
 | Panneau de détail (poignée) | `ArrowLeft` / `ArrowRight` | Redimensionner le panneau *Détail* ancré |
@@ -161,7 +164,7 @@ Combinez ceci avec une escalade temporelle `define escalation` (`first_notificat
 
 - Utilisez `define resultmodulation` (`fushinban_critical_is_warning 1`) ou `define macromodulation` pour assouplir les seuils pendant les traitements nocturnes au lieu de couper la supervision.
 - Utilisez `define businessimpactmodulation` pour relever `business_impact` aux heures de pointe et l'abaisser la nuit.
-- Utilisez `maintenance_period` pour les créneaux récurrents ou `maintenance_check_command` pour lier automatiquement la maintenance à votre chaîne de déploiement. Voyez [Configurer](./configuration.md#maintenances-planifiées).
+- Utilisez `maintenance_period` ou `maintenance_check_command` dans vos fichiers `.cfg` (voyez [Configurer](./configuration.md#maintenances-planifiées)), ou planifiez des maintenances groupées ou propagées (`POST /api/v1/downtimes/group`) et des *Maintenances récurrentes* protégées contre les changements d'heure (*Maintenances et commentaires* → *Maintenances récurrentes*, `/api/v1/recurring-downtimes`) directement depuis la Console web ou l'API sans modifier la configuration.
 
 ### 6. Alerter sur le budget d'erreur SLA plutôt que sur les micro-coupures
 
@@ -226,4 +229,49 @@ curl -s -X POST http://localhost:8090/api/v1/admin/notifications/test \
 # Forcer une diffusion ciblée immédiate vers un satellite désynchronisé (admin)
 curl -s -X POST http://localhost:8090/api/v1/topology/daemons/poller-eu-01/resync \
   -H "Authorization: Bearer $TOKEN"
+```
+
+## Diagnostiquer un contrôle et planifier une maintenance récurrente
+
+### 1. Inspecter les commandes résolues et la provenance des macros
+
+Lorsqu'un contrôle renvoie `UNKNOWN`, échoue à s'authentifier ou applique un seuil inattendu :
+
+1. Ouvrez la fiche de l'hôte ou du service et cliquez sur *Inspecter le contrôle* (qui ouvre directement *Exploitation* → `#check-diagnostics`), ou appelez `POST /api/v1/checks/inspect`.
+2. Examinez le nom de la commande active (incluant toute surcharge `checkmodulation` ou `macromodulation` en cours), la ligne de commande masquée copiable, les métadonnées d'ordonnancement/réessai/poller et le tableau *Provenance des macros* (`host`, `service`, `host_custom_var`, `service_custom_var`, `macro_modulation`, `arg`, `user_macro`, `on_demand`, `unresolved`). Les valeurs sensibles (`$USERn$`, variables personnalisées secrètes, options sensibles) restent masquées en `[REDACTED]`.
+3. Les administrateurs et éditeurs de configuration délégués peuvent renseigner *Surcharge de commande (optionnel)* (`command_override`) pour prévisualiser un réglage de seuil ou d'argument avant de modifier les fichiers `.cfg`.
+
+### 2. Exécuter une sonde intégrée en direct sans effet de bord (admin)
+
+Si le contrôle effectif utilise un plugin intégré `builtin://`, un administrateur peut cliquer sur *Lancer le test en direct* (`POST /api/v1/admin/checks/test`) avec un délai compris entre `1` et `15` secondes pour exécuter une sonde ponctuelle non mutante soumise à la politique SSRF `netguard` du serveur (binaires externes et shells désactivés, concurrence plafonnée à 4, aucune écriture sur l'état en direct, l'historique, les perfdata ou les notifications et entrée d'audit `TEST_CHECK` sans secret). Contrôlez le code de sortie, la latence, la sortie / *Sortie détaillée* masquée et le tableau *Perfdata et évaluation des seuils* Nagios (`ok` / `warning` / `critical`).
+
+### 3. Planifier des maintenances groupées, propagées et récurrentes
+
+- **Maintenance ponctuelle par groupe ou propagée** : sur *Maintenances et commentaires*, cliquez sur *Planifier une maintenance* et sélectionnez une cible `hostgroup`, `servicegroup` ou `realm` (`POST /api/v1/downtimes/group`, jusqu'à 5 000 cibles dans le périmètre), avec en option *Inclure les services des hôtes correspondants* (`include_services`) et *Propager aux hôtes enfants* (`propagate`, parcours parent→enfant protégé contre les cycles).
+- **Maintenances récurrentes natives** : ouvrez *Maintenances et commentaires* → *Maintenances récurrentes* (`?tab=recurring`) pour définir des fenêtres *Quotidienne*, *Hebdomadaire* ou *Mensuelle* dans un fuseau horaire IANA explicite (sûr face aux changements d'heure, mode *Fixe* ou *Flexible*), vérifiez l'aperçu des *5 prochaines occurrences* (`POST /api/v1/recurring-downtimes/preview`) puis enregistrez (`POST /api/v1/recurring-downtimes`). Le Broker actif matérialise automatiquement les fenêtres 48 heures à l'avance sous bail HA sans jamais recréer une occurrence annulée.
+
+```bash
+# Inspecter la commande effective, les modulations et la provenance des macros (viewer+)
+curl -s -X POST http://localhost:8090/api/v1/checks/inspect \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"host_name":"web-01","service_desc":"HTTP Latency"}'
+
+# Lancer une sonde intégrée ponctuelle sans effet de bord avec un délai de 10 s (admin)
+curl -s -X POST http://localhost:8090/api/v1/admin/checks/test \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"host_name":"web-01","service_desc":"HTTP Latency","timeout_sec":10}'
+
+# Planifier une maintenance sur un groupe d'hôtes avec propagation et services (operator+)
+curl -s -X POST http://localhost:8090/api/v1/downtimes/group \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"target_type":"hostgroup","target_name":"db-cluster","include_services":true,"propagate":true,"comment":"Planned storage patching"}'
+
+# Prévisualiser et créer une maintenance récurrente hebdomadaire sûre face au changement d'heure (operator+)
+curl -s -X POST http://localhost:8090/api/v1/recurring-downtimes/preview \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"schedule_kind":"weekly","weekdays":[0],"start_hour":2,"start_minute":0,"duration_minutes":120,"timezone":"Europe/Paris","count":5}'
+
+curl -s -X POST http://localhost:8090/api/v1/recurring-downtimes \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"Weekly DB Patching","target_type":"hostgroup","target_name":"db-cluster","include_services":true,"schedule_kind":"weekly","weekdays":[0],"start_hour":2,"start_minute":0,"duration_minutes":120,"timezone":"Europe/Paris","fixed":true,"comment":"Sunday patching window","enabled":true}'
 ```

@@ -109,6 +109,7 @@ The Helm chart and `docker compose --profile cluster` do all this for you. See [
 - An Arbiter that misses three heartbeats of a Scheduler, 3 seconds apart, first tells it to stop, then gives its hosts to the spare.
 - The new Scheduler reads the states, acknowledgements, downtimes and comments from the database before it starts.
 - One Broker at a time stores the results of a Scheduler. Another one takes over if it stops.
+- One Broker at a time holds the `broker-recurring-downtime-materializer` lease to materialize enabled recurring maintenance schedules (`/api/v1/recurring-downtimes`, validated against the 5,000-target ceiling on save) 48 hours ahead every 60 seconds (and immediately on create/update) using deterministic `rec:` occurrence IDs, so Broker failover never duplicates or re-creates cancelled windows. Editing, pausing, or deleting a recurring schedule automatically cancels its no-longer-planned future materialized windows.
 - A Scheduler records an alert in the database before handing it over, and only the owner of the host can do so.
 
 The *Topology & Graph* page of the Web Console and `GET /api/v1/topology` show who is active. All the daemons must have the same `config_hash`. When a satellite drifts or fails to sync, *Topology & Graph* highlights `DRIFT`, *sync retry* (`needs_config_streak`), and *Last config push error:* (`last_push_error`), and administrators can click *Resync Config* (`POST /api/v1/topology/daemons/{name}/resync`) to bypass Arbiter backoff timers and push the active configuration immediately.

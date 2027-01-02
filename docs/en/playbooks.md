@@ -27,8 +27,8 @@ When a pager fires or the unhandled counter spikes, follow this repeatable seque
 
 ### Minute 3–4: Stabilize and communicate
 
-1. If you are taking ownership of a multi-host symptom, click *Acknowledge them all* (or *Put them all in downtime* during an active mitigation) with your ticket ID in the comment. Set `sticky` so the acknowledgement clears automatically upon recovery. For a single transient item you are actively fixing, use 1-click *Snooze* (`30m` / `2h` / `8h`) or press `a` / `d` / `r` directly from the keyboard.
-2. Click *Copy the summary* inside the Object Inspector to paste the state, diagnosis clues, and permalink directly into your incident channel or ticket.
+1. If you are taking ownership of a multi-host symptom, use the Symptom Inspector's *Acknowledge them all*, *Quick Snooze All*, *Force Recheck All*, or *Put them all in downtime* (with your ticket ID in the comment; set `sticky` so the acknowledgement clears automatically upon recovery). From any Explorer scope, the Group Inspector offers *Ack Unhandled*, *Force Recheck*, and *Schedule Group Downtime* directly. For a single transient item you are actively fixing, use 1-click *Snooze* (`30m` / `2h` / `8h`) or press `a` / `s` / `d` / `r` directly from the keyboard.
+2. Open *Export Brief* inside the Object, Group, or Symptom Inspector (or the full-page *Diagnosis* card) to *Copy Markdown* (Slack/GitHub/Jira-ready), *Copy Plain Text*, or *Download Postmortem (.md)* with blast radius, findings, timeline, annotations, and follow-up checklist, or click *Copy link* in the *Details* header to share the exact panel state.
 3. For complex outages, open *Topology & Graph* → *Impact DAG* and filter by *Root:*, *Realm:*, or *Problems only* to confirm which business services are impacted.
 
 ### Minute 4–5: Verify recovery and close the loop
@@ -50,14 +50,17 @@ Move through the Web Console without leaving the keyboard:
 | Command Palette | `>` | Filter *Quick Actions* (theme, *Wall Mode*, language, sidebar rail, *Refresh Data*) |
 | Command Palette | `!` | Filter open *Unhandled Problems* |
 | Command Palette | `g:` | Jump to *Groups & Realms* in *Explorer* |
-| Command Palette | `d:` | Jump directly to *Dashboards* |
+| Command Palette | `d:` or `v:` | Jump directly to *Dashboards* (saved dashboards also match global searches) |
 | Command Palette | `ArrowUp` / `ArrowDown` | Move through matching results and *Recent* items |
 | Command Palette | `Enter` | Open the selected page, host, service, or dashboard |
 | Command Palette | `Shift+Enter` | Open the matched object or group directly in the docked *Details* inspector |
+| *Explorer* | `j` / `k` | Move active highlight across visible nodes (*Squares*, *Cards*, *Lines*) |
+| *Explorer* | `Enter` / `i` | Drill into or open the active node (`Enter`), or inspect it in the *Details* panel (`i`) |
 | *Root Problems*, *Event Console*, *Hosts* & *Services* | `j` / `k` | Move active triage highlight down or up |
 | *Hosts* & *Services* | `Space` | Toggle bulk selection checkbox on the active row |
 | *Root Problems*, *Event Console*, *Hosts* & *Services* | `Enter` | Open active item in the *Details* inspector |
 | *Root Problems*, *Event Console*, *Hosts* & *Services* | `a` | Acknowledge active problem item (`operator`+) |
+| *Event Console* | `s` | Open 1-click *Snooze* menu for the active problem row (`operator`+) |
 | *Root Problems*, *Event Console*, *Hosts* & *Services* | `d` | Schedule downtime for active item (`operator`+) |
 | *Root Problems*, *Event Console*, *Hosts* & *Services* | `r` | Force recheck on active item (`operator`+) |
 | Details panel (resize handle) | `ArrowLeft` / `ArrowRight` | Resize the docked *Details* panel |
@@ -161,7 +164,7 @@ Pair this with time-based `define escalation` (`first_notification_time 30m`) to
 
 - Use `define resultmodulation` (`fushinban_critical_is_warning 1`) or `define macromodulation` to relax thresholds during nightly batch windows instead of disabling monitoring completely.
 - Use `define businessimpactmodulation` to raise `business_impact` during peak trading hours and lower it overnight.
-- Use `maintenance_period` for recurring maintenance windows or `maintenance_check_command` to tie downtime automatically to your deployment pipeline. See [Configure](./configuration.md#planned-maintenance).
+- Use `maintenance_period` or `maintenance_check_command` in `.cfg` files (see [Configure](./configuration.md#planned-maintenance)), or schedule group/propagating downtimes (`POST /api/v1/downtimes/group`) and DST-safe *Recurring Schedules* (*Downtimes & Comments* → *Recurring Schedules*, `/api/v1/recurring-downtimes`) directly from the Web Console or API without editing configuration files.
 
 ### 6. Alert on SLA error budgets instead of transient blips
 
@@ -226,4 +229,49 @@ curl -s -X POST http://localhost:8090/api/v1/admin/notifications/test \
 # Force an immediate targeted config push to a drifted satellite (admin)
 curl -s -X POST http://localhost:8090/api/v1/topology/daemons/poller-eu-01/resync \
   -H "Authorization: Bearer $TOKEN"
+```
+
+## Diagnosing checks and scheduling recurring maintenance
+
+### 1. Inspect resolved check commands and macro provenance
+
+When a check returns `UNKNOWN`, fails authentication, or uses an unexpected threshold:
+
+1. Open the host or service detail page and click *Inspect Check* (jumping straight to *Operations* → `#check-diagnostics`), or call `POST /api/v1/checks/inspect`.
+2. Review the active command name (including any active `checkmodulation` or `macromodulation` override), the copyable redacted command line, scheduling/retry/poller metadata, and the *Macro Provenance* table (`host`, `service`, `host_custom_var`, `service_custom_var`, `macro_modulation`, `arg`, `user_macro`, `on_demand`, `unresolved`). Secret values (`$USERn$`, secret custom variables, sensitive flags) stay masked as `[REDACTED]`.
+3. Admins and delegated config editors can supply *Command Override (optional)* (`command_override`) to preview unsaved threshold or argument tweaks before editing `.cfg` files.
+
+### 2. Run a non-mutating built-in probe live (admin)
+
+If the effective check uses a built-in `builtin://` plugin, administrators can click *Run Live Test Check* (`POST /api/v1/admin/checks/test`) with a timeout between `1` and `15` seconds to execute a single non-mutating probe directly under the server's `netguard` SSRF policy (external OS binaries and shells remain disabled, concurrency is capped at 4, zero live state/history/perfdata/notifications are written, and a secret-free `TEST_CHECK` audit event is recorded). Inspect the exit code, latency, redacted output / *Long Output*, and parsed Nagios *Perfdata & Threshold Evaluation* table (`ok` / `warning` / `critical`).
+
+### 3. Schedule group, propagating, and recurring maintenance windows
+
+- **One-off group or propagating maintenance**: on *Downtimes & Comments*, click *Schedule Downtime* and select a `hostgroup`, `servicegroup`, or `realm` target (`POST /api/v1/downtimes/group`, up to 5,000 in-scope targets), optionally enabling *Include services on matching hosts* (`include_services`) and cycle-safe parent→child *Propagate to child hosts* (`propagate`).
+- **First-class recurring schedules**: open *Downtimes & Comments* → *Recurring Schedules* (`?tab=recurring`) to define *Daily*, *Weekly*, or *Monthly* windows in an explicit IANA timezone (DST-safe, *Fixed* or *Flexible*), verify the *Next 5 Occurrences* preview (`POST /api/v1/recurring-downtimes/preview`), and save (`POST /api/v1/recurring-downtimes`). The active Broker auto-materializes windows 48 hours ahead under an HA lease without re-creating cancelled occurrences.
+
+```bash
+# Inspect effective command, modulations, and macro provenance (viewer+)
+curl -s -X POST http://localhost:8090/api/v1/checks/inspect \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"host_name":"web-01","service_desc":"HTTP Latency"}'
+
+# Run a non-mutating one-shot built-in probe with a 10s timeout (admin)
+curl -s -X POST http://localhost:8090/api/v1/admin/checks/test \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"host_name":"web-01","service_desc":"HTTP Latency","timeout_sec":10}'
+
+# Schedule a propagating hostgroup downtime including services (operator+)
+curl -s -X POST http://localhost:8090/api/v1/downtimes/group \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"target_type":"hostgroup","target_name":"db-cluster","include_services":true,"propagate":true,"comment":"Planned storage patching"}'
+
+# Preview and create a DST-safe weekly recurring maintenance schedule (operator+)
+curl -s -X POST http://localhost:8090/api/v1/recurring-downtimes/preview \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"schedule_kind":"weekly","weekdays":[0],"start_hour":2,"start_minute":0,"duration_minutes":120,"timezone":"Europe/Paris","count":5}'
+
+curl -s -X POST http://localhost:8090/api/v1/recurring-downtimes \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"Weekly DB Patching","target_type":"hostgroup","target_name":"db-cluster","include_services":true,"schedule_kind":"weekly","weekdays":[0],"start_hour":2,"start_minute":0,"duration_minutes":120,"timezone":"Europe/Paris","fixed":true,"comment":"Sunday patching window","enabled":true}'
 ```

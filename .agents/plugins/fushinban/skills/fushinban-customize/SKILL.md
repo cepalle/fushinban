@@ -2,9 +2,11 @@
 name: fushinban-customize
 description: >-
   Extend Fushinban: triggers, monitoring packs, built-in checks and their options, thresholds,
-  external Nagios plugins, cloud and database checks, event handlers, e-mail, webhook and script
-  notifications, network discovery rules. Use whenever asked to monitor something new, write a
-  check, trigger, pack or remediation, or change how alerts are sent.
+  live check inspection & macro provenance (/api/v1/checks/inspect) and non-mutating built-in
+  probe testing (/api/v1/admin/checks/test), external Nagios plugins, cloud and database checks,
+  event handlers, e-mail, webhook and script notifications, network discovery rules. Use whenever
+  asked to monitor something new, write or debug a check, trigger, pack or remediation, or change
+  how alerts are sent.
 ---
 
 # Extend Fushinban
@@ -31,5 +33,5 @@ description: >-
 ## Done when
 
 - `fushinban check-config --config-dir <dir>` reports zero errors: it also checks the triggers and the discovery rules.
-- The check was run once for real, from the Web Console or the API, in its normal state and, if possible, in a failed one.
+- Effective command resolution and macro provenance were verified via `POST /api/v1/checks/inspect` (and, for built-in `builtin://` checks, tested non-mutatingly with `POST /api/v1/admin/checks/test` or run once for real in normal and failed states).
 - For a change in the Go code or the embedded packs, `go test ./internal/trigger/... ./internal/packs/... ./internal/plugins/...` passes.

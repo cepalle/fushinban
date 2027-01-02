@@ -250,6 +250,8 @@ define service {
 
 `maintenance_retry_interval` changes the pace during a maintenance, and `maintenance_check_period` limits when the command runs.
 
+For dynamic maintenance windows that operators manage without editing `.cfg` files, use *Downtimes & Comments* (or the API) to schedule one-off group and child-propagating downtimes (`POST /api/v1/downtimes/group`) or first-class *Recurring Schedules* (`/api/v1/recurring-downtimes`, supporting `daily`, `weekly`, and `monthly` cadences, DST-safe IANA timezones, and `fixed`/flexible modes auto-materialized 48 hours ahead by the active Broker across all 6 database backends). See the [Web Console](https://cepalle.github.io/fushinban/docs/console/#downtimes--comments-maintenance-gantt-group-downtimes--recurring-schedules).
+
 ## Snapshots
 
 `snapshot_command` runs a command when an object is in trouble, for example to record what was running:

@@ -81,7 +81,7 @@ fushinban db-copy \
   --to postgres://fushinban:password@db.example.com:5432/fushinban?sslmode=require
 ```
 
-It transfers accounts (including password hashes and OIDC bindings), configuration files and revisions, live states, downtimes, acknowledgements, comments, overrides, history, notifications, audit entries and performance data. Pass `--skip-history` or `--skip-perfdata` to move faster, and `--force` only to merge into a non-empty destination.
+It transfers accounts (including password hashes and OIDC bindings), configuration files and revisions, live states, downtimes, recurring maintenance schedules, acknowledgements, comments, overrides, history, notifications, audit entries and performance data. Pass `--skip-history` or `--skip-perfdata` to move faster, and `--force` only to merge into a non-empty destination.
 
 ## Under the hood
 

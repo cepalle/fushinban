@@ -80,10 +80,12 @@ Toutes les routes de lecture respectent le périmètre de contact et masquent le
 | `GET /api/v1/events` | `viewer`+ | Console d'événements épinglant les problèmes racines en tête devant les changements d'état et notifications |
 | `GET /api/v1/weather` | `viewer`+ | Météo de santé regroupée par realm, groupe d'hôtes, groupe de services ou impact métier |
 | `GET /api/v1/downtimes`, `GET /api/v1/comments`, `GET /api/v1/acknowledgements`, `GET /api/v1/contact-downtimes` | `viewer`+ | Annotations actives ou planifiées (avec descente en base du périmètre contact) et absences de contacts |
+| `GET /api/v1/recurring-downtimes`, `POST /api/v1/recurring-downtimes/preview` | `viewer`+ | Lister les maintenances récurrentes dans le périmètre contact (avec `next_occurrences`) ou prévisualiser jusqu'à 20 prochaines fenêtres sûres face aux changements d'heure (5 par défaut) |
 | `GET /api/v1/perfdata`, `POST /api/v1/perfdata/batch` | `viewer`+ | Mesures de performance d'une série ou d'un lot (jusqu'à 16 cibles) et agrégats horaires. Accepte `from`, `to` optionnel en RFC3339 (pour le zoom par glisser) et `points` |
 | `GET /api/v1/history` | `viewer`+ | Changements d'état, notifications et (pour `admin`) entrées d'audit avec pagination par curseur ; filtrables par `state`, `state_type` (`HARD`/`SOFT`), `from`, `to`, `host`, `service` et `q` |
 | `GET /api/v1/reports/availability`, `/summary`, `/histogram` | `viewer`+ | Disponibilité façon Nagios, principaux émetteurs d'alertes et histogrammes de transitions |
 | `GET /api/v1/reports/sla-compliance`, `GET /api/v1/reports/sla-trend` | `viewer`+ | Respect des SLA, consommation du budget d'erreur, `burn_rate` multi-fenêtres en direct (`ok`/`slow_burn`/`fast_burn`/`exhausted`, multiplicateurs `1h`/`6h`/`24h` et prévision d'épuisement) et tendance quotidienne |
+| `POST /api/v1/checks/inspect` | `viewer`+ (`command_override` : `admin` / délégué) | Résoudre la commande de contrôle effective, les surcharges actives `checkmodulation`/`macromodulation`, le vecteur d'arguments masqué, les métadonnées d'ordonnancement et le tableau de provenance des macros sous contrôle strict du périmètre contact (vérifié avant l'existence ; `$USERn$` et secrets masqués) |
 | `POST /api/v1/notifications/simulate` | `viewer`+ | Simuler le routage des notifications, les filtres de suppression, les escalades, les absences de contacts et les voies de notification sous le périmètre contact sans modifier l'état réel (arguments de commande masqués hors admin) |
 | `POST /api/v1/stream/ticket`, `GET /api/v1/stream` | `viewer`+ | Émettre un ticket SSE à durée courte et s'abonner au flux d'événements en direct |
 
@@ -109,6 +111,8 @@ Toutes les routes de lecture respectent le périmètre de contact et masquent le
 | `POST /api/v1/commands/problems` | `operator`+ | Action groupée `acknowledge`, `downtime` ou `force_check` sur tous les problèmes racines correspondants (5 000 max par appel) |
 | `POST /api/v1/commands/bulk` | `operator`+ | Exécuter `acknowledge`, `downtime`, `force_check`, `enable_notifications`, `disable_notifications`, `enable_checks` ou `disable_checks` sur jusqu'à 500 cibles explicites dédupliquées en un lot (contrôle de périmètre cible par cible, une entrée d'audit `BULK_COMMAND`) |
 | `POST /api/v1/commands/downtime`, `DELETE /api/v1/commands/downtime/{id}` | `operator`+ | Planifier ou annuler une maintenance d'hôte ou de service |
+| `POST /api/v1/downtimes/group` | `operator`+ | Planifier une maintenance pour tous les objets dans le périmètre d'un `hostgroup`, `servicegroup` ou `realm` (5 000 cibles max) avec `include_services` et propagation parent→enfant protégée contre les cycles `propagate` (audit `SCHEDULE_GROUP_DOWNTIME`) |
+| `POST /api/v1/recurring-downtimes`, `PUT /api/v1/recurring-downtimes/{id}`, `DELETE /api/v1/recurring-downtimes/{id}` | `operator`+ | Créer, modifier ou supprimer des maintenances récurrentes natives (`daily`/`weekly`/`monthly`, fuseau IANA, fixe/flexible, contrôle strict du périmètre contact et validation du plafond de 5 000 cibles à l'enregistrement, matérialisation immédiate sur 48 h, annulation des fenêtres futures matérialisées qui ne sont plus planifiées lors d'une modification/pause/suppression, entrées d'audit `CREATE_`/`UPDATE_`/`DELETE_RECURRING_DOWNTIME`) |
 | `POST /api/v1/commands/contact-downtime`, `DELETE /api/v1/commands/contact-downtime/{id}` | `operator`+ | Suspendre ou réactiver les alertes d'un contact |
 | `POST /api/v1/commands/comment`, `DELETE /api/v1/commands/comment/{id}` | `operator`+ | Ajouter ou supprimer un commentaire opérateur |
 | `POST /api/v1/commands/toggle` | `operator`+ | Activer ou couper contrôles actifs, notifications, contrôles passifs, gestionnaires d'événements ou détection d'oscillation |
@@ -134,6 +138,7 @@ Toutes les routes de lecture respectent le périmètre de contact et masquent le
 | `GET /api/v1/sources`, `GET /api/v1/sources/runs`, `POST /api/v1/sources/{name}/run` | `admin` | Inspecter les collecteurs planifiés `fushinban_source`, leur historique et lancer une synchronisation |
 | `GET /api/v1/admin/maintenance/stats`, `POST /api/v1/admin/maintenance/prune`, `DELETE /api/v1/admin/output-dictionaries/{id}` | `admin` | Consulter les compteurs de télémétrie (dont `output_dictionary`) et les durées effectives `effective_policy` du serveur, lancer l'agrégation horaire et la purge TTL, ou supprimer un dictionnaire |
 | `POST /api/v1/admin/notifications/test` | `admin` | Envoyer une alerte synthétique `[FUSHINBAN TEST]` via un canal intégré sûr compilé (`notify_log`, `notify_webhook`, `notify_smtp`, filtré contre SSRF par `netguard.SafeDialer` ; consigne une entrée d'audit `TEST_NOTIFICATION`) |
+| `POST /api/v1/admin/checks/test` | `admin` | Exécuter une sonde intégrée `builtin://` ponctuelle sans effet de bord (`AllowExternal: false`, sémaphore max 4 simultané, `timeout_sec <= 15`, politique SSRF `netguard` régie par `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` pour les CIDR privés, évaluation des seuils perfdata Nagios, aucune écriture d'état/historique/notification, entrée d'audit `TEST_CHECK` sans secret) |
 | `GET /healthz`, `GET /readyz`, `GET /metrics` | public (`/metrics` jeton optionnel) | Santé, disponibilité et métriques Prometheus |
 | `GET /cgi-bin/*json.cgi`, `GET /nagios/cgi-bin/*` | authentifié | CGI JSON Nagios 4 et CGI HTML classiques régis par `cgi.cfg` |
 
@@ -224,7 +229,7 @@ Les variables qui commencent par `SHINKEN_`, ancien nom du projet, [ne sont plus
 | `FUSHINBAN_ALLOW_INSECURE_COOKIES` | Sessions en HTTP non chiffré | `false` |
 | `FUSHINBAN_HTPASSWD_FILE`, `FUSHINBAN_HTPASSWD_DEFAULT_ROLE` | Comptes d'un fichier Apache, et leur rôle | `viewer` |
 | `FUSHINBAN_METRICS_TOKEN`, `FUSHINBAN_PROTECT_METRICS` | Protéger `/metrics` | |
-| `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` | Réseaux privés ouverts à la découverte | |
+| `FUSHINBAN_DISCOVERY_ALLOWED_CIDRS` | Réseaux privés ouverts à la découverte et aux tests de contrôle en direct (`POST /api/v1/admin/checks/test`) | |
 | `FUSHINBAN_NOTIFIER_ALLOWED_CIDRS` | Réseaux privés ouverts aux alertes | |
 | `FUSHINBAN_ALLOW_PRIVATE_NOTIFIERS` | Ouvrir tous les réseaux privés aux alertes | `false` |
 | `FUSHINBAN_ALLOW_LOOPBACK_PROBES` | Laisser les contrôles sonder la machine du Poller | `false` |
