@@ -1,17 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import { ArrowLeft, Check, Link2, X } from 'lucide-react';
+import { useLocation, useNavigationType } from 'react-router-dom';
 import type { AuthUser } from '../../api/types';
+import { useClipboardCopy } from '../../hooks/useClipboardCopy';
 import { isModalOpen, useFocusTrap } from '../../hooks/useFocusTrap';
-import { t } from '../../i18n/i18n';
+import { phrase, t } from '../../i18n/i18n';
 import { assertNever } from '../../utils/assertNever';
 import { isTypingTarget } from '../../utils/keyboard';
+import { buildDeepLinkUrl } from '../diagnosis/incidentBrief';
 import { GroupInspector } from './GroupInspector';
 import { ObjectInspector } from './ObjectInspector';
 import { SymptomInspector } from './SymptomInspector';
-import { encodeTarget, type InspectTarget } from './inspectTarget';
+import {
+  createInspectorHistory,
+  inspectorPreviousTarget,
+  inspectorSubjectKey,
+  updateInspectorHistory,
+} from './inspectorHistory';
+import { encodeTarget, parseTarget, targetLabel, type InspectTarget } from './inspectTarget';
 import {
   DEFAULT_INSPECTOR_WIDTH,
   INSPECTOR_KEYBOARD_STEP,
@@ -82,12 +91,6 @@ function renderTarget(target: InspectTarget, user: AuthUser): React.ReactNode {
   }
 }
 
-/** What the panel is about, whatever the measure it shows. */
-function subjectOf(target: InspectTarget | null): string | null {
-  if (target === null) return null;
-  return encodeTarget(target.kind === 'object' ? { ...target, metric: undefined } : target);
-}
-
 /**
  * The details side panel:
  * - On `>= xl`, docks as a resizable split-pane sibling beside `<main>` below `<header>` so
@@ -95,16 +98,50 @@ function subjectOf(target: InspectTarget | null): string | null {
  * - Below `xl`, opens as an accessible modal drawer with focus trapping and a dismissible scrim.
  */
 export const InspectorPanel: React.FC<{ user: AuthUser }> = ({ user }) => {
-  const { target, close } = useInspector();
+  const { target, inspect, close } = useInspector();
+  const location = useLocation();
+  const navType = useNavigationType();
   const isDocked = useIsDockedViewport();
   const [widthPx, setWidthPx] = useState<number>(readStoredWidth);
   const [resizing, setResizing] = useState(false);
+  const [history, dispatchHistory] = useReducer(
+    updateInspectorHistory,
+    target,
+    createInspectorHistory,
+  );
+  const {
+    copied: copiedLink,
+    copyError: copyLinkError,
+    copy: copyLink,
+    reset: resetCopyLink,
+  } = useClipboardCopy(1800, phrase('Unable to copy the link.'));
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
-  const subject = subjectOf(target);
+  const targetEncoded = target ? encodeTarget(target) : null;
+  const subject = inspectorSubjectKey(target);
   const isOpen = subject !== null;
   const isModalDrawer = isOpen && !isDocked;
+  const previousTarget = inspectorPreviousTarget(history);
+  const deepLinkUrl = buildDeepLinkUrl(
+    window.location.origin,
+    location,
+    window.location.href,
+  );
+
+  useEffect(() => {
+    dispatchHistory({ type: 'sync', target: parseTarget(targetEncoded), navType });
+  }, [targetEncoded, navType]);
+
+  useEffect(() => {
+    resetCopyLink();
+  }, [subject, resetCopyLink]);
+
+  const handleBack = useCallback(() => {
+    if (!previousTarget) return;
+    dispatchHistory({ type: 'pop' });
+    inspect(previousTarget);
+  }, [inspect, previousTarget]);
 
   const closeRef = useRef(close);
   useEffect(() => {
@@ -210,20 +247,60 @@ export const InspectorPanel: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const panelBody = (
     <>
-      <div className="flex h-14 shrink-0 items-center justify-between border-b border-slate-200 px-4 dark:border-slate-800">
-        <span className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-          {t('Details')}
-        </span>
-        <button
-          type="button"
-          onClick={close}
-          aria-label={t('Close the details')}
-          title={t('Close (Esc)')}
-          className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-lg p-1.5 text-slate-600 hover:bg-slate-100 sm:min-h-0 sm:min-w-0 dark:text-slate-400 dark:hover:bg-slate-800"
-        >
-          <X className="h-4 w-4" aria-hidden="true" />
-        </button>
+      <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-4 dark:border-slate-800">
+        <div className="flex min-w-0 items-center gap-2">
+          {previousTarget && (
+            <button
+              type="button"
+              onClick={handleBack}
+              aria-label={t('Back to {target}', { target: targetLabel(previousTarget) })}
+              title={t('Back to {target}', { target: targetLabel(previousTarget) })}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('Back')}</span>
+            </button>
+          )}
+          <span className="truncate text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+            {t('Details')}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void copyLink(deepLinkUrl)}
+            title={t('Copy direct link to this details panel')}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            {copiedLink ? (
+              <Check
+                className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400"
+                aria-hidden="true"
+              />
+            ) : (
+              <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span>{copiedLink ? t('Copied') : t('Copy link')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={close}
+            aria-label={t('Close the details')}
+            title={t('Close (Esc)')}
+            className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-lg p-1.5 text-slate-600 hover:bg-slate-100 sm:min-h-0 sm:min-w-0 dark:text-slate-400 dark:hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
       </div>
+      {copyLinkError && (
+        <p
+          role="alert"
+          className="border-b border-rose-500/30 bg-rose-500/10 px-4 py-1.5 text-xs text-rose-800 dark:text-rose-300"
+        >
+          {copyLinkError}
+        </p>
+      )}
       <div key={subject} className="flex-1 space-y-5 overflow-y-auto overscroll-contain p-4">
         {renderTarget(target, user)}
       </div>

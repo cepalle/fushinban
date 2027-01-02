@@ -15,15 +15,35 @@ import {
   type SnoozePreset,
 } from '../utils/triageShortcuts';
 
-interface SnoozeMenuProps {
+type SnoozeMenuSingleProps = {
   readonly objectType: ObjectType;
   readonly hostName: string;
   readonly serviceDesc?: string;
+  readonly onSelectPreset?: undefined;
+  readonly label?: string;
+  readonly ariaLabel?: string;
+  readonly pending?: boolean;
   readonly disabled?: boolean;
   readonly buttonClassName?: string;
   readonly onSuccess: (preset: SnoozePreset) => void;
   readonly onError: (err: unknown) => void;
-}
+};
+
+type SnoozeMenuCustomProps = {
+  readonly objectType?: undefined;
+  readonly hostName?: undefined;
+  readonly serviceDesc?: undefined;
+  readonly onSelectPreset: (preset: SnoozePreset) => void;
+  readonly label: string;
+  readonly ariaLabel: string;
+  readonly pending?: boolean;
+  readonly disabled?: boolean;
+  readonly buttonClassName?: string;
+  readonly onSuccess?: undefined;
+  readonly onError?: undefined;
+};
+
+type SnoozeMenuProps = SnoozeMenuSingleProps | SnoozeMenuCustomProps;
 
 const DEFAULT_BUTTON_CLASS =
   'inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-800 dark:text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-50';
@@ -56,15 +76,14 @@ function computeMenuCoords(rect: DOMRect): MenuCoords {
  * Rendered via a body portal so virtualized transformed rows never clip or stack over it.
  * Callers must only render this for operators/admins (never for viewers).
  */
-export const SnoozeMenu: React.FC<SnoozeMenuProps> = ({
-  objectType,
-  hostName,
-  serviceDesc,
-  disabled = false,
-  buttonClassName = DEFAULT_BUTTON_CLASS,
-  onSuccess,
-  onError,
-}) => {
+export const SnoozeMenu: React.FC<SnoozeMenuProps> = (props) => {
+  const {
+    disabled = false,
+    buttonClassName = DEFAULT_BUTTON_CLASS,
+    label,
+    ariaLabel,
+    pending = false,
+  } = props;
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState<MenuCoords | null>(null);
@@ -72,19 +91,35 @@ export const SnoozeMenu: React.FC<SnoozeMenuProps> = ({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const menuId = useId();
-  const targetLabel = serviceDesc ? `${hostName} / ${serviceDesc}` : hostName;
+  const targetLabel = props.hostName
+    ? props.serviceDesc
+      ? `${props.hostName} / ${props.serviceDesc}`
+      : props.hostName
+    : '';
 
   const mutation = useMutation({
-    mutationFn: (preset: SnoozePreset) =>
-      api.acknowledge(
-        buildSnoozeAckPayload({ objectType, hostName, serviceDesc }, preset, Date.now()),
-      ),
+    mutationFn: (preset: SnoozePreset) => {
+      if (!props.objectType || !props.hostName) {
+        return Promise.resolve({ ok: true });
+      }
+      return api.acknowledge(
+        buildSnoozeAckPayload(
+          {
+            objectType: props.objectType,
+            hostName: props.hostName,
+            serviceDesc: props.serviceDesc,
+          },
+          preset,
+          Date.now(),
+        ),
+      );
+    },
     onSuccess: (_res, preset) => {
       void invalidateAfterCommand(qc);
-      onSuccess(preset);
+      props.onSuccess?.(preset);
     },
     onError: (err) => {
-      onError(err);
+      props.onError?.(err);
     },
   });
 
@@ -143,8 +178,14 @@ export const SnoozeMenu: React.FC<SnoozeMenuProps> = ({
 
   const selectPreset = (preset: SnoozePreset) => {
     setOpen(false);
+    if (props.onSelectPreset) {
+      props.onSelectPreset(preset);
+      return;
+    }
     mutation.mutate(preset);
   };
+
+  const isBusy = pending || mutation.isPending;
 
   const menuElement = open ? (
     <div
@@ -183,16 +224,16 @@ export const SnoozeMenu: React.FC<SnoozeMenuProps> = ({
       <button
         ref={triggerRef}
         type="button"
-        disabled={disabled || mutation.isPending}
+        disabled={disabled || isBusy}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        aria-label={t('Quick snooze {name}', { name: targetLabel })}
+        aria-label={ariaLabel ?? t('Quick snooze {name}', { name: targetLabel })}
         onClick={() => setOpen((prev) => !prev)}
         className={buttonClassName}
       >
         <BellOff className="h-3 w-3 shrink-0" aria-hidden="true" />
-        <span>{mutation.isPending ? t('Snoozing…') : t('Snooze')}</span>
+        <span>{isBusy ? t('Snoozing…') : (label ?? t('Snooze'))}</span>
         <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
       </button>
 

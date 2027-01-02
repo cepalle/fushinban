@@ -3,18 +3,23 @@
 import type React from 'react';
 import { useState } from 'react';
 import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import { Check, Clock, TriangleAlert } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Check, Clock, RefreshCw, TriangleAlert } from 'lucide-react';
+import { Link, useLocation } from 'react-router-dom';
 import { exploreApi, type ProblemSearch } from '../../api/explore';
 import { AGGREGATE_REFRESH_MS, queryKeys } from '../../api/queryKeys';
 import { problemsPath, type Selection } from '../../explore/selection';
 import { problemGroupLabel } from '../../explore/targets';
 import { t } from '../../i18n/i18n';
 import { formatCount, problemCount } from '../../utils/numberFormat';
+import { buildSnoozeDowntimePayload } from '../../utils/triageShortcuts';
 import { BulkActionModal, type BulkModalKind } from '../BulkActionModal';
 import { DiagnosisSection } from '../diagnosis/DiagnosisPanel';
+import { buildDeepLinkUrl } from '../diagnosis/incidentBrief';
+import { IncidentBriefMenu } from '../diagnosis/IncidentBriefMenu';
+import { useDiagnosis } from '../diagnosis/useDiagnosis';
 import { ObjectRow } from '../explore/ObjectRow';
 import { QueryStateGuard } from '../QueryStateGuard';
+import { SnoozeMenu } from '../SnoozeMenu';
 import { StateBadge } from '../StateBadge';
 import { Timestamp } from '../Timestamp';
 import { ToastBanner, type ToastNotice } from '../ToastBanner';
@@ -32,6 +37,7 @@ export const SymptomInspector: React.FC<{
   selection?: Selection;
   canOperate: boolean;
 }> = ({ symptom, selection = NO_SELECTION, canOperate }) => {
+  const location = useLocation();
   const [modal, setModal] = useState<BulkModalKind>(null);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
   const search: ProblemSearch = { selection, symptom };
@@ -61,7 +67,22 @@ export const SymptomInspector: React.FC<{
 
   const group = summary.data?.items[0];
   const problems = members.data?.pages.flatMap((page) => page.items) ?? [];
+  const sampleTarget =
+    group?.samples[0] ??
+    (problems[0]
+      ? { host_name: problems[0].host_name, service_desc: problems[0].service_desc }
+      : undefined);
+  const sampleDiagnosis = useDiagnosis(
+    sampleTarget?.host_name ?? '',
+    sampleTarget?.service_desc,
+    Boolean(sampleTarget),
+  );
   const common = group ? [...group.common.host_groups, ...group.common.service_groups, ...group.common.realms] : [];
+  const deepLinkUrl = buildDeepLinkUrl(
+    window.location.origin,
+    location,
+    `${window.location.origin}${problemsPath(selection, symptom)}`,
+  );
 
   return (
     <>
@@ -114,16 +135,60 @@ export const SymptomInspector: React.FC<{
             <div className="flex flex-wrap gap-2">
               {canOperate && (
                 <>
-                  <button type="button" onClick={() => setModal('ack')} className={PANEL_BUTTON}>
+                  <button
+                    type="button"
+                    disabled={command.isPending}
+                    onClick={() => command.mutate({ action: 'force_check' })}
+                    className={PANEL_BUTTON}
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${command.isPending ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    {t('Force Recheck All')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={command.isPending}
+                    onClick={() => setModal('ack')}
+                    className={PANEL_BUTTON}
+                  >
                     <Check className="h-3.5 w-3.5" aria-hidden="true" />
                     {t('Acknowledge them all')}
                   </button>
-                  <button type="button" onClick={() => setModal('downtime')} className={PANEL_BUTTON}>
+                  <SnoozeMenu
+                    label={t('Quick Snooze All')}
+                    ariaLabel={t('Quick snooze all problems with this symptom')}
+                    pending={command.isPending}
+                    disabled={command.isPending}
+                    buttonClassName={PANEL_BUTTON}
+                    onSelectPreset={(preset) =>
+                      command.mutate(buildSnoozeDowntimePayload(preset, Date.now()))
+                    }
+                  />
+                  <button
+                    type="button"
+                    disabled={command.isPending}
+                    onClick={() => setModal('downtime')}
+                    className={PANEL_BUTTON}
+                  >
                     <Clock className="h-3.5 w-3.5" aria-hidden="true" />
                     {t('Put them all in downtime')}
                   </button>
                 </>
               )}
+              <IncidentBriefMenu
+                input={{
+                  kind: 'symptom',
+                  symptomKey: symptom,
+                  group,
+                  selection,
+                  problems,
+                  places: places.data?.items,
+                  sampleDiagnosis: sampleDiagnosis.data ?? null,
+                  url: deepLinkUrl,
+                }}
+              />
               <Link to={problemsPath(selection, symptom)} className={PANEL_BUTTON}>
                 <TriangleAlert className="h-3.5 w-3.5" aria-hidden="true" />
                 {t('Open in the problems')}
