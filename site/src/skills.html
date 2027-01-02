@@ -1,5 +1,6 @@
     <main class="container" id="content" tabindex="-1">
       <div class="page-hero">
+        <p class="version-badge">{{skills_version_label}} {{{version}}}</p>
         <h1>{{skills_h1}}</h1>
         <p>{{skills_sub}}</p>
       </div>
@@ -51,6 +52,62 @@ Remove-Item "fushinban-plugin.zip"</code></pre>
           </div>
         </div>
         <p class="checksum-line mono">SHA-256 .zip {{{zip_sha}}}<br />SHA-256 .tar.gz {{{tgz_sha}}}</p>
+      </section>
+
+      <section class="section">
+        <div class="section-header">
+          <h2>{{assistants_title}}</h2>
+          <p>{{assistants_sub}}</p>
+        </div>
+        <div class="bundle" data-tabs>
+          <div class="tabs" aria-label="{{assistants_label}}">
+            <button type="button" class="tab-btn active" data-tab="tool-claude">Claude Code</button>
+            <button type="button" class="tab-btn" data-tab="tool-cursor">Cursor</button>
+            <button type="button" class="tab-btn" data-tab="tool-codex">Codex</button>
+            <button type="button" class="tab-btn" data-tab="tool-agy">Antigravity</button>
+            <button type="button" class="tab-btn" data-tab="tool-copilot">GitHub Copilot</button>
+          </div>
+          <div class="tab-panel active" id="tool-claude">
+            <p class="meta">{{tool_claude_note}}</p>
+            <div class="code-wrap">
+              <pre><code>mkdir -p .claude/skills
+curl -fsSL https://cepalle.github.io/fushinban/downloads/fushinban-agent-plugin.tar.gz \
+  | tar -xz --strip-components=2 -C .claude/skills fushinban/skills</code></pre>
+            </div>
+          </div>
+          <div class="tab-panel" id="tool-cursor">
+            <p class="meta">{{tool_cursor_note}}</p>
+            <div class="code-wrap">
+              <pre><code>mkdir -p .cursor/skills
+curl -fsSL https://cepalle.github.io/fushinban/downloads/fushinban-agent-plugin.tar.gz \
+  | tar -xz --strip-components=2 -C .cursor/skills fushinban/skills</code></pre>
+            </div>
+          </div>
+          <div class="tab-panel" id="tool-codex">
+            <p class="meta">{{tool_codex_note}}</p>
+            <div class="code-wrap">
+              <pre><code>mkdir -p .agents/skills
+curl -fsSL https://cepalle.github.io/fushinban/downloads/fushinban-agent-plugin.tar.gz \
+  | tar -xz --strip-components=2 -C .agents/skills fushinban/skills</code></pre>
+            </div>
+          </div>
+          <div class="tab-panel" id="tool-agy">
+            <p class="meta">{{tool_agy_note}}</p>
+            <div class="code-wrap">
+              <pre><code>mkdir -p .agents/plugins
+curl -fsSL https://cepalle.github.io/fushinban/downloads/fushinban-agent-plugin.tar.gz \
+  | tar -xz -C .agents/plugins</code></pre>
+            </div>
+          </div>
+          <div class="tab-panel" id="tool-copilot">
+            <p class="meta">{{tool_copilot_note}}</p>
+            <div class="code-wrap">
+              <pre><code>mkdir -p .github/skills
+curl -fsSL https://cepalle.github.io/fushinban/downloads/fushinban-agent-plugin.tar.gz \
+  | tar -xz --strip-components=2 -C .github/skills fushinban/skills</code></pre>
+            </div>
+          </div>
+        </div>
       </section>
 
       <section class="section">

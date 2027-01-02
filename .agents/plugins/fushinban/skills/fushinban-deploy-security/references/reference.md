@@ -27,34 +27,118 @@ On Linux and macOS, `SIGHUP` makes `arbiter` and `all-in-one` read the configura
 
 ## API
 
-The API listens on port 8090. It is described in [openapi.yaml](https://cepalle.github.io/fushinban/downloads/raw/openapi.yaml), checked on every change.
+The API listens on port 8090 (`FUSHINBAN_API_ADDR`). Every route, request body, and RFC 7807 error response is specified in [openapi.yaml](https://cepalle.github.io/fushinban/downloads/raw/openapi.yaml), validated on every change.
+
+### Authentication and examples
+
+Browser sessions use an `HttpOnly` cookie set by `POST /api/v1/auth/login` or OpenID Connect SSO. Scripts and automation can pass the JWT returned in `.token` as `Authorization: Bearer $TOKEN`, or store the session cookie with `curl -c cookies.txt` / `-b cookies.txt`:
 
 ```bash
+# Authenticate with Bearer token
 TOKEN=$(curl -s -X POST http://localhost:8090/api/v1/auth/login \
   -H "Content-Type: application/json" \
   -d '{"username": "admin", "password": "fushinban-admin"}' | jq -r .token)
-curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8090/api/v1/problems
+
+# Fetch open root problems
+curl -s -H "Authorization: Bearer $TOKEN" "http://localhost:8090/api/v1/problems?unhandled=true"
+
+# Bulk-acknowledge matching problems (up to 5,000 per request)
+curl -s -X POST http://localhost:8090/api/v1/commands/problems \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"action":"acknowledge","hostgroup":"web-servers","sticky":true,"notify":false,"comment":"Investigating #INC-42"}'
+
+# Open a live SSE stream using a short-lived ticket
+TICKET=$(curl -s -X POST http://localhost:8090/api/v1/stream/ticket \
+  -H "Authorization: Bearer $TOKEN" | jq -r .ticket)
+curl -s --no-buffer "http://localhost:8090/api/v1/stream?ticket=$TICKET"
 ```
 
-| Address | Gives |
-| --- | --- |
-| `/api/v1/overview`, `/api/v1/problems` | Totals, and open problems by cause. Filter the problems with `q`, `realm`, `hostgroup`, `servicegroup`, `host`, `check`, `state` and `unhandled` |
-| `/api/v1/problems/groups` | The same problems, grouped by symptom, check, host, group or realm |
-| `/api/v1/explore` | One level of the installation within a selection: realms, groups, checks, hosts or services |
-| `/api/v1/diagnosis` | What helps to repair a host or a service: causes, clues, events around the start |
-| `/api/v1/hosts`, `/api/v1/services` | States |
-| `/api/v1/perfdata`, `/api/v1/history` | Measurements, and past events |
-| `/api/v1/reports/availability` | Availability over a period. Also `/summary` and `/histogram` |
-| `/api/v1/commands/...` | Acknowledge, plan a maintenance, force a check. `/problems` does it for all the problems that a search finds |
-| `/api/v1/config/...` | [The configuration](https://cepalle.github.io/fushinban/docs/configuration/#change-a-running-system) |
-| `/api/v1/topology` | The daemons and their health |
-| `/healthz`, `/readyz`, `/metrics` | Health and metrics |
+### Authentication and users
+
+| Method and path | Role | Use |
+| --- | --- | --- |
+| `POST /api/v1/auth/login`, `POST /api/v1/auth/logout` | public | Sign in (returns JWT and sets `HttpOnly` cookie) or revoke session |
+| `GET /api/v1/auth/oidc/config`, `GET /api/v1/auth/oidc/login`, `GET /api/v1/auth/oidc/callback` | public | OpenID Connect discovery, redirect and callback (`POST` callback when form post is enabled) |
+| `GET /api/v1/auth/session` | public | Session check without `401` noise |
+| `GET /api/v1/auth/me` | `viewer`+ | Current user profile, role, contact scope and config delegation flag |
+| `GET /api/v1/users`, `POST /api/v1/users` | `admin` | List or create local accounts |
+| `PUT /api/v1/users/{id}`, `PATCH /api/v1/users/{id}`, `DELETE /api/v1/users/{id}` | `admin` | Update role, password, contact scope or config delegation; delete account |
+
+### Monitoring, triage and telemetry
+
+All monitoring read routes respect contact scoping and redact sensitive fields for `viewer` accounts.
+
+| Method and path | Role | Use |
+| --- | --- | --- |
+| `GET /api/v1/overview` | `viewer`+ | Cluster totals, unhandled problem counts, daemon health and storage backend |
+| `GET /api/v1/problems` | `viewer`+ | Open root problems ordered by impact. Filter with `q`, `realm`, `hostgroup`, `servicegroup`, `host`, `check`, `business_impact`, `symptom`, `state`, `unhandled` |
+| `GET /api/v1/problems/groups` | `viewer`+ | Root problems grouped by `symptom`, `check`, `host`, `hostgroup`, `servicegroup` or `realm` |
+| `GET /api/v1/explore` | `viewer`+ | Hierarchical rollups at any level (`realm`, `hostgroup`, `servicegroup`, `business_impact`, `check`, `host`, `service`) |
+| `GET /api/v1/diagnosis` | `viewer`+ | Automated clues, cause chain, concurrent failures, recent config edits and timeline for a host or service |
+| `GET /api/v1/hosts`, `GET /api/v1/hosts/{name}` | `viewer`+ | Paginated host inventory and single host detail |
+| `GET /api/v1/services`, `GET /api/v1/services/{host}/{service}` | `viewer`+ | Paginated service inventory and single service detail |
+| `GET /api/v1/events` | `viewer`+ | Unified event console pinning open root problems above state changes and notifications |
+| `GET /api/v1/weather` | `viewer`+ | Health weather summary grouped by realm, host group, service group or business impact |
+| `GET /api/v1/downtimes`, `GET /api/v1/comments`, `GET /api/v1/acknowledgements`, `GET /api/v1/contact-downtimes` | `viewer`+ | Active and scheduled annotations and contact silences |
+| `GET /api/v1/perfdata`, `POST /api/v1/perfdata/batch` | `viewer`+ | Single-series or multi-target (up to 16) performance measurements and hourly rollups |
+| `GET /api/v1/history` | `viewer`+ | Keyset-paginated state changes, notifications and (for `admin`) audit log entries |
+| `GET /api/v1/reports/availability`, `/summary`, `/histogram` | `viewer`+ | Nagios-compatible availability, top alert producers and transition histograms |
+| `GET /api/v1/reports/sla-compliance`, `GET /api/v1/reports/sla-trend` | `viewer`+ | SLA target compliance, error budget burn-down and daily availability trends |
+| `POST /api/v1/stream/ticket`, `GET /api/v1/stream` | `viewer`+ | Issue a short-lived SSE ticket and subscribe to the real-time event stream |
+
+### Dashboards, topology and queries
+
+| Method and path | Role | Use |
+| --- | --- | --- |
+| `GET /api/v1/views`, `POST /api/v1/views` | `viewer`+ | List visible [dashboards](https://cepalle.github.io/fushinban/docs/dashboards/) and saved filters, or create a new one |
+| `GET /api/v1/views/default` | `viewer`+ | Resolve the default dashboard for the current user or their contact group |
+| `GET /api/v1/views/{id}`, `PUT /api/v1/views/{id}`, `DELETE /api/v1/views/{id}` | `viewer`+ | Read, update (owner, shared editor or `admin`) or delete (owner or `admin`) a saved view |
+| `GET /api/v1/topology` | `viewer`+ | Six-daemon cluster status, active/spare roles, `config_hash` sync and ingest lag |
+| `GET /api/v1/impact-graph` | `viewer`+ | Causal dependency and `bp_rule` DAG, filterable by root node, hop radius and node limit |
+| `POST /api/v1/bp-rules/preview` | `viewer`+ | Evaluate a `bp_rule` expression against live states and generate its `.cfg` block |
+| `POST /api/v1/livestatus` | `viewer`+ | Execute a Livestatus LQL query under the caller's role and contact scope |
+
+### Operator commands
+
+| Method and path | Role | Use |
+| --- | --- | --- |
+| `POST /api/v1/commands/force-check` | `operator`+ | Schedule an immediate forced check on a host or service |
+| `POST /api/v1/commands/acknowledge`, `POST /api/v1/commands/remove-ack` | `operator`+ | Acknowledge a problem (with `sticky`, `persistent`, `notify`, `expire_time`) or clear it |
+| `POST /api/v1/commands/problems` | `operator`+ | Bulk `acknowledge` or `downtime` across all matching root problems (up to 5,000 per call) |
+| `POST /api/v1/commands/downtime`, `DELETE /api/v1/commands/downtime/{id}` | `operator`+ | Schedule or cancel a host/service maintenance window |
+| `POST /api/v1/commands/contact-downtime`, `DELETE /api/v1/commands/contact-downtime/{id}` | `operator`+ | Silence or re-enable notifications for one contact |
+| `POST /api/v1/commands/comment`, `DELETE /api/v1/commands/comment/{id}` | `operator`+ | Add or delete an operator comment |
+| `POST /api/v1/commands/toggle` | `operator`+ | Enable or disable active checks, notifications, passive checks, event handlers or flap detection |
+| `POST /api/v1/commands/raw` | `operator`+ | Dispatch any of the 172 classic `nagios.cmd` external commands (`CHANGE_*` and system commands require `admin`) |
+| `POST /api/v1/passive` | `operator`+ | Submit a passive check result over HTTP |
+
+### Configuration, drafts, packs and administration
+
+| Method and path | Role | Use |
+| --- | --- | --- |
+| `GET /api/v1/config`, `/config/contacts`, `/config/filter-values` | `viewer`+ | Compiled object snapshot, contacts list and filter autocomplete values |
+| `POST /api/v1/config/validate`, `POST /api/v1/config/migrate` | `viewer`+ | Dry-run `.cfg` validation sandbox and Nagios/Shinken auto-converter |
+| `POST /api/v1/config/reload` | `admin` | Trigger an Arbiter hot reload |
+| `GET /api/v1/config/files`, `GET /api/v1/config/file`, `PUT /api/v1/config/file`, `DELETE /api/v1/config/file` | `admin` / delegated | Browse and edit `.cfg` files with `expected_sha256` optimistic locking and hot reload |
+| `GET /api/v1/config/revisions`, `POST /api/v1/config/revisions/{id}/rollback` | `admin` (rollback: `admin` / delegated) | Inspect line-diff revision history and restore a prior revision |
+| `GET /api/v1/config/object-schema`, `GET /api/v1/config/provenance`, `POST /api/v1/config/render-block` | `admin` / delegated | Structured form schema, template inheritance provenance and surgical block diff preview |
+| `GET /api/v1/config/drafts`, `POST /api/v1/config/drafts`, `POST /api/v1/config/drafts/bulk` | `admin` / delegated | List or stage single-object and bulk-attribute [change drafts](https://cepalle.github.io/fushinban/docs/configuration/#change-drafts-and-structured-forms) |
+| `GET / PUT / DELETE /api/v1/config/drafts/{id}` | `admin` / delegated | Read, edit or discard a staged change draft |
+| `POST /api/v1/config/drafts/{id}/validate`, `/submit`, `/apply` | `admin` / delegated | Validate a draft, submit for admin review, or apply atomically and reload |
+| `GET /api/v1/packs`, `POST /api/v1/packs/{name}/install` | `viewer`+ (`install`: `admin`) | List monitoring packs and install a pack into `packs/` |
+| `POST /api/v1/discovery/scan`, `GET /api/v1/discovery/runs`, `GET /api/v1/discovery/rules` | `admin` | Run CIDR port scans, browse scan history and list compiled `discoveryrule` objects |
+| `POST /api/v1/discovery/analyze`, `POST /api/v1/discovery/host-analyze` | `admin` | Analyze JSON inventories or probe a single host via SNMPv2c / WinRM |
+| `GET /api/v1/sources`, `GET /api/v1/sources/runs`, `POST /api/v1/sources/{name}/run` | `admin` | Inspect scheduled `fushinban_source` collectors, run history and trigger an immediate sync |
+| `GET /api/v1/admin/maintenance/stats`, `POST /api/v1/admin/maintenance/prune`, `DELETE /api/v1/admin/output-dictionaries/{id}` | `admin` | Inspect row counts, run hourly rollup and TTL pruning, or remove an output dictionary |
+| `GET /healthz`, `GET /readyz`, `GET /metrics` | public (`/metrics` optional token) | Liveness, readiness and Prometheus metrics |
+| `GET /cgi-bin/*json.cgi`, `GET /nagios/cgi-bin/*` | authenticated | Nagios 4 JSON CGIs and classic HTML CGIs governed by `cgi.cfg` |
 
 ## Variables
 
 Variables that start with `SHINKEN_`, the former name of the project, [are no longer read](https://cepalle.github.io/fushinban/docs/migration/#coming-from-shinken-go).
 
-Except for `FUSHINBAN_SMTP_*`, `FUSHINBAN_AUTO_MEMLIMIT` and `FUSHINBAN_MEMLIMIT_RATIO`, each variable has a command-line option.
+> [!NOTE]
+> Most variables also have a matching CLI flag (for example, `FUSHINBAN_CONFIG_DIR` maps to `--config-dir`). The following settings are **environment-only** (no CLI flag): `FUSHINBAN_SMTP_*`, `FUSHINBAN_AUTO_MEMLIMIT`, `FUSHINBAN_MEMLIMIT_RATIO`, `FUSHINBAN_DB_ENCRYPTION_KEY`, `FUSHINBAN_DB_PREVIOUS_ENCRYPTION_KEYS`, and `FUSHINBAN_DB_ENCRYPT_OUTPUTS`. Conversely, `--passive` (on `poller` and `reactionner`) and `--spool-dir` (on `poller`) are **CLI-only** and have no environment variable.
 
 ### Base
 

@@ -29,7 +29,7 @@ Repeated sign-in failures from one address are slowed down.
 
 ### Delegate part of the configuration
 
-In **Users**, an administrator can let an account linked to a contact change the configuration of its own hosts and services. This account:
+In *Users & RBAC*, an administrator can let an account linked to a contact change the configuration of its own hosts and services. This account:
 
 - only reads and changes files whose objects all belong to its contact;
 - cannot touch shared objects: templates, commands, contacts, groups, time periods, and the dependencies and escalations of others;
@@ -59,7 +59,7 @@ If the provider has a private address, add it to `FUSHINBAN_OIDC_ALLOWED_CIDRS`.
 
 ## HTTPS
 
-Either let a reverse proxy handle HTTPS, or give a certificate to the API with `FUSHINBAN_API_TLS_CERT` and `FUSHINBAN_API_TLS_KEY`.
+Either let a reverse proxy terminate HTTPS / TLS, or give a TLS certificate directly to the API with `FUSHINBAN_API_TLS_CERT` and `FUSHINBAN_API_TLS_KEY`.
 
 Behind a proxy, list its addresses in `FUSHINBAN_TRUSTED_PROXIES`, so that the real addresses of the users are known.
 
@@ -97,7 +97,8 @@ External programs are refused until you name their directory. See [your own plug
 
 With `FUSHINBAN_DB_ENCRYPTION_KEY`, data is encrypted before it is written. PostgreSQL encrypts the configuration files and their versions, drafts, comments, the audit log and discoveries, and `FUSHINBAN_DB_ENCRYPT_OUTPUTS` adds the text of checks in the history. The current state, metrics and notifications remain in clear. The other databases encrypt the whole content of documents, but not their keys.
 
-Create a key with `openssl rand -hex 32`, and give the same one to all daemons. **Keep a copy away from the server: without it, encrypted data is lost**, backups included.
+> [!CAUTION]
+> Create a key with `openssl rand -hex 32`, and give the same one to all daemons. **Keep a copy away from the server: without it, encrypted data is lost**, backups included.
 
 To encrypt an existing database, or to change the key:
 

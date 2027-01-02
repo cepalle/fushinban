@@ -49,7 +49,7 @@ Par exemple, 20 000 plugins de 1 seconde par minute en demandent 400. Si c'est p
 
 Un Scheduler pour 100 000 services est une bonne limite : comptez environ 10 Ko de mémoire par service. Au démarrage, l'Arbiter demande environ 8 Ko par service de toute la configuration.
 
-Déclarez d'autres Schedulers dans le même royaume, et les hôtes sont répartis entre eux. Les hôtes liés par `parents`, des dépendances ou `bp_rule` restent ensemble. `check-config` prévient quand un tel groupe est trop gros.
+Déclarez d'autres Schedulers dans le même realm, et les hôtes sont répartis entre eux. Les hôtes liés par `parents`, des dépendances ou `bp_rule` restent ensemble. `check-config` prévient quand un tel groupe est trop gros.
 
 Avec Helm, réglez `scheduler.primary.replicas`. Augmentez aussi les limites de mémoire : celles du chart conviennent à environ 50 000 services par Scheduler.
 

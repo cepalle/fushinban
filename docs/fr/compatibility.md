@@ -54,7 +54,7 @@ Une directive garde le nom que Nagios ou Shinken lui a donné. Ce que seul Fushi
 | Dépendances | `parents` des hôtes et des services, `hostdependency`, `servicedependency`, `soft_state_dependencies`. Quand un hôte change d'état, ses parents et ses enfants sont contrôlés aussitôt ; les objets dont un autre dépend le sont avant que ses contacts soient prévenus |
 | Résultats | Contrôles passifs, `check_freshness`, `is_volatile`, `stalking_options`, oscillations |
 | Alertes | Escalades, `notification_options`, `first_notification_delay`, acquittements normaux et persistants, maintenances |
-| Shinken | `check_command bp_rule!...`, `business_impact`, royaumes et `manage_sub_realms`, `poller_tag` et `reactionner_tag`, les quatre modulations |
+| Shinken | `check_command bp_rule!...`, `business_impact`, realms et `manage_sub_realms`, `poller_tag` et `reactionner_tag`, les quatre modulations |
 | Services de Shinken | Services des modèles d'hôte, `service_excludes`, `service_includes`, `service_overrides`, `duplicate_foreach`, `definition_order`, expressions de groupes |
 | Règles métier | Sur les hôtes et les services, tous les sélecteurs, `business_rule_smart_notifications`, `business_rule_downtime_as_ack`, `business_rule_output_template` |
 | Temps | Objets `escalation` fondés sur la durée, `maintenance_period`, `maintenance_check_command`, captures (`snapshot_command`) |

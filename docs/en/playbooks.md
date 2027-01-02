@@ -1,0 +1,152 @@
+# Operator playbooks
+
+Practical workflows for day-to-day operations: triaging an outage in five minutes, navigating the Web Console from the keyboard, and designing a low-noise alerting model with business impact and error budgets.
+
+## 5-minute incident triage playbook
+
+When a pager fires or the unhandled counter spikes, follow this repeatable sequence to isolate the root cause instead of chasing downstream symptoms:
+
+### Minute 0–1: Measure the blast radius
+
+1. Open *Overview* (or your team's *On call* dashboard) and check the top unhandled root problems alongside *Cluster Daemons* health.
+2. If many hosts are affected, jump into *Explorer*, switch to *To handle*, and compare *Squares* (full fleet view) or *Cards* (realm / host group summary). Click *What is wrong here?* to inspect the worst-hit scope without leaving the grid.
+
+### Minute 1–2: Collapse alert storms by symptom
+
+1. Open *Root Problems* and keep the default *Group by* *Symptom* grouping, with *Only what nobody handles* enabled.
+2. Shared failures (a stopped NTP daemon, an expired certificate, a stalled network link) collapse into one symptom line showing the count of affected hosts, suppressed downstream impacts, and common realms or host groups.
+
+### Minute 2–3: Inspect the automated diagnosis
+
+1. Click the highest-impact symptom or root cause to open the side *Details* panel.
+2. Read the clues from top to bottom:
+   - **Where it comes from**: checks whether an upstream parent host is down, whether sibling checks failed simultaneously, whether a metric crossed its threshold, or whether a `.cfg` file changed shortly before.
+   - **From the cause to here**: verifies you are looking at the true cause rather than an impacted child.
+   - **Around the start**: compares exact state transition timestamps against recent configuration revisions.
+   - **Same symptom elsewhere**: reveals whether the issue is localized to one host or spread across a group.
+
+### Minute 3–4: Stabilize and communicate
+
+1. If you are taking ownership of a multi-host symptom, click *Acknowledge them all* (or *Put them all in downtime* during an active mitigation) with your ticket ID in the comment. Set `sticky` so the acknowledgement clears automatically upon recovery.
+2. Click *Copy the summary* inside the Object Inspector to paste the state, diagnosis clues, and permalink directly into your incident channel or ticket.
+3. For complex outages, open *Topology & Graph* → *Impact DAG* and filter by the failing *Root* node to confirm which business services are impacted.
+
+### Minute 4–5: Verify recovery and close the loop
+
+1. After applying a fix on the affected server, click *Check now* (or *Force Check*) to verify recovery without waiting for the next `check_interval`.
+2. Review *History & Audit* to confirm all alerts were delivered (and check for any unconfirmed notifications after a network blip).
+3. Check *Reports & SLA* → *SLA Compliance* to see the remaining error budget burn-down for the impacted service.
+
+## Keyboard shortcuts
+
+Move through the Web Console without leaving the keyboard:
+
+| Context | Shortcut | Action |
+| --- | --- | --- |
+| Anywhere | `Ctrl+K` or `Cmd+K` | Open or toggle *Global quick search* (pages, hosts, and services) |
+| Anywhere (outside inputs) | `/` | Open *Global quick search* |
+| Anywhere (outside inputs) | `?` | Open the Keyboard Shortcuts cheat sheet |
+| Quick search modal | `ArrowUp` / `ArrowDown` | Move through matching pages, hosts, and services |
+| Quick search modal | `Enter` | Open the selected result |
+| Quick search modal / dialogs | `Esc` | Close the active modal and restore focus |
+| Details panel (Inspector) | `Esc` | Close the side *Details* panel |
+| Details panel / Explorer | Browser *Back* (`Alt+Left`) | Step back to the previous inspected object, symptom, or Explorer breadcrumb |
+| Dashboard editor (resize corner) | `ArrowLeft` / `ArrowRight` | Shrink or widen the focused widget by 1 column (`2`–`12`) |
+| Dashboard editor (resize corner) | `ArrowUp` / `ArrowDown` | Shrink or grow widget height by 1 step (`80px`, `0` = auto) |
+| Config file editor | `Tab` | Insert 2 spaces at cursor |
+| Config file editor | `Esc` | Exit the code editor textarea |
+
+### Power-user tips
+
+- **Share exact views by URL**: *Explorer*, *Root Problems*, *Hosts*, *Services*, *Config & Validator*, and *Dashboards* (`?scope=...&range=...`) mirror their state in the URL. Send the address directly in chat.
+- **Bookmark recurring queries**: Use *Saved filters* on list pages to store team-specific filters (for example `realm=Europe` + `unhandled=true`) with one click.
+- **Pin any view to a board**: Click *Add to a dashboard* on *Explorer* or *Root Problems* to turn your current filter into a live dashboard card.
+- **Dedicate a wall screen**: Toggle *Wall Mode* on *Explorer*, *Root Problems*, or any *Dashboard* to hide navigation chrome on NOC TVs.
+
+## Alert-fatigue and business impact modeling
+
+Default Nagios configurations often page operators dozens of times for a single outage. Combine six Fushinban features to cut noise down to one actionable alert per real incident:
+
+### 1. Suppress downstream symptoms with topology
+
+Link every host to its upstream router, switch, or hypervisor with `parents`, and declare cross-host application dependencies with `define servicedependency` (enable `soft_state_dependencies` where appropriate). When `core-router-eu` goes `DOWN`, every host behind it becomes a suppressed impact and sends zero alerts.
+
+### 2. Rank incidents by `business_impact`
+
+Assign `business_impact` from `0` (informational) to `5` (revenue-critical) on user-facing services and core infrastructure. Fushinban automatically escalates a root cause's effective business impact to the highest impact among everything it breaks, so a failing switch behind a `business_impact 5` checkout service immediately rises to the top of *Root Problems*.
+
+### 3. Model redundancy with `bp_rule`
+
+Do not page on-call engineers when one node out of a four-node stateless pool restarts. Aggregate redundant tiers with a `bp_rule` service using `N of:`, `50% of:`, or `-1 of:` thresholds, and enable `business_rule_smart_notifications` and `business_rule_downtime_as_ack`:
+
+```cfg
+define service {
+    host_name                         business-services
+    service_description               Web Frontend Pool
+    check_command                     bp_rule!3,1,2 of: g:web-servers,HTTP
+    business_impact                   5
+    business_rule_smart_notifications 1
+    business_rule_downtime_as_ack     1
+    business_rule_output_template     $STATUS$: $($FULLNAME$ is $SHORTSTATUS$ )$
+}
+```
+
+Test expressions interactively before saving on the *Business Indicators* page (`POST /api/v1/bp-rules/preview`).
+
+### 4. Route alerts by importance with `notificationway`
+
+Split each contact's delivery channels so low-impact warnings go to e-mail during working hours while `min_business_impact 4` and `5` incidents wake the on-call rotation 24×7:
+
+```cfg
+define notificationway {
+    notificationway_name          pager-urgent
+    host_notification_period      24x7
+    service_notification_period   24x7
+    host_notification_options     d,u,r
+    service_notification_options  c,r
+    host_notification_commands    notify-chat
+    service_notification_commands notify-chat
+    min_business_impact           4
+}
+
+define notificationway {
+    notificationway_name          email-daytime
+    host_notification_period      workhours
+    service_notification_period   workhours
+    host_notification_options     d,u,r
+    service_notification_options  w,c,u,r
+    host_notification_commands    notify-mail
+    service_notification_commands notify-mail
+    min_business_impact           1
+}
+```
+
+Pair this with time-based `define escalation` (`first_notification_time 30m`) to escalate unacknowledged high-impact incidents automatically.
+
+### 5. Absorb planned noise with modulations and maintenance checks
+
+- Use `define resultmodulation` (`fushinban_critical_is_warning 1`) or `define macromodulation` to relax thresholds during nightly batch windows instead of disabling monitoring completely.
+- Use `define businessimpactmodulation` to raise `business_impact` during peak trading hours and lower it overnight.
+- Use `maintenance_period` for recurring maintenance windows or `maintenance_check_command` to tie downtime automatically to your deployment pipeline. See [Configure](./configuration.md#planned-maintenance).
+
+### 6. Alert on SLA error budgets instead of transient blips
+
+For services with strict uptime commitments, declare `fushinban_sla_*` directives directly on the service or `bp_rule`:
+
+```cfg
+define service {
+    use                          critical-service
+    host_name                    business-services
+    service_description          Checkout Revenue Flow
+    check_command                bp_rule!payment-gw-01,Gateway Link & cache-01,Redis Hit Ratio
+    fushinban_sla_target         99.9
+    fushinban_sla_window         30d
+    fushinban_sla_period         24x7
+    fushinban_sla_warning_margin 0.05
+}
+```
+
+Fushinban tracks availability continuously, generates a companion `SLA` check that warns as the error budget approaches depletion, and plots daily burn-down trends in *Reports & SLA* → *SLA Compliance*.
+
+> [!TIP]
+> You can test prospective SLA targets across your whole estate before editing `.cfg` files by enabling *Simulate default target for unconfigured objects* on the *Reports & SLA* → *SLA Compliance* tab.

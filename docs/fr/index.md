@@ -10,15 +10,19 @@ Fushinban surveille vos serveurs, votre réseau et vos services. Il charge les f
 | Quitter Nagios ou Shinken | [Migrer](./migration.md) |
 | Savoir si vos fichiers sont pris en charge | [Compatibilité](./compatibility.md) |
 | Savoir combien de services il peut vérifier | [Volumétrie](./scaling.md) |
+| Utiliser l'Explorateur, l'Inspecteur et les Problèmes racines | [Console web](./console.md) |
+| Créer et automatiser des tableaux de bord | [Tableaux de bord](./dashboards.md) |
+| Trier un incident, utiliser les raccourcis, réduire le bruit d'alertes | [Guides opérateur](./playbooks.md) |
 | Ajouter des hôtes et des services | [Configurer](./configuration.md) |
 | Surveiller un site, une base de données ou un compte cloud | [Contrôles](./checks.md) |
-| Trouver un problème et sa cause, ou faire un tableau de bord | [Console web](./console.md) |
 | Survivre à la perte d'un serveur | [Haute disponibilité](./high-availability.md) |
 | Brancher Thruk, NagVis, NSCA ou un script | [Intégrations](./integrations.md) |
 
 ## Comment ça marche
 
 Six rôles se partagent le travail. Ils tournent ensemble dans un seul processus `all-in-one`, ou chacun sur son serveur.
+
+<!-- diagram:architecture -->
 
 | Rôle | Ce qu'il fait |
 | --- | --- |
@@ -35,7 +39,7 @@ Les Pollers et les Reactionners viennent chercher leur travail auprès des Sched
 
 - **Contrôle** : une exécution d'une commande, qui donne un état (OK, WARNING, CRITICAL ou UNKNOWN), un message et des mesures.
 - **Cause et impact** : quand un routeur tombe, les serveurs placés derrière deviennent injoignables. Le routeur est la cause. Les serveurs sont son impact, et ne déclenchent aucune alerte.
-- **Royaume** (*realm*) : un groupe d'hôtes surveillé par ses propres Schedulers et Pollers, par exemple un centre de données.
+- **Realm** : un groupe d'hôtes surveillé par ses propres Schedulers et Pollers, par exemple un centre de données.
 - **Réserve** (*spare*) : un processus qui attend, prêt à en remplacer un autre.
 
 ## Aide

@@ -27,7 +27,7 @@ Les échecs de connexion répétés depuis une même adresse sont ralentis.
 
 ### Déléguer une partie de la configuration
 
-Dans **Utilisateurs**, un administrateur peut autoriser un compte lié à un contact à modifier la configuration de ses propres hôtes et services. Ce compte :
+Dans *Utilisateurs et droits*, un administrateur peut autoriser un compte lié à un contact à modifier la configuration de ses propres hôtes et services. Ce compte :
 
 - ne lit et ne modifie que les fichiers dont tous les objets sont à son contact ;
 - ne peut pas toucher aux objets partagés : modèles, commandes, contacts, groupes, périodes, dépendances et escalades des autres ;
@@ -57,7 +57,7 @@ Si le fournisseur a une adresse privée, ajoutez-la à `FUSHINBAN_OIDC_ALLOWED_C
 
 ## HTTPS
 
-Laissez un proxy inverse gérer le HTTPS, ou donnez un certificat à l'API avec `FUSHINBAN_API_TLS_CERT` et `FUSHINBAN_API_TLS_KEY`.
+Laissez un proxy inverse terminer le HTTPS / TLS, ou donnez directement un certificat TLS à l'API avec `FUSHINBAN_API_TLS_CERT` et `FUSHINBAN_API_TLS_KEY`.
 
 Derrière un proxy, listez ses adresses dans `FUSHINBAN_TRUSTED_PROXIES`, pour que les vraies adresses des utilisateurs soient connues.
 
@@ -95,7 +95,8 @@ Les programmes externes sont refusés tant que vous ne désignez pas leur dossie
 
 Avec `FUSHINBAN_DB_ENCRYPTION_KEY`, les données sont chiffrées avant d'être écrites. PostgreSQL chiffre les fichiers de configuration et leurs versions, les brouillons, les commentaires, le journal d'audit et les découvertes, et `FUSHINBAN_DB_ENCRYPT_OUTPUTS` y ajoute le texte des contrôles dans l'historique. L'état en cours, les mesures et les notifications restent en clair. Les autres bases chiffrent tout le contenu des documents, mais pas leurs clés.
 
-Créez une clé avec `openssl rand -hex 32`, et donnez la même à tous les démons. **Gardez-en une copie hors du serveur : sans elle, les données chiffrées sont perdues**, sauvegardes comprises.
+> [!CAUTION]
+> Créez une clé avec `openssl rand -hex 32`, et donnez la même à tous les démons. **Gardez-en une copie hors du serveur : sans elle, les données chiffrées sont perdues**, sauvegardes comprises.
 
 Pour chiffrer une base existante, ou changer de clé :
 

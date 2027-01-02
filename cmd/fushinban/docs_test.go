@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cepalle/fushinban/internal/extcmd"
 )
 
 // These tests compare the documentation with the code. The French pages have the same codes as the
@@ -45,6 +48,19 @@ func readTree(t *testing.T, keep func(path string) bool, roots ...string) string
 		}
 	}
 	return all.String()
+}
+
+func readSiteI18n(t *testing.T, lang string) map[string]string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.FromSlash("../../site/src/i18n/" + lang + ".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]string
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatalf("site/src/i18n/%s.json: %v", lang, err)
+	}
+	return out
 }
 
 func goSource(path string) bool {
@@ -101,7 +117,7 @@ func TestDocumentedCommandsAndFlags(t *testing.T) {
 	for _, name := range []string{
 		"build", "profile", "bundle", "certificate-identity-regexp", "certificate-oidc-issuer", "ignore-missing",
 		"namespace", "create-namespace", "set", "now", "strict", "install", "prefix",
-		"remove-orphans", "reset-then-reuse-values",
+		"remove-orphans", "reset-then-reuse-values", "network", "rm", "no-buffer",
 	} {
 		flags[name] = true
 	}
@@ -175,7 +191,38 @@ func TestDocumentedPacks(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if want := fmt.Sprintf("%d monitoring packs", len(names)); !strings.Contains(readTree(t, markdown, "README.md"), want) {
+	packCount := len(names)
+	if want := fmt.Sprintf("%d monitoring packs", packCount); !strings.Contains(readTree(t, markdown, "README.md"), want) {
 		t.Errorf("README.md must announce %q", want)
+	}
+	for _, lang := range []string{"en", "fr"} {
+		texts := readSiteI18n(t, lang)
+		if !strings.Contains(texts["packs_title"], fmt.Sprintf("%d", packCount)) {
+			t.Errorf("site/src/i18n/%s.json packs_title %q must announce %d packs", lang, texts["packs_title"], packCount)
+		}
+		summary := strings.ToLower(texts["packs_servers_p"] + " " + texts["packs_apps_p"] + " " + texts["packs_cloud_p"])
+		for _, required := range []string{"windows", "vmware", "mysql"} {
+			if !strings.Contains(summary, required) {
+				t.Errorf("site/src/i18n/%s.json packs summary omits %q", lang, required)
+			}
+		}
+	}
+}
+
+func TestDocumentedExternalCommandCount(t *testing.T) {
+	count := len(extcmd.Names())
+	enWant := fmt.Sprintf("%d external commands", count)
+	frWant := fmt.Sprintf("%d commandes externes", count)
+
+	for _, file := range []string{"README.md", "docs/en/compatibility.md", "docs/en/integrations.md"} {
+		if !strings.Contains(readTree(t, markdown, file), enWant) {
+			t.Errorf("%s must announce %q", file, enWant)
+		}
+	}
+	if en := readSiteI18n(t, "en"); !strings.Contains(en["compat_tools_p"], enWant) {
+		t.Errorf("site/src/i18n/en.json compat_tools_p %q must announce %q", en["compat_tools_p"], enWant)
+	}
+	if fr := readSiteI18n(t, "fr"); !strings.Contains(fr["compat_tools_p"], frWant) {
+		t.Errorf("site/src/i18n/fr.json compat_tools_p %q must announce %q", fr["compat_tools_p"], frWant)
 	}
 }

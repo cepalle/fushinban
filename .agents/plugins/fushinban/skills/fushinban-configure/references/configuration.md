@@ -81,6 +81,8 @@ define service {
 
 Declare what depends on what, and an outage raises one alert instead of a hundred:
 
+<!-- diagram:impact-dag -->
+
 - `parents` on a host: the switch or router it is behind.
 - `define servicedependency` and `define hostdependency`: a service that needs another one.
 - `business_impact`, from `0` (minimal) to `5` (critical): how much it matters. A cause takes the highest impact of what it breaks.
@@ -330,3 +332,15 @@ It only reads the files. It ends with `Configuration OK — zero errors.` and th
 An invalid file is refused with the code `422`, and a file changed by someone else with `409` or `412`. Nothing is written in either case.
 
 Files changed on disk and in the Web Console are merged at startup. If the same file changed on both sides, the Web Console version wins and the other one is kept in `.fushinban/backup` (the last 20).
+
+### Change drafts and structured forms
+
+Besides editing raw `.cfg` files in *File Editor*, the *Config & Validator* page provides structured workflows backed by validated, multi-file **Change Drafts**:
+
+- **Structured Object Forms** (*Object Forms* tab): Create or update a `host`, `service`, template (`register 0`), `hostgroup`, or `contact` from a schema-driven form (`GET /api/v1/config/object-schema`). Preview the line-by-line surgical diff (`POST /api/v1/config/render-block`) — surrounding comments and formatting are preserved — then stage it into a draft instead of writing live immediately.
+- **Inheritance Provenance** (*Inspect Inheritance Provenance*): Load any compiled host or service (`GET /api/v1/config/provenance`) to see which template in the `use` chain supplies each effective directive, or whether it is set locally.
+- **Bulk Attribute Edit**: Update one directive across many hosts at once inside a single validated draft (`POST /api/v1/config/drafts/bulk`).
+- **Draft Review Lifecycle** (*Change Drafts* tab): Drafts can be staged from *Object Forms*, the *Business Indicators* `bp_rule` builder, *Host Analyzer*, or scheduled inventory sources (`define fushinban_source`). Validate any draft against the live configuration (`POST /api/v1/config/drafts/{id}/validate`). Delegated editors submit drafts for admin approval (`POST /api/v1/config/drafts/{id}/submit`), and administrators review the diff and click *Approve & Apply* (`POST /api/v1/config/drafts/{id}/apply`) to commit atomically with optimistic SHA locking and hot-reload the Arbiter.
+
+> [!TIP]
+> Delegated configuration editors see only objects owned by their assigned contact, cannot alter shared templates or global commands, and must submit drafts for administrator approval before they apply. See [Delegate part of the configuration](https://cepalle.github.io/fushinban/docs/security/#delegate-part-of-the-configuration).

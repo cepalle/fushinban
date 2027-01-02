@@ -31,7 +31,12 @@
           <a class="nav-link" href="https://github.com/cepalle/fushinban">GitHub</a>
         </nav>
         <div class="nav-actions">
-          <a class="icon-btn" href="{{{other_url}}}" lang="{{{other}}}" hreflang="{{{other}}}">{{other_lang}}</a>
+          <button type="button" class="icon-btn nav-search-btn needs-js" id="site-search-open" aria-label="{{nav_search_label}}" aria-haspopup="dialog" aria-controls="site-search-modal" data-index="{{{search_index}}}" data-docs="{{{search_docs}}}">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.8-3.8" /></svg>
+            <span class="nav-search-text">{{nav_search}}</span>
+            <kbd class="nav-search-kbd" aria-hidden="true">Ctrl+K</kbd>
+          </button>
+          <a class="icon-btn" id="lang-switch" href="{{{other_url}}}" lang="{{{other}}}" hreflang="{{{other}}}">{{other_lang}}</a>
           <button type="button" class="icon-btn needs-js" id="theme-toggle" aria-label="{{js_theme_to_light}}">
             <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2" /><path d="M12 2.5v2.6M12 18.9v2.6M2.5 12h2.6M18.9 12h2.6M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8" /></svg>
             <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.2A8.3 8.3 0 0 1 9.8 4a8.3 8.3 0 1 0 10.2 10.2Z" /></svg>
@@ -58,6 +63,27 @@
       </div>
     </footer>
 
+    <div class="search-modal" id="site-search-modal" role="dialog" aria-modal="true" aria-label="{{docs_search_label}}" hidden>
+      <div class="search-modal-backdrop" data-close-search></div>
+      <div class="search-modal-panel">
+        <div class="search-modal-head">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.8-3.8" /></svg>
+          <label for="site-search-input" class="sr-only">{{docs_search_label}}</label>
+          <input type="search" id="site-search-input" class="search-modal-input" placeholder="{{docs_search_placeholder}}" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="site-search-list" aria-autocomplete="list" />
+          <button type="button" class="icon-btn search-modal-close" id="site-search-close" aria-label="{{search_close}}">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
+        <p class="search-modal-status" role="status" id="site-search-count"></p>
+        <ul class="search-modal-list" id="site-search-list" role="listbox" aria-label="{{docs_search_label}}"></ul>
+        <div class="search-modal-foot">
+          <span>{{search_hint}}</span>
+          <span class="mono">Ctrl+K / /</span>
+        </div>
+      </div>
+    </div>
+
+    <script type="application/json" id="anchor-map">{{{anchor_map}}}</script>
     <script type="application/json" id="texts">{{{texts}}}</script>
     <script src="{{{root}}}assets/app.js" defer></script>
   </body>

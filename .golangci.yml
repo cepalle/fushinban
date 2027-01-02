@@ -31,6 +31,7 @@ linters:
     misspell:
       ignore-rules:
         - agressive # a directive that Nagios accepts under this name too
+        - commandes # French console label verified in cmd/fushinban/docs_test.go
     errcheck:
       check-blank: true
       exclude-functions:

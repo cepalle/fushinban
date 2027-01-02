@@ -13,7 +13,8 @@ Fushinban keeps states, history, measurements, accounts and configuration versio
 | Oracle | `oracle://user:password@host:1521/service` | 23ai | All |
 | SQLite | `sqlite:/var/lib/fushinban/fushinban.db` | Built in | `all-in-one` only |
 
-**PostgreSQL is the recommended backend for high-scale and HA deployments (up to 250,000 services).** Its native schema, daily time-series partitions, and the [reference figures](./scaling.md#reference-figures) were built and measured for it. MySQL, MariaDB, Oracle, MongoDB, and SQLite use the shared `docstore` backend, which is suited for small-to-medium installations (and SQLite is `all-in-one` only when you do not want to run an external database).
+> [!TIP]
+> **PostgreSQL is the recommended backend for high-scale and HA deployments (up to 250,000 services).** Its native schema, daily time-series partitions, and the [reference figures](./scaling.md#reference-figures) were built and measured for it. MySQL, MariaDB, Oracle, MongoDB, and SQLite use the shared `docstore` backend, which is suited for small-to-medium installations (and SQLite is `all-in-one` only when you do not want to run an external database).
 
 The features and the guarantees are the same everywhere: an alert is never sent twice, and the same tests run on every database.
 
@@ -36,7 +37,8 @@ In the address, write the special characters of the password as in a web address
 | Oracle | The address names the service. The user needs `CREATE SESSION`, `CREATE TABLE` and a quota on its tablespace. Add `?SSL=true` to encrypt |
 | SQLite | The file is created for you. Put it on a local disk, never on a network share |
 
-If the database has replicas, make them synchronous. After a failover to a late replica, Fushinban could forget an alert that was sent.
+> [!WARNING]
+> If the database has replicas, make them synchronous. After a failover to a late replica, Fushinban could forget an alert that was sent.
 
 The tables are created and upgraded at startup. To do it yourself, set `FUSHINBAN_AUTO_MIGRATE=false` and run `fushinban migrate` before each new version.
 
@@ -79,6 +81,8 @@ fushinban db-copy \
 It transfers accounts (including password hashes and OIDC bindings), configuration files and revisions, live states, downtimes, acknowledgements, comments, overrides, history, notifications, audit entries and performance data. Pass `--skip-history` or `--skip-perfdata` to move faster, and `--force` only to merge into a non-empty destination.
 
 ## Under the hood
+
+<!-- diagram:storage -->
 
 - With PostgreSQL, measurements are stored in one partition per day, so a day is removed at once, whatever its size. The current states are in compact tables, separate from the descriptions that rarely change.
 - With the other databases (MySQL, MariaDB, Oracle, MongoDB, and SQLite), the shared `docstore` engine keeps an in-RAM mirror of live states in each Broker (count about 1 KB more per service) and serializes writes through a single-writer lock. This keeps small-to-medium installations simple and identical in behavior, while PostgreSQL remains the right choice once write concurrency or object counts grow large.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The part of Markdown that docs/ uses, turned into HTML: headings, paragraphs, lists, tables, code, quotes.
+// The part of Markdown that docs/ uses, turned into HTML: headings, paragraphs, lists, tables,
+// code, quotes, GFM callouts, themed screenshots, and curated inline SVG diagrams.
 // Anything else makes the build fail, so that a page is never published half rendered.
 
 export function escapeHtml(text) {
@@ -45,14 +46,39 @@ function splitRow(line) {
 const FENCE = /^```(\S*)\s*$/;
 const HEADING = /^(#{1,4}) (.+)$/;
 const ITEM = /^(-|\d+\.) (.*)$/;
-const startsBlock = (line) => FENCE.test(line) || HEADING.test(line) || ITEM.test(line) || /^[|>]/.test(line);
+const IMAGE = /^!\[([^\]]+)\]\(([^)\s]+)(?:\s+"([^"]+)")?\)\s*$/;
+const DIAGRAM = /^<!--\s*diagram:([a-z0-9-]+)\s*-->$/;
+const CALLOUT = /^\[!(NOTE|TIP|WARNING|CAUTION)\]\s*(.*)$/i;
+const startsBlock = (line) =>
+  FENCE.test(line) || HEADING.test(line) || ITEM.test(line) || IMAGE.test(line) || DIAGRAM.test(line) || /^[|>]/.test(line);
 
 /**
  * Render a page. The result also lists what the build checks and indexes:
- * headings ({ level, text, id }), links, code blocks, inline codes and searchable sections.
+ * headings ({ level, text, id }), links, code blocks, inline codes, media, callouts and searchable sections.
  */
-export function renderMarkdown(source, { link = (url) => url, code = (html) => `<pre><code>${html}</code></pre>` } = {}) {
-  const page = { title: '', description: '', headings: [], links: [], blocks: [], codes: [], sections: [], html: '' };
+export function renderMarkdown(
+  source,
+  {
+    link = (url) => url,
+    code = (html) => `<pre><code>${html}</code></pre>`,
+    image = null,
+    diagram = null,
+    calloutTitle = (type) => type.toUpperCase(),
+    headingAnchorLabel = (text) => `Copy link to ${text}`,
+  } = {}
+) {
+  const page = {
+    title: '',
+    description: '',
+    headings: [],
+    links: [],
+    blocks: [],
+    codes: [],
+    media: [],
+    callouts: [],
+    sections: [],
+    html: '',
+  };
   const ids = new Set();
 
   const inline = (text) => {
@@ -86,6 +112,25 @@ export function renderMarkdown(source, { link = (url) => url, code = (html) => `
         continue;
       }
 
+      const diag = line.trim().match(DIAGRAM);
+      if (diag) {
+        if (!diagram) throw new Error(`diagram handler not configured: ${line}`);
+        page.media.push(`diagram:${diag[1]}`);
+        out.push(diagram(diag[1]));
+        i++;
+        continue;
+      }
+
+      const img = line.trim().match(IMAGE);
+      if (img) {
+        if (!image) throw new Error(`image handler not configured: ${line}`);
+        const [, alt, src, caption] = img;
+        page.media.push(`image:${src}`);
+        out.push(image({ alt, src, caption: caption ?? alt }));
+        i++;
+        continue;
+      }
+
       const heading = line.match(HEADING);
       if (heading) {
         const level = heading[1].length;
@@ -98,7 +143,11 @@ export function renderMarkdown(source, { link = (url) => url, code = (html) => `
         if (level === 1) {
           page.title = text;
         } else {
-          out.push(`<h${level} id="${id}">${renderInline(heading[2])}</h${level}>`);
+          const anchor =
+            level === 2 || level === 3
+              ? `<a class="heading-anchor" href="#${id}" aria-label="${escapeHtml(headingAnchorLabel(text))}" data-copy-anchor="#${id}">#</a>`
+              : '';
+          out.push(`<h${level} id="${id}">${renderInline(heading[2])}${anchor}</h${level}>`);
         }
         i++;
         continue;
@@ -138,7 +187,20 @@ export function renderMarkdown(source, { link = (url) => url, code = (html) => `
       if (line.startsWith('>')) {
         const quote = [];
         while (i < lines.length && lines[i].startsWith('>')) quote.push(lines[i++].replace(/^> ?/, ''));
-        out.push(`<blockquote>${render(quote)}</blockquote>`);
+        const callout = quote[0]?.trim().match(CALLOUT);
+        if (callout) {
+          const type = callout[1].toLowerCase();
+          const bodyLines = callout[2] ? [callout[2], ...quote.slice(1)] : quote.slice(1);
+          page.callouts.push(type);
+          out.push(
+            `<aside class="callout callout-${type}" role="note">` +
+              `<p class="callout-title">${escapeHtml(calloutTitle(type))}</p>` +
+              `${render(bodyLines)}` +
+              `</aside>`
+          );
+        } else {
+          out.push(`<blockquote>${render(quote)}</blockquote>`);
+        }
         continue;
       }
 

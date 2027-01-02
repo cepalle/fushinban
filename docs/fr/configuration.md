@@ -79,6 +79,8 @@ define service {
 
 Dites ce qui dépend de quoi, et une panne déclenche une alerte au lieu de cent :
 
+<!-- diagram:impact-dag -->
+
 - `parents` sur un hôte : le commutateur ou le routeur derrière lequel il se trouve.
 - `define servicedependency` et `define hostdependency` : un service qui a besoin d'un autre.
 - `business_impact`, de `0` (minime) à `5` (critique) : son importance. Une cause prend l'importance la plus haute de ce qu'elle casse.
@@ -328,3 +330,15 @@ La commande ne fait que lire les fichiers. Elle se termine par `Configuration OK
 Un fichier invalide est refusé avec le code `422`, et un fichier changé par quelqu'un d'autre avec `409` ou `412`. Rien n'est écrit dans ces deux cas.
 
 Les fichiers changés sur le disque et dans la Console web sont fusionnés au démarrage. Si le même fichier a changé des deux côtés, la version de la Console web l'emporte et l'autre est gardée dans `.fushinban/backup` (les 20 dernières).
+
+### Brouillons de modification et formulaires
+
+En plus de l'édition directe des fichiers `.cfg` dans *Fichiers*, la page *Configuration* offre des parcours structurés reposant sur des **brouillons de modification** validés :
+
+- **Formulaires d'objet** (onglet *Formulaires*) : Créez ou modifiez un `host`, un `service`, un modèle (`register 0`), un `hostgroup` ou un `contact` depuis un formulaire guidé par schéma (`GET /api/v1/config/object-schema`). Prévisualisez le diff chirurgical ligne par ligne (`POST /api/v1/config/render-block`) — commentaires et mise en forme sont conservés — puis mettez le changement en brouillon sans écrire directement en production.
+- **Origine des valeurs héritées** (*Origine des valeurs héritées*) : Chargez n'importe quel hôte ou service compilé (`GET /api/v1/config/provenance`) pour voir quel modèle de la chaîne `use` fournit chaque directive effective, ou si elle est définie localement.
+- **Modification groupée** (*Modification groupée*) : Mettez à jour une directive sur plusieurs hôtes à la fois dans un seul brouillon validé (`POST /api/v1/config/drafts/bulk`).
+- **Cycle de validation des brouillons** (onglet *Brouillons*) : Les brouillons proviennent des *Formulaires*, du constructeur `bp_rule` des *Indicateurs métier*, d'*Analyse d'un hôte* ou des sources planifiées (`define fushinban_source`). Validez un brouillon contre la configuration active (`POST /api/v1/config/drafts/{id}/validate`). Les éditeurs délégués le soumettent à un administrateur (`POST /api/v1/config/drafts/{id}/submit`), qui relit le diff et clique sur *Approuver et appliquer* (`POST /api/v1/config/drafts/{id}/apply`) pour l'appliquer atomiquement avec verrou SHA et recharger l'Arbiter à chaud.
+
+> [!TIP]
+> Les éditeurs délégués ne voient que les objets de leur contact, ne peuvent modifier ni les modèles partagés ni les commandes globales, et soumettent leurs brouillons à l'approbation d'un administrateur avant application. Voyez [Déléguer une partie de la configuration](./security.md#déléguer-une-partie-de-la-configuration).

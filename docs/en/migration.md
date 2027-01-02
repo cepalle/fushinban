@@ -2,6 +2,15 @@
 
 Move from Nagios 3/4 or Shinken 2.x without touching the original installation. It keeps running until you decide to switch, and you can go back to it at any time.
 
+## Choose your migration path
+
+| Coming from | Loads directly | Automated conversion | Watch out for | Start here |
+| --- | --- | --- | --- | --- |
+| Nagios 3 / 4 | `nagios.cfg`, objects, templates, macros, `cgi.cfg`, `nagios.cmd` | Standard plugins to `builtin://`, explicit intervals | Allow custom plugins (`--plugin-dir`); C `broker_module` replaced by Livestatus / files | [Try your files first](#try-your-files-first) |
+| Shinken 2.x (Python) | `shinken.cfg`, realms, `bp_rule`, modulations, `duplicate_foreach`, `business_impact` | `criticity` to `business_impact`, intervals, plugins | Rewrite Python `triggers.d` as [triggers](./extend.md#triggers); export `pickle-retention-file` to `retention.dat` | [The steps](#the-steps) |
+| Centreon / Icinga 1 | Exported Nagios-syntax `.cfg` objects, `keep_unknown_macros` | Same as Nagios 3/4 via `migrate-config` | Export object `.cfg` files from Centreon/Icinga first; skip Icinga 2 DSL files | [Try your files first](#try-your-files-first) |
+| Shinken-Go | Existing database and alert ledger stay intact | `migrate-config` renames `fushinban_*` directives | Stop Shinken-Go on every server first; rename `SHINKEN_*` env vars to `FUSHINBAN_*` | [Coming from Shinken-Go](#coming-from-shinken-go) |
+
 ## Try your files first
 
 Point `check-config` at your current directory. It reads the files and writes nothing:
@@ -96,6 +105,16 @@ Compare for a few days: number of hosts and services, open problems, acknowledge
 4. Stop the old installation. Keep its files for a month.
 
 To go back, stop Fushinban and start the old service: nothing was changed there.
+
+### Cutover and rollback checklist
+
+- [ ] Dated backup of configuration, states, logs, measurements and plugins stored off-host with checksums.
+- [ ] `fushinban check-config -s --config-dir /etc/fushinban` reports zero errors and matches host, service, contact, command and interval counts.
+- [ ] Legacy states, acknowledgements, downtimes, history and perfdata imported with `fushinban import-legacy-data` and spot-checked in the Web Console.
+- [ ] Side-by-side shadow run completed with `builtin://notify_log`; open root problems match the legacy system.
+- [ ] Notifications disabled on the legacy engine before enabling real notification commands in Fushinban.
+- [ ] NSCA senders, SNMP trap targets, Livestatus clients (Thruk/NagVis) and webhook consumers repointed and verified.
+- [ ] Rollback plan verified: stop Fushinban, re-enable notifications and start the untouched legacy service if needed; keep legacy files for 30 days.
 
 ## What the conversion changes
 

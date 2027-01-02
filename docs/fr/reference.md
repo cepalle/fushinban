@@ -25,34 +25,118 @@ Sous Linux et macOS, `SIGHUP` fait relire la configuration à `arbiter` et à `a
 
 ## API
 
-L'API écoute sur le port 8090. Elle est décrite dans [openapi.yaml](https://cepalle.github.io/fushinban/downloads/raw/openapi.yaml), vérifié à chaque modification.
+L'API écoute sur le port 8090 (`FUSHINBAN_API_ADDR`). Chaque route, corps de requête et erreur RFC 7807 est décrit dans [openapi.yaml](https://cepalle.github.io/fushinban/downloads/raw/openapi.yaml), vérifié à chaque modification.
+
+### Authentification et exemples
+
+Les sessions navigateur utilisent un cookie `HttpOnly` posé par `POST /api/v1/auth/login` ou par connexion unique OpenID Connect. Les scripts peuvent transmettre le JWT renvoyé dans `.token` via `Authorization: Bearer $TOKEN`, ou conserver le cookie avec `curl -c cookies.txt` / `-b cookies.txt` :
 
 ```bash
+# Authentification par jeton Bearer
 TOKEN=$(curl -s -X POST http://localhost:8090/api/v1/auth/login \
   -H "Content-Type: application/json" \
   -d '{"username": "admin", "password": "fushinban-admin"}' | jq -r .token)
-curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8090/api/v1/problems
+
+# Lister les problèmes racines non traités
+curl -s -H "Authorization: Bearer $TOKEN" "http://localhost:8090/api/v1/problems?unhandled=true"
+
+# Acquitter en lot les problèmes correspondants (5 000 max par appel)
+curl -s -X POST http://localhost:8090/api/v1/commands/problems \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"action":"acknowledge","hostgroup":"web-servers","sticky":true,"notify":false,"comment":"Investigating #INC-42"}'
+
+# Ouvrir le flux SSE en direct avec un ticket à durée courte
+TICKET=$(curl -s -X POST http://localhost:8090/api/v1/stream/ticket \
+  -H "Authorization: Bearer $TOKEN" | jq -r .ticket)
+curl -s --no-buffer "http://localhost:8090/api/v1/stream?ticket=$TICKET"
 ```
 
-| Adresse | Donne |
-| --- | --- |
-| `/api/v1/overview`, `/api/v1/problems` | Totaux, et problèmes ouverts par cause. Filtrer les problèmes avec `q`, `realm`, `hostgroup`, `servicegroup`, `host`, `check`, `state` et `unhandled` |
-| `/api/v1/problems/groups` | Les mêmes problèmes, groupés par symptôme, contrôle, hôte, groupe ou realm |
-| `/api/v1/explore` | Un niveau de l'installation dans une sélection : realms, groupes, contrôles, hôtes ou services |
-| `/api/v1/diagnosis` | Ce qui aide à réparer un hôte ou un service : causes, indices, événements autour du début |
-| `/api/v1/hosts`, `/api/v1/services` | États |
-| `/api/v1/perfdata`, `/api/v1/history` | Mesures, et événements passés |
-| `/api/v1/reports/availability` | Disponibilité sur une période. Aussi `/summary` et `/histogram` |
-| `/api/v1/commands/...` | Acquitter, planifier une maintenance, forcer un contrôle. `/problems` le fait pour tous les problèmes qu'une recherche trouve |
-| `/api/v1/config/...` | [La configuration](./configuration.md#modifier-un-système-en-marche) |
-| `/api/v1/topology` | Les démons et leur santé |
-| `/healthz`, `/readyz`, `/metrics` | Santé et métriques |
+### Authentification et utilisateurs
+
+| Méthode et chemin | Rôle | Usage |
+| --- | --- | --- |
+| `POST /api/v1/auth/login`, `POST /api/v1/auth/logout` | public | Se connecter (renvoie un JWT et pose un cookie `HttpOnly`) ou révoquer la session |
+| `GET /api/v1/auth/oidc/config`, `GET /api/v1/auth/oidc/login`, `GET /api/v1/auth/oidc/callback` | public | Découverte OpenID Connect, redirection et retour (`POST` si le retour par formulaire est activé) |
+| `GET /api/v1/auth/session` | public | Vérifier la session sans bruit `401` |
+| `GET /api/v1/auth/me` | `viewer`+ | Profil de l'utilisateur courant, rôle, périmètre contact et délégation de configuration |
+| `GET /api/v1/users`, `POST /api/v1/users` | `admin` | Lister ou créer des comptes locaux |
+| `PUT /api/v1/users/{id}`, `PATCH /api/v1/users/{id}`, `DELETE /api/v1/users/{id}` | `admin` | Modifier le rôle, mot de passe, contact ou délégation ; supprimer le compte |
+
+### Supervision, triage et télémétrie
+
+Toutes les routes de lecture respectent le périmètre de contact et masquent les champs sensibles pour le rôle `viewer`.
+
+| Méthode et chemin | Rôle | Usage |
+| --- | --- | --- |
+| `GET /api/v1/overview` | `viewer`+ | Totaux du cluster, problèmes non traités, santé des démons et moteur de stockage |
+| `GET /api/v1/problems` | `viewer`+ | Problèmes racines ouverts triés par impact. Filtres : `q`, `realm`, `hostgroup`, `servicegroup`, `host`, `check`, `business_impact`, `symptom`, `state`, `unhandled` |
+| `GET /api/v1/problems/groups` | `viewer`+ | Problèmes racines groupés par `symptom`, `check`, `host`, `hostgroup`, `servicegroup` ou `realm` |
+| `GET /api/v1/explore` | `viewer`+ | Agrégations hiérarchiques à chaque niveau (`realm`, `hostgroup`, `servicegroup`, `business_impact`, `check`, `host`, `service`) |
+| `GET /api/v1/diagnosis` | `viewer`+ | Indices automatiques, chaîne causale, pannes simultanées, modifications récentes et chronologie d'un hôte ou service |
+| `GET /api/v1/hosts`, `GET /api/v1/hosts/{name}` | `viewer`+ | Inventaire paginé des hôtes et fiche d'un hôte |
+| `GET /api/v1/services`, `GET /api/v1/services/{host}/{service}` | `viewer`+ | Inventaire paginé des services et fiche d'un service |
+| `GET /api/v1/events` | `viewer`+ | Console d'événements épinglant les problèmes racines en tête devant les changements d'état et notifications |
+| `GET /api/v1/weather` | `viewer`+ | Météo de santé regroupée par realm, groupe d'hôtes, groupe de services ou impact métier |
+| `GET /api/v1/downtimes`, `GET /api/v1/comments`, `GET /api/v1/acknowledgements`, `GET /api/v1/contact-downtimes` | `viewer`+ | Annotations actives ou planifiées et absences de contacts |
+| `GET /api/v1/perfdata`, `POST /api/v1/perfdata/batch` | `viewer`+ | Mesures de performance d'une série ou d'un lot (jusqu'à 16 cibles) et agrégats horaires |
+| `GET /api/v1/history` | `viewer`+ | Changements d'état, notifications et (pour `admin`) entrées d'audit avec pagination par curseur |
+| `GET /api/v1/reports/availability`, `/summary`, `/histogram` | `viewer`+ | Disponibilité façon Nagios, principaux émetteurs d'alertes et histogrammes de transitions |
+| `GET /api/v1/reports/sla-compliance`, `GET /api/v1/reports/sla-trend` | `viewer`+ | Respect des SLA, consommation du budget d'erreur et tendance quotidienne |
+| `POST /api/v1/stream/ticket`, `GET /api/v1/stream` | `viewer`+ | Émettre un ticket SSE à durée courte et s'abonner au flux d'événements en direct |
+
+### Tableaux de bord, topologie et requêtes
+
+| Méthode et chemin | Rôle | Usage |
+| --- | --- | --- |
+| `GET /api/v1/views`, `POST /api/v1/views` | `viewer`+ | Lister les [tableaux de bord](./dashboards.md) et filtres enregistrés visibles, ou en créer un |
+| `GET /api/v1/views/default` | `viewer`+ | Résoudre le tableau de bord ouvert par défaut pour l'utilisateur ou son groupe de contacts |
+| `GET /api/v1/views/{id}`, `PUT /api/v1/views/{id}`, `DELETE /api/v1/views/{id}` | `viewer`+ | Lire, modifier (propriétaire, éditeur partagé ou `admin`) ou supprimer (propriétaire ou `admin`) une vue |
+| `GET /api/v1/topology` | `viewer`+ | Santé des six démons, rôles actifs ou réserve, synchronisation `config_hash` et retard d'ingestion |
+| `GET /api/v1/impact-graph` | `viewer`+ | Graphe causal des dépendances et `bp_rule`, filtrable par nœud racine, rayon et limite de nœuds |
+| `POST /api/v1/bp-rules/preview` | `viewer`+ | Évaluer une expression `bp_rule` sur les états en direct et générer son bloc `.cfg` |
+| `POST /api/v1/livestatus` | `viewer`+ | Exécuter une requête Livestatus LQL sous le rôle et le périmètre contact de l'appelant |
+
+### Commandes opérateur
+
+| Méthode et chemin | Rôle | Usage |
+| --- | --- | --- |
+| `POST /api/v1/commands/force-check` | `operator`+ | Planifier un contrôle forcé immédiat sur un hôte ou un service |
+| `POST /api/v1/commands/acknowledge`, `POST /api/v1/commands/remove-ack` | `operator`+ | Acquitter un problème (`sticky`, `persistent`, `notify`, `expire_time`) ou retirer l'acquittement |
+| `POST /api/v1/commands/problems` | `operator`+ | Action groupée `acknowledge` ou `downtime` sur tous les problèmes racines correspondants (5 000 max par appel) |
+| `POST /api/v1/commands/downtime`, `DELETE /api/v1/commands/downtime/{id}` | `operator`+ | Planifier ou annuler une maintenance d'hôte ou de service |
+| `POST /api/v1/commands/contact-downtime`, `DELETE /api/v1/commands/contact-downtime/{id}` | `operator`+ | Suspendre ou réactiver les alertes d'un contact |
+| `POST /api/v1/commands/comment`, `DELETE /api/v1/commands/comment/{id}` | `operator`+ | Ajouter ou supprimer un commentaire opérateur |
+| `POST /api/v1/commands/toggle` | `operator`+ | Activer ou couper contrôles actifs, notifications, contrôles passifs, gestionnaires d'événements ou détection d'oscillation |
+| `POST /api/v1/commands/raw` | `operator`+ | Envoyer n'importe laquelle des 172 commandes externes `nagios.cmd` (`CHANGE_*` et commandes système réservées à `admin`) |
+| `POST /api/v1/passive` | `operator`+ | Soumettre un résultat de contrôle passif par HTTP |
+
+### Configuration, brouillons, packs et administration
+
+| Méthode et chemin | Rôle | Usage |
+| --- | --- | --- |
+| `GET /api/v1/config`, `/config/contacts`, `/config/filter-values` | `viewer`+ | Instantané compilé des objets, liste des contacts et valeurs de filtre |
+| `POST /api/v1/config/validate`, `POST /api/v1/config/migrate` | `viewer`+ | Validation d'essai `.cfg` et convertisseur Nagios/Shinken |
+| `POST /api/v1/config/reload` | `admin` | Déclencher un rechargement à chaud de l'Arbiter |
+| `GET /api/v1/config/files`, `GET /api/v1/config/file`, `PUT /api/v1/config/file`, `DELETE /api/v1/config/file` | `admin` / délégué | Parcourir et éditer les fichiers `.cfg` avec verrou optimiste `expected_sha256` et rechargement à chaud |
+| `GET /api/v1/config/revisions`, `POST /api/v1/config/revisions/{id}/rollback` | `admin` (retour arrière : `admin` / délégué) | Consulter l'historique des révisions en diff et restaurer une version |
+| `GET /api/v1/config/object-schema`, `GET /api/v1/config/provenance`, `POST /api/v1/config/render-block` | `admin` / délégué | Schéma des formulaires, origine d'héritage des modèles et aperçu chirurgical de diff |
+| `GET /api/v1/config/drafts`, `POST /api/v1/config/drafts`, `POST /api/v1/config/drafts/bulk` | `admin` / délégué | Lister ou préparer des [brouillons de modification](./configuration.md#brouillons-de-modification-et-formulaires) unitaires ou groupés |
+| `GET / PUT / DELETE /api/v1/config/drafts/{id}` | `admin` / délégué | Lire, modifier ou supprimer un brouillon |
+| `POST /api/v1/config/drafts/{id}/validate`, `/submit`, `/apply` | `admin` / délégué | Valider un brouillon, le soumettre à un administrateur ou l'appliquer atomiquement et recharger |
+| `GET /api/v1/packs`, `POST /api/v1/packs/{name}/install` | `viewer`+ (`install` : `admin`) | Lister les packs de surveillance et installer un pack dans `packs/` |
+| `POST /api/v1/discovery/scan`, `GET /api/v1/discovery/runs`, `GET /api/v1/discovery/rules` | `admin` | Lancer une analyse CIDR, consulter l'historique et lister les règles `discoveryrule` compilées |
+| `POST /api/v1/discovery/analyze`, `POST /api/v1/discovery/host-analyze` | `admin` | Analyser un inventaire JSON ou sonder un hôte unique via SNMPv2c / WinRM |
+| `GET /api/v1/sources`, `GET /api/v1/sources/runs`, `POST /api/v1/sources/{name}/run` | `admin` | Inspecter les collecteurs planifiés `fushinban_source`, leur historique et lancer une synchronisation |
+| `GET /api/v1/admin/maintenance/stats`, `POST /api/v1/admin/maintenance/prune`, `DELETE /api/v1/admin/output-dictionaries/{id}` | `admin` | Consulter les compteurs de lignes, lancer l'agrégation horaire et la purge TTL, ou supprimer un dictionnaire |
+| `GET /healthz`, `GET /readyz`, `GET /metrics` | public (`/metrics` jeton optionnel) | Santé, disponibilité et métriques Prometheus |
+| `GET /cgi-bin/*json.cgi`, `GET /nagios/cgi-bin/*` | authentifié | CGI JSON Nagios 4 et CGI HTML classiques régis par `cgi.cfg` |
 
 ## Variables
 
 Les variables qui commencent par `SHINKEN_`, ancien nom du projet, [ne sont plus lues](./migration.md#venir-de-shinken-go).
 
-Sauf `FUSHINBAN_SMTP_*`, `FUSHINBAN_AUTO_MEMLIMIT` et `FUSHINBAN_MEMLIMIT_RATIO`, chaque variable a une option de ligne de commande.
+> [!NOTE]
+> La plupart des variables ont aussi une option CLI correspondante (par exemple `FUSHINBAN_CONFIG_DIR` correspond à `--config-dir`). Les réglages suivants existent **uniquement par variable d'environnement** (sans option CLI) : `FUSHINBAN_SMTP_*`, `FUSHINBAN_AUTO_MEMLIMIT`, `FUSHINBAN_MEMLIMIT_RATIO`, `FUSHINBAN_DB_ENCRYPTION_KEY`, `FUSHINBAN_DB_PREVIOUS_ENCRYPTION_KEYS` et `FUSHINBAN_DB_ENCRYPT_OUTPUTS`. À l'inverse, `--passive` (sur `poller` et `reactionner`) et `--spool-dir` (sur `poller`) existent **uniquement en ligne de commande** et n'ont pas de variable d'environnement.
 
 ### Base
 
@@ -100,10 +184,10 @@ Sauf `FUSHINBAN_SMTP_*`, `FUSHINBAN_AUTO_MEMLIMIT` et `FUSHINBAN_MEMLIMIT_RATIO`
 | `FUSHINBAN_NAME` | Nom du démon, comme dans la configuration | `arbiter-1`, `scheduler-1`... |
 | `FUSHINBAN_LISTEN` | Adresse sur laquelle il écoute | [Port du rôle](./high-availability.md#monter-un-cluster) |
 | `FUSHINBAN_ADVERTISE_ADDR`, `FUSHINBAN_PORT` | Adresse et port donnés aux autres | |
-| `FUSHINBAN_REALM` | Son royaume | `All` |
+| `FUSHINBAN_REALM` | Son realm | `All` |
 | `FUSHINBAN_ARBITER_URLS` | Adresses des Arbiters, pour le Broker | |
 | `FUSHINBAN_ARBITER_URL` | La même chose avec un seul Arbiter | |
-| `FUSHINBAN_BROKER_REALM_FILTER` | Le Broker n'enregistre que son propre royaume | `false` |
+| `FUSHINBAN_BROKER_REALM_FILTER` | Le Broker n'enregistre que son propre realm | `false` |
 | `FUSHINBAN_MAX_PLUGINS` | [Plugins externes exécutés en même temps](./scaling.md#les-contrôles-exécutés-en-même-temps). Son ancien nom, `FUSHINBAN_POLLER_WORKERS`, fonctionne encore | Selon les processeurs et la mémoire |
 | `FUSHINBAN_MAX_ALERTS` | Alertes envoyées en même temps. Son ancien nom, `FUSHINBAN_REACTIONNER_WORKERS`, fonctionne encore | `16` |
 | `FUSHINBAN_TAGS` | `poller_tag` ou `reactionner_tag` servi par le démon | |
